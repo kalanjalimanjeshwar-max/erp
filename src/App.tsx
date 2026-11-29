@@ -204,6 +204,17 @@ export default function App() {
     setIsRetryingConnection(false);
   };
 
+  const refreshCurrentUserSession = useCallback(async () => {
+    if (currentUser?.isPreview) return;
+    try {
+      const me = await api.getMe();
+      setCurrentUser(me.user);
+      setCompanyProfile(me.company);
+    } catch {
+      // Non-fatal: next page refresh or authenticated API call will re-sync session state
+    }
+  }, [currentUser?.isPreview]);
+
   const handleLoginSuccess = (data: LoginResponse) => {
     const resolved = resolvePostLoginState({
       data,
@@ -403,7 +414,12 @@ export default function App() {
           ) : isEmployee ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
-            <PermissionMatrixPage currentUser={currentUser} />
+            <PermissionMatrixPage
+              currentUser={currentUser}
+              onPermissionsUpdated={() => {
+                void refreshCurrentUserSession();
+              }}
+            />
           ))}
 
         {currentTab === 'customers' &&

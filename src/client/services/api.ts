@@ -11,8 +11,12 @@ import {
   CreateUserRequest,
   UpdateCompanyProfileRequest,
   CompanyProfile,
+  CompanyBankDetailsResponse,
+  CompanyBankDetailsMutationResponse,
+  UpsertCompanyBankDetailsRequest,
   DocumentPrintSettings,
   DocumentPrintSettingsUpdateResponse,
+  DocumentPrintType,
   CompanySettingsChangeRequestItem,
   SettingsChangeRequestStatus,
   Role,
@@ -444,6 +448,33 @@ export const api = {
     request<CompanySettingsChangeRequestItem>(`/api/company/change-requests/${id}/reject`, {
       method: 'POST',
       body: JSON.stringify({ reason }),
+    }),
+  getCompanyBankDetails: (
+    mode: 'admin' | 'print' = 'admin',
+    params?: {
+      docType?: DocumentPrintType;
+      docId?: string;
+      isDraftPreview?: boolean;
+      previewEnabled?: boolean;
+    }
+  ) => {
+    const query = new URLSearchParams();
+    if (mode === 'print') query.set('mode', 'print');
+    if (params?.docType) query.set('docType', params.docType);
+    if (params?.docId) query.set('docId', params.docId);
+    if (params?.isDraftPreview) query.set('isDraftPreview', 'true');
+    if (params?.previewEnabled) query.set('previewEnabled', 'true');
+    const qs = query.toString();
+    return request<CompanyBankDetailsResponse>(`/api/company/bank-details${qs ? `?${qs}` : ''}`);
+  },
+  upsertCompanyBankDetails: (data: UpsertCompanyBankDetailsRequest) =>
+    request<CompanyBankDetailsMutationResponse>('/api/company/bank-details', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  deleteCompanyBankDetails: () =>
+    request<CompanyBankDetailsMutationResponse>('/api/company/bank-details', {
+      method: 'DELETE',
     }),
   getCompanyBankAccounts: (isActive?: boolean) =>
     request<CompanyBankAccountItem[]>(
@@ -1287,6 +1318,7 @@ export const api = {
     document: ExportableDocumentPayload;
     layoutOverride?: DocumentPrintLayoutConfig;
     isDraftPreview?: boolean;
+    isDesignerSample?: boolean;
     copyLabel?: 'ORIGINAL' | 'DUPLICATE' | null;
     includePaymentQr?: boolean;
   }) =>
@@ -1298,6 +1330,7 @@ export const api = {
     document: ExportableDocumentPayload;
     layoutOverride?: DocumentPrintLayoutConfig;
     isDraftPreview?: boolean;
+    isDesignerSample?: boolean;
     copyLabel?: 'ORIGINAL' | 'DUPLICATE' | null;
     includePaymentQr?: boolean;
   }) =>

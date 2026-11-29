@@ -4,6 +4,7 @@ import { prisma } from '../db/client.js';
 import { Role, AuthUser, CompanyProfile, LoginResponse } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
+import { PermissionService } from './permission.service.js';
 import { getConfig } from '../config/env.js';
 
 export interface SessionPayload {
@@ -448,6 +449,11 @@ export class AuthService {
       });
     }
 
+    const effectivePermissions = await PermissionService.getEffectivePermissionsForRole(
+      user.companyId,
+      user.role
+    );
+
     const authUser: AuthUser = {
       id: user.id,
       userId: user.id,
@@ -458,6 +464,7 @@ export class AuthService {
       isActive: user.isActive,
       lastLoginAt: loginTimestamp.toISOString(),
       tokenVersion: user.tokenVersion,
+      effectivePermissions,
     };
 
     const companyProfile: CompanyProfile = await CompanyService.getProfile(user.companyId).catch(
@@ -681,6 +688,11 @@ export class AuthService {
       if (user.companyId !== snapshot.companyId) return null; // Strict tenant isolation check
       if (user.tokenVersion !== snapshot.tokenVersion) return null; // Stale or revoked session
 
+      const effectivePermissions = await PermissionService.getEffectivePermissionsForRole(
+        user.companyId,
+        user.role
+      );
+
       const authenticatedUser: AuthUser = Object.freeze({
         id: user.id,
         userId: user.id,
@@ -691,6 +703,7 @@ export class AuthService {
         isActive: true,
         lastLoginAt: user.lastLoginAt ? user.lastLoginAt.toISOString() : null,
         tokenVersion: user.tokenVersion,
+        effectivePermissions,
       });
 
       authenticatedActorRegistry.set(

@@ -409,8 +409,9 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
       const defaults = createDefaultPrintSettings({ defaultDocumentLanguage: 'EN_KN' });
       expect(defaults.version).toBe(1);
       expect(defaults.layouts.QUOTATION.language).toBe('EN_KN');
-      expect(defaults.layouts.INVOICE.showBankDetails).toBe(true);
+      expect(defaults.layouts.INVOICE.showBankDetails).toBe(false);
       expect(defaults.layouts.QUOTATION.showBankDetails).toBe(false);
+      expect(defaults.layouts.RECEIPT.showBankDetails).toBe(false);
       expect(defaults.layouts.RECEIPT.showTaxColumn).toBe(false);
     });
 

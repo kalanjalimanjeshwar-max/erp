@@ -8,11 +8,13 @@ import { normalizeDocumentVisualElements } from '../branding.ts';
 import { normalizeCurrencyCode } from '../currency.ts';
 import {
   DocumentExportContext,
+  formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolvePrintableBankDetails,
 } from './document-branding.ts';
 import { createZipArchive } from './zip-writer.ts';
 
@@ -459,27 +461,20 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
     ]);
   }
 
-  // Bank Details (if enabled and authorized)
-  if (layout.showBankDetails && bankAccount) {
+  // Bank Details (if enabled and authorized; omits completely when OFF)
+  const resolvedBankData = resolvePrintableBankDetails({
+    document: docPayload,
+    layout,
+    companyBankDetails: context.companyBankDetails,
+    bankAccount,
+    isDraftPreview: context.isDraftPreview,
+  });
+  const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, 'EN');
+  if (bankBlock) {
     rows.push([]);
-    rows.push([textCell('Bank Details', STYLE_SECTION), emptyCell(STYLE_SECTION)]);
-    rows.push([textCell('Bank Name', STYLE_LABEL_BOLD), textCell(bankAccount.bankName)]);
-    if (bankAccount.branchName) {
-      rows.push([textCell('Branch', STYLE_LABEL_BOLD), textCell(bankAccount.branchName)]);
-    }
-    rows.push([
-      textCell('Account Holder', STYLE_LABEL_BOLD),
-      textCell(bankAccount.accountHolderName),
-    ]);
-    rows.push([
-      textCell('Account Number', STYLE_LABEL_BOLD),
-      textCell(bankAccount.accountNumber),
-    ]);
-    if (bankAccount.routingCode) {
-      rows.push([textCell('IFSC / Routing', STYLE_LABEL_BOLD), textCell(bankAccount.routingCode)]);
-    }
-    if (bankAccount.upiId) {
-      rows.push([textCell('UPI ID', STYLE_LABEL_BOLD), textCell(bankAccount.upiId)]);
+    rows.push([textCell(bankBlock.heading, STYLE_SECTION), emptyCell(STYLE_SECTION)]);
+    for (const row of bankBlock.rows) {
+      rows.push([textCell(row.label, STYLE_LABEL_BOLD), textCell(row.value)]);
     }
   }
 

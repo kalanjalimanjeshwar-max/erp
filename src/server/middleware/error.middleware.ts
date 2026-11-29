@@ -57,6 +57,29 @@ export function errorHandler(
     return;
   }
 
+  // Never leak internal encryption/decryption errors, key IDs, or envelope details
+  if (
+    /\[CRYPTO_(ERROR|AUTH_FAILED)\]/i.test(message) ||
+    /Unsupported state or unable to authenticate data/i.test(message) ||
+    /Unknown encryption key ID/i.test(message) ||
+    /ciphertext envelope/i.test(message)
+  ) {
+    console.error('[CryptoMiddlewareSanitizer]', {
+      statusCode: 503,
+      code: 'BANK_DETAILS_CRYPTO_ERROR',
+      timestamp,
+    });
+    res.status(503).json({
+      error: {
+        code: 'BANK_DETAILS_CRYPTO_ERROR',
+        message:
+          'Sensitive data could not be processed due to an encryption configuration or integrity error. Please contact a Super Admin.',
+        timestamp,
+      },
+    });
+    return;
+  }
+
   // Never leak credentials or stack traces
   const safeMessage = message.replace(/(postgresql|postgres):\/\/[^@\s]+@/gi, '$1://***:***@');
 

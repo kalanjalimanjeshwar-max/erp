@@ -27,6 +27,7 @@ import {
   AccountLedgerItem,
   AuthUser,
   CompanyProfile,
+  CompanyBankAccountItem,
   CreateCustomerReceiptRequest,
 } from '../../shared/types.ts';
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
@@ -76,6 +77,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   // Selected for View / Print Modal
   const [selectedReceipt, setSelectedReceipt] = useState<CustomerReceiptItem | null>(null);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  const [defaultBankAccount, setDefaultBankAccount] = useState<CompanyBankAccountItem | null>(null);
 
   // Void confirmation modal
   const [voidModalReceipt, setVoidModalReceipt] = useState<CustomerReceiptItem | null>(null);
@@ -124,7 +126,8 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     }
 
     try {
-      const [rctList, custList, ledgerList] = await Promise.all([
+      const canFetchBank = currentUser?.role !== 'EMPLOYEE';
+      const [rctList, custList, ledgerList, bankList] = await Promise.all([
         api.getReceipts({
           status: statusFilter === 'ALL' ? undefined : statusFilter,
           search: search.trim() || undefined,
@@ -133,11 +136,15 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         }),
         api.getCustomers({ isActive: true }),
         api.getLedgers(),
+        canFetchBank
+          ? api.getCompanyBankAccounts(true).catch(() => [] as CompanyBankAccountItem[])
+          : Promise.resolve([] as CompanyBankAccountItem[]),
       ]);
 
       setReceipts(rctList);
       setCustomers(custList);
       setLedgers(ledgerList);
+      setDefaultBankAccount(bankList.find((b) => b.isDefault) || bankList[0] || null);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
@@ -147,7 +154,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [currentUser?.isPreview, statusFilter, search, fromDate, toDate]);
+  }, [currentUser?.isPreview, currentUser?.role, statusFilter, search, fromDate, toDate]);
 
   useEffect(() => {
     loadData();
@@ -957,6 +964,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           <PrintableDocumentView
             document={{ type: 'RECEIPT', data: selectedReceipt }}
             companyProfile={companyProfile}
+            bankAccount={defaultBankAccount}
             currentUser={currentUser}
             onClose={() => {
               setSelectedReceipt(null);

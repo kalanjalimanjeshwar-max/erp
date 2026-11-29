@@ -12,6 +12,7 @@ import { Role, AppModule, AppAction, AuthUser } from '../../shared/types.ts';
 
 interface PermissionMatrixPageProps {
   currentUser: AuthUser;
+  onPermissionsUpdated?: () => void;
 }
 
 const ROLES: Role[] = ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE'];
@@ -39,7 +40,10 @@ const MODULES: { id: AppModule; label: string; desc: string }[] = [
 
 const ACTIONS: AppAction[] = ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'];
 
-export const PermissionMatrixPage: React.FC<PermissionMatrixPageProps> = ({ currentUser }) => {
+export const PermissionMatrixPage: React.FC<PermissionMatrixPageProps> = ({
+  currentUser,
+  onPermissionsUpdated,
+}) => {
   const [matrix, setMatrix] = useState<Record<Role, Record<AppModule, Record<AppAction, boolean>>> | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -117,6 +121,7 @@ export const PermissionMatrixPage: React.FC<PermissionMatrixPageProps> = ({ curr
           },
         });
       }
+      onPermissionsUpdated?.();
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         setErrorMessage(err.message);

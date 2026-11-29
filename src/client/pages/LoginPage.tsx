@@ -59,6 +59,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           isActive: true,
           tokenVersion: 1,
           isPreview: true,
+          effectivePermissions: {
+            COMPANY: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+            ACCOUNTING: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+            INVOICE: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+            QUOTATION: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+            RECEIPT: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+          },
         },
         company: {
           id: 'preview-company-id',
@@ -128,6 +135,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 isActive: true,
                 tokenVersion: 1,
                 isPreview: true,
+                effectivePermissions: {
+                  COMPANY: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+                  ACCOUNTING: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+                  INVOICE: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+                  QUOTATION: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+                  RECEIPT: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+                },
               };
 
           onLoginSuccess({

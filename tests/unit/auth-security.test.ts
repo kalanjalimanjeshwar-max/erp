@@ -182,7 +182,7 @@ describe('Phase 3 Authentication, Passwords & Session Security Tests', () => {
       const authUser = await AuthService.validateSessionUser(verifiedPayload!);
       expect(authUser).not.toBeNull();
       expect(Object.isFrozen(authUser)).toBe(true);
-      expect(authUser).toEqual({
+      expect(authUser).toMatchObject({
         id: mockDbUser.id,
         userId: mockDbUser.id,
         companyId: mockDbUser.companyId,
@@ -193,6 +193,10 @@ describe('Phase 3 Authentication, Passwords & Session Security Tests', () => {
         lastLoginAt: mockDbUser.lastLoginAt.toISOString(),
         tokenVersion: 1,
       });
+      expect(authUser?.effectivePermissions).toBeDefined();
+      expect(Object.isFrozen(authUser?.effectivePermissions)).toBe(true);
+      expect(authUser?.effectivePermissions?.INVOICE?.VIEW).toBe(true);
+      expect(authUser?.effectivePermissions?.COMPANY?.EDIT).toBe(true);
       expect(AuthService.getAuthenticatedActorProvenance(authUser)).toEqual({
         userId: mockDbUser.id,
         companyId: mockDbUser.companyId,

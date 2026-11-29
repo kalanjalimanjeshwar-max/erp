@@ -68,6 +68,9 @@ apiRouter.post('/company/branding/upload', requireAuth, requirePermission('COMPA
 apiRouter.post('/company/branding/:assetType', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.uploadBrandingAsset);
 apiRouter.delete('/company/branding/:assetType', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.removeBrandingAsset);
 apiRouter.get('/company/branding/assets/:id/file', requireAuth, CompanyController.getBrandingAssetFile);
+apiRouter.get('/company/bank-details', requireAuth, CompanyController.getBankDetails);
+apiRouter.put('/company/bank-details', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.upsertBankDetails);
+apiRouter.delete('/company/bank-details', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.deleteBankDetails);
 apiRouter.get('/company/bank-accounts', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyBankAccountController.list);
 apiRouter.get('/company/bank-accounts/:id', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyBankAccountController.getById);
 apiRouter.post('/company/bank-accounts', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyBankAccountController.create);

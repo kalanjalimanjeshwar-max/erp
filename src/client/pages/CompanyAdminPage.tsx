@@ -17,11 +17,16 @@ import {
   Image as ImageIcon,
   ShieldCheck,
   XCircle,
+  Landmark,
+  Trash2,
+  Lock,
 } from 'lucide-react';
 import { api, ApiError, BrandingUploadPayload } from '../services/api.ts';
+import { previewStore } from '../services/previewStore.ts';
 import {
   AuthUser,
   BrandingAssetType,
+  CompanyBankDetailsConfig,
   CompanyProfile,
   CompanySettingsChangeRequestItem,
 } from '../../shared/types.ts';
@@ -139,8 +144,10 @@ interface CompanyAdminPageProps {
   onProfileUpdated?: (updated: CompanyProfile) => void;
 }
 
+const INDIAN_IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+
 export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser, onProfileUpdated }) => {
-  const [activeTab, setActiveTab] = useState<'PROFILE' | 'PRINT_SETTINGS'>('PROFILE');
+  const [activeTab, setActiveTab] = useState<'PROFILE' | 'BANK_DETAILS' | 'PRINT_SETTINGS'>('PROFILE');
   const [profile, setProfile] = useState<CompanyProfile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -173,6 +180,18 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
   ]);
   const [changeRequests, setChangeRequests] = useState<CompanySettingsChangeRequestItem[]>([]);
 
+  // Single Company Bank Details state (masked in Admin UI, encrypted at rest)
+  const [bankDetails, setBankDetails] = useState<CompanyBankDetailsConfig | null>(null);
+  const [bankAccountHolderName, setBankAccountHolderName] = useState('');
+  const [bankName, setBankName] = useState('');
+  const [bankAccountNumberInput, setBankAccountNumberInput] = useState('');
+  const [bankIfscCode, setBankIfscCode] = useState('');
+  const [bankBranchName, setBankBranchName] = useState('');
+  const [bankUpiIdInput, setBankUpiIdInput] = useState('');
+  const [clearSavedUpiId, setClearSavedUpiId] = useState(false);
+  const [isSavingBankDetails, setIsSavingBankDetails] = useState(false);
+  const [isConfirmingDeleteBank, setIsConfirmingDeleteBank] = useState(false);
+
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const canEditBranding = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
 
@@ -202,16 +221,30 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
     );
   };
 
+  const applyLoadedBankDetails = (details: CompanyBankDetailsConfig | null) => {
+    setBankDetails(details);
+    setBankAccountHolderName(details?.accountHolderName || '');
+    setBankName(details?.bankName || '');
+    setBankAccountNumberInput('');
+    setBankIfscCode(details?.ifscCode || '');
+    setBankBranchName(details?.branchName || '');
+    setBankUpiIdInput('');
+    setClearSavedUpiId(false);
+    setIsConfirmingDeleteBank(false);
+  };
+
   useEffect(() => {
     const loadProfile = async () => {
       setIsLoading(true);
       setErrorMessage(null);
       try {
-        const [data, pendingReqs] = await Promise.all([
+        const [data, pendingReqs, bankRes] = await Promise.all([
           api.getCompanyProfile(),
           api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
+          api.getCompanyBankDetails('admin').catch(() => ({ bankDetails: null })),
         ]);
         applyLoadedProfile(data);
+        applyLoadedBankDetails(bankRes.bankDetails || null);
         setChangeRequests(pendingReqs);
       } catch (err: unknown) {
         if (currentUser?.isPreview) {
@@ -222,6 +255,7 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
           setAppHeaderTitle('CoreERP Enterprise (Preview)');
           setSalesInvoiceEnabled(true);
           setPermittedMonthlyLeaveAllowances([...STANDARD_MONTHLY_LEAVE_ALLOWANCE_OPTIONS]);
+          applyLoadedBankDetails(previewStore.getCompanyBankDetails('admin'));
         } else if (err instanceof ApiError) {
           setErrorMessage(err.message);
         } else {
@@ -379,8 +413,12 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
       applyLoadedProfile(res.profile);
       onProfileUpdated?.(res.profile);
       setSuccessMessage('Settings change request approved and applied.');
-      const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
+      const [reqs, bankRes] = await Promise.all([
+        api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
+        api.getCompanyBankDetails('admin').catch(() => ({ bankDetails })),
+      ]);
       setChangeRequests(reqs);
+      applyLoadedBankDetails(bankRes.bankDetails || null);
     } catch (err) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Approval failed.');
     }
@@ -396,6 +434,124 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
       setChangeRequests(reqs);
     } catch (err) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Rejection failed.');
+    }
+  };
+
+  const handleSaveBankDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setPendingMessage(null);
+
+    const trimmedHolder = bankAccountHolderName.trim();
+    const trimmedBank = bankName.trim();
+    const trimmedBranch = bankBranchName.trim();
+    const normalizedIfsc = bankIfscCode.trim().toUpperCase();
+    const trimmedAccNo = bankAccountNumberInput.trim();
+    const trimmedUpi = bankUpiIdInput.trim();
+
+    if (!trimmedHolder) {
+      setErrorMessage('Account Holder Name is required.');
+      return;
+    }
+    if (!trimmedBank) {
+      setErrorMessage('Bank Name is required.');
+      return;
+    }
+    const normalizedAccNo = trimmedAccNo.replace(/\s+/g, '');
+    if (!bankDetails?.hasAccountNumber && !/^[A-Za-z0-9-]{6,34}$/.test(normalizedAccNo)) {
+      setErrorMessage('Account Number is required and must be 6 to 34 alphanumeric characters (hyphens allowed).');
+      return;
+    }
+    if (trimmedAccNo.length > 0 && !/^[A-Za-z0-9-]{6,34}$/.test(normalizedAccNo)) {
+      setErrorMessage('Account Number must be 6 to 34 alphanumeric characters (hyphens allowed).');
+      return;
+    }
+    if (!INDIAN_IFSC_REGEX.test(normalizedIfsc)) {
+      setErrorMessage('IFSC Code must match the 11-character Indian IFSC format (e.g., HDFC0001234).');
+      return;
+    }
+    if (!trimmedBranch) {
+      setErrorMessage('Branch Name is required.');
+      return;
+    }
+
+    const payload = {
+      accountHolderName: trimmedHolder,
+      bankName: trimmedBank,
+      ...(trimmedAccNo ? { accountNumber: trimmedAccNo } : {}),
+      ifscCode: normalizedIfsc,
+      branchName: trimmedBranch,
+      ...(clearSavedUpiId
+        ? { upiId: null }
+        : trimmedUpi
+        ? { upiId: trimmedUpi }
+        : !bankDetails?.hasUpiId
+        ? { upiId: null }
+        : {}),
+    };
+
+    if (currentUser?.isPreview) {
+      try {
+        const updated = previewStore.upsertCompanyBankDetails(payload);
+        applyLoadedBankDetails(updated);
+        setSuccessMessage('Preview Mode: Company bank details updated in-memory.');
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Invalid bank details.');
+      }
+      return;
+    }
+
+    setIsSavingBankDetails(true);
+    try {
+      const res = await api.upsertCompanyBankDetails(payload);
+      if (res.pendingApproval) {
+        setPendingMessage(
+          'Company bank details update submitted for Super Admin maker-checker approval. Pending values will not be used in exports until approved.'
+        );
+        const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
+        setChangeRequests(reqs);
+      } else {
+        applyLoadedBankDetails(res.bankDetails || null);
+        setSuccessMessage('Company bank details saved and encrypted securely.');
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof ApiError ? err.message : 'Failed to save bank details.');
+    } finally {
+      setIsSavingBankDetails(false);
+    }
+  };
+
+  const handleDeleteBankDetails = async () => {
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setPendingMessage(null);
+
+    if (currentUser?.isPreview) {
+      previewStore.deleteCompanyBankDetails();
+      applyLoadedBankDetails(null);
+      setSuccessMessage('Preview Mode: Company bank details removed.');
+      return;
+    }
+
+    setIsSavingBankDetails(true);
+    try {
+      const res = await api.deleteCompanyBankDetails();
+      if (res.pendingApproval) {
+        setIsConfirmingDeleteBank(false);
+        setPendingMessage(
+          'Company bank details removal request submitted for Super Admin maker-checker approval.'
+        );
+        const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
+        setChangeRequests(reqs);
+      } else {
+        applyLoadedBankDetails(null);
+        setSuccessMessage('Company bank details removed.');
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof ApiError ? err.message : 'Failed to remove bank details.');
+    } finally {
+      setIsSavingBankDetails(false);
     }
   };
 
@@ -547,6 +703,18 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('BANK_DETAILS')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              activeTab === 'BANK_DETAILS'
+                ? 'bg-indigo-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Landmark className="w-3.5 h-3.5" />
+            <span>Bank Details</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('PRINT_SETTINGS')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
               activeTab === 'PRINT_SETTINGS'
@@ -614,10 +782,20 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                     operation?: string;
                     assetType?: string;
                     permittedMonthlyLeaveAllowances?: number[];
+                    summary?: {
+                      accountHolderName?: string;
+                      bankName?: string;
+                      accountNumberMasked?: string;
+                      ifscCode?: string;
+                      branchName?: string;
+                      upiIdMasked?: string | null;
+                    };
                   };
                   const label =
                     payloadObj?.type === 'COMPANY_BRANDING_ASSET'
                       ? `Branding ${payloadObj.operation || 'UPDATE'} (${payloadObj.assetType || 'ASSET'})`
+                      : payloadObj?.type === 'COMPANY_BANK_DETAILS'
+                      ? `Company Bank Details ${payloadObj.operation === 'DELETE' ? 'REMOVAL' : 'UPDATE'}`
                       : String(payloadObj?.type || 'COMPANY_PROFILE').replace(/_/g, ' ');
                   return (
                     <div
@@ -636,6 +814,12 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                               {payloadObj.permittedMonthlyLeaveAllowances.join(', ')} days
                             </div>
                           )}
+                        {payloadObj?.type === 'COMPANY_BANK_DETAILS' && payloadObj.summary && (
+                          <div className="text-[11px] text-amber-300 mt-0.5 font-mono">
+                            {payloadObj.summary.bankName} · {payloadObj.summary.accountNumberMasked} · IFSC {payloadObj.summary.ifscCode}
+                            {payloadObj.summary.upiIdMasked ? ` · UPI ${payloadObj.summary.upiIdMasked}` : ''}
+                          </div>
+                        )}
                       </div>
                       {isSuperAdmin && (
                         <div className="flex items-center gap-2">
@@ -664,6 +848,250 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
             </div>
           )}
 
+          {activeTab === 'BANK_DETAILS' ? (
+            <form onSubmit={handleSaveBankDetails} className="space-y-6">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <Landmark className="w-4 h-4 text-indigo-400" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-100">
+                        Company Bank Account Details (Single Account)
+                      </h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Configure the single company bank account used for Invoice, Quotation, and Receipt print/export outputs.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300 bg-emerald-950/50 border border-emerald-800/50 rounded-lg px-2.5 py-1">
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Encrypted at Rest</span>
+                  </div>
+                </div>
+
+                {changeRequests.some(
+                  (r) =>
+                    (r.payload as { type?: string })?.type === 'COMPANY_BANK_DETAILS'
+                ) && (
+                  <div className="bg-amber-950/40 border border-amber-700/50 rounded-lg px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>
+                      A Bank Details change request is awaiting Super Admin approval. Pending changes are never used in printed or exported documents.
+                    </span>
+                  </div>
+                )}
+
+                {bankDetails && (
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="space-y-1">
+                      <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                        Active Stored Configuration (Masked)
+                      </div>
+                      <div className="text-slate-200 font-medium">
+                        {bankDetails.accountHolderName} — {bankDetails.bankName} ({bankDetails.branchName})
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                        <span>Account No: {bankDetails.accountNumberMasked}</span>
+                        <span>IFSC: {bankDetails.ifscCode}</span>
+                        {bankDetails.upiIdMasked && <span>UPI ID: {bankDetails.upiIdMasked}</span>}
+                      </div>
+                    </div>
+                    {canEditBranding && (
+                      <div>
+                        {!isConfirmingDeleteBank ? (
+                          <button
+                            type="button"
+                            disabled={isSavingBankDetails}
+                            onClick={() => setIsConfirmingDeleteBank(true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-950/60 hover:bg-red-900/70 border border-red-800/60 text-red-200 rounded-lg text-xs font-medium transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove Bank Details</span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] text-red-300">Confirm removal?</span>
+                            <button
+                              type="button"
+                              disabled={isSavingBankDetails}
+                              onClick={handleDeleteBankDetails}
+                              className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded text-[11px] font-semibold cursor-pointer"
+                            >
+                              {isSuperAdmin ? 'Confirm Remove' : 'Request Removal'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsConfirmingDeleteBank(false)}
+                              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[11px] font-semibold cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Account Holder Name <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={!canEditBranding}
+                      value={bankAccountHolderName}
+                      onChange={(e) => setBankAccountHolderName(e.target.value)}
+                      placeholder="e.g. Acme Industrial Pvt Ltd"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Bank Name <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={!canEditBranding}
+                      value={bankName}
+                      onChange={(e) => setBankName(e.target.value)}
+                      placeholder="e.g. HDFC Bank"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Account Number {!bankDetails?.hasAccountNumber && <span className="text-red-400">*</span>}
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      required={!bankDetails?.hasAccountNumber}
+                      disabled={!canEditBranding}
+                      value={bankAccountNumberInput}
+                      onChange={(e) => setBankAccountNumberInput(e.target.value)}
+                      placeholder={
+                        bankDetails?.hasAccountNumber
+                          ? `Saved (${bankDetails.accountNumberMasked}) — leave blank to keep`
+                          : 'Enter company bank account number'
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      Encrypted with AES-256-GCM before storage and masked in Admin screens. Full account number prints only on authorized documents when enabled.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      IFSC Code <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={11}
+                      disabled={!canEditBranding}
+                      value={bankIfscCode}
+                      onChange={(e) => setBankIfscCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                      placeholder="e.g. HDFC0001234"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono uppercase text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                    {bankIfscCode.trim().length > 0 && !INDIAN_IFSC_REGEX.test(bankIfscCode.trim().toUpperCase()) ? (
+                      <p className="text-[10px] text-rose-300 mt-1">
+                        Must be 11 characters: 4 letters, &apos;0&apos;, then 6 alphanumeric characters (e.g., HDFC0001234).
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-slate-400 mt-1">
+                        Indian 11-character IFSC format: 4 letters + 0 + 6 alphanumeric characters.
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Branch Name <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={!canEditBranding}
+                      value={bankBranchName}
+                      onChange={(e) => setBankBranchName(e.target.value)}
+                      placeholder="e.g. Indiranagar, Bengaluru"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      UPI ID (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      disabled={!canEditBranding || clearSavedUpiId}
+                      value={bankUpiIdInput}
+                      onChange={(e) => setBankUpiIdInput(e.target.value)}
+                      placeholder={
+                        bankDetails?.hasUpiId
+                          ? `Saved (${bankDetails.upiIdMasked}) — leave blank to keep`
+                          : 'e.g. company@hdfcbank'
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                    />
+                    {bankDetails?.hasUpiId && canEditBranding && (
+                      <label className="inline-flex items-center gap-1.5 mt-1.5 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={clearSavedUpiId}
+                          onChange={(e) => {
+                            setClearSavedUpiId(e.target.checked);
+                            if (e.target.checked) setBankUpiIdInput('');
+                          }}
+                          className="rounded border-slate-700 bg-slate-950 text-indigo-600"
+                        />
+                        <span>Clear saved UPI ID</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                  <p className="text-[11px] text-slate-400">
+                    {isSuperAdmin
+                      ? 'Super Admin changes save immediately. Enable per document type in Print Settings → Bank Details.'
+                      : 'Admin changes submit for Super Admin maker-checker approval before taking effect.'}
+                  </p>
+                  {canEditBranding && (
+                    <button
+                      type="submit"
+                      disabled={isSavingBankDetails}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingBankDetails ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Saving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Save className="w-4 h-4" />
+                          <span>
+                            {isSuperAdmin ? 'Save Bank Details' : 'Submit for Super Admin Approval'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-6">
         {/* Section 1: Core Corporate Identity */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
@@ -1125,6 +1553,7 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
           </button>
         </div>
           </form>
+          )}
         </>
       )}
     </div>

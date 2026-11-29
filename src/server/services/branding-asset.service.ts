@@ -27,7 +27,10 @@ import {
   mergeDocumentPrintSettings,
 } from '../../shared/print-settings.js';
 import { mergeSnapshotIntoCompanyProfile } from '../../shared/export/document-branding.js';
+import { EncryptionService } from '../security/encryption.service.js';
 import { AuditService } from './audit.service.js';
+
+const COMPANY_BANK_DETAILS_SETTING_KEY = 'COMPANY_BANK_DETAILS_V1';
 
 export interface ValidatedBrandingImage {
   valid: boolean;
@@ -1350,6 +1353,51 @@ export class BrandingAssetService {
       });
       const layout: DocumentPrintLayoutConfig = printSettings.layouts[docType];
 
+      // Capture immutable encrypted bank details snapshot using tri-state semantics:
+      // - layout.showBankDetails === false -> snapshot.bankDetails = null (explicitly hidden)
+      // - layout.showBankDetails === true & COMPANY_BANK_DETAILS_V1 present -> frozen encrypted object
+      // - layout.showBankDetails === true & unconfigured -> snapshot.bankDetails = null
+      let bankDetailsSnapshot: DocumentBrandingSnapshot['bankDetails'] = null;
+      if (layout.showBankDetails) {
+        try {
+          const bankRow = await db.companySetting?.findUnique?.({
+            where: { companyId_key: { companyId, key: COMPANY_BANK_DETAILS_SETTING_KEY } },
+          });
+          if (bankRow?.value) {
+            const parsedBank = JSON.parse(bankRow.value) as {
+              accountHolderName?: string;
+              bankName?: string;
+              accountNumberEnc?: string;
+              ifscCode?: string;
+              branchName?: string;
+              upiIdEnc?: string | null;
+            };
+            if (
+              parsedBank &&
+              typeof parsedBank.accountHolderName === 'string' &&
+              typeof parsedBank.bankName === 'string' &&
+              typeof parsedBank.accountNumberEnc === 'string' &&
+              typeof parsedBank.ifscCode === 'string' &&
+              typeof parsedBank.branchName === 'string'
+            ) {
+              bankDetailsSnapshot = {
+                accountHolderName: parsedBank.accountHolderName,
+                bankName: parsedBank.bankName,
+                accountNumberEnc: parsedBank.accountNumberEnc,
+                ifscCode: parsedBank.ifscCode,
+                branchName: parsedBank.branchName,
+                upiIdEnc:
+                  typeof parsedBank.upiIdEnc === 'string' && parsedBank.upiIdEnc
+                    ? parsedBank.upiIdEnc
+                    : null,
+              };
+            }
+          }
+        } catch {
+          bankDetailsSnapshot = null;
+        }
+      }
+
       const snapshot: DocumentBrandingSnapshot = {
         capturedAt: new Date().toISOString(),
         companyName: company.name,
@@ -1376,6 +1424,7 @@ export class BrandingAssetService {
         paymentQrAssetId: assets.paymentQr?.id || null,
         signatoryName: layout.signatoryName || null,
         signatoryTitle: layout.signatoryTitle || null,
+        bankDetails: bankDetailsSnapshot,
         layout,
       };
 
@@ -1391,19 +1440,165 @@ export class BrandingAssetService {
         },
       });
 
-      return snapshot;
+      return this.sanitizeSnapshotBankDetails(snapshot);
     } catch {
       return null;
     }
   }
 
+  private static classifySnapshotCryptoError(err: unknown): string {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (msg.includes('CRYPTO_AUTH_FAILED') || msg.includes('Unable to authenticate') || msg.includes('Unsupported state')) {
+      return 'AUTH_TAG_FAILURE';
+    }
+    if (msg.includes('Unknown encryption key ID') || msg.includes('ENCRYPTION_KEY')) {
+      return 'KEY_UNAVAILABLE';
+    }
+    if (msg.includes('ciphertext envelope')) {
+      return 'INVALID_ENVELOPE';
+    }
+    return 'CRYPTO_FAILURE';
+  }
+
+  /**
+   * Strips plaintext and ciphertext secrets from a historical snapshot while preserving
+   * exact tri-state semantics (`undefined` vs `null` vs frozen object) and safe masked metadata.
+   * Used by standard document GET endpoints so decrypted Account Number / UPI ID are never exposed
+   * outside explicitly authorized print/export paths.
+   */
+  static sanitizeSnapshotBankDetails(
+    snapshot: DocumentBrandingSnapshot
+  ): DocumentBrandingSnapshot {
+    if (snapshot.bankDetails === undefined || snapshot.bankDetails === null) {
+      return snapshot;
+    }
+    const raw = snapshot.bankDetails;
+    const hasAccountNumber = Boolean(raw.accountNumberEnc || raw.accountNumber);
+    const hasUpiId = Boolean(raw.upiIdEnc || raw.upiId);
+
+    let accountNumberMasked: string | undefined = raw.accountNumberMasked;
+    if (!accountNumberMasked) {
+      if (raw.accountNumberEnc) {
+        try {
+          const plain = EncryptionService.decrypt(raw.accountNumberEnc);
+          accountNumberMasked = EncryptionService.maskAccountNumber(plain);
+        } catch (err) {
+          console.error('[BankDetailsSnapshotCryptoError]', {
+            operation: 'sanitizeSnapshotBankDetails',
+            field: 'accountNumber',
+            category: this.classifySnapshotCryptoError(err),
+          });
+          accountNumberMasked = '[UNDECRYPTABLE]';
+        }
+      } else if (raw.accountNumber) {
+        accountNumberMasked = EncryptionService.maskAccountNumber(raw.accountNumber);
+      }
+    }
+
+    let upiIdMasked: string | null = raw.upiIdMasked ?? null;
+    if (hasUpiId && !upiIdMasked) {
+      if (raw.upiIdEnc) {
+        try {
+          const plain = EncryptionService.decrypt(raw.upiIdEnc);
+          upiIdMasked = EncryptionService.maskUpiId(plain);
+        } catch (err) {
+          console.error('[BankDetailsSnapshotCryptoError]', {
+            operation: 'sanitizeSnapshotBankDetails',
+            field: 'upiId',
+            category: this.classifySnapshotCryptoError(err),
+          });
+          upiIdMasked = '[UNDECRYPTABLE]';
+        }
+      } else if (raw.upiId) {
+        upiIdMasked = EncryptionService.maskUpiId(raw.upiId);
+      }
+    }
+
+    return {
+      ...snapshot,
+      bankDetails: {
+        accountHolderName: raw.accountHolderName,
+        bankName: raw.bankName,
+        accountNumberMasked: accountNumberMasked || undefined,
+        hasAccountNumber,
+        ifscCode: raw.ifscCode,
+        branchName: raw.branchName,
+        upiIdMasked,
+        hasUpiId,
+      },
+    };
+  }
+
+  /**
+   * Decrypts encrypted bank details fields stored inside a historical snapshot while preserving
+   * exact tri-state semantics (`undefined` vs `null` vs frozen object) and stripping ciphertext fields.
+   * For authorized server-side print/export paths only.
+   */
+  static hydrateSnapshotBankDetails(
+    snapshot: DocumentBrandingSnapshot
+  ): DocumentBrandingSnapshot {
+    if (snapshot.bankDetails === undefined || snapshot.bankDetails === null) {
+      return snapshot;
+    }
+    const raw = snapshot.bankDetails;
+    let accountNumber = raw.accountNumber ?? null;
+    let upiId = raw.upiId ?? null;
+
+    if (raw.accountNumberEnc) {
+      try {
+        accountNumber = EncryptionService.decrypt(raw.accountNumberEnc);
+      } catch (err) {
+        console.error('[BankDetailsSnapshotCryptoError]', {
+          operation: 'hydrateSnapshotBankDetails',
+          field: 'accountNumber',
+          category: this.classifySnapshotCryptoError(err),
+        });
+        accountNumber = null;
+      }
+    }
+    if (raw.upiIdEnc) {
+      try {
+        upiId = EncryptionService.decrypt(raw.upiIdEnc);
+      } catch (err) {
+        console.error('[BankDetailsSnapshotCryptoError]', {
+          operation: 'hydrateSnapshotBankDetails',
+          field: 'upiId',
+          category: this.classifySnapshotCryptoError(err),
+        });
+        upiId = null;
+      }
+    }
+
+    return {
+      ...snapshot,
+      bankDetails: {
+        accountHolderName: raw.accountHolderName,
+        bankName: raw.bankName,
+        accountNumber,
+        accountNumberMasked: accountNumber
+          ? EncryptionService.maskAccountNumber(accountNumber)
+          : raw.accountNumberMasked,
+        hasAccountNumber: Boolean(accountNumber || raw.accountNumberEnc),
+        ifscCode: raw.ifscCode,
+        branchName: raw.branchName,
+        upiId,
+        upiIdMasked: upiId ? EncryptionService.maskUpiId(upiId) : raw.upiIdMasked ?? null,
+        hasUpiId: Boolean(upiId || raw.upiIdEnc),
+      },
+    };
+  }
+
   /**
    * Retrieves an existing historical branding snapshot for a document if present.
+   * Defaults to sanitized masked bank details so standard document GET endpoints never leak
+   * plaintext Account Number or UPI ID. Authorized print/export callers pass
+   * `{ includeDecryptedBankDetails: true }`.
    */
   static async getDocumentSnapshot(
     companyId: string,
     docType: DocumentPrintType,
-    docId: string
+    docId: string,
+    options?: { includeDecryptedBankDetails?: boolean }
   ): Promise<DocumentBrandingSnapshot | null> {
     if (!docId) return null;
     try {
@@ -1412,7 +1607,10 @@ export class BrandingAssetService {
         where: { companyId_key: { companyId, key: snapshotKey } },
       });
       if (!row?.value) return null;
-      return JSON.parse(row.value) as DocumentBrandingSnapshot;
+      const parsed = JSON.parse(row.value) as DocumentBrandingSnapshot;
+      return options?.includeDecryptedBankDetails
+        ? this.hydrateSnapshotBankDetails(parsed)
+        : this.sanitizeSnapshotBankDetails(parsed);
     } catch {
       return null;
     }

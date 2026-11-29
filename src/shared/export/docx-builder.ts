@@ -38,6 +38,8 @@ import {
   type ExportableDocumentPayload,
   type DocumentExportBrandingImages,
   type DocumentExportContext,
+  type PrintableBankDetailsData,
+  type FormattedBankDetailsBlock,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -47,12 +49,17 @@ import {
   formatCopyLabelText,
   shouldDisplayPaymentQr,
   resolvePaymentQrDisplaySizeMm,
+  resolveBankDetailsPosition,
+  resolvePrintableBankDetails,
+  formatBankDetailsBlock,
 } from './document-branding.ts';
 
 export {
   type ExportableDocumentPayload,
   type DocumentExportBrandingImages,
   type DocumentExportContext,
+  type PrintableBankDetailsData,
+  type FormattedBankDetailsBlock,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -62,6 +69,9 @@ export {
   formatCopyLabelText,
   shouldDisplayPaymentQr,
   resolvePaymentQrDisplaySizeMm,
+  resolveBankDetailsPosition,
+  resolvePrintableBankDetails,
+  formatBankDetailsBlock,
 };
 
 const MM_TO_TWIPS = 56.6929133858;
@@ -1049,66 +1059,72 @@ export function createWordDocument(context: DocumentExportContext): Document {
 
   children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
 
-  // Bank Details & Totals 2-column section
-  const bankParagraphs: Paragraph[] = [];
-  if (layout.showBankDetails && bankAccount) {
-    bankParagraphs.push(
-      new Paragraph({
-        spacing: { after: 40 },
-        children: makeTextRuns(formatLabelText('bankDetails', layout.language).toUpperCase(), {
-          bold: true,
-          size: 16,
-          color: '475569',
+  // Bank Details & Totals section (supports bottom-left, bottom-right, above-terms, below-terms;
+  // when showBankDetails is OFF, omits bank block completely and reserves zero layout space)
+  const resolvedBankData = resolvePrintableBankDetails({
+    document: docPayload,
+    layout,
+    companyBankDetails: context.companyBankDetails,
+    bankAccount,
+    isDraftPreview,
+  });
+  const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
+
+  const buildBankParagraphs = (block: FormattedBankDetailsBlock): Paragraph[] => [
+    new Paragraph({
+      spacing: { after: 50 },
+      children: makeTextRuns(block.heading.toUpperCase(), {
+        bold: true,
+        size: 16,
+        color: '475569',
+      }),
+    }),
+    ...block.rows.map(
+      (row, idx) =>
+        new Paragraph({
+          spacing: { after: idx === block.rows.length - 1 ? 0 : 30 },
+          children: makeTextRuns(`${row.label}: ${row.value}`, { size: 18 }),
+        })
+    ),
+  ];
+
+  const buildStandaloneBankTable = (
+    block: FormattedBankDetailsBlock,
+    alignRight = false
+  ): Table =>
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: noBorders(),
+      rows: [
+        new TableRow({
+          cantSplit: true,
+          children: alignRight
+            ? [
+                new TableCell({
+                  width: { size: 46, type: WidthType.PERCENTAGE },
+                  borders: noBorders(),
+                  children: [new Paragraph({ children: [] })],
+                }),
+                new TableCell({
+                  width: { size: 54, type: WidthType.PERCENTAGE },
+                  borders: cellBorders('E2E8F0'),
+                  shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+                  margins: { top: 100, bottom: 100, left: 120, right: 120 },
+                  children: buildBankParagraphs(block),
+                }),
+              ]
+            : [
+                new TableCell({
+                  width: { size: 100, type: WidthType.PERCENTAGE },
+                  borders: cellBorders('E2E8F0'),
+                  shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+                  margins: { top: 100, bottom: 100, left: 120, right: 120 },
+                  children: buildBankParagraphs(block),
+                }),
+              ],
         }),
-      }),
-      new Paragraph({
-        spacing: { after: 30 },
-        children: makeTextRuns(
-          `${formatLabelText('bankName', layout.language)}: ${bankAccount.bankName}${
-            bankAccount.branchName ? ` (${bankAccount.branchName})` : ''
-          }`,
-          { size: 18 }
-        ),
-      }),
-      new Paragraph({
-        spacing: { after: 30 },
-        children: makeTextRuns(
-          `${formatLabelText('accountHolder', layout.language)}: ${bankAccount.accountHolderName}`,
-          { size: 18 }
-        ),
-      }),
-      new Paragraph({
-        spacing: { after: 30 },
-        children: makeTextRuns(
-          `${formatLabelText('accountNumber', layout.language)}: ${bankAccount.accountNumber}`,
-          { size: 18 }
-        ),
-      })
-    );
-    if (bankAccount.routingCode) {
-      bankParagraphs.push(
-        new Paragraph({
-          spacing: { after: 30 },
-          children: makeTextRuns(
-            `${formatLabelText('routingIfsc', layout.language)}: ${bankAccount.routingCode}`,
-            { size: 18 }
-          ),
-        })
-      );
-    }
-    if (bankAccount.upiId) {
-      bankParagraphs.push(
-        new Paragraph({
-          children: makeTextRuns(
-            `${formatLabelText('upiId', layout.language)}: ${bankAccount.upiId}`,
-            { size: 18 }
-          ),
-        })
-      );
-    }
-  } else {
-    bankParagraphs.push(new Paragraph({ children: [] }));
-  }
+      ],
+    });
 
   const totalsTypo = typoFor('financialTotals');
   const totalsVisible = layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
@@ -1254,34 +1270,54 @@ export function createWordDocument(context: DocumentExportContext): Document {
     totalParagraphs.push(new Paragraph({ children: [] }));
   }
 
-  children.push(
-    new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      borders: noBorders(),
-      rows: [
-        new TableRow({
-          children: [
-            new TableCell({
-              width: { size: 54, type: WidthType.PERCENTAGE },
-              borders: layout.showBankDetails && bankAccount ? cellBorders('E2E8F0') : noBorders(),
-              shading:
-                layout.showBankDetails && bankAccount
+  const showBankBesideTotals = Boolean(bankBlock && bankBlock.position === 'bottom-left');
+  if (showBankBesideTotals || totalsVisible) {
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: noBorders(),
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            children: [
+              new TableCell({
+                width: { size: 54, type: WidthType.PERCENTAGE },
+                borders: showBankBesideTotals ? cellBorders('E2E8F0') : noBorders(),
+                shading: showBankBesideTotals
                   ? { type: ShadingType.CLEAR, fill: 'F8FAFC' }
                   : undefined,
-              margins: { top: 100, bottom: 100, left: 120, right: 120 },
-              children: bankParagraphs,
-            }),
-            new TableCell({
-              width: { size: 46, type: WidthType.PERCENTAGE },
-              borders: totalsVisible ? cellBorders('CBD5E1') : noBorders(),
-              margins: { top: 100, bottom: 100, left: 120, right: 120 },
-              children: totalParagraphs,
-            }),
-          ],
-        }),
-      ],
-    })
-  );
+                margins: showBankBesideTotals
+                  ? { top: 100, bottom: 100, left: 120, right: 120 }
+                  : { top: 0, bottom: 0, left: 0, right: 0 },
+                children:
+                  showBankBesideTotals && bankBlock
+                    ? buildBankParagraphs(bankBlock)
+                    : [new Paragraph({ children: [] })],
+              }),
+              new TableCell({
+                width: { size: 46, type: WidthType.PERCENTAGE },
+                borders: totalsVisible ? cellBorders('CBD5E1') : noBorders(),
+                margins: totalsVisible
+                  ? { top: 100, bottom: 100, left: 120, right: 120 }
+                  : { top: 0, bottom: 0, left: 0, right: 0 },
+                children: totalParagraphs,
+              }),
+            ],
+          }),
+        ],
+      })
+    );
+  }
+
+  if (bankBlock && bankBlock.position === 'bottom-right') {
+    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+    children.push(buildStandaloneBankTable(bankBlock, true));
+  }
+
+  if (bankBlock && bankBlock.position === 'above-terms') {
+    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+    children.push(buildStandaloneBankTable(bankBlock, false));
+  }
 
   // Notes & Terms
   const notesText = docPayload.data.notes;
@@ -1346,6 +1382,12 @@ export function createWordDocument(context: DocumentExportContext): Document {
         }),
       })
     );
+  }
+
+  if (bankBlock && bankBlock.position === 'below-terms') {
+    children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+    children.push(buildStandaloneBankTable(bankBlock, false));
+    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
   }
 
   // Signature & Seal Section

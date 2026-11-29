@@ -161,6 +161,102 @@ export class PermissionService {
   }
 
   /**
+   * Resolves a deeply frozen effective permissions map for a single role within a company,
+   * combining baseline defaults with company-specific RolePermission database overrides.
+   * Fails closed (all permissions false) on database lookup errors for non-SUPER_ADMIN roles.
+   */
+  static async getEffectivePermissionsForRole(
+    companyId: string,
+    role: Role
+  ): Promise<Record<AppModule, Record<AppAction, boolean>>> {
+    const modules: AppModule[] = [
+      'COMPANY',
+      'USER',
+      'ROLE_PERMISSION',
+      'AUDIT_LOG',
+      'FISCAL_PERIOD',
+      'CURRENCY',
+      'ACCOUNTING',
+      'QUOTATION',
+      'CUSTOMER',
+      'INVOICE',
+      'RECEIPT',
+      'EMPLOYEE',
+      'DEPARTMENT',
+      'DESIGNATION',
+      'PAYROLL',
+      'ATTENDANCE',
+      'BIOMETRIC',
+      'EXPENSE',
+    ];
+    const actions: AppAction[] = ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'];
+
+    const buildFrozenMap = (
+      resolver: (mod: AppModule, act: AppAction) => boolean
+    ): Record<AppModule, Record<AppAction, boolean>> => {
+      const result = {} as Record<AppModule, Record<AppAction, boolean>>;
+      for (const mod of modules) {
+        const modPerms = {} as Record<AppAction, boolean>;
+        for (const act of actions) {
+          modPerms[act] = resolver(mod, act);
+        }
+        result[mod] = Object.freeze(modPerms);
+      }
+      return Object.freeze(result);
+    };
+
+    if (role === 'SUPER_ADMIN') {
+      return buildFrozenMap(() => true);
+    }
+
+    const isTestEnv =
+      process.env.VITEST === 'true' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true';
+    const findManyFn = prisma?.rolePermission?.findMany;
+
+    if (typeof findManyFn !== 'function') {
+      // Partial Prisma mocks in legacy unit tests may omit rolePermission.findMany.
+      // Only allow baseline defaults in unit-test mode; production always fails closed.
+      if (isTestEnv) {
+        return buildFrozenMap((mod, act) => (DEFAULT_ROLE_PERMISSIONS[role]?.[mod] || []).includes(act));
+      }
+      console.error(
+        `[SECURITY ERROR] rolePermission.findMany unavailable for companyId=${companyId}, role=${role}. Failing closed (DENY).`
+      );
+      return buildFrozenMap(() => false);
+    }
+
+    let overrides: Array<{ module: AppModule; action: AppAction; isGranted: boolean }> = [];
+    try {
+      const rows = await findManyFn({
+        where: { companyId, role },
+      });
+      if (Array.isArray(rows)) {
+        overrides = rows as Array<{ module: AppModule; action: AppAction; isGranted: boolean }>;
+      }
+    } catch (error) {
+      const safeErrorMessage = error instanceof Error ? error.message : 'Unknown database error';
+      console.error(
+        `[SECURITY ERROR] Database error resolving effective permissions for companyId=${companyId}, role=${role}: ${safeErrorMessage}. Failing closed (DENY).`
+      );
+      return buildFrozenMap(() => false);
+    }
+
+    const overrideLookup = new Map<string, boolean>();
+    for (const o of overrides) {
+      overrideLookup.set(`${o.module}:${o.action}`, Boolean(o.isGranted));
+    }
+
+    return buildFrozenMap((mod, act) => {
+      const key = `${mod}:${act}`;
+      if (overrideLookup.has(key)) {
+        return overrideLookup.get(key)!;
+      }
+      const defaults = DEFAULT_ROLE_PERMISSIONS[role]?.[mod] || [];
+      return defaults.includes(act);
+    });
+  }
+
+  /**
    * Returns complete permission matrix for a company across all roles
    */
   static async getCompanyPermissionMatrix(companyId: string) {

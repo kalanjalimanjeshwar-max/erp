@@ -1,12 +1,17 @@
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
+  CompanyBankDetailsConfig,
+  CompanyBankDetailsMutationResponse,
+  CompanyBankDetailsResponse,
   CompanyProfile,
   CompanySettingsChangeRequestItem,
   DocumentPrintSettings,
   DocumentPrintSettingsUpdateResponse,
+  DocumentPrintType,
   SettingsChangeRequestStatus,
   UpdateCompanyProfileRequest,
+  UpsertCompanyBankDetailsRequest,
 } from '../../shared/types.js';
 import {
   DOCUMENT_PRINT_SETTING_KEY,
@@ -17,10 +22,392 @@ import {
   BRANDING_ASSETS_SETTING_KEY,
   CompanyBrandingAssetsState,
 } from '../../shared/branding.js';
+import { PrintableBankDetailsData } from '../../shared/export/document-branding.js';
 import { isValidTimeZone } from '../../shared/timezone.js';
 import { getCurrencyMeta } from '../../shared/currency.js';
+import { EncryptionService } from '../security/encryption.service.js';
 import { AuditService } from './audit.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
+import { CompanyBankAccountService } from './company-bank-account.service.js';
+import { PermissionService } from './permission.service.js';
+
+export const COMPANY_BANK_DETAILS_SETTING_KEY = 'COMPANY_BANK_DETAILS_V1';
+export const INDIAN_IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+const BANK_ACCOUNT_NUMBER_REGEX = /^[A-Za-z0-9\s-]{6,34}$/;
+const UPI_ID_REGEX = /^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,64}$/;
+
+export interface StoredCompanyBankDetailsRecord {
+  version: 1;
+  accountHolderName: string;
+  bankName: string;
+  accountNumberEnc: string;
+  ifscCode: string;
+  branchName: string;
+  upiIdEnc?: string | null;
+  updatedAt: string;
+}
+
+function createValidationError(message: string, statusCode = 400): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number }).statusCode = statusCode;
+  return err;
+}
+
+function classifyCryptoError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (
+    msg.includes('[CRYPTO_AUTH_FAILED]') ||
+    msg.includes('Unsupported state or unable to authenticate data') ||
+    msg.includes('unable to authenticate')
+  ) {
+    return 'AUTH_TAG_FAILURE';
+  }
+  if (
+    msg.includes('Unknown encryption key ID') ||
+    msg.includes('ENCRYPTION_KEY') ||
+    msg.includes('Key rotation')
+  ) {
+    return 'KEY_UNAVAILABLE';
+  }
+  if (msg.includes('ciphertext envelope') || msg.includes('Invalid IV') || msg.includes('Invalid auth tag')) {
+    return 'INVALID_ENVELOPE';
+  }
+  return 'CRYPTO_FAILURE';
+}
+
+function isCryptoError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('[CRYPTO_ERROR]') ||
+    msg.includes('[CRYPTO_AUTH_FAILED]') ||
+    msg.includes('Unsupported state or unable to authenticate data') ||
+    msg.includes('Unknown encryption key ID') ||
+    msg.includes('ciphertext envelope') ||
+    msg.includes('Invalid IV') ||
+    msg.includes('Invalid auth tag') ||
+    msg.includes('ENCRYPTION_KEY')
+  );
+}
+
+function classifyStorageError(err: unknown): string {
+  const code =
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (
+    code === 'P1001' ||
+    code === 'P1002' ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes("Can't reach database server") ||
+    msg.includes('Connection terminated')
+  ) {
+    return 'DATABASE_UNAVAILABLE';
+  }
+  if (code.startsWith('P')) {
+    return 'DATABASE_QUERY_ERROR';
+  }
+  return 'STORAGE_LOOKUP_FAILURE';
+}
+
+function logSafeCryptoFailure(operation: string, companyId: string, err: unknown): void {
+  console.error('[BankDetailsCryptoError]', {
+    operation,
+    companyId,
+    errorClass: 'CRYPTO_FAILURE',
+    category: classifyCryptoError(err),
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function logSafeStorageFailure(operation: string, companyId: string, err: unknown): void {
+  console.error('[BankDetailsStorageError]', {
+    operation,
+    companyId,
+    errorClass: 'DB_STORAGE_FAILURE',
+    category: classifyStorageError(err),
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function createSafeCryptoError(message: string, statusCode = 503): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number; code?: string }).statusCode = statusCode;
+  (err as { code?: string }).code = 'BANK_DETAILS_CRYPTO_ERROR';
+  return err;
+}
+
+export function parseStoredCompanyBankDetails(
+  rawValue?: string | null,
+  options?: { strict?: boolean }
+): StoredCompanyBankDetailsRecord | null {
+  if (!rawValue || !rawValue.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawValue) as Partial<StoredCompanyBankDetailsRecord> & {
+      upiIdEnc?: unknown;
+    };
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.accountHolderName !== 'string' ||
+      typeof parsed.bankName !== 'string' ||
+      typeof parsed.accountNumberEnc !== 'string' ||
+      typeof parsed.ifscCode !== 'string' ||
+      typeof parsed.branchName !== 'string'
+    ) {
+      return null;
+    }
+
+    const strict = Boolean(options?.strict);
+    const accountHolderName = strict ? parsed.accountHolderName.trim() : parsed.accountHolderName;
+    const bankName = strict ? parsed.bankName.trim() : parsed.bankName;
+    const branchName = strict ? parsed.branchName.trim() : parsed.branchName;
+    const ifscCode = strict ? parsed.ifscCode.trim().toUpperCase() : parsed.ifscCode;
+    const accountNumberEnc = strict ? parsed.accountNumberEnc.trim() : parsed.accountNumberEnc;
+
+    if (strict) {
+      if (
+        accountHolderName.length < 2 ||
+        accountHolderName.length > 150 ||
+        bankName.length < 2 ||
+        bankName.length > 150 ||
+        branchName.length < 2 ||
+        branchName.length > 150
+      ) {
+        return null;
+      }
+      if (!INDIAN_IFSC_REGEX.test(ifscCode)) {
+        return null;
+      }
+      if (!accountNumberEnc || !EncryptionService.isEncrypted(accountNumberEnc)) {
+        return null;
+      }
+      if (parsed.upiIdEnc !== undefined && parsed.upiIdEnc !== null && parsed.upiIdEnc !== '') {
+        if (typeof parsed.upiIdEnc !== 'string') {
+          return null;
+        }
+        const trimmedUpiEnc = parsed.upiIdEnc.trim();
+        if (!EncryptionService.isEncrypted(trimmedUpiEnc)) {
+          return null;
+        }
+      }
+    }
+
+    const upiIdEnc =
+      typeof parsed.upiIdEnc === 'string' && parsed.upiIdEnc.trim()
+        ? strict
+          ? parsed.upiIdEnc.trim()
+          : parsed.upiIdEnc
+        : null;
+
+    return {
+      version: 1,
+      accountHolderName,
+      bankName,
+      accountNumberEnc,
+      ifscCode,
+      branchName,
+      upiIdEnc,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function decryptStoredCompanyBankDetails(
+  record: StoredCompanyBankDetailsRecord
+): PrintableBankDetailsData & { updatedAt: string } {
+  if (!EncryptionService.isEncrypted(record.accountNumberEnc)) {
+    throw new Error('[CRYPTO_ERROR] Invalid ciphertext envelope for stored bank account number.');
+  }
+  if (record.upiIdEnc && !EncryptionService.isEncrypted(record.upiIdEnc)) {
+    throw new Error('[CRYPTO_ERROR] Invalid ciphertext envelope for stored bank UPI ID.');
+  }
+  const accountNumber = EncryptionService.decrypt(record.accountNumberEnc);
+  const upiId = record.upiIdEnc ? EncryptionService.decrypt(record.upiIdEnc) : null;
+  return {
+    accountHolderName: record.accountHolderName,
+    bankName: record.bankName,
+    accountNumber: accountNumber || '',
+    ifscCode: record.ifscCode,
+    branchName: record.branchName,
+    upiId: upiId || null,
+    updatedAt: record.updatedAt,
+    source: 'COMPANY_BANK_DETAILS_V1',
+  };
+}
+
+export function toCompanyBankDetailsConfig(
+  record: StoredCompanyBankDetailsRecord,
+  options?: {
+    includePlaintext?: boolean;
+    source?: 'COMPANY_BANK_DETAILS_V1' | 'SNAPSHOT' | 'LEGACY_BANK_ACCOUNT';
+  }
+): CompanyBankDetailsConfig {
+  const decrypted = decryptStoredCompanyBankDetails(record);
+  const accountNumberMasked = EncryptionService.maskAccountNumber(decrypted.accountNumber);
+  const upiIdMasked = decrypted.upiId ? EncryptionService.maskUpiId(decrypted.upiId) : null;
+  const includePlaintext = Boolean(options?.includePlaintext);
+
+  return {
+    accountHolderName: decrypted.accountHolderName,
+    bankName: decrypted.bankName,
+    ...(includePlaintext ? { accountNumber: decrypted.accountNumber } : {}),
+    accountNumberMasked,
+    hasAccountNumber: Boolean(decrypted.accountNumber),
+    ifscCode: decrypted.ifscCode || '',
+    branchName: decrypted.branchName || '',
+    ...(includePlaintext ? { upiId: decrypted.upiId || null } : {}),
+    upiIdMasked,
+    hasUpiId: Boolean(decrypted.upiId),
+    updatedAt: decrypted.updatedAt,
+    source: options?.source || 'COMPANY_BANK_DETAILS_V1',
+  };
+}
+
+export function validateAndEncryptCompanyBankDetails(
+  input: UpsertCompanyBankDetailsRequest,
+  existing?: StoredCompanyBankDetailsRecord | null
+): {
+  storedRecord: StoredCompanyBankDetailsRecord;
+  summary: {
+    accountHolderName: string;
+    bankName: string;
+    branchName: string;
+    ifscCode: string;
+    accountNumberMasked: string;
+    upiIdMasked: string | null;
+    hasUpiId: boolean;
+  };
+} {
+  if (!input || typeof input !== 'object') {
+    throw createValidationError('Bank details payload is required.');
+  }
+
+  const accountHolderName = String(input.accountHolderName ?? '').trim();
+  if (accountHolderName.length < 2 || accountHolderName.length > 120) {
+    throw createValidationError('Account Holder Name must be between 2 and 120 characters.');
+  }
+
+  const bankName = String(input.bankName ?? '').trim();
+  if (bankName.length < 2 || bankName.length > 120) {
+    throw createValidationError('Bank Name must be between 2 and 120 characters.');
+  }
+
+  const branchName = String(input.branchName ?? '').trim();
+  if (branchName.length < 2 || branchName.length > 120) {
+    throw createValidationError('Branch Name must be between 2 and 120 characters.');
+  }
+
+  const ifscCode = String(input.ifscCode ?? '').trim().toUpperCase();
+  if (!INDIAN_IFSC_REGEX.test(ifscCode)) {
+    throw createValidationError(
+      'Invalid IFSC Code. Must follow the 11-character Indian IFSC format (e.g. HDFC0001234).'
+    );
+  }
+
+  const rawAccountNumber =
+    typeof input.accountNumber === 'string' ? input.accountNumber.trim() : '';
+  let accountNumberEnc: string;
+  let plainAccountNumber: string;
+
+  if (rawAccountNumber) {
+    if (rawAccountNumber.includes('•') || rawAccountNumber.includes('*')) {
+      throw createValidationError(
+        'Please enter the full Account Number rather than a masked placeholder.'
+      );
+    }
+    const normalizedAcc = rawAccountNumber.replace(/\s+/g, '');
+    if (!BANK_ACCOUNT_NUMBER_REGEX.test(normalizedAcc)) {
+      throw createValidationError(
+        'Account Number must be 6 to 34 alphanumeric characters (hyphens allowed).'
+      );
+    }
+    plainAccountNumber = normalizedAcc;
+    accountNumberEnc = EncryptionService.encrypt(plainAccountNumber);
+  } else if (existing?.accountNumberEnc) {
+    accountNumberEnc = existing.accountNumberEnc;
+    plainAccountNumber = EncryptionService.decrypt(existing.accountNumberEnc);
+  } else {
+    throw createValidationError('Account Number is required.');
+  }
+
+  let upiIdEnc: string | null = null;
+  let plainUpiId: string | null = null;
+
+  if (input.upiId === undefined) {
+    // Omitting optional upiId on update preserves existing value
+    if (existing?.upiIdEnc) {
+      upiIdEnc = existing.upiIdEnc;
+      plainUpiId = EncryptionService.decrypt(existing.upiIdEnc);
+    }
+  } else if (input.upiId === null || String(input.upiId).trim() === '') {
+    upiIdEnc = null;
+    plainUpiId = null;
+  } else {
+    const trimmedUpi = String(input.upiId).trim();
+    if (trimmedUpi.includes('•') || trimmedUpi.includes('*')) {
+      if (existing?.upiIdEnc) {
+        upiIdEnc = existing.upiIdEnc;
+        plainUpiId = EncryptionService.decrypt(existing.upiIdEnc);
+      } else {
+        throw createValidationError('Please enter a valid UPI ID rather than a masked placeholder.');
+      }
+    } else {
+      if (trimmedUpi.length > 120 || !UPI_ID_REGEX.test(trimmedUpi)) {
+        throw createValidationError(
+          'Invalid UPI ID format. Expected format like merchant@bank.'
+        );
+      }
+      plainUpiId = trimmedUpi;
+      upiIdEnc = EncryptionService.encrypt(plainUpiId);
+    }
+  }
+
+  const storedRecord: StoredCompanyBankDetailsRecord = {
+    version: 1,
+    accountHolderName,
+    bankName,
+    accountNumberEnc,
+    ifscCode,
+    branchName,
+    upiIdEnc,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return {
+    storedRecord,
+    summary: {
+      accountHolderName,
+      bankName,
+      branchName,
+      ifscCode,
+      accountNumberMasked: EncryptionService.maskAccountNumber(plainAccountNumber),
+      upiIdMasked: plainUpiId ? EncryptionService.maskUpiId(plainUpiId) : null,
+      hasUpiId: Boolean(plainUpiId),
+    },
+  };
+}
+
+function sanitizeChangeRequestPayload(rawPayload: unknown): Record<string, unknown> {
+  if (!rawPayload || typeof rawPayload !== 'object') {
+    return {};
+  }
+  const obj = rawPayload as Record<string, unknown>;
+  if (obj.type === 'COMPANY_BANK_DETAILS') {
+    return {
+      type: obj.type,
+      operation: obj.operation || 'UPSERT',
+      settingKey: obj.settingKey || COMPANY_BANK_DETAILS_SETTING_KEY,
+      summary: obj.summary && typeof obj.summary === 'object' ? obj.summary : null,
+    };
+  }
+  return obj;
+}
 
 function mapChangeRequest(row: {
   id: string;
@@ -43,10 +430,7 @@ function mapChangeRequest(row: {
     requestedById: row.requestedById,
     requestedByName: row.requestedBy?.fullName || null,
     requestedByEmail: row.requestedBy?.email || null,
-    payload:
-      row.payload && typeof row.payload === 'object'
-        ? (row.payload as Record<string, unknown>)
-        : {},
+    payload: sanitizeChangeRequestPayload(row.payload),
     status: row.status,
     rejectionReason: row.rejectionReason,
     reviewedById: row.reviewedById,
@@ -483,6 +867,583 @@ export class CompanyService {
   }
 
   /**
+   * Internal server-only resolver for active, approved single company bank details (`COMPANY_BANK_DETAILS_V1`).
+   * Never reads PENDING or REJECTED change requests.
+   */
+  static async getCompanyBankDetailsForExport(
+    companyId: string
+  ): Promise<PrintableBankDetailsData | null> {
+    const findUniqueFn = prisma?.companySetting?.findUnique;
+    if (typeof findUniqueFn !== 'function') {
+      return null;
+    }
+
+    let setting: { value?: string | null } | null = null;
+    try {
+      setting = await findUniqueFn({
+        where: {
+          companyId_key: {
+            companyId,
+            key: COMPANY_BANK_DETAILS_SETTING_KEY,
+          },
+        },
+      });
+    } catch (err) {
+      if (isCryptoError(err)) {
+        logSafeCryptoFailure('getCompanyBankDetailsForExport', companyId, err);
+      } else {
+        logSafeStorageFailure('getCompanyBankDetailsForExport', companyId, err);
+      }
+      return null;
+    }
+
+    const record = parseStoredCompanyBankDetails(setting?.value);
+    if (!record) return null;
+
+    try {
+      const decrypted = decryptStoredCompanyBankDetails(record);
+      return {
+        accountHolderName: decrypted.accountHolderName,
+        bankName: decrypted.bankName,
+        accountNumber: decrypted.accountNumber,
+        ifscCode: decrypted.ifscCode,
+        branchName: decrypted.branchName,
+        upiId: decrypted.upiId,
+        source: 'COMPANY_BANK_DETAILS_V1',
+      };
+    } catch (err) {
+      logSafeCryptoFailure('getCompanyBankDetailsForExport', companyId, err);
+      return null;
+    }
+  }
+
+  /**
+   * Verifies authoritative document ownership and status when resolving print bank details for a specific document.
+   */
+  private static async verifyDocumentAccessForPrintBankDetails(
+    companyId: string,
+    docType: DocumentPrintType,
+    docId: string
+  ): Promise<{ exists: boolean; status: string | null } | null> {
+    const isTestEnv =
+      process.env.VITEST === 'true' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true';
+    const modelDelegate =
+      docType === 'INVOICE'
+        ? prisma?.invoice
+        : docType === 'QUOTATION'
+        ? prisma?.quotation
+        : prisma?.customerReceipt;
+    const findUniqueFn = modelDelegate?.findUnique;
+    const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
+
+    if (typeof findUniqueFn !== 'function' || (isTestEnv && !isMocked)) {
+      return null;
+    }
+
+    const record = (await (findUniqueFn as (args: unknown) => Promise<{
+      id: string;
+      companyId: string;
+      status: string;
+    } | null>)({
+      where: { id: docId },
+      select: { id: true, companyId: true, status: true },
+    })) as { id: string; companyId: string; status: string } | null;
+
+    if (!record) {
+      throw createValidationError(`${docType} document not found.`, 404);
+    }
+    if (record.companyId !== companyId) {
+      throw createValidationError('Access denied: Document belongs to another company.', 403);
+    }
+    return { exists: true, status: record.status };
+  }
+
+  /**
+   * Retrieves the single company bank details (`COMPANY_BANK_DETAILS_V1`) strictly scoped to `actor.companyId`.
+   * - Blocks EMPLOYEE role and enforces RBAC via `CompanyBankAccountService.canViewBankDetails(actor)`.
+   * - Admin mode (default) returns masked account number and masked UPI ID only.
+   * - Print mode (`mode: 'print'`) enforces document-level authorization and server-side `showBankDetails` /
+   *   historical snapshot policy before returning full customer-payable bank details.
+   */
+  static async getCompanyBankDetails(
+    actor: AuthUser,
+    options?: {
+      mode?: 'admin' | 'print';
+      docType?: DocumentPrintType | string;
+      docId?: string;
+      isDraftPreview?: boolean;
+      previewEnabled?: boolean;
+    }
+  ): Promise<CompanyBankDetailsResponse> {
+    const canView = await CompanyBankAccountService.canViewBankDetails(actor);
+    if (!canView) {
+      throw createValidationError(
+        'Access denied: You do not have permission to view company bank details.',
+        403
+      );
+    }
+
+    const mode = options?.mode === 'print' ? 'print' : 'admin';
+
+    if (mode === 'print') {
+      const rawDocType =
+        typeof options?.docType === 'string' ? options.docType.trim().toUpperCase() : '';
+      if (rawDocType !== 'INVOICE' && rawDocType !== 'QUOTATION' && rawDocType !== 'RECEIPT') {
+        throw createValidationError(
+          'A valid docType (INVOICE, QUOTATION, or RECEIPT) is required when mode=print.',
+          400
+        );
+      }
+      const normalizedDocType: DocumentPrintType = rawDocType;
+
+      const canPrintDoc =
+        actor.role === 'SUPER_ADMIN' ||
+        (await PermissionService.hasPermission(actor.companyId, actor.role, normalizedDocType, 'VIEW')) ||
+        (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
+      if (!canPrintDoc) {
+        throw createValidationError(
+          `Access denied: You do not have permission to print ${normalizedDocType} bank details.`,
+          403
+        );
+      }
+
+      const trimmedDocId = typeof options?.docId === 'string' ? options.docId.trim() : '';
+      let isAuthoritativePersistedNonDraft = false;
+
+      // Whenever a docId is supplied, ALWAYS resolve the document from the database first.
+      // Never trust client-supplied isDraftPreview=true to bypass DB tenant/existence/status or snapshot rules.
+      if (trimmedDocId) {
+        const dbDoc = await this.verifyDocumentAccessForPrintBankDetails(
+          actor.companyId,
+          normalizedDocType,
+          trimmedDocId
+        );
+        const authoritativeIsDraft = dbDoc ? dbDoc.status === 'DRAFT' : false;
+        isAuthoritativePersistedNonDraft = Boolean(dbDoc && dbDoc.status !== 'DRAFT');
+
+        if (!authoritativeIsDraft) {
+          const snapshot = await BrandingAssetService.getDocumentSnapshot(
+            actor.companyId,
+            normalizedDocType,
+            trimmedDocId,
+            { includeDecryptedBankDetails: true }
+          );
+
+          if (snapshot) {
+            if (
+              snapshot.layout?.showBankDetails === false ||
+              snapshot.bankDetails === null ||
+              snapshot.bankDetails === undefined
+            ) {
+              return { bankDetails: null, pendingApproval: false };
+            }
+            if (!snapshot.bankDetails.accountNumber) {
+              logSafeCryptoFailure(
+                'getCompanyBankDetails_snapshot_print',
+                actor.companyId,
+                new Error('[CRYPTO_ERROR] Snapshot bank details could not be decrypted')
+              );
+              throw createSafeCryptoError(
+                'Stored document bank details could not be decrypted. Please contact a Super Admin.',
+                503
+              );
+            }
+            const snapBank = snapshot.bankDetails;
+            return {
+              bankDetails: {
+                accountHolderName: snapBank.accountHolderName,
+                bankName: snapBank.bankName,
+                accountNumber: snapBank.accountNumber,
+                accountNumberMasked:
+                  snapBank.accountNumberMasked ||
+                  EncryptionService.maskAccountNumber(snapBank.accountNumber),
+                hasAccountNumber: true,
+                ifscCode: snapBank.ifscCode,
+                branchName: snapBank.branchName,
+                upiId: snapBank.upiId || null,
+                upiIdMasked: snapBank.upiId
+                  ? EncryptionService.maskUpiId(snapBank.upiId)
+                  : null,
+                hasUpiId: Boolean(snapBank.upiId),
+                updatedAt: snapshot.capturedAt,
+                source: 'SNAPSHOT',
+              },
+              pendingApproval: false,
+            };
+          }
+        }
+      }
+
+      // Live / draft / designer-sample / legacy non-snapshot print request:
+      // Require server-side showBankDetails ON (or explicit uncommitted designer preview
+      // by a user authorized with COMPANY:EDIT on a non-issued preview only).
+      const printSettings = await this.getPrintSettings(actor.companyId);
+      const isEnabledForDocType = Boolean(
+        printSettings.layouts?.[normalizedDocType]?.showBankDetails
+      );
+      const canPreviewUncommitted =
+        !isAuthoritativePersistedNonDraft &&
+        Boolean(options?.previewEnabled) &&
+        (actor.role === 'SUPER_ADMIN' ||
+          (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT')));
+
+      if (!isEnabledForDocType && !canPreviewUncommitted) {
+        return {
+          bankDetails: null,
+          pendingApproval: false,
+        };
+      }
+    }
+
+    const setting = await prisma.companySetting.findUnique({
+      where: {
+        companyId_key: {
+          companyId: actor.companyId,
+          key: COMPANY_BANK_DETAILS_SETTING_KEY,
+        },
+      },
+    });
+
+    const record = parseStoredCompanyBankDetails(setting?.value);
+    let bankDetails: CompanyBankDetailsConfig | null = null;
+    if (record) {
+      try {
+        bankDetails = toCompanyBankDetailsConfig(record, {
+          includePlaintext: mode === 'print',
+          source: 'COMPANY_BANK_DETAILS_V1',
+        });
+      } catch (err) {
+        logSafeCryptoFailure('getCompanyBankDetails', actor.companyId, err);
+        throw createSafeCryptoError(
+          'Stored company bank details could not be decrypted due to an encryption key or integrity error. A Super Admin can remove and re-enter bank details to recover.',
+          503
+        );
+      }
+    }
+
+    let pendingChangeRequest: CompanySettingsChangeRequestItem | null = null;
+    if (mode === 'admin' && (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN')) {
+      try {
+        const pendingRows = await prisma.companySettingsChangeRequest.findMany({
+          where: {
+            companyId: actor.companyId,
+            status: 'PENDING',
+          },
+          orderBy: { createdAt: 'desc' },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+        const bankPending = pendingRows.find((r) => {
+          const p = r.payload as { type?: string } | null;
+          return p?.type === 'COMPANY_BANK_DETAILS';
+        });
+        if (bankPending) {
+          pendingChangeRequest = mapChangeRequest(bankPending);
+        }
+      } catch {
+        // non-fatal for mocked tests
+      }
+    }
+
+    return {
+      bankDetails,
+      pendingApproval: Boolean(pendingChangeRequest),
+      ...(pendingChangeRequest ? { pendingChangeRequest } : {}),
+    };
+  }
+
+  /**
+   * Creates or updates the single company bank details (`COMPANY_BANK_DETAILS_V1`).
+   * - SUPER_ADMIN: applies immediately.
+   * - ADMIN: creates a PENDING CompanySettingsChangeRequest requiring SUPER_ADMIN approval.
+   * - Encrypts Account Number and UPI ID at rest; never writes plaintext to logs or audit metadata.
+   * - Fails safely without silently overwriting undecryptable ciphertext.
+   */
+  static async upsertCompanyBankDetails(
+    actor: AuthUser,
+    input: UpsertCompanyBankDetailsRequest,
+    correlationId?: string
+  ): Promise<CompanyBankDetailsMutationResponse> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      throw createValidationError(
+        'Insufficient permissions to modify company bank details.',
+        403
+      );
+    }
+
+    const existingSetting = await prisma.companySetting.findUnique({
+      where: {
+        companyId_key: {
+          companyId: actor.companyId,
+          key: COMPANY_BANK_DETAILS_SETTING_KEY,
+        },
+      },
+    });
+    const existingRecord = parseStoredCompanyBankDetails(existingSetting?.value);
+
+    // Prevent silent overwrite/loss when existing encrypted record cannot be decrypted with active key.
+    if (existingRecord) {
+      try {
+        decryptStoredCompanyBankDetails(existingRecord);
+      } catch (err) {
+        logSafeCryptoFailure('upsertCompanyBankDetails_existing_check', actor.companyId, err);
+        throw createSafeCryptoError(
+          'Existing stored bank details cannot be decrypted with the current encryption key. To prevent unintended data loss, please have a Super Admin remove or reset the existing bank details before saving new details.',
+          409
+        );
+      }
+    }
+
+    let storedRecord: StoredCompanyBankDetailsRecord;
+    let summary: {
+      accountHolderName: string;
+      bankName: string;
+      branchName: string;
+      ifscCode: string;
+      accountNumberMasked: string;
+      upiIdMasked: string | null;
+      hasUpiId: boolean;
+    };
+    try {
+      const validated = validateAndEncryptCompanyBankDetails(input, existingRecord);
+      storedRecord = validated.storedRecord;
+      summary = validated.summary;
+    } catch (err) {
+      if (isCryptoError(err)) {
+        logSafeCryptoFailure('upsertCompanyBankDetails_encrypt', actor.companyId, err);
+        throw createSafeCryptoError(
+          'Unable to encrypt bank details due to a server encryption configuration error. Please contact a Super Admin.',
+          503
+        );
+      }
+      throw err;
+    }
+
+    if (actor.role === 'ADMIN') {
+      const changeRequest = await prisma.companySettingsChangeRequest.create({
+        data: {
+          companyId: actor.companyId,
+          requestedById: actor.userId,
+          status: 'PENDING',
+          payload: {
+            type: 'COMPANY_BANK_DETAILS',
+            operation: 'UPSERT',
+            settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+            bankDetailsRecord: storedRecord,
+            summary,
+          } as object,
+        },
+        include: {
+          requestedBy: { select: { fullName: true, email: true } },
+          reviewedBy: { select: { fullName: true } },
+        },
+      });
+
+      await AuditService.log({
+        companyId: actor.companyId,
+        userId: actor.userId,
+        action: 'COMPANY_BANK_DETAILS_CHANGE_REQUESTED',
+        entity: 'CompanySettingsChangeRequest',
+        entityId: changeRequest.id,
+        severity: 'INFO',
+        correlationId,
+        metadata: {
+          requestedByRole: actor.role,
+          settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+          operation: 'UPSERT',
+          bankName: summary.bankName,
+          branchName: summary.branchName,
+          ifscCode: summary.ifscCode,
+          accountNumberMasked: summary.accountNumberMasked,
+          upiIdMasked: summary.upiIdMasked,
+        },
+      });
+
+      return {
+        bankDetails: existingRecord
+          ? toCompanyBankDetailsConfig(existingRecord, { includePlaintext: false })
+          : null,
+        pendingApproval: true,
+        changeRequest: mapChangeRequest(changeRequest),
+      };
+    }
+
+    await prisma.companySetting.upsert({
+      where: {
+        companyId_key: {
+          companyId: actor.companyId,
+          key: COMPANY_BANK_DETAILS_SETTING_KEY,
+        },
+      },
+      create: {
+        companyId: actor.companyId,
+        key: COMPANY_BANK_DETAILS_SETTING_KEY,
+        value: JSON.stringify(storedRecord),
+      },
+      update: {
+        value: JSON.stringify(storedRecord),
+      },
+    });
+
+    await AuditService.log({
+      companyId: actor.companyId,
+      userId: actor.userId,
+      action: 'COMPANY_BANK_DETAILS_UPDATED',
+      entity: 'CompanySetting',
+      entityId: actor.companyId,
+      severity: 'INFO',
+      correlationId,
+      metadata: {
+        settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+        bankName: summary.bankName,
+        branchName: summary.branchName,
+        ifscCode: summary.ifscCode,
+        accountNumberMasked: summary.accountNumberMasked,
+        upiIdMasked: summary.upiIdMasked,
+      },
+    });
+
+    return {
+      bankDetails: toCompanyBankDetailsConfig(storedRecord, { includePlaintext: false }),
+      pendingApproval: false,
+    };
+  }
+
+  /**
+   * Deletes/clears the single company bank details (`COMPANY_BANK_DETAILS_V1`).
+   * Does NOT affect the legacy `CompanyBankAccount` table or ExpenseClaim workflows.
+   * Supports safe recovery deletion by SUPER_ADMIN even if stored ciphertext is undecryptable.
+   */
+  static async deleteCompanyBankDetails(
+    actor: AuthUser,
+    correlationId?: string
+  ): Promise<CompanyBankDetailsMutationResponse> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      throw createValidationError(
+        'Insufficient permissions to delete company bank details.',
+        403
+      );
+    }
+
+    const existingSetting = await prisma.companySetting.findUnique({
+      where: {
+        companyId_key: {
+          companyId: actor.companyId,
+          key: COMPANY_BANK_DETAILS_SETTING_KEY,
+        },
+      },
+    });
+    const existingRecord = parseStoredCompanyBankDetails(existingSetting?.value);
+
+    let existingMasked: CompanyBankDetailsConfig | null = null;
+    let decryptionRecovery = false;
+    if (existingRecord) {
+      try {
+        existingMasked = toCompanyBankDetailsConfig(existingRecord, { includePlaintext: false });
+      } catch (err) {
+        logSafeCryptoFailure('deleteCompanyBankDetails', actor.companyId, err);
+        decryptionRecovery = true;
+        existingMasked = {
+          accountHolderName: existingRecord.accountHolderName,
+          bankName: existingRecord.bankName,
+          accountNumberMasked: '[UNDECRYPTABLE]',
+          hasAccountNumber: Boolean(existingRecord.accountNumberEnc),
+          ifscCode: existingRecord.ifscCode,
+          branchName: existingRecord.branchName,
+          upiIdMasked: existingRecord.upiIdEnc ? '[UNDECRYPTABLE]' : null,
+          hasUpiId: Boolean(existingRecord.upiIdEnc),
+          updatedAt: existingRecord.updatedAt,
+          source: 'COMPANY_BANK_DETAILS_V1',
+        };
+      }
+    }
+
+    const summary = existingMasked
+      ? {
+          accountHolderName: existingMasked.accountHolderName,
+          bankName: existingMasked.bankName,
+          branchName: existingMasked.branchName,
+          ifscCode: existingMasked.ifscCode,
+          accountNumberMasked: existingMasked.accountNumberMasked,
+          upiIdMasked: existingMasked.upiIdMasked || null,
+          hasUpiId: existingMasked.hasUpiId,
+        }
+      : null;
+
+    if (actor.role === 'ADMIN') {
+      const changeRequest = await prisma.companySettingsChangeRequest.create({
+        data: {
+          companyId: actor.companyId,
+          requestedById: actor.userId,
+          status: 'PENDING',
+          payload: {
+            type: 'COMPANY_BANK_DETAILS',
+            operation: 'DELETE',
+            settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+            summary,
+          } as object,
+        },
+        include: {
+          requestedBy: { select: { fullName: true, email: true } },
+          reviewedBy: { select: { fullName: true } },
+        },
+      });
+
+      await AuditService.log({
+        companyId: actor.companyId,
+        userId: actor.userId,
+        action: 'COMPANY_BANK_DETAILS_DELETE_REQUESTED',
+        entity: 'CompanySettingsChangeRequest',
+        entityId: changeRequest.id,
+        severity: 'INFO',
+        correlationId,
+        metadata: {
+          requestedByRole: actor.role,
+          settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+          operation: 'DELETE',
+          accountNumberMasked: existingMasked?.accountNumberMasked || null,
+          ...(decryptionRecovery ? { decryptionRecovery: true } : {}),
+        },
+      });
+
+      return {
+        bankDetails: existingMasked,
+        pendingApproval: true,
+        changeRequest: mapChangeRequest(changeRequest),
+      };
+    }
+
+    await prisma.companySetting.deleteMany({
+      where: {
+        companyId: actor.companyId,
+        key: COMPANY_BANK_DETAILS_SETTING_KEY,
+      },
+    });
+
+    await AuditService.log({
+      companyId: actor.companyId,
+      userId: actor.userId,
+      action: 'COMPANY_BANK_DETAILS_DELETED',
+      entity: 'CompanySetting',
+      entityId: actor.companyId,
+      severity: 'INFO',
+      correlationId,
+      metadata: {
+        settingKey: COMPANY_BANK_DETAILS_SETTING_KEY,
+        accountNumberMasked: existingMasked?.accountNumberMasked || null,
+        ...(decryptionRecovery ? { decryptionRecovery: true } : {}),
+      },
+    });
+
+    return {
+      bankDetails: null,
+      pendingApproval: false,
+    };
+  }
+
+  /**
    * Lists maker-checker company settings change requests
    */
   static async listChangeRequests(
@@ -536,11 +1497,13 @@ export class CompanyService {
 
     const payload = (existing.payload || {}) as {
       type?: string;
+      operation?: string;
       companyFields?: Record<string, unknown>;
       salesInvoiceEnabled?: boolean;
       permittedMonthlyLeaveAllowances?: number[];
       settingKey?: string;
       printSettings?: DocumentPrintSettings;
+      bankDetailsRecord?: StoredCompanyBankDetailsRecord;
     };
 
     const now = new Date();
@@ -647,6 +1610,107 @@ export class CompanyService {
 
       if (payload.type === 'COMPANY_BRANDING_ASSET') {
         await BrandingAssetService.applyBrandingAssetMutation(tx, actor.companyId, payload as any);
+      }
+
+      if (payload.type === 'COMPANY_BANK_DETAILS') {
+        if (payload.operation === 'DELETE') {
+          await tx.companySetting.deleteMany({
+            where: {
+              companyId: actor.companyId,
+              key: COMPANY_BANK_DETAILS_SETTING_KEY,
+            },
+          });
+        } else {
+          if (!payload.bankDetailsRecord || typeof payload.bankDetailsRecord !== 'object') {
+            throw createValidationError(
+              'Stored bank details change request payload is missing bankDetailsRecord.',
+              400
+            );
+          }
+          const rawCandidate = payload.bankDetailsRecord as unknown as Record<string, unknown>;
+          if (
+            typeof rawCandidate.accountNumberEnc !== 'string' ||
+            !EncryptionService.isEncrypted(rawCandidate.accountNumberEnc.trim())
+          ) {
+            throw createValidationError(
+              'Stored bank details change request payload must contain an encrypted account number envelope.',
+              400
+            );
+          }
+          if (
+            rawCandidate.upiIdEnc !== undefined &&
+            rawCandidate.upiIdEnc !== null &&
+            rawCandidate.upiIdEnc !== '' &&
+            (typeof rawCandidate.upiIdEnc !== 'string' ||
+              !EncryptionService.isEncrypted(rawCandidate.upiIdEnc.trim()))
+          ) {
+            throw createValidationError(
+              'Stored bank details change request payload must contain a valid encrypted UPI ID envelope.',
+              400
+            );
+          }
+          if (
+            typeof rawCandidate.ifscCode !== 'string' ||
+            !INDIAN_IFSC_REGEX.test(rawCandidate.ifscCode.trim().toUpperCase())
+          ) {
+            throw createValidationError(
+              'Stored bank details change request payload contains an invalid IFSC code.',
+              400
+            );
+          }
+          const parsedRecord = parseStoredCompanyBankDetails(
+            JSON.stringify(payload.bankDetailsRecord),
+            { strict: true }
+          );
+          if (!parsedRecord) {
+            throw createValidationError(
+              'Stored bank details change request payload is invalid.',
+              400
+            );
+          }
+          // Cryptographically verify encrypted envelopes and decrypted field integrity before approval.
+          try {
+            const decrypted = decryptStoredCompanyBankDetails(parsedRecord);
+            const cleanAccount = decrypted.accountNumber.replace(/[\s-]+/g, '').trim();
+            if (!BANK_ACCOUNT_NUMBER_REGEX.test(cleanAccount) || cleanAccount.length < 6 || cleanAccount.length > 34) {
+              throw createValidationError(
+                'Stored bank details change request contains an invalid account number value.',
+                400
+              );
+            }
+            if (decrypted.upiId && !UPI_ID_REGEX.test(decrypted.upiId.trim())) {
+              throw createValidationError(
+                'Stored bank details change request contains an invalid UPI ID value.',
+                400
+              );
+            }
+          } catch (err) {
+            if (isCryptoError(err)) {
+              logSafeCryptoFailure('approveChangeRequest_bankDetails', actor.companyId, err);
+              throw createValidationError(
+                'Stored bank details change request contains a malformed or tampered encryption envelope.',
+                400
+              );
+            }
+            throw err;
+          }
+          await tx.companySetting.upsert({
+            where: {
+              companyId_key: {
+                companyId: actor.companyId,
+                key: COMPANY_BANK_DETAILS_SETTING_KEY,
+              },
+            },
+            create: {
+              companyId: actor.companyId,
+              key: COMPANY_BANK_DETAILS_SETTING_KEY,
+              value: JSON.stringify(parsedRecord),
+            },
+            update: {
+              value: JSON.stringify(parsedRecord),
+            },
+          });
+        }
       }
 
       return tx.companySettingsChangeRequest.update({

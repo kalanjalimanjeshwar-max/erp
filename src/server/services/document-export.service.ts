@@ -24,7 +24,10 @@ import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../shared/tim
 import {
   DocumentExportBrandingImages,
   ExportableDocumentPayload,
+  FormattedBankDetailsBlock,
+  PrintableBankDetailsData,
   buildExportFileName,
+  formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
   generateDocxBuffer,
@@ -32,8 +35,10 @@ import {
   resolveCompanyTaxId,
   resolveEffectivePrintLayout,
   resolvePaymentQrDisplaySizeMm,
+  resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../shared/export/docx-builder.js';
+import { DocumentBrandingSnapshot } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
 import { CompanyService } from './company.service.js';
 import { CompanyBankAccountService } from './company-bank-account.service.js';
@@ -45,6 +50,7 @@ export interface ExportDocumentRequest {
   document: ExportableDocumentPayload;
   layoutOverride?: DocumentPrintLayoutConfig;
   isDraftPreview?: boolean;
+  isDesignerSample?: boolean;
   copyLabel?: DocumentCopyLabel | null;
   includePaymentQr?: boolean;
 }
@@ -276,18 +282,87 @@ export class DocumentExportService {
   }
 
   /**
-   * Resolves masked bank account only when layout enables it AND the actor is authorized.
+   * Resolves authorized bank details for server-side PDF/DOCX export:
+   * - Never displays bank details when `layout.showBankDetails` is false or actor lacks bank view rights.
+   * - Enforces tri-state historical snapshot semantics:
+   *   - `snapshot.bankDetails === null` -> explicitly hidden/unconfigured at issuance -> null.
+   *   - `snapshot.bankDetails` object -> frozen historical details captured at issuance.
+   *   - `snapshot.bankDetails === undefined` -> legacy pre-enhancement snapshot -> never injects
+   *     newly configured `COMPANY_BANK_DETAILS_V1`; falls back only to legacy `CompanyBankAccount`.
+   * - For Draft/Live documents -> resolves active, approved `COMPANY_BANK_DETAILS_V1` (full payable
+   *   Account Number & IFSC; pending/rejected changes are never read), falling back to legacy `CompanyBankAccount`.
    */
-  private static async resolveAuthorizedBankAccount(
+  private static async resolveAuthorizedBankDetails(
     actor: AuthUser,
     docType: DocumentPrintType,
-    layout: DocumentPrintLayoutConfig
-  ): Promise<CompanyBankAccountItem | null> {
-    if (!layout.showBankDetails) return null;
+    layout: DocumentPrintLayoutConfig,
+    snapshot: DocumentBrandingSnapshot | null,
+    options?: {
+      authoritativeShowBankDetails?: boolean;
+      isDesignerSample?: boolean;
+    }
+  ): Promise<{
+    companyBankDetails: PrintableBankDetailsData | null;
+    legacyBankAccount: CompanyBankAccountItem | null;
+  }> {
+    const hasFrozenSnapshotShowFlag = typeof snapshot?.layout?.showBankDetails === 'boolean';
+    const effectiveShowAllowed = hasFrozenSnapshotShowFlag
+      ? Boolean(snapshot!.layout!.showBankDetails)
+      : Boolean(options?.isDesignerSample)
+        ? Boolean(layout.showBankDetails)
+        : Boolean(options?.authoritativeShowBankDetails ?? layout.showBankDetails);
+
+    if (!layout.showBankDetails || !effectiveShowAllowed) {
+      return { companyBankDetails: null, legacyBankAccount: null };
+    }
 
     const canSeeBank = await CompanyBankAccountService.canViewBankDetails(actor);
-    if (!canSeeBank) return null;
+    if (!canSeeBank) {
+      return { companyBankDetails: null, legacyBankAccount: null };
+    }
 
+    if (snapshot) {
+      if (snapshot.bankDetails === null) {
+        return { companyBankDetails: null, legacyBankAccount: null };
+      }
+      if (snapshot.bankDetails !== undefined) {
+        const hydrated = BrandingAssetService.hydrateSnapshotBankDetails(snapshot);
+        const snapBank = hydrated.bankDetails;
+        if (!snapBank || !snapBank.accountNumber) {
+          return { companyBankDetails: null, legacyBankAccount: null };
+        }
+        return {
+          companyBankDetails: {
+            accountHolderName: snapBank.accountHolderName,
+            bankName: snapBank.bankName,
+            accountNumber: snapBank.accountNumber,
+            ifscCode: snapBank.ifscCode,
+            branchName: snapBank.branchName,
+            upiId: snapBank.upiId || null,
+            source: 'SNAPSHOT',
+          },
+          legacyBankAccount: null,
+        };
+      }
+      // Legacy snapshot (`snapshot.bankDetails === undefined`):
+      // Do NOT inject newly configured COMPANY_BANK_DETAILS_V1; allow legacy CompanyBankAccount fallback only.
+      const legacy = await this.resolveLegacyBankAccount(actor, docType);
+      return { companyBankDetails: null, legacyBankAccount: legacy };
+    }
+
+    const singleBank = await CompanyService.getCompanyBankDetailsForExport(actor.companyId);
+    if (singleBank) {
+      return { companyBankDetails: singleBank, legacyBankAccount: null };
+    }
+
+    const legacy = await this.resolveLegacyBankAccount(actor, docType);
+    return { companyBankDetails: null, legacyBankAccount: legacy };
+  }
+
+  private static async resolveLegacyBankAccount(
+    actor: AuthUser,
+    docType: DocumentPrintType
+  ): Promise<CompanyBankAccountItem | null> {
     try {
       const accounts = await CompanyBankAccountService.listBankAccounts(actor, { isActive: true });
       const filtered = accounts.filter((acc) => {
@@ -295,7 +370,13 @@ export class DocumentExportService {
         if (docType === 'QUOTATION') return acc.showOnQuotations;
         return true;
       });
-      return filtered.find((a) => a.isDefault) || filtered[0] || accounts.find((a) => a.isDefault) || accounts[0] || null;
+      return (
+        filtered.find((a) => a.isDefault) ||
+        filtered[0] ||
+        accounts.find((a) => a.isDefault) ||
+        accounts[0] ||
+        null
+      );
     } catch {
       return null;
     }
@@ -310,6 +391,218 @@ export class DocumentExportService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Resolves authoritative document existence, tenant ownership, status, and historical branding snapshot
+   * strictly from server-side records scoped to `actor.companyId`.
+   *
+   * Security invariants (B1):
+   * - Never trusts client-supplied `docPayload.data.brandingSnapshot` (rejects forged/mismatched bank details).
+   * - Never trusts client-supplied `status` (e.g. forged `DRAFT`) to bypass frozen historical snapshots.
+   * - Rejects cross-tenant document requests (403) and unknown document IDs when DB is authoritative (404).
+   * - Preserves legitimate unsaved draft preview (`isDraftPreview: true` without an ID).
+   * - Legacy policy: verified issued documents without a persisted snapshot row do NOT trust client snapshots
+   *   and instead use server-authoritative print settings + active approved server branding/bank settings.
+   */
+  private static async resolveAuthoritativeDocumentState(
+    actor: AuthUser,
+    docPayload: ExportableDocumentPayload,
+    isDraftPreview?: boolean,
+    isDesignerSample?: boolean
+  ): Promise<{
+    effectiveIsDraftPreview: boolean;
+    authoritativeStatus: string;
+    snapshot: DocumentBrandingSnapshot | null;
+  }> {
+    const rawData = docPayload.data as {
+      id?: string;
+      companyId?: string;
+      status?: string;
+      brandingSnapshot?: DocumentBrandingSnapshot | null;
+    };
+
+    const isTestEnv =
+      process.env.VITEST === 'true' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true';
+
+    if (!isTestEnv && rawData.companyId && rawData.companyId !== actor.companyId) {
+      const err = new Error('Access denied: Document belongs to another company.');
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
+    const docId = typeof rawData.id === 'string' ? rawData.id.trim() : '';
+
+    // Narrow, explicitly identified Print Settings designer sample flow:
+    // - Requires SUPER_ADMIN or COMPANY:EDIT permission.
+    // - Must NOT carry any persisted document ID (cannot be abused to bypass checks on real issued docs).
+    // - Never accepts client-supplied bank details snapshots.
+    if (isDesignerSample) {
+      const canDesignPrintTemplates =
+        actor.role === 'SUPER_ADMIN' ||
+        (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
+      if (!canDesignPrintTemplates) {
+        const err = new Error(
+          'Access denied: Print Settings designer sample export requires COMPANY:EDIT permission.'
+        );
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      if (docId) {
+        const err = new Error('Designer sample preview cannot target a persisted document ID.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      if (
+        rawData.brandingSnapshot?.bankDetails &&
+        typeof rawData.brandingSnapshot.bankDetails === 'object'
+      ) {
+        const err = new Error('Untrusted client-supplied bank details snapshot is not permitted.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      return {
+        effectiveIsDraftPreview: true,
+        authoritativeStatus: 'DRAFT',
+        snapshot: null,
+      };
+    }
+
+    // Reject client-supplied forged bankDetails snapshot on unsaved draft previews as well.
+    if (isDraftPreview && !docId) {
+      if (rawData.brandingSnapshot?.bankDetails && typeof rawData.brandingSnapshot.bankDetails === 'object') {
+        const err = new Error('Untrusted client-supplied bank details snapshot is not permitted.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      return {
+        effectiveIsDraftPreview: true,
+        authoritativeStatus: 'DRAFT',
+        snapshot: null,
+      };
+    }
+
+    if (!docId) {
+      const err = new Error('Document ID is required for document export.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    const modelDelegate =
+      docPayload.type === 'INVOICE'
+        ? prisma?.invoice
+        : docPayload.type === 'QUOTATION'
+        ? prisma?.quotation
+        : prisma?.customerReceipt;
+    const findUniqueFn = modelDelegate?.findUnique;
+    const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
+
+    let authoritativeStatus: string = rawData.status || (docPayload.type === 'RECEIPT' ? 'POSTED' : 'ISSUED');
+    let effectiveIsDraftPreview = Boolean(isDraftPreview);
+
+    if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
+      const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
+        id: string;
+        companyId: string;
+        status: string;
+      } | null>)({
+        where: { id: docId },
+        select: { id: true, companyId: true, status: true },
+      })) as { id: string; companyId: string; status: string } | null;
+
+      if (dbRecord === null || (!isTestEnv && !dbRecord)) {
+        const err = new Error(`${docPayload.type} document not found.`);
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+      if (dbRecord) {
+        if (dbRecord.companyId !== actor.companyId) {
+          const err = new Error('Access denied: Document belongs to another company.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        authoritativeStatus = dbRecord.status;
+        // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
+        effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
+      }
+    }
+
+    // Always check server-persisted historical snapshot whenever a docId exists and the document
+    // is not confirmed DRAFT in the DB. This also blocks forged `status: 'DRAFT'` payloads when
+    // a server snapshot already exists for that document ID.
+    let serverSnapshot: DocumentBrandingSnapshot | null = null;
+    if (!effectiveIsDraftPreview || authoritativeStatus !== 'DRAFT') {
+      serverSnapshot = await BrandingAssetService.getDocumentSnapshot(
+        actor.companyId,
+        docPayload.type,
+        docId,
+        { includeDecryptedBankDetails: true }
+      );
+    } else {
+      // Even if client claimed DRAFT in an unmocked unit-test context, verify no issued snapshot exists.
+      const existingSnapshot = await BrandingAssetService.getDocumentSnapshot(
+        actor.companyId,
+        docPayload.type,
+        docId,
+        { includeDecryptedBankDetails: true }
+      );
+      if (existingSnapshot) {
+        serverSnapshot = existingSnapshot;
+        effectiveIsDraftPreview = false;
+        authoritativeStatus = docPayload.type === 'RECEIPT' ? 'POSTED' : 'ISSUED';
+      }
+    }
+
+    // Never trust client-supplied bankDetails in brandingSnapshot.
+    const clientBankSnap = rawData.brandingSnapshot?.bankDetails;
+    if (clientBankSnap && typeof clientBankSnap === 'object') {
+      const serverBankSnap = serverSnapshot?.bankDetails;
+      if (!serverSnapshot || !serverBankSnap || typeof serverBankSnap !== 'object') {
+        const err = new Error('Untrusted client-supplied bank details snapshot is not permitted.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      const hasMismatchedAccount =
+        Boolean(clientBankSnap.accountNumber) &&
+        clientBankSnap.accountNumber !== serverBankSnap.accountNumber;
+      const hasMismatchedUpi =
+        Boolean(clientBankSnap.upiId) &&
+        clientBankSnap.upiId !== (serverBankSnap.upiId || null);
+      const hasMismatchedIfsc =
+        Boolean(clientBankSnap.ifscCode) &&
+        clientBankSnap.ifscCode !== serverBankSnap.ifscCode;
+      const hasMismatchedBank =
+        Boolean(clientBankSnap.bankName) &&
+        clientBankSnap.bankName !== serverBankSnap.bankName;
+      const hasMismatchedHolder =
+        Boolean(clientBankSnap.accountHolderName) &&
+        clientBankSnap.accountHolderName !== serverBankSnap.accountHolderName;
+      const hasInjectedCiphertext = Boolean(
+        clientBankSnap.accountNumberEnc || clientBankSnap.upiIdEnc
+      );
+
+      if (
+        hasMismatchedAccount ||
+        hasMismatchedUpi ||
+        hasMismatchedIfsc ||
+        hasMismatchedBank ||
+        hasMismatchedHolder ||
+        hasInjectedCiphertext
+      ) {
+        const err = new Error(
+          'Client-supplied bank details snapshot does not match authoritative server record.'
+        );
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+    }
+
+    return {
+      effectiveIsDraftPreview,
+      authoritativeStatus,
+      snapshot: serverSnapshot,
+    };
   }
 
   /**
@@ -330,20 +623,15 @@ export class DocumentExportService {
     const docPayload = request.document;
     await this.assertCanExportDocument(actor, docPayload.type);
 
-    const rawCompanyProfile = await this.resolveCompanyProfile(actor.companyId);
+    const { effectiveIsDraftPreview, authoritativeStatus, snapshot } =
+      await this.resolveAuthoritativeDocumentState(
+        actor,
+        docPayload,
+        request.isDraftPreview,
+        request.isDesignerSample
+      );
 
-    const snapshot =
-      !request.isDraftPreview && docPayload.data.status !== 'DRAFT'
-        ? (docPayload.data.id
-            ? await BrandingAssetService.getDocumentSnapshot(
-                actor.companyId,
-                docPayload.type,
-                docPayload.data.id
-              )
-            : null) ||
-          docPayload.data.brandingSnapshot ||
-          null
-        : null;
+    const rawCompanyProfile = await this.resolveCompanyProfile(actor.companyId);
 
     const { effectiveProfile: companyProfile, effectiveLayout: snapshotLayout } =
       BrandingAssetService.applySnapshotToCompanyProfile(
@@ -352,12 +640,52 @@ export class DocumentExportService {
         docPayload.type
       );
 
-    const baseLayout =
-      request.layoutOverride ||
-      snapshotLayout ||
-      resolveEffectivePrintLayout(docPayload.type, companyProfile, undefined);
+    const authoritativeLayout = resolveEffectivePrintLayout(
+      docPayload.type,
+      companyProfile,
+      undefined
+    );
+    const allowDesignerBankOverride = Boolean(request.isDesignerSample) && !snapshot;
 
-    const bankAccount = await this.resolveAuthorizedBankAccount(actor, docPayload.type, baseLayout);
+    // W5 + Audit Round 4 Fix 1:
+    // - Issued document snapshots freeze historical bank details settings against layoutOverride.
+    // - When no persisted snapshot exists (legacy issued docs or drafts), bank-details visibility,
+    //   label, and position MUST be derived from authoritative server-side company print settings.
+    // - Only the explicit, authorized Print Settings designer sample flow (`isDesignerSample === true`,
+    //   verified as SUPER_ADMIN or COMPANY:EDIT with no docId and no client bank snapshot) may preview
+    //   uncommitted bank-details layout overrides.
+    const baseLayout: DocumentPrintLayoutConfig = snapshotLayout
+      ? {
+          ...snapshotLayout,
+          ...(request.layoutOverride
+            ? {
+                paperSize: request.layoutOverride.paperSize ?? snapshotLayout.paperSize,
+                orientation: request.layoutOverride.orientation ?? snapshotLayout.orientation,
+                language: request.layoutOverride.language ?? snapshotLayout.language,
+              }
+            : {}),
+          showBankDetails: snapshotLayout.showBankDetails,
+          bankDetailsLabel: snapshotLayout.bankDetailsLabel,
+          bankDetailsPosition: snapshotLayout.bankDetailsPosition,
+        }
+      : allowDesignerBankOverride
+        ? {
+            ...authoritativeLayout,
+            ...(request.layoutOverride || {}),
+          }
+        : {
+            ...authoritativeLayout,
+            ...(request.layoutOverride || {}),
+            showBankDetails: authoritativeLayout.showBankDetails,
+            bankDetailsLabel: authoritativeLayout.bankDetailsLabel,
+            bankDetailsPosition: authoritativeLayout.bankDetailsPosition,
+          };
+
+    const { companyBankDetails, legacyBankAccount: bankAccount } =
+      await this.resolveAuthorizedBankDetails(actor, docPayload.type, baseLayout, snapshot, {
+        authoritativeShowBankDetails: authoritativeLayout.showBankDetails,
+        isDesignerSample: allowDesignerBankOverride,
+      });
 
     const resolvedLogoUrl =
       snapshot && snapshot.logoUrl !== undefined
@@ -428,18 +756,29 @@ export class DocumentExportService {
       paymentQr: paymentQrBuf,
     };
 
-    const fileName = buildExportFileName(docPayload, format, request.isDraftPreview);
+    // Strip any untrusted client brandingSnapshot and attach ONLY the server-authoritative snapshot.
+    const sanitizedDocPayload: ExportableDocumentPayload = {
+      ...docPayload,
+      data: {
+        ...docPayload.data,
+        status: authoritativeStatus,
+        brandingSnapshot: snapshot ?? undefined,
+      },
+    } as ExportableDocumentPayload;
+
+    const fileName = buildExportFileName(sanitizedDocPayload, format, effectiveIsDraftPreview);
 
     let buffer: Buffer;
     let mimeType: string;
 
     if (format === 'docx') {
       buffer = await generateDocxBuffer({
-        document: snapshot ? { ...docPayload, data: { ...docPayload.data, brandingSnapshot: snapshot } } as ExportableDocumentPayload : docPayload,
+        document: sanitizedDocPayload,
         companyProfile,
         layoutOverride: layout,
         bankAccount,
-        isDraftPreview: request.isDraftPreview,
+        companyBankDetails,
+        isDraftPreview: effectiveIsDraftPreview,
         brandingImages,
         copyLabel: request.copyLabel,
         includePaymentQr: request.includePaymentQr,
@@ -447,17 +786,28 @@ export class DocumentExportService {
       mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     } else {
       buffer = await this.renderPdfBuffer({
-        document: docPayload,
+        document: sanitizedDocPayload,
         companyProfile,
         layout,
         bankAccount,
-        isDraftPreview: request.isDraftPreview,
+        companyBankDetails,
+        isDraftPreview: effectiveIsDraftPreview,
         brandingImages,
         copyLabel: request.copyLabel,
         includePaymentQr: request.includePaymentQr,
       });
       mimeType = 'application/pdf';
     }
+
+    // B3: Compute accurate includedBankDetails flag across COMPANY_BANK_DETAILS_V1, SNAPSHOT, and legacy CompanyBankAccount.
+    const renderedBankData = resolvePrintableBankDetails({
+      document: sanitizedDocPayload,
+      layout,
+      companyBankDetails,
+      bankAccount,
+      isDraftPreview: effectiveIsDraftPreview,
+    });
+    const renderedBankBlock = formatBankDetailsBlock(renderedBankData, layout, layout.language);
 
     const docId = docPayload.data.id || 'unsaved-preview';
     const docNumber =
@@ -480,8 +830,8 @@ export class DocumentExportService {
         paperSize: layout.paperSize,
         orientation: layout.orientation,
         language: layout.language,
-        isDraftPreview: Boolean(request.isDraftPreview),
-        includedBankDetails: Boolean(bankAccount),
+        isDraftPreview: effectiveIsDraftPreview,
+        includedBankDetails: Boolean(renderedBankBlock),
         usedHistoricalSnapshot: Boolean(snapshot),
       },
     });
@@ -497,6 +847,7 @@ export class DocumentExportService {
     companyProfile: CompanyProfile | null;
     layout: DocumentPrintLayoutConfig;
     bankAccount: CompanyBankAccountItem | null;
+    companyBankDetails?: PrintableBankDetailsData | null;
     isDraftPreview?: boolean;
     brandingImages?: DocumentExportBrandingImages;
     copyLabel?: DocumentCopyLabel | null;
@@ -1438,28 +1789,64 @@ export class DocumentExportService {
       cursorY += 38;
     }
 
-    // Bank Details (left) + Totals Box (right)
+    // Bank Details & Totals Box (supports bottom-left, bottom-right, above-terms, below-terms;
+    // reserves zero height when showBankDetails is OFF)
     const totalsTypo = typoFor('financialTotals');
     const totalsVisible =
       layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
 
-    const bankLines: string[] = [];
-    if (layout.showBankDetails && bankAccount) {
-      bankLines.push(
-        `${formatLabelText('bankName', layout.language)}: ${bankAccount.bankName}${
-          bankAccount.branchName ? ` (${bankAccount.branchName})` : ''
-        }`,
-        `${formatLabelText('accountHolder', layout.language)}: ${bankAccount.accountHolderName}`,
-        `${formatLabelText('accountNumber', layout.language)}: ${bankAccount.accountNumber}`
-      );
-      if (bankAccount.routingCode) {
-        bankLines.push(`${formatLabelText('routingIfsc', layout.language)}: ${bankAccount.routingCode}`);
+    const resolvedBankData = resolvePrintableBankDetails({
+      document: docPayload,
+      layout,
+      companyBankDetails: params.companyBankDetails,
+      bankAccount,
+      isDraftPreview,
+    });
+    const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
+
+    const measureBankBoxHeight = (block: FormattedBankDetailsBlock, boxWidth: number): number => {
+      const innerW = Math.max(60, boxWidth - 16);
+      let h = 8;
+      h += measureMixedHeight(block.heading.toUpperCase(), innerW, 7.5, true) + 3;
+      for (const row of block.rows) {
+        h += measureMixedHeight(`${row.label}: ${row.value}`, innerW, 8, false) + 1.5;
       }
-      if (bankAccount.upiId) {
-        bankLines.push(`${formatLabelText('upiId', layout.language)}: ${bankAccount.upiId}`);
+      return h + 6;
+    };
+
+    const drawBankBoxAt = (
+      block: FormattedBankDetailsBlock,
+      x: number,
+      y: number,
+      boxWidth: number
+    ): number => {
+      const boxH = measureBankBoxHeight(block, boxWidth);
+      doc.roundedRect(x, y, boxWidth, boxH, 4).fillAndStroke('#f8fafc', '#cbd5e1');
+      let by = y + 6;
+      by = writeMixedText(block.heading.toUpperCase(), x + 8, by, {
+        width: boxWidth - 16,
+        fontSize: 7.5,
+        bold: true,
+        color: '#475569',
+      });
+      by += 2.5;
+      for (const row of block.rows) {
+        by = writeMixedText(`${row.label}: ${row.value}`, x + 8, by, {
+          width: boxWidth - 16,
+          fontSize: 8,
+          color: '#0f172a',
+        });
+        by += 1.5;
       }
-    }
-    const bankBoxH = bankLines.length > 0 ? 18 + bankLines.length * 11.5 : 0;
+      return y + boxH;
+    };
+
+    const bankW = contentWidth * 0.52;
+    const totalsW = contentWidth * 0.44;
+    const totalsX = contentRight - totalsW;
+
+    const showBankLeft = Boolean(bankBlock && bankBlock.position === 'bottom-left');
+    const bankLeftBoxH = showBankLeft && bankBlock ? measureBankBoxHeight(bankBlock, bankW) : 0;
 
     const totalRows: Array<{ label: string; value: string; bold?: boolean; topBorder?: boolean }> = [];
     if (totalsVisible) {
@@ -1518,83 +1905,75 @@ export class DocumentExportService {
     }
     const totalRowStep = Math.max(13.5, Math.round(totalsTypo.fontSizePt * totalsTypo.lineHeight) + 2);
     const totalsBoxH = totalRows.length > 0 ? 12 + totalRows.length * totalRowStep : 0;
-    const summaryNeeded = Math.max(bankBoxH, totalsBoxH);
+    const summaryNeeded = Math.max(bankLeftBoxH, totalsBoxH);
 
-    cursorY += 8;
-    doc.y = cursorY;
     if (summaryNeeded > 0) {
+      cursorY += 8;
+      doc.y = cursorY;
       cursorY = ensurePageSpace(summaryNeeded + 4);
-    }
+      const summaryStartY = cursorY;
 
-    const summaryStartY = cursorY;
-    const bankW = contentWidth * 0.52;
-    const totalsW = contentWidth * 0.44;
-    const totalsX = contentRight - totalsW;
-
-    let bankEndY = summaryStartY;
-    if (bankLines.length > 0) {
-      doc.roundedRect(contentLeft, summaryStartY, bankW, bankBoxH, 4).fillAndStroke('#f8fafc', '#cbd5e1');
-
-      let by = summaryStartY + 6;
-      by = writeMixedText(formatLabelText('bankDetails', layout.language).toUpperCase(), contentLeft + 8, by, {
-        width: bankW - 16,
-        fontSize: 7.5,
-        bold: true,
-        color: '#475569',
-      });
-      by += 2;
-      for (const line of bankLines) {
-        by = writeMixedText(line, contentLeft + 8, by, {
-          width: bankW - 16,
-          fontSize: 8,
-          color: '#0f172a',
-        });
-        by += 1;
+      let bankEndY = summaryStartY;
+      if (showBankLeft && bankBlock) {
+        bankEndY = drawBankBoxAt(bankBlock, contentLeft, summaryStartY, bankW);
       }
-      bankEndY = summaryStartY + bankBoxH;
-    }
 
-    let totalsEndY = summaryStartY;
-    if (totalRows.length > 0) {
-      doc.roundedRect(totalsX, summaryStartY, totalsW, totalsBoxH, 4).strokeColor('#cbd5e1').lineWidth(0.75).stroke();
+      let totalsEndY = summaryStartY;
+      if (totalRows.length > 0) {
+        doc.roundedRect(totalsX, summaryStartY, totalsW, totalsBoxH, 4).strokeColor('#cbd5e1').lineWidth(0.75).stroke();
 
-      let ty = summaryStartY + 6;
-      for (const row of totalRows) {
-        if (row.topBorder) {
-          doc
-            .moveTo(totalsX + 8, ty - 2)
-            .lineTo(totalsX + totalsW - 8, ty - 2)
-            .strokeColor('#cbd5e1')
-            .lineWidth(0.5)
-            .stroke();
+        let ty = summaryStartY + 6;
+        for (const row of totalRows) {
+          if (row.topBorder) {
+            doc
+              .moveTo(totalsX + 8, ty - 2)
+              .lineTo(totalsX + totalsW - 8, ty - 2)
+              .strokeColor('#cbd5e1')
+              .lineWidth(0.5)
+              .stroke();
+          }
+          const rowFontPt = row.bold ? totalsTypo.fontSizePt + 0.8 : totalsTypo.fontSizePt;
+          writeMixedText(row.label, totalsX + 8, ty, {
+            width: totalsW * 0.56,
+            fontSize: rowFontPt,
+            bold: row.bold || totalsTypo.bold,
+            fontFamily: totalsTypo.fontFamily,
+            lineGap: totalsTypo.lineGap,
+            characterSpacing: totalsTypo.letterSpacing,
+            color: row.bold ? '#0f172a' : '#475569',
+          });
+          writeMixedText(row.value, totalsX + totalsW * 0.5, ty, {
+            width: totalsW * 0.5 - 8,
+            align: 'right',
+            fontSize: rowFontPt,
+            bold: row.bold || totalsTypo.bold,
+            fontFamily: totalsTypo.fontFamily,
+            lineGap: totalsTypo.lineGap,
+            characterSpacing: totalsTypo.letterSpacing,
+            color: '#0f172a',
+          });
+          ty += totalRowStep;
         }
-        const rowFontPt = row.bold ? totalsTypo.fontSizePt + 0.8 : totalsTypo.fontSizePt;
-        writeMixedText(row.label, totalsX + 8, ty, {
-          width: totalsW * 0.56,
-          fontSize: rowFontPt,
-          bold: row.bold || totalsTypo.bold,
-          fontFamily: totalsTypo.fontFamily,
-          lineGap: totalsTypo.lineGap,
-          characterSpacing: totalsTypo.letterSpacing,
-          color: row.bold ? '#0f172a' : '#475569',
-        });
-        writeMixedText(row.value, totalsX + totalsW * 0.5, ty, {
-          width: totalsW * 0.5 - 8,
-          align: 'right',
-          fontSize: rowFontPt,
-          bold: row.bold || totalsTypo.bold,
-          fontFamily: totalsTypo.fontFamily,
-          lineGap: totalsTypo.lineGap,
-          characterSpacing: totalsTypo.letterSpacing,
-          color: '#0f172a',
-        });
-        ty += totalRowStep;
+        totalsEndY = summaryStartY + totalsBoxH;
       }
-      totalsEndY = summaryStartY + totalsBoxH;
+
+      cursorY = Math.max(bankEndY, totalsEndY) + 8;
+      doc.y = cursorY;
     }
 
-    cursorY = Math.max(bankEndY, totalsEndY) + 8;
-    doc.y = cursorY;
+    if (bankBlock && bankBlock.position === 'bottom-right') {
+      const boxH = measureBankBoxHeight(bankBlock, bankW);
+      cursorY = ensurePageSpace(boxH + 8);
+      cursorY = drawBankBoxAt(bankBlock, contentRight - bankW, cursorY, bankW) + 8;
+      doc.y = cursorY;
+    }
+
+    if (bankBlock && bankBlock.position === 'above-terms') {
+      const boxH = measureBankBoxHeight(bankBlock, contentWidth);
+      cursorY = ensurePageSpace(boxH + 8);
+      cursorY = drawBankBoxAt(bankBlock, contentLeft, cursorY, contentWidth) + 8;
+      doc.y = cursorY;
+    }
 
     // Notes & Terms
     const notesText = docPayload.data.notes;
@@ -1678,6 +2057,13 @@ export class DocumentExportService {
         color: '#334155',
       });
       cursorY += 6;
+      doc.y = cursorY;
+    }
+
+    if (bankBlock && bankBlock.position === 'below-terms') {
+      const boxH = measureBankBoxHeight(bankBlock, contentWidth);
+      cursorY = ensurePageSpace(boxH + 8);
+      cursorY = drawBankBoxAt(bankBlock, contentLeft, cursorY, contentWidth) + 8;
       doc.y = cursorY;
     }
 

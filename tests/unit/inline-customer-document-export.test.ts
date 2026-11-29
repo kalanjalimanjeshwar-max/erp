@@ -749,7 +749,26 @@ describe('Inline Customer Creation, Draft Editing & Document Print/Export Suite'
     });
 
     it('exports a valid OOXML .docx (PK ZIP) containing NAMMA MEDIA, customer GSTIN, service line item, ₹ INR amounts, and Kannada text', async () => {
-      const baseLayout = resolveEffectivePrintLayout('INVOICE', nammaProfile);
+      const enabledPrintSettings = createDefaultPrintSettings({ defaultDocumentLanguage: 'EN' });
+      enabledPrintSettings.layouts.INVOICE.showBankDetails = true;
+      vi.mocked(prisma.companySetting.findMany).mockResolvedValueOnce([
+        {
+          id: 'cs-sales-inv',
+          companyId,
+          key: 'SALES_INVOICE_ENABLED',
+          value: 'true',
+        },
+        {
+          id: 'cs-print-settings',
+          companyId,
+          key: 'DOCUMENT_PRINT_SETTINGS_V1',
+          value: JSON.stringify(enabledPrintSettings),
+        },
+      ] as never);
+      const baseLayout = resolveEffectivePrintLayout('INVOICE', {
+        ...nammaProfile,
+        printSettings: enabledPrintSettings,
+      });
       const result = await DocumentExportService.exportDocument(
         adminActor,
         {

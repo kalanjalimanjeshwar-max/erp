@@ -18,6 +18,7 @@ import {
 import {
   AuthUser,
   CompanyBankAccountItem,
+  CompanyBankDetailsConfig,
   CompanyProfile,
   CustomerReceiptItem,
   DocumentCopyLabel,
@@ -46,15 +47,19 @@ import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../../shared/
 import {
   buildExportFileName,
   type DocumentExportBrandingImages,
+  type PrintableBankDetailsData,
+  formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
   resolvePaymentQrDisplaySizeMm,
+  resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../../shared/export/document-branding.ts';
 import { api, ApiError } from '../../services/api.ts';
+import { previewStore } from '../../services/previewStore.ts';
 
 export type PrintableDocumentPayload =
   | { type: 'QUOTATION'; data: QuotationItem }
@@ -68,6 +73,30 @@ export type PrintableDocumentPayload =
 export function getDocumentPreviewResetKey(document: PrintableDocumentPayload): string {
   const id = (document.data as { id?: string | null }).id || '';
   return `${document.type}:${id}`;
+}
+
+/**
+ * Evaluates effective bank-details print/export authorization on the client (W3):
+ * - Inactive or missing users are denied.
+ * - SUPER_ADMIN is always authorized.
+ * - When `currentUser.effectivePermissions` is present, checks effective module permissions
+ *   (matching backend RBAC: COMPANY:EDIT, ACCOUNTING:VIEW, or [docType]:VIEW) instead of relying
+ *   solely on `role !== 'EMPLOYEE'`.
+ * - Falls back to denying EMPLOYEE when effectivePermissions is not populated (server RBAC remains authoritative).
+ */
+export function hasEffectiveBankPrintPermission(
+  currentUser: AuthUser | null | undefined,
+  docType: DocumentPrintType
+): boolean {
+  if (!currentUser || currentUser.isActive === false) return false;
+  if (currentUser.role === 'SUPER_ADMIN') return true;
+  if (currentUser.effectivePermissions) {
+    const perms = currentUser.effectivePermissions;
+    const hasDocView = Boolean(perms[docType]?.VIEW);
+    const hasCompanyEdit = Boolean(perms.COMPANY?.EDIT);
+    return hasDocView || hasCompanyEdit;
+  }
+  return currentUser.role !== 'EMPLOYEE';
 }
 
 /**
@@ -125,8 +154,11 @@ interface PrintableDocumentViewProps {
   companyProfile?: CompanyProfile | null;
   layoutOverride?: DocumentPrintLayoutConfig;
   bankAccount?: CompanyBankAccountItem | null;
+  companyBankDetails?: CompanyBankDetailsConfig | PrintableBankDetailsData | null;
   currentUser?: AuthUser | null;
   isDraftPreview?: boolean;
+  isDesignerSample?: boolean;
+  allowUncommittedBankPreview?: boolean;
   embedded?: boolean;
   onBackToEdit?: () => void;
   onClose?: () => void;
@@ -181,8 +213,11 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
   companyProfile,
   layoutOverride,
   bankAccount,
+  companyBankDetails,
   currentUser,
   isDraftPreview = false,
+  isDesignerSample = false,
+  allowUncommittedBankPreview = false,
   embedded = false,
   onBackToEdit,
   onClose,
@@ -322,9 +357,108 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     };
   }, [embedded]);
 
-  const canDisplayBankDetails = Boolean(
-    layout.showBankDetails && bankAccount && currentUser?.role !== 'EMPLOYEE'
+  const isAuthorizedBankViewer = hasEffectiveBankPrintPermission(currentUser, docType);
+  const [onDemandBankDetails, setOnDemandBankDetails] =
+    useState<CompanyBankDetailsConfig | null>(null);
+  const [serverBankDenied, setServerBankDenied] = useState(false);
+
+  // B2: Fetch print bank details strictly on demand when Print Preview is open,
+  // showBankDetails is ON, and the current user has effective print permissions.
+  // Clears immediately when toggled OFF, unauthorized, or unmounted to avoid lingering plaintext.
+  useEffect(() => {
+    if (companyBankDetails !== undefined) {
+      setOnDemandBankDetails(null);
+      setServerBankDenied(false);
+      return;
+    }
+
+    if (!layout.showBankDetails || !isAuthorizedBankViewer) {
+      setOnDemandBankDetails(null);
+      setServerBankDenied(false);
+      return;
+    }
+
+    if (currentUser?.isPreview) {
+      setServerBankDenied(false);
+      setOnDemandBankDetails(previewStore.getCompanyBankDetails('print'));
+      return () => {
+        setOnDemandBankDetails(null);
+      };
+    }
+
+    let cancelled = false;
+    const rawDocId = (document.data as { id?: string | null }).id;
+    const docId =
+      !isDesignerSample && typeof rawDocId === 'string' && rawDocId.trim()
+        ? rawDocId.trim()
+        : undefined;
+    api
+      .getCompanyBankDetails('print', {
+        docType,
+        docId,
+        isDraftPreview: isDesignerSample ? true : isDraftPreview,
+        previewEnabled: Boolean(allowUncommittedBankPreview || isDraftPreview || isDesignerSample),
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setServerBankDenied(false);
+        setOnDemandBankDetails(res.bankDetails || null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.statusCode === 403) {
+          setServerBankDenied(true);
+        }
+        setOnDemandBankDetails(null);
+      });
+
+    return () => {
+      cancelled = true;
+      setOnDemandBankDetails(null);
+    };
+  }, [
+    companyBankDetails,
+    layout.showBankDetails,
+    isAuthorizedBankViewer,
+    currentUser?.isPreview,
+    docType,
+    documentResetKey,
+    isDraftPreview,
+    isDesignerSample,
+    allowUncommittedBankPreview,
+  ]);
+
+  const effectiveCompanyBankDetails =
+    companyBankDetails !== undefined ? companyBankDetails : onDemandBankDetails;
+  const effectiveLegacyBankAccount =
+    isAuthorizedBankViewer && !serverBankDenied ? bankAccount : null;
+
+  const resolvedBankData = useMemo(
+    () =>
+      isAuthorizedBankViewer && !serverBankDenied
+        ? resolvePrintableBankDetails({
+            document,
+            layout,
+            companyBankDetails: effectiveCompanyBankDetails,
+            bankAccount: effectiveLegacyBankAccount,
+            isDraftPreview,
+          })
+        : null,
+    [
+      isAuthorizedBankViewer,
+      serverBankDenied,
+      document,
+      layout,
+      effectiveCompanyBankDetails,
+      effectiveLegacyBankAccount,
+      isDraftPreview,
+    ]
   );
+  const bankDetailsBlock = useMemo(
+    () => formatBankDetailsBlock(resolvedBankData, layout, layout.language),
+    [resolvedBankData, layout]
+  );
+  const canDisplayBankDetails = Boolean(bankDetailsBlock);
 
   const { widthMm: sheetWidthMm, heightMm: sheetMinHeightMm } = getEffectivePaperDimensionsMm(
     layout.paperSize,
@@ -489,10 +623,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     }
     try {
       setExportingFormat('pdf');
+      const exportDocPayload: PrintableDocumentPayload = isDesignerSample
+        ? ({ ...document, data: { ...document.data, id: '' } } as PrintableDocumentPayload)
+        : document;
       const { blob, fileName } = await api.exportDocumentPdf({
-        document,
+        document: exportDocPayload,
         layoutOverride: layout,
-        isDraftPreview,
+        isDraftPreview: isDesignerSample ? true : isDraftPreview,
+        ...(isDesignerSample ? { isDesignerSample: true } : {}),
         copyLabel: copyLabel || undefined,
         includePaymentQr: includePaymentQrOverride,
       });
@@ -534,7 +672,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           document,
           companyProfile: effectiveProfile,
           layoutOverride: layout,
-          bankAccount: canDisplayBankDetails ? bankAccount : null,
+          bankAccount: effectiveLegacyBankAccount,
+          companyBankDetails:
+            isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
           isDraftPreview,
           brandingImages,
           copyLabel: copyLabel || undefined,
@@ -544,10 +684,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         return;
       }
 
+      const exportDocPayload: PrintableDocumentPayload = isDesignerSample
+        ? ({ ...document, data: { ...document.data, id: '' } } as PrintableDocumentPayload)
+        : document;
       const { blob, fileName } = await api.exportDocumentDocx({
-        document,
+        document: exportDocPayload,
         layoutOverride: layout,
-        isDraftPreview,
+        isDraftPreview: isDesignerSample ? true : isDraftPreview,
+        ...(isDesignerSample ? { isDesignerSample: true } : {}),
         copyLabel: copyLabel || undefined,
         includePaymentQr: includePaymentQrOverride,
       });
@@ -576,7 +720,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         document,
         companyProfile: effectiveProfile,
         layoutOverride: layout,
-        bankAccount: canDisplayBankDetails ? bankAccount : null,
+        bankAccount: effectiveLegacyBankAccount,
+        companyBankDetails:
+          isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
         isDraftPreview,
         copyLabel: copyLabel || undefined,
         includePaymentQr: includePaymentQrOverride,
@@ -602,7 +748,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           document,
           companyProfile: effectiveProfile,
           layoutOverride: layout,
-          bankAccount: canDisplayBankDetails ? bankAccount : null,
+          bankAccount: effectiveLegacyBankAccount,
+          companyBankDetails:
+            isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
           isDraftPreview,
           copyLabel: copyLabel || undefined,
           includePaymentQr: includePaymentQrOverride,
@@ -1113,148 +1261,168 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         </div>
       )}
 
-      {/* Totals Summary + Bank Details Row */}
-      <div className="print-avoid-break grid grid-cols-2 gap-4 mb-4 items-start">
-        <div>
-          {canDisplayBankDetails && bankAccount && (
-            <div className="border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40">
+      {/* Totals Summary + Bank Details Row (collapses cleanly when Bank Details is OFF) */}
+      {(() => {
+        const showTotalsBox =
+          layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
+        const showBankLeft = Boolean(
+          canDisplayBankDetails && bankDetailsBlock && bankDetailsBlock.position === 'bottom-left'
+        );
+        const renderBankCard = (extraClass = '') =>
+          bankDetailsBlock ? (
+            <div
+              className={`print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words ${extraClass}`}
+            >
               <div className="font-bold uppercase tracking-wider text-[9.5px] text-slate-600 mb-1">
-                <BilingualText labelKey="bankDetails" language={layout.language} inline />
+                {bankDetailsBlock.heading}
               </div>
-              <div>
-                <span className="text-slate-500">
-                  <BilingualText labelKey="bankName" language={layout.language} inline />:
-                </span>{' '}
-                <span className="font-semibold text-slate-900">{bankAccount.bankName}</span>
-                {bankAccount.branchName ? ` (${bankAccount.branchName})` : ''}
-              </div>
-              <div>
-                <span className="text-slate-500">
-                  <BilingualText labelKey="accountHolder" language={layout.language} inline />:
-                </span>{' '}
-                <span className="text-slate-900">{bankAccount.accountHolderName}</span>
-              </div>
-              <div>
-                <span className="text-slate-500">
-                  <BilingualText labelKey="accountNumber" language={layout.language} inline />:
-                </span>{' '}
-                <span className="font-mono text-slate-900">{bankAccount.accountNumber}</span>
-              </div>
-              {bankAccount.routingCode && (
-                <div>
-                  <span className="text-slate-500">
-                    <BilingualText labelKey="routingIfsc" language={layout.language} inline />:
-                  </span>{' '}
-                  <span className="font-mono text-slate-900">{bankAccount.routingCode}</span>
-                </div>
-              )}
-              {bankAccount.upiId && (
-                <div>
-                  <span className="text-slate-500">
-                    <BilingualText labelKey="upiId" language={layout.language} inline />:
-                  </span>{' '}
-                  <span className="font-mono text-slate-900">{bankAccount.upiId}</span>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Totals Box */}
-        {layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible) && (
-          <div
-            className="ml-auto w-full max-w-xs border border-slate-200 rounded-md p-2.5 space-y-1"
-            style={elStyle('financialTotals')}
-          >
-            {document.type !== 'RECEIPT' ? (
-              <>
-                <div className="flex justify-between gap-2 text-slate-600 font-normal">
-                  <BilingualText labelKey="subtotal" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">{fmt(document.data.subtotal)}</span>
-                </div>
-                <div className="flex justify-between gap-2 text-slate-600 font-normal">
-                  <BilingualText labelKey="totalDiscount" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">
-                    -{fmt(document.data.discountTotal)}
+              {bankDetailsBlock.rows.map((row) => (
+                <div key={row.key}>
+                  <span className="text-slate-500">{row.label}:</span>{' '}
+                  <span
+                    className={`${row.mono ? 'font-mono' : ''} ${
+                      row.key === 'bankName' ? 'font-semibold' : ''
+                    } text-slate-900 break-all`}
+                  >
+                    {row.value}
                   </span>
                 </div>
-                {layout.showTaxBreakdown && (
-                  <div className="flex justify-between gap-2 text-slate-600 font-normal">
-                    <BilingualText labelKey="totalTax" language={layout.language} inline />
-                    <span className="font-mono tabular-nums">{fmt(document.data.taxTotal)}</span>
+              ))}
+            </div>
+          ) : null;
+
+        return (
+          <>
+            {(showBankLeft || showTotalsBox) && (
+              <div
+                className={`print-avoid-break mb-4 items-start ${
+                  showBankLeft ? 'grid grid-cols-2 gap-4' : 'flex justify-end'
+                }`}
+              >
+                {showBankLeft && <div>{renderBankCard()}</div>}
+
+                {/* Totals Box */}
+                {showTotalsBox && (
+                  <div
+                    className="ml-auto w-full max-w-xs border border-slate-200 rounded-md p-2.5 space-y-1"
+                    style={elStyle('financialTotals')}
+                  >
+                    {document.type !== 'RECEIPT' ? (
+                      <>
+                        <div className="flex justify-between gap-2 text-slate-600 font-normal">
+                          <BilingualText labelKey="subtotal" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">{fmt(document.data.subtotal)}</span>
+                        </div>
+                        <div className="flex justify-between gap-2 text-slate-600 font-normal">
+                          <BilingualText labelKey="totalDiscount" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">
+                            -{fmt(document.data.discountTotal)}
+                          </span>
+                        </div>
+                        {layout.showTaxBreakdown && (
+                          <div className="flex justify-between gap-2 text-slate-600 font-normal">
+                            <BilingualText labelKey="totalTax" language={layout.language} inline />
+                            <span className="font-mono tabular-nums">{fmt(document.data.taxTotal)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between gap-2 font-bold text-[1.12em] text-slate-900 border-t border-slate-300 pt-1.5">
+                          <BilingualText labelKey="grandTotal" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">{fmt(document.data.total)}</span>
+                        </div>
+                        {document.type === 'INVOICE' && (
+                          <>
+                            <div className="flex justify-between gap-2 text-slate-600 font-normal pt-0.5">
+                              <BilingualText labelKey="amountPaid" language={layout.language} inline />
+                              <span className="font-mono tabular-nums">
+                                {fmt(document.data.amountPaid)}
+                              </span>
+                            </div>
+                            <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-200 pt-1">
+                              <BilingualText labelKey="balanceDue" language={layout.language} inline />
+                              <span className="font-mono tabular-nums">
+                                {fmt(document.data.balanceDue)}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex justify-between gap-2 text-slate-600 font-normal">
+                          <BilingualText labelKey="amountReceived" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">{fmt(document.data.amount)}</span>
+                        </div>
+                        <div className="flex justify-between gap-2 text-slate-600 font-normal">
+                          <BilingualText labelKey="allocatedTotal" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">
+                            {fmt(document.data.allocatedTotal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-300 pt-1.5">
+                          <BilingualText labelKey="unallocatedCredit" language={layout.language} inline />
+                          <span className="font-mono tabular-nums">
+                            {fmt(document.data.unallocatedAmount)}
+                          </span>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
-                <div className="flex justify-between gap-2 font-bold text-[1.12em] text-slate-900 border-t border-slate-300 pt-1.5">
-                  <BilingualText labelKey="grandTotal" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">{fmt(document.data.total)}</span>
-                </div>
-                {document.type === 'INVOICE' && (
-                  <>
-                    <div className="flex justify-between gap-2 text-slate-600 font-normal pt-0.5">
-                      <BilingualText labelKey="amountPaid" language={layout.language} inline />
-                      <span className="font-mono tabular-nums">
-                        {fmt(document.data.amountPaid)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-200 pt-1">
-                      <BilingualText labelKey="balanceDue" language={layout.language} inline />
-                      <span className="font-mono tabular-nums">
-                        {fmt(document.data.balanceDue)}
-                      </span>
-                    </div>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <div className="flex justify-between gap-2 text-slate-600 font-normal">
-                  <BilingualText labelKey="amountReceived" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">{fmt(document.data.amount)}</span>
-                </div>
-                <div className="flex justify-between gap-2 text-slate-600 font-normal">
-                  <BilingualText labelKey="allocatedTotal" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">
-                    {fmt(document.data.allocatedTotal)}
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-300 pt-1.5">
-                  <BilingualText labelKey="unallocatedCredit" language={layout.language} inline />
-                  <span className="font-mono tabular-nums">
-                    {fmt(document.data.unallocatedAmount)}
-                  </span>
-                </div>
-              </>
+              </div>
             )}
-          </div>
-        )}
-      </div>
 
-      {/* Notes & Terms */}
-      {(notesText || (layout.showTermsAndConditions && termsText && (!useVisual || visualElements.termsAndConditions.visible))) && (
-        <div
-          className="print-avoid-break border-t border-slate-200 pt-3 mb-4 space-y-2 text-slate-700"
-          style={elStyle('termsAndConditions')}
-        >
-          {notesText && (
-            <div>
-              <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
-                <BilingualText labelKey="notes" language={layout.language} inline />
-              </div>
-              <div className="whitespace-pre-line mt-0.5">{notesText}</div>
-            </div>
-          )}
-          {layout.showTermsAndConditions &&
-            termsText &&
-            (!useVisual || visualElements.termsAndConditions.visible) && (
-              <div>
-                <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
-                  <BilingualText labelKey="termsAndConditions" language={layout.language} inline />
+            {canDisplayBankDetails &&
+              bankDetailsBlock &&
+              bankDetailsBlock.position === 'bottom-right' && (
+                <div className="flex justify-end mb-4">
+                  {renderBankCard('w-full max-w-sm')}
                 </div>
-                <div className="whitespace-pre-line mt-0.5">{termsText}</div>
+              )}
+
+            {canDisplayBankDetails &&
+              bankDetailsBlock &&
+              bankDetailsBlock.position === 'above-terms' && (
+                <div className="mb-4">{renderBankCard('w-full')}</div>
+              )}
+
+            {/* Notes & Terms */}
+            {(notesText ||
+              (layout.showTermsAndConditions &&
+                termsText &&
+                (!useVisual || visualElements.termsAndConditions.visible))) && (
+              <div
+                className="print-avoid-break border-t border-slate-200 pt-3 mb-4 space-y-2 text-slate-700"
+                style={elStyle('termsAndConditions')}
+              >
+                {notesText && (
+                  <div>
+                    <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
+                      <BilingualText labelKey="notes" language={layout.language} inline />
+                    </div>
+                    <div className="whitespace-pre-line mt-0.5">{notesText}</div>
+                  </div>
+                )}
+                {layout.showTermsAndConditions &&
+                  termsText &&
+                  (!useVisual || visualElements.termsAndConditions.visible) && (
+                    <div>
+                      <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
+                        <BilingualText labelKey="termsAndConditions" language={layout.language} inline />
+                      </div>
+                      <div className="whitespace-pre-line mt-0.5">{termsText}</div>
+                    </div>
+                  )}
               </div>
             )}
-        </div>
-      )}
+
+            {canDisplayBankDetails &&
+              bankDetailsBlock &&
+              bankDetailsBlock.position === 'below-terms' && (
+                <div className="mb-4">{renderBankCard('w-full')}</div>
+              )}
+          </>
+        );
+      })()}
 
       {/* Optional Uploaded UPI Payment QR + Authorized Signature & Seal */}
       {(layout.showSignatureSection || showPaymentQrOnSheet) && (

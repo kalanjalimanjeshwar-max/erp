@@ -35,6 +35,7 @@ export type LogoDisplaySize = 'sm' | 'md' | 'lg';
 export type ServiceDescriptionLayout = 'detailed' | 'compact';
 export type PaymentQrSize = 'sm' | 'md' | 'lg';
 export type PaymentQrPosition = 'bottom-left' | 'bottom-right';
+export type BankDetailsPosition = 'bottom-left' | 'bottom-right' | 'above-terms' | 'below-terms';
 export type DocumentCopyLabel = 'ORIGINAL' | 'DUPLICATE';
 
 export interface DocumentPrintMargins {
@@ -78,6 +79,8 @@ export interface DocumentPrintLayoutConfig {
   showTaxBreakdown: boolean;
   showTotalsSummary: boolean;
   showBankDetails: boolean;
+  bankDetailsLabel?: string;
+  bankDetailsPosition?: BankDetailsPosition;
 
   // Terms & Signature Block
   showTermsAndConditions: boolean;
@@ -142,7 +145,9 @@ const DEFAULT_BASE_LAYOUT: DocumentPrintLayoutConfig = {
   showTaxColumn: true,
   showTaxBreakdown: true,
   showTotalsSummary: true,
-  showBankDetails: true,
+  showBankDetails: false,
+  bankDetailsLabel: '',
+  bankDetailsPosition: 'bottom-left',
   showTermsAndConditions: true,
   defaultTermsText: '',
   showSignatureSection: true,
@@ -218,7 +223,7 @@ export function createDefaultPrintSettings(company?: {
         elements: makeElements(),
         ...sharedOverrides,
         customDocumentTitle: 'TAX INVOICE',
-        showBankDetails: true,
+        showBankDetails: false,
         defaultTermsText: 'Please remit payment by the due date referencing the invoice number.',
       },
       RECEIPT: {
@@ -378,7 +383,21 @@ function mergeSingleLayout(
     showTaxColumn: incoming.showTaxColumn ?? base.showTaxColumn,
     showTaxBreakdown: incoming.showTaxBreakdown ?? base.showTaxBreakdown,
     showTotalsSummary: incoming.showTotalsSummary ?? base.showTotalsSummary,
-    showBankDetails: incoming.showBankDetails ?? base.showBankDetails,
+    showBankDetails:
+      typeof incoming.showBankDetails === 'boolean'
+        ? incoming.showBankDetails
+        : base.showBankDetails,
+    bankDetailsLabel:
+      typeof incoming.bankDetailsLabel === 'string'
+        ? incoming.bankDetailsLabel.replace(/[\r\n\t]+/g, ' ').slice(0, 80)
+        : base.bankDetailsLabel ?? '',
+    bankDetailsPosition:
+      incoming.bankDetailsPosition === 'bottom-left' ||
+      incoming.bankDetailsPosition === 'bottom-right' ||
+      incoming.bankDetailsPosition === 'above-terms' ||
+      incoming.bankDetailsPosition === 'below-terms'
+        ? incoming.bankDetailsPosition
+        : base.bankDetailsPosition ?? 'bottom-left',
     showTermsAndConditions: incoming.showTermsAndConditions ?? base.showTermsAndConditions,
     defaultTermsText:
       typeof incoming.defaultTermsText === 'string'
@@ -496,6 +515,26 @@ export function validatePrintSettingsPayload(payload: unknown): {
       return {
         valid: false,
         error: `Invalid paymentQrPosition for ${docType}. Allowed: bottom-left, bottom-right.`,
+      };
+    }
+    if (
+      layout.bankDetailsPosition &&
+      !['bottom-left', 'bottom-right', 'above-terms', 'below-terms'].includes(
+        layout.bankDetailsPosition
+      )
+    ) {
+      return {
+        valid: false,
+        error: `Invalid bankDetailsPosition for ${docType}. Allowed: bottom-left, bottom-right, above-terms, below-terms.`,
+      };
+    }
+    if (
+      layout.bankDetailsLabel !== undefined &&
+      (typeof layout.bankDetailsLabel !== 'string' || layout.bankDetailsLabel.length > 80)
+    ) {
+      return {
+        valid: false,
+        error: `Invalid bankDetailsLabel for ${docType}. Must be a string of at most 80 characters.`,
       };
     }
     if (layout.margins) {

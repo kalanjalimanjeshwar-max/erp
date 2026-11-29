@@ -16,10 +16,13 @@ import {
   LayoutGrid,
   FileText,
   QrCode,
+  Landmark,
 } from 'lucide-react';
 import {
   AuthUser,
+  BankDetailsPosition,
   CompanyBankAccountItem,
+  CompanyBankDetailsConfig,
   CompanyProfile,
   CompanySettingsChangeRequestItem,
   CurrencyDisplayMode,
@@ -49,6 +52,7 @@ import {
   normalizeDocumentVisualElements,
 } from '../../../shared/branding.ts';
 import { api, ApiError } from '../../services/api.ts';
+import { previewStore } from '../../services/previewStore.ts';
 import type { PrintableDocumentPayload } from '../print/PrintableDocumentView.tsx';
 import { LoadingSpinner } from '../common/LoadingSpinner.tsx';
 
@@ -95,6 +99,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
   const [hasSavedLocalDraft, setHasSavedLocalDraft] = useState(false);
 
   const [defaultBank, setDefaultBank] = useState<CompanyBankAccountItem | null>(null);
+  const [companyBankDetails, setCompanyBankDetails] = useState<CompanyBankDetailsConfig | null>(null);
   const [changeRequests, setChangeRequests] = useState<CompanySettingsChangeRequestItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -149,14 +154,16 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
         setSavedSnapshotJson(JSON.stringify(merged));
         setHistoryPast([]);
         setHistoryFuture([]);
+        setCompanyBankDetails(previewStore.getCompanyBankDetails('admin'));
         checkLocalDraftExists();
         setIsLoading(false);
         return;
       }
 
-      const [loadedPrint, banks, requests] = await Promise.all([
+      const [loadedPrint, banks, bankDetailsRes, requests] = await Promise.all([
         api.getDocumentPrintSettings(),
         api.getCompanyBankAccounts(true).catch(() => []),
+        api.getCompanyBankDetails('admin').catch(() => ({ bankDetails: null })),
         api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
       ]);
 
@@ -166,6 +173,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
       setHistoryPast([]);
       setHistoryFuture([]);
       setDefaultBank(banks.find((b) => b.isDefault) || banks[0] || null);
+      setCompanyBankDetails(bankDetailsRes.bankDetails || null);
       setChangeRequests(requests);
       checkLocalDraftExists();
     } catch (err) {
@@ -409,7 +417,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
       return {
         type: 'QUOTATION',
         data: {
-          id: 'sample-qtn',
+          id: '',
           companyId: companyProfile?.id || 'sample',
           quotationNumber: 'QTN-2026-0014',
           customerId: 'cust-1',
@@ -460,7 +468,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
       return {
         type: 'RECEIPT',
         data: {
-          id: 'sample-rct',
+          id: '',
           companyId: companyProfile?.id || 'sample',
           receiptNumber: 'RCT-2026-0008',
           receiptDate: '2026-11-14',
@@ -486,8 +494,8 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           allocations: [
             {
               id: 'alloc-1',
-              receiptId: 'sample-rct',
-              invoiceId: 'sample-inv',
+              receiptId: '',
+              invoiceId: '',
               invoiceNumber: 'INV-2026-0021',
               invoiceTotal: '82600.0000',
               allocatedAmount: '82600.0000',
@@ -500,10 +508,10 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
     return {
       type: 'INVOICE',
       data: {
-        id: 'sample-inv',
+        id: '',
         companyId: companyProfile?.id || 'sample',
         invoiceNumber: 'INV-2026-0021',
-        quotationId: 'sample-qtn',
+        quotationId: null,
         customerId: 'cust-1',
         customerName: 'Deccan Digital Productions Pvt Ltd',
         customerEmail: 'accounts@deccandigital.in',
@@ -1041,7 +1049,6 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                   ['showTaxColumn', 'Show Tax Column'],
                   ['showTaxBreakdown', 'Show Tax Breakdown'],
                   ['showTotalsSummary', 'Show Totals Summary'],
-                  ['showBankDetails', 'Show Bank Details'],
                   ['showTermsAndConditions', 'Show Terms & Conditions'],
                 ] as const
               ).map(([field, label]) => (
@@ -1219,6 +1226,110 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             </p>
           </div>
 
+          {/* 6. Bank Details on Print (Explicit ON/OFF per Document Type — Default OFF) */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+              <div className="flex items-center gap-2">
+                <Landmark className="w-3.5 h-3.5 text-indigo-400" />
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                  Bank Details ({activeDocType === 'INVOICE' ? 'Invoice' : activeDocType === 'QUOTATION' ? 'Quotation' : 'Receipt'})
+                </h4>
+              </div>
+              <span className="text-[10px] text-slate-400 font-mono">
+                Independent per document type
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-slate-400">Show Bank Details on Print</div>
+              <div
+                role="group"
+                aria-label={`Show Bank Details on Print for ${activeDocType}`}
+                className="grid grid-cols-2 gap-2"
+              >
+                <button
+                  type="button"
+                  disabled={!canEdit}
+                  aria-pressed={Boolean(currentLayout.showBankDetails)}
+                  onClick={() => updateLayout({ showBankDetails: true })}
+                  className={`px-3 py-2 rounded-lg border text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                    currentLayout.showBankDetails
+                      ? 'bg-emerald-600/20 border-emerald-500 text-emerald-200 shadow-sm'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  ON — Show Bank Details on Print
+                </button>
+                <button
+                  type="button"
+                  disabled={!canEdit}
+                  aria-pressed={!currentLayout.showBankDetails}
+                  onClick={() => updateLayout({ showBankDetails: false })}
+                  className={`px-3 py-2 rounded-lg border text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                    !currentLayout.showBankDetails
+                      ? 'bg-slate-800 border-slate-600 text-slate-100 shadow-sm'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  OFF — Hide Bank Details on Print
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+              <span className="text-slate-400">
+                Uses your single Company Bank Account from Company Admin → Bank Details.
+              </span>
+              {companyBankDetails ? (
+                <span className="text-emerald-400 font-semibold shrink-0 font-mono">
+                  {companyBankDetails.bankName} · {companyBankDetails.accountNumberMasked}
+                </span>
+              ) : (
+                <span className="text-amber-300 font-semibold shrink-0">Not Configured</span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Bank Details Heading / Label
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEdit}
+                  maxLength={80}
+                  value={currentLayout.bankDetailsLabel ?? ''}
+                  onChange={(e) => updateLayout({ bankDetailsLabel: e.target.value })}
+                  placeholder="Bank & Remittance Details"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Bank Details Position
+                </label>
+                <select
+                  disabled={!canEdit}
+                  value={currentLayout.bankDetailsPosition || 'bottom-left'}
+                  onChange={(e) =>
+                    updateLayout({
+                      bankDetailsPosition: e.target.value as BankDetailsPosition,
+                    })
+                  }
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="bottom-left">Bottom Left (Beside Totals)</option>
+                  <option value="bottom-right">Bottom Right (Below Totals)</option>
+                  <option value="above-terms">Above Terms &amp; Conditions</option>
+                  <option value="below-terms">Below Terms &amp; Conditions</option>
+                </select>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Defaults to OFF for new/unconfigured settings. When OFF, no bank section or blank space is rendered. Operates independently of UPI Payment QR Code across Print, PDF, JPG, PNG, DOCX, and XLSX exports.
+            </p>
+          </div>
+
           {/* Action Buttons */}
           {canEdit && (
             <div className="flex items-center justify-between gap-3 pt-1">
@@ -1322,6 +1433,8 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                   bankAccount={defaultBank}
                   currentUser={currentUser}
                   isDraftPreview={hasUnsavedChanges}
+                  isDesignerSample
+                  allowUncommittedBankPreview
                   embedded
                 />
               </div>
@@ -1346,6 +1459,8 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             bankAccount={defaultBank}
             currentUser={currentUser}
             isDraftPreview={hasUnsavedChanges}
+            isDesignerSample
+            allowUncommittedBankPreview
             onClose={() => setIsFullPreviewOpen(false)}
           />
         </Suspense>

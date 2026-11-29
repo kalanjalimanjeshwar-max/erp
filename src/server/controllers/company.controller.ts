@@ -58,6 +58,89 @@ export class CompanyController {
   }
 
   /**
+   * GET /api/company/bank-details
+   * Query: ?mode=print&docType=INVOICE&docId=...&isDraftPreview=false&previewEnabled=false
+   * Default (admin mode): returns masked Account Number and UPI ID.
+   * Print mode: strictly requires a valid docType (INVOICE, QUOTATION, or RECEIPT).
+   */
+  static async getBankDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const rawMode =
+        typeof req.query.mode === 'string' && req.query.mode.trim()
+          ? req.query.mode.trim().toLowerCase()
+          : 'admin';
+      if (rawMode !== 'admin' && rawMode !== 'print') {
+        const err = new Error('Invalid mode parameter. Expected "admin" or "print".');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      const mode: 'admin' | 'print' = rawMode;
+
+      const rawDocType =
+        typeof req.query.docType === 'string' ? req.query.docType.trim().toUpperCase() : '';
+      let docType: 'INVOICE' | 'QUOTATION' | 'RECEIPT' | undefined;
+      if (mode === 'print') {
+        if (rawDocType !== 'INVOICE' && rawDocType !== 'QUOTATION' && rawDocType !== 'RECEIPT') {
+          const err = new Error(
+            'A valid docType (INVOICE, QUOTATION, or RECEIPT) is required when mode=print.'
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        docType = rawDocType;
+      }
+
+      const docId =
+        typeof req.query.docId === 'string' && req.query.docId.trim()
+          ? req.query.docId.trim()
+          : undefined;
+      const isDraftPreview = req.query.isDraftPreview === 'true';
+      const previewEnabled = req.query.previewEnabled === 'true';
+      const result = await CompanyService.getCompanyBankDetails(actor, {
+        mode,
+        docType,
+        docId,
+        isDraftPreview,
+        previewEnabled,
+      });
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * PUT /api/company/bank-details
+   */
+  static async upsertBankDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.upsertCompanyBankDetails(
+        actor,
+        req.body,
+        req.correlationId
+      );
+      res.status(result.pendingApproval ? 202 : 200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * DELETE /api/company/bank-details
+   */
+  static async deleteBankDetails(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.deleteCompanyBankDetails(actor, req.correlationId);
+      res.status(result.pendingApproval ? 202 : 200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * GET /api/company/change-requests
    */
   static async listChangeRequests(req: Request, res: Response, next: NextFunction): Promise<void> {

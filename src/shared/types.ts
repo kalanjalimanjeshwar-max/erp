@@ -19,6 +19,7 @@ export type {
   ServiceDescriptionLayout,
   PaymentQrSize,
   PaymentQrPosition,
+  BankDetailsPosition,
   DocumentCopyLabel,
   DocumentPrintMargins,
   DocumentPrintLayoutConfig,
@@ -168,6 +169,10 @@ export interface InitialSetupResult {
   };
 }
 
+export type EffectivePermissionsMap = Partial<
+  Record<AppModule, Partial<Record<AppAction, boolean>>>
+>;
+
 export interface AuthUser {
   id: string;
   userId: string;
@@ -179,16 +184,70 @@ export interface AuthUser {
   lastLoginAt?: string | null;
   tokenVersion: number;
   isPreview?: boolean;
+  effectivePermissions?: EffectivePermissionsMap;
 }
 
 export interface CompanyBankDetails {
   accountHolderName: string;
   bankName: string;
+  branchName?: string | null;
   branch?: string | null;
   accountNumber: string;
   ifscCode?: string | null;
+  upiId?: string | null;
   swiftBicCode?: string | null;
   paymentInstructions?: string | null;
+}
+
+export interface CompanyBankDetailsConfig {
+  accountHolderName: string;
+  bankName: string;
+  accountNumber?: string;
+  accountNumberMasked: string;
+  hasAccountNumber: boolean;
+  ifscCode: string;
+  branchName: string;
+  upiId?: string | null;
+  upiIdMasked?: string | null;
+  hasUpiId: boolean;
+  updatedAt?: string | null;
+  source?: 'COMPANY_BANK_DETAILS_V1' | 'SNAPSHOT' | 'LEGACY_BANK_ACCOUNT';
+}
+
+export interface UpsertCompanyBankDetailsRequest {
+  accountHolderName: string;
+  bankName: string;
+  accountNumber?: string;
+  ifscCode: string;
+  branchName: string;
+  upiId?: string | null;
+}
+
+export interface CompanyBankDetailsResponse {
+  bankDetails: CompanyBankDetailsConfig | null;
+  pendingApproval?: boolean;
+  pendingChangeRequest?: CompanySettingsChangeRequestItem | null;
+}
+
+export interface CompanyBankDetailsMutationResponse {
+  bankDetails: CompanyBankDetailsConfig | null;
+  pendingApproval: boolean;
+  changeRequest?: CompanySettingsChangeRequestItem;
+}
+
+export interface DocumentBankDetailsSnapshot {
+  accountHolderName: string;
+  bankName: string;
+  accountNumber?: string | null;
+  accountNumberEnc?: string | null;
+  accountNumberMasked?: string | null;
+  hasAccountNumber?: boolean;
+  ifscCode: string;
+  branchName: string;
+  upiId?: string | null;
+  upiIdEnc?: string | null;
+  upiIdMasked?: string | null;
+  hasUpiId?: boolean;
 }
 
 export type LogoSize = 'sm' | 'md' | 'lg';
@@ -230,6 +289,7 @@ export interface DocumentBrandingSnapshot {
   paymentQrAssetId?: string | null;
   signatoryName?: string | null;
   signatoryTitle?: string | null;
+  bankDetails?: DocumentBankDetailsSnapshot | null;
   layout?: import('./print-settings.js').DocumentPrintLayoutConfig;
 }
 

@@ -40,6 +40,8 @@ import {
   CreateAccountLedgerRequest,
   SuggestedLedgerCodeResponse,
   JournalStatus,
+  CompanyBankDetailsConfig,
+  UpsertCompanyBankDetailsRequest,
 } from '../../shared/types.ts';
 import { getDefaultAccountNature } from '../../shared/account-nature.ts';
 import {
@@ -934,6 +936,10 @@ class PreviewUserStore {
    * Always sets isPreview: true to enforce read-only exploration.
    */
   createMockAuthUser(previewUser: UserListItem): AuthUser {
+    const isSuperAdmin = previewUser.role === 'SUPER_ADMIN';
+    const isAdmin = previewUser.role === 'ADMIN';
+    const isViceAdmin = previewUser.role === 'VICE_ADMIN';
+    const canViewBilling = isSuperAdmin || isAdmin || isViceAdmin;
     return {
       id: previewUser.id,
       userId: previewUser.id,
@@ -944,6 +950,13 @@ class PreviewUserStore {
       isActive: previewUser.isActive,
       tokenVersion: 1,
       isPreview: true,
+      effectivePermissions: {
+        COMPANY: { VIEW: true, EDIT: isSuperAdmin || isAdmin },
+        ACCOUNTING: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
+        INVOICE: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
+        QUOTATION: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
+        RECEIPT: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin },
+      },
     };
   }
 
@@ -963,6 +976,95 @@ class PreviewUserStore {
    */
   setSalesInvoiceEnabled(enabled: boolean): void {
     this.companySettings.salesInvoiceEnabled = enabled;
+  }
+
+  private companyBankDetails: {
+    accountHolderName: string;
+    bankName: string;
+    accountNumber: string;
+    ifscCode: string;
+    branchName: string;
+    upiId: string | null;
+    updatedAt: string;
+  } | null = null;
+
+  private maskPreviewAccountNumber(raw: string): string {
+    const clean = raw.replace(/\s+/g, '');
+    if (clean.length <= 4) return '****';
+    return `${'*'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+  }
+
+  private maskPreviewUpiId(raw: string | null): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    const atIndex = trimmed.indexOf('@');
+    if (atIndex <= 0) return '****';
+    const local = trimmed.slice(0, atIndex);
+    const domain = trimmed.slice(atIndex);
+    const prefix = local.length <= 2 ? `${local.charAt(0)}*` : `${local.slice(0, 2)}***`;
+    return `${prefix}${domain}`;
+  }
+
+  getCompanyBankDetails(mode: 'admin' | 'print' = 'admin'): CompanyBankDetailsConfig | null {
+    if (!this.companyBankDetails) return null;
+    const item = this.companyBankDetails;
+    return {
+      accountHolderName: item.accountHolderName,
+      bankName: item.bankName,
+      ...(mode === 'print' ? { accountNumber: item.accountNumber } : {}),
+      accountNumberMasked: this.maskPreviewAccountNumber(item.accountNumber),
+      hasAccountNumber: Boolean(item.accountNumber),
+      ifscCode: item.ifscCode,
+      branchName: item.branchName,
+      ...(mode === 'print' ? { upiId: item.upiId } : {}),
+      upiIdMasked: this.maskPreviewUpiId(item.upiId),
+      hasUpiId: Boolean(item.upiId),
+      updatedAt: item.updatedAt,
+      source: 'COMPANY_BANK_DETAILS_V1',
+    };
+  }
+
+  upsertCompanyBankDetails(input: UpsertCompanyBankDetailsRequest): CompanyBankDetailsConfig {
+    const accountHolderName = input.accountHolderName.trim();
+    const bankName = input.bankName.trim();
+    const branchName = input.branchName.trim();
+    const ifscCode = input.ifscCode.trim().toUpperCase();
+    const rawAccountNumber =
+      input.accountNumber && input.accountNumber.trim().length > 0
+        ? input.accountNumber.trim()
+        : this.companyBankDetails?.accountNumber || '';
+    const accountNumber = rawAccountNumber.replace(/\s+/g, '');
+    const upiId =
+      input.upiId === undefined
+        ? this.companyBankDetails?.upiId ?? null
+        : input.upiId === null || input.upiId.trim() === ''
+        ? null
+        : input.upiId.trim();
+
+    if (!accountHolderName) throw new Error('Account Holder Name is required.');
+    if (!bankName) throw new Error('Bank Name is required.');
+    if (!accountNumber || !/^[A-Za-z0-9-]{6,34}$/.test(accountNumber)) {
+      throw new Error('Account Number must be 6 to 34 alphanumeric characters (hyphens allowed).');
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscCode)) {
+      throw new Error('IFSC Code must match the 11-character Indian IFSC format (e.g., HDFC0001234).');
+    }
+    if (!branchName) throw new Error('Branch Name is required.');
+
+    this.companyBankDetails = {
+      accountHolderName,
+      bankName,
+      accountNumber,
+      ifscCode,
+      branchName,
+      upiId,
+      updatedAt: new Date().toISOString(),
+    };
+    return this.getCompanyBankDetails('admin')!;
+  }
+
+  deleteCompanyBankDetails(): void {
+    this.companyBankDetails = null;
   }
 
   setCompanySettings(settings: Partial<{ salesInvoiceEnabled: boolean }>): void {
@@ -3089,6 +3191,7 @@ class PreviewUserStore {
   reset(): void {
     this.users = [{ ...INITIAL_PREVIEW_ADMIN }];
     this.companySettings = { salesInvoiceEnabled: true };
+    this.companyBankDetails = null;
     this.contraEntries = [...INITIAL_PREVIEW_CONTRA_ENTRIES];
     this.journals = [...PREVIEW_JOURNALS];
     this.customers = [...PREVIEW_CUSTOMERS];

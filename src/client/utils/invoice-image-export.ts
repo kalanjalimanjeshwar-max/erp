@@ -14,16 +14,23 @@ import {
 import { formatMoney, normalizeCurrencyCode } from '../../shared/currency.ts';
 import { getDocumentLabel, DocumentPrintLabelKey } from '../../shared/print-translations.ts';
 import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../shared/timezone.ts';
-import { DocumentLanguage, DocumentPrintLayoutConfig } from '../../shared/types.ts';
+import {
+  BankDetailsPosition,
+  DocumentLanguage,
+  DocumentPrintLayoutConfig,
+} from '../../shared/types.ts';
 import {
   buildExportFileName,
   DocumentExportContext,
+  formatBankDetailsBlock,
+  FormattedBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
   resolvePaymentQrDisplaySizeMm,
+  resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../shared/export/document-branding.ts';
 import { createZipArchive } from '../../shared/export/zip-writer.ts';
@@ -71,6 +78,9 @@ export interface PlannedImagePage<TLine = unknown> {
   lines: TLine[];
   includeSummaryAndFooter: boolean;
   includeBankAndTotals: boolean;
+  includeBankBottomRight: boolean;
+  includeBankAboveTerms: boolean;
+  includeBankBelowTerms: boolean;
   notesHeading: boolean;
   notesLines: string[];
   termsHeading: boolean;
@@ -88,6 +98,9 @@ export interface ImagePagePlan<TLine = unknown> {
   heightPx: number;
   effectiveShowQr: boolean;
   qrReservedPt: number;
+  effectiveShowBankDetails: boolean;
+  bankDetailsPosition: BankDetailsPosition | null;
+  bankReservedPt: number;
   visibility: ImageExportVisibility;
   columns: ImageExportColumnSpec[];
   pages: PlannedImagePage<TLine>[];
@@ -527,23 +540,49 @@ export function planImageExportPages(
     return Math.max(18, Math.max(1, descLines.length) * 11 + rowPadPt * 2);
   });
 
-  // Compute summary sub-blocks (Bank + Totals, Notes, Terms, QR + Signature)
+  // Compute summary sub-blocks (Bank Details, Totals, Notes, Terms, QR + Signature)
+  // When showBankDetails is OFF, bankBlock is null and zero height is reserved.
+  const resolvedBankData = resolvePrintableBankDetails({
+    document: docPayload,
+    layout,
+    companyBankDetails: context.companyBankDetails,
+    bankAccount,
+    isDraftPreview,
+  });
+  const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
   const bankW = contentWidthPt * 0.5;
-  let bankBoxH = 0;
-  if (layout.showBankDetails && bankAccount) {
-    const bankRawLines = [
-      `Bank: ${bankAccount.bankName}${bankAccount.branchName ? ` (${bankAccount.branchName})` : ''}`,
-      `A/C Holder: ${bankAccount.accountHolderName}`,
-      `A/C No.: ${bankAccount.accountNumber}`,
-      bankAccount.routingCode ? `IFSC / Routing: ${bankAccount.routingCode}` : null,
-      bankAccount.upiId ? `UPI ID: ${bankAccount.upiId}` : null,
-    ].filter(Boolean) as string[];
-    const wrappedBankCount = bankRawLines.reduce(
-      (sum, l) => sum + Math.max(1, wrapTextByWidth(l, bankW - 14, (s) => measurePt(s, 8, false)).length),
+
+  const measureBankBlockPt = (block: FormattedBankDetailsBlock, boxW: number): number => {
+    const innerW = Math.max(48, boxW - 14);
+    const headingLines = wrapTextByWidth(block.heading.toUpperCase(), innerW, (s) =>
+      measurePt(s, 7.5, true)
+    );
+    const wrappedRowsCount = block.rows.reduce(
+      (sum, row) =>
+        sum +
+        Math.max(
+          1,
+          wrapTextByWidth(`${row.label}: ${row.value}`, innerW, (s) => measurePt(s, 8, false)).length
+        ),
       0
     );
-    bankBoxH = 22 + wrappedBankCount * 11.5;
-  }
+    return 12 + Math.max(1, headingLines.length) * 10.5 + wrappedRowsCount * 11.5;
+  };
+
+  const bankPos = bankBlock ? bankBlock.position : null;
+  const bankLeftH =
+    bankBlock && bankPos === 'bottom-left' ? measureBankBlockPt(bankBlock, bankW) : 0;
+  const bankBottomRightH =
+    bankBlock && bankPos === 'bottom-right' ? measureBankBlockPt(bankBlock, bankW) + 10 : 0;
+  const bankAboveTermsH =
+    bankBlock && bankPos === 'above-terms'
+      ? measureBankBlockPt(bankBlock, contentWidthPt) + 10
+      : 0;
+  const bankBelowTermsH =
+    bankBlock && bankPos === 'below-terms'
+      ? measureBankBlockPt(bankBlock, contentWidthPt) + 10
+      : 0;
+  const bankReservedPt = bankLeftH + bankBottomRightH + bankAboveTermsH + bankBelowTermsH;
 
   let totalsBoxH = 0;
   if (visibility.showFinancialTotals) {
@@ -553,7 +592,8 @@ export function planImageExportPages(
         : 2 + (layout.showTaxBreakdown ? 1 : 0) + 1 + (docPayload.type === 'INVOICE' ? 2 : 0);
     totalsBoxH = 12 + totalRowCount * 14;
   }
-  const bankAndTotalsH = Math.max(bankBoxH, totalsBoxH) > 0 ? Math.max(bankBoxH, totalsBoxH) + 12 : 0;
+  const bankAndTotalsH =
+    Math.max(bankLeftH, totalsBoxH) > 0 ? Math.max(bankLeftH, totalsBoxH) + 12 : 0;
 
   const notesText = docPayload.data.notes?.trim() || '';
   const notesWrappedLines = notesText
@@ -611,6 +651,9 @@ export function planImageExportPages(
   interface MutablePage {
     lines: unknown[];
     includeBankAndTotals: boolean;
+    includeBankBottomRight: boolean;
+    includeBankAboveTerms: boolean;
+    includeBankBelowTerms: boolean;
     notesHeading: boolean;
     notesLines: string[];
     termsHeading: boolean;
@@ -622,6 +665,9 @@ export function planImageExportPages(
   const makePage = (isFirst: boolean): MutablePage => ({
     lines: [],
     includeBankAndTotals: false,
+    includeBankBottomRight: false,
+    includeBankAboveTerms: false,
+    includeBankBelowTerms: false,
     notesHeading: false,
     notesLines: [],
     termsHeading: false,
@@ -678,6 +724,9 @@ export function planImageExportPages(
       const pageHasContent =
         activePage.lines.length > 0 ||
         activePage.includeBankAndTotals ||
+        activePage.includeBankBottomRight ||
+        activePage.includeBankAboveTerms ||
+        activePage.includeBankBelowTerms ||
         activePage.notesLines.length > 0 ||
         activePage.termsLines.length > 0 ||
         activePage.includeQrAndSignature ||
@@ -689,11 +738,25 @@ export function planImageExportPages(
     }
   };
 
-  // 2. Place Bank Details & Financial Totals
+  // 2. Place Bank Details (bottom-left) & Financial Totals
   if (bankAndTotalsH > 0) {
     ensureSpaceOrNewPage(bankAndTotalsH);
     activePage.includeBankAndTotals = true;
     activePage.cursorPt += bankAndTotalsH;
+  }
+
+  // 2b. Place Bank Details (bottom-right) directly beneath Totals
+  if (bankBottomRightH > 0) {
+    ensureSpaceOrNewPage(bankBottomRightH);
+    activePage.includeBankBottomRight = true;
+    activePage.cursorPt += bankBottomRightH;
+  }
+
+  // 2c. Place Bank Details (above-terms)
+  if (bankAboveTermsH > 0) {
+    ensureSpaceOrNewPage(bankAboveTermsH);
+    activePage.includeBankAboveTerms = true;
+    activePage.cursorPt += bankAboveTermsH;
   }
 
   // 3. Place Notes (paginating line-by-line if long)
@@ -742,6 +805,13 @@ export function planImageExportPages(
     }
   }
 
+  // 4b. Place Bank Details (below-terms) above Payment QR & Signature
+  if (bankBelowTermsH > 0) {
+    ensureSpaceOrNewPage(bankBelowTermsH);
+    activePage.includeBankBelowTerms = true;
+    activePage.cursorPt += bankBelowTermsH;
+  }
+
   // 5. Place Payment QR & Signature/Seal Block
   if (qrAndSigBlockH > 0) {
     ensureSpaceOrNewPage(qrAndSigBlockH);
@@ -758,6 +828,9 @@ export function planImageExportPages(
     heightPx,
     effectiveShowQr,
     qrReservedPt,
+    effectiveShowBankDetails: Boolean(bankBlock),
+    bankDetailsPosition: bankPos,
+    bankReservedPt,
     visibility,
     columns,
     pages: pages.map((p, idx) => ({
@@ -766,11 +839,17 @@ export function planImageExportPages(
       lines: p.lines,
       includeSummaryAndFooter:
         p.includeBankAndTotals ||
+        p.includeBankBottomRight ||
+        p.includeBankAboveTerms ||
+        p.includeBankBelowTerms ||
         p.notesLines.length > 0 ||
         p.termsLines.length > 0 ||
         p.includeQrAndSignature ||
         idx === totalPages - 1,
       includeBankAndTotals: p.includeBankAndTotals,
+      includeBankBottomRight: p.includeBankBottomRight,
+      includeBankAboveTerms: p.includeBankAboveTerms,
+      includeBankBelowTerms: p.includeBankBelowTerms,
       notesHeading: p.notesHeading,
       notesLines: p.notesLines,
       termsHeading: p.termsHeading,
@@ -1446,7 +1525,57 @@ export async function generateDocumentImageExport(
       y = Math.min(footerTopPx, y + pt(12));
     }
 
-    // Bank Details & Financial Totals (planned page placement)
+    const resolvedBankDataForDraw = resolvePrintableBankDetails({
+      document: docPayload,
+      layout,
+      companyBankDetails: context.companyBankDetails,
+      bankAccount,
+      isDraftPreview,
+    });
+    const bankBlockForDraw = formatBankDetailsBlock(
+      resolvedBankDataForDraw,
+      layout,
+      layout.language
+    );
+
+    const drawCanvasBankBox = (
+      block: FormattedBankDetailsBlock,
+      bx: number,
+      byStart: number,
+      bw: number
+    ): number => {
+      const innerW = Math.max(pt(48), bw - pt(14));
+      const headingLines = wrapForCtx(block.heading.toUpperCase(), innerW, 7.5, true);
+      const wrappedBankLines = block.rows.flatMap((row) =>
+        wrapForCtx(`${row.label}: ${row.value}`, innerW, 8, false)
+      );
+      const bankH =
+        pt(12) +
+        Math.max(1, headingLines.length) * pt(10.5) +
+        wrappedBankLines.length * pt(11.5);
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = Math.max(1, pt(0.75));
+      ctx.fillRect(bx, byStart, bw, bankH);
+      ctx.strokeRect(bx, byStart, bw, bankH);
+
+      let by = byStart + pt(6);
+      ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
+      ctx.fillStyle = '#475569';
+      for (const hl of headingLines) {
+        ctx.fillText(hl, bx + pt(7), by);
+        by += pt(10.5);
+      }
+      ctx.font = `400 ${pt(8)}px ${sansFont}`;
+      ctx.fillStyle = '#0f172a';
+      for (const bl of wrappedBankLines) {
+        ctx.fillText(bl, bx + pt(7), by);
+        by += pt(11.5);
+      }
+      return byStart + bankH;
+    };
+
+    // Bank Details (bottom-left) & Financial Totals (planned page placement)
     if (page.includeBankAndTotals) {
       const summaryY = y;
       const bankW = contentW * 0.5;
@@ -1454,36 +1583,8 @@ export async function generateDocumentImageExport(
       const totalsX = right - totalsW;
 
       let bankEndY = summaryY;
-      if (layout.showBankDetails && bankAccount) {
-        const bankRawLines = [
-          `Bank: ${bankAccount.bankName}${bankAccount.branchName ? ` (${bankAccount.branchName})` : ''}`,
-          `A/C Holder: ${bankAccount.accountHolderName}`,
-          `A/C No.: ${bankAccount.accountNumber}`,
-          bankAccount.routingCode ? `IFSC / Routing: ${bankAccount.routingCode}` : null,
-          bankAccount.upiId ? `UPI ID: ${bankAccount.upiId}` : null,
-        ].filter(Boolean) as string[];
-        const wrappedBankLines = bankRawLines.flatMap((bl) =>
-          wrapForCtx(bl, bankW - pt(14), 8, false)
-        );
-        const bankH = pt(22) + wrappedBankLines.length * pt(11.5);
-        ctx.fillStyle = '#f8fafc';
-        ctx.strokeStyle = '#cbd5e1';
-        ctx.lineWidth = Math.max(1, pt(0.75));
-        ctx.fillRect(left, summaryY, bankW, bankH);
-        ctx.strokeRect(left, summaryY, bankW, bankH);
-
-        let by = summaryY + pt(6);
-        ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
-        ctx.fillStyle = '#475569';
-        ctx.fillText(formatLabel('bankDetails', layout.language).toUpperCase(), left + pt(7), by);
-        by += pt(12);
-        ctx.font = `400 ${pt(8)}px ${sansFont}`;
-        ctx.fillStyle = '#0f172a';
-        for (const bl of wrappedBankLines) {
-          ctx.fillText(bl, left + pt(7), by);
-          by += pt(11.5);
-        }
-        bankEndY = summaryY + bankH;
+      if (bankBlockForDraw && bankBlockForDraw.position === 'bottom-left') {
+        bankEndY = drawCanvasBankBox(bankBlockForDraw, left, summaryY, bankW);
       }
 
       let totalsEndY = summaryY;
@@ -1560,6 +1661,15 @@ export async function generateDocumentImageExport(
       y = Math.min(footerTopPx, Math.max(bankEndY, totalsEndY) + pt(12));
     }
 
+    if (page.includeBankBottomRight && bankBlockForDraw) {
+      const bankW = contentW * 0.5;
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, right - bankW, y, bankW) + pt(10));
+    }
+
+    if (page.includeBankAboveTerms && bankBlockForDraw) {
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, left, y, contentW) + pt(10));
+    }
+
     // Notes Slice (paginated cleanly above footerTopPx)
     if (page.notesLines.length > 0) {
       if (page.notesHeading) {
@@ -1594,6 +1704,10 @@ export async function generateDocumentImageExport(
         y += pt(10.5);
       }
       y = Math.min(footerTopPx, y + pt(8));
+    }
+
+    if (page.includeBankBelowTerms && bankBlockForDraw) {
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, left, y, contentW) + pt(10));
     }
 
     // Payment QR + Signature & Seal Row (strictly non-overlapping)
