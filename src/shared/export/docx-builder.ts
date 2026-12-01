@@ -2,13 +2,17 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  HeightRule,
   ImageRun,
+  OverlapType,
   Packer,
   PageOrientation,
   Paragraph,
   ShadingType,
   Table,
+  TableAnchorType,
   TableCell,
+  TableLayoutType,
   TableRow,
   TextRun,
   WidthType,
@@ -42,6 +46,9 @@ import {
   type FormattedBankDetailsBlock,
   type ResolvedPaymentQrGeometry,
   type ResolvedBankDetailsGeometry,
+  type PostTableVisualBlockInput,
+  resolveDocumentVisualGeometry,
+  resolvePostTableVisualPlacement,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -401,30 +408,11 @@ export function createWordDocument(context: DocumentExportContext): Document {
     includeZoneAbbr: true,
   });
 
+  const docGeo = resolveDocumentVisualGeometry(layout);
   const children: Array<Paragraph | Table> = [];
 
   const resolvedCopyLabel = formatCopyLabelText(copyLabel);
 
-  // Optional header text or explicit copy label
-  if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
-    const parts = [
-      layout.headerText,
-      effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
-      resolvedCopyLabel ||
-        (layout.headerText || effectiveDraftPreview
-          ? getDocumentLabel('originalForRecipient', layout.language).primary
-          : null),
-    ].filter(Boolean);
-    children.push(
-      new Paragraph({
-        spacing: { after: 120 },
-        children: makeTextRuns(parts.join('  |  '), { size: 16, color: '64748B' }),
-      })
-    );
-  }
-
-  // Header table: Company Details (left) + Document Title & Number (right)
-  const companyLines: Paragraph[] = [];
   const logoVisual = visualElements.logo;
   const companyNameVisual = visualElements.companyName;
   const headerVisual = visualElements.companyHeader;
@@ -435,120 +423,25 @@ export function createWordDocument(context: DocumentExportContext): Document {
   const headerTypo = typoFor('companyHeader');
   const titleTypo = typoFor('documentTitle');
   const docNumTypo = typoFor('documentNumber');
+  const customerTypo = typoFor('customerDetails');
+  const datesTypo = typoFor('dates');
+  const thTypo = typoFor('tableHeadings');
+  const totalsTypo = typoFor('financialTotals');
+  const bankTypo = typoFor('bankDetails');
+  const termsTypo = typoFor('termsAndConditions');
+  const sigLabelsTypo = typoFor('signatoryLabels');
+  const footerTypo = typoFor('footer');
 
   const logoVisible = layout.showLogo && (!useVisual || logoVisual.visible);
-  const logoImageRun = logoVisible
-    ? createRasterImageRun(
-        brandingImages?.logo,
-        logoVisual.widthMm,
-        logoVisual.heightMm,
-        `${companyName} Logo`
-      )
-    : null;
-  if (logoImageRun) {
-    companyLines.push(
-      new Paragraph({
-        alignment: toDocxAlignment(logoVisual.align || layout.logoPosition),
-        spacing: { after: Math.max(40, Math.round((logoVisual.spacingMm || 3) * 20)) },
-        children: [logoImageRun],
-      })
-    );
-  }
-
   const companyNameVisible = layout.showCompanyName && (!useVisual || companyNameVisual.visible);
-  if (companyNameVisible) {
-    companyLines.push(
-      new Paragraph({
-        alignment: nameTypo.docxAlign,
-        spacing: {
-          after: Math.max(30, Math.round((companyNameVisual.spacingMm || 1.5) * 20)),
-          line: nameTypo.lineTwips,
-        },
-        children: makeTextRuns(companyName, {
-          bold: nameTypo.bold,
-          size: nameTypo.halfPt,
-          color: '0F172A',
-          fontFamily: nameTypo.fontFamily,
-          letterSpacingPt: nameTypo.letterSpacing,
-        }),
-      })
-    );
-    if (companyProfile?.legalName && companyProfile.legalName !== companyName) {
-      companyLines.push(
-        new Paragraph({
-          alignment: nameTypo.docxAlign,
-          spacing: { after: 30, line: nameTypo.lineTwips },
-          children: makeTextRuns(companyProfile.legalName, {
-            size: Math.max(14, nameTypo.halfPt - 8),
-            color: '475569',
-            fontFamily: nameTypo.fontFamily,
-          }),
-        })
-      );
-    }
-  }
-
   const companyHeaderVisible = !useVisual || headerVisual.visible;
-  const headerAlign = headerTypo.docxAlign;
-
-  if (companyHeaderVisible) {
-    if (layout.showCompanyContact) {
-      const addressLines = formatCompanyAddressLines(companyProfile);
-      for (const addrLine of addressLines) {
-        companyLines.push(
-          new Paragraph({
-            alignment: headerAlign,
-            spacing: { after: 20, line: headerTypo.lineTwips },
-            children: makeTextRuns(addrLine, {
-              bold: headerTypo.bold,
-              size: headerTypo.halfPt,
-              color: '475569',
-              fontFamily: headerTypo.fontFamily,
-              letterSpacingPt: headerTypo.letterSpacing,
-            }),
-          })
-        );
-      }
-      const contactParts = resolveCompanyContactParts(companyProfile);
-      if (contactParts.length > 0) {
-        companyLines.push(
-          new Paragraph({
-            alignment: headerAlign,
-            spacing: { after: 20, line: headerTypo.lineTwips },
-            children: makeTextRuns(contactParts.join('  •  '), {
-              bold: headerTypo.bold,
-              size: headerTypo.halfPt,
-              color: '475569',
-              fontFamily: headerTypo.fontFamily,
-              letterSpacingPt: headerTypo.letterSpacing,
-            }),
-          })
-        );
-      }
-    }
-    const resolvedTaxId = resolveCompanyTaxId(companyProfile);
-    if (layout.showCompanyTaxId && resolvedTaxId) {
-      companyLines.push(
-        new Paragraph({
-          alignment: headerAlign,
-          spacing: { after: 20, line: headerTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText('taxId', layout.language)}: ${resolvedTaxId}`,
-            {
-              bold: true,
-              size: headerTypo.halfPt,
-              color: '334155',
-              fontFamily: headerTypo.fontFamily,
-              letterSpacingPt: headerTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    }
-  }
-  if (companyLines.length === 0) {
-    companyLines.push(new Paragraph({ children: [] }));
-  }
+  const titleVisible = !useVisual || titleVisual.visible;
+  const docNumVisible = !useVisual || docNumVisual.visible;
+  const customerVisible = !useVisual || visualElements.customerDetails.visible;
+  const datesVisible = !useVisual || visualElements.dates.visible;
+  const tableHeadingsVisible = !useVisual || visualElements.tableHeadings.visible;
+  const totalsVisible = layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
+  const footerVisible = !useVisual || visualElements.footer.visible;
 
   const resolvedTitleAlign =
     useVisual && titleVisual.align
@@ -559,83 +452,6 @@ export function createWordDocument(context: DocumentExportContext): Document {
       ? AlignmentType.CENTER
       : AlignmentType.RIGHT;
 
-  const titleVisible = !useVisual || titleVisual.visible;
-  const docNumVisible = !useVisual || docNumVisual.visible;
-  const titleCellParagraphs: Paragraph[] = [];
-  if (titleVisible) {
-    titleCellParagraphs.push(
-      new Paragraph({
-        alignment: resolvedTitleAlign,
-        spacing: {
-          after: Math.max(40, Math.round((titleVisual.spacingMm || 2) * 20)),
-          line: titleTypo.lineTwips,
-        },
-        children: makeTextRuns(resolvedTitle.toUpperCase(), {
-          bold: titleTypo.bold,
-          size: titleTypo.halfPt,
-          color: '0F172A',
-          fontFamily: titleTypo.fontFamily,
-          letterSpacingPt: titleTypo.letterSpacing,
-        }),
-      })
-    );
-  }
-  if (docNumVisible && layout.numberPlacement !== 'meta-grid') {
-    titleCellParagraphs.push(
-      new Paragraph({
-        alignment: useVisual ? docNumTypo.docxAlign : resolvedTitleAlign,
-        spacing: { line: docNumTypo.lineTwips },
-        children: makeTextRuns(
-          `${formatLabelText(docNumberLabelKey, layout.language)}: ${docNumber || 'DRAFT PREVIEW'}`,
-          {
-            bold: docNumTypo.bold,
-            size: docNumTypo.halfPt,
-            color: '1E293B',
-            fontFamily: docNumTypo.fontFamily,
-            letterSpacingPt: docNumTypo.letterSpacing,
-          }
-        ),
-      })
-    );
-  }
-  if (titleCellParagraphs.length === 0) {
-    titleCellParagraphs.push(new Paragraph({ children: [] }));
-  }
-
-  children.push(
-    new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      borders: noBorders(),
-      rows: [
-        new TableRow({
-          children: [
-            new TableCell({
-              width: { size: 58, type: WidthType.PERCENTAGE },
-              borders: {
-                ...noBorders(),
-                bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-              },
-              margins: { bottom: 140 },
-              children: companyLines,
-            }),
-            new TableCell({
-              width: { size: 42, type: WidthType.PERCENTAGE },
-              borders: {
-                ...noBorders(),
-                bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
-              },
-              margins: { bottom: 140 },
-              children: titleCellParagraphs,
-            }),
-          ],
-        }),
-      ],
-    })
-  );
-
-  children.push(new Paragraph({ spacing: { after: 160 }, children: [] }));
-
-  // Party + Metadata 2-column table
   const partyLabelKey: DocumentPrintLabelKey =
     docType === 'QUOTATION'
       ? 'quotedFor'
@@ -643,97 +459,6 @@ export function createWordDocument(context: DocumentExportContext): Document {
       ? 'billedTo'
       : 'receivedFrom';
 
-  const customerTypo = typoFor('customerDetails');
-  const datesTypo = typoFor('dates');
-  const customerVisible = !useVisual || visualElements.customerDetails.visible;
-  const datesVisible = !useVisual || visualElements.dates.visible;
-
-  const partyParagraphs: Paragraph[] = customerVisible
-    ? [
-        new Paragraph({
-          alignment: customerTypo.docxAlign,
-          spacing: { after: 40, line: customerTypo.lineTwips },
-          children: makeTextRuns(formatLabelText(partyLabelKey, layout.language).toUpperCase(), {
-            bold: true,
-            size: Math.max(14, customerTypo.halfPt - 2),
-            color: '64748B',
-            fontFamily: customerTypo.fontFamily,
-          }),
-        }),
-        new Paragraph({
-          alignment: customerTypo.docxAlign,
-          spacing: { after: 40, line: customerTypo.lineTwips },
-          children: makeTextRuns(docPayload.data.customerName, {
-            bold: true,
-            size: Math.max(18, customerTypo.halfPt + 3),
-            color: '0F172A',
-            fontFamily: customerTypo.fontFamily,
-            letterSpacingPt: customerTypo.letterSpacing,
-          }),
-        }),
-      ]
-    : [new Paragraph({ children: [] })];
-
-  if (customerVisible && docPayload.type !== 'RECEIPT') {
-    if (layout.showCustomerAddress && docPayload.data.customerAddress) {
-      partyParagraphs.push(
-        new Paragraph({
-          alignment: customerTypo.docxAlign,
-          spacing: { after: 30, line: customerTypo.lineTwips },
-          children: makeTextRuns(docPayload.data.customerAddress, {
-            bold: customerTypo.bold,
-            size: customerTypo.halfPt,
-            color: '475569',
-            fontFamily: customerTypo.fontFamily,
-            letterSpacingPt: customerTypo.letterSpacing,
-          }),
-        })
-      );
-    }
-    if (
-      layout.showCustomerContact &&
-      (docPayload.data.customerEmail || docPayload.data.customerPhone)
-    ) {
-      partyParagraphs.push(
-        new Paragraph({
-          alignment: customerTypo.docxAlign,
-          spacing: { after: 30, line: customerTypo.lineTwips },
-          children: makeTextRuns(
-            [docPayload.data.customerEmail, docPayload.data.customerPhone]
-              .filter(Boolean)
-              .join('  •  '),
-            {
-              bold: customerTypo.bold,
-              size: customerTypo.halfPt,
-              color: '475569',
-              fontFamily: customerTypo.fontFamily,
-              letterSpacingPt: customerTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    }
-    if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
-      partyParagraphs.push(
-        new Paragraph({
-          alignment: customerTypo.docxAlign,
-          spacing: { after: 20, line: customerTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText('taxId', layout.language)}: ${docPayload.data.customerTaxId}`,
-            {
-              bold: customerTypo.bold,
-              size: customerTypo.halfPt,
-              color: '334155',
-              fontFamily: customerTypo.fontFamily,
-              letterSpacingPt: customerTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    }
-  }
-
-  const metaParagraphs: Paragraph[] = [];
   const docDate =
     docPayload.type === 'QUOTATION'
       ? docPayload.data.quotationDate
@@ -741,416 +466,6 @@ export function createWordDocument(context: DocumentExportContext): Document {
       ? docPayload.data.invoiceDate
       : docPayload.data.receiptDate;
 
-  if (datesVisible) {
-    if (layout.numberPlacement === 'meta-grid' && docNumVisible) {
-      metaParagraphs.push(
-        new Paragraph({
-          alignment: datesTypo.docxAlign,
-          spacing: { after: 40, line: docNumTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText(docNumberLabelKey, layout.language)}: ${docNumber || 'DRAFT PREVIEW'}`,
-            {
-              bold: true,
-              size: docNumTypo.halfPt,
-              fontFamily: docNumTypo.fontFamily,
-              letterSpacingPt: docNumTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    }
-
-    metaParagraphs.push(
-      new Paragraph({
-        alignment: datesTypo.docxAlign,
-        spacing: { after: 40, line: datesTypo.lineTwips },
-        children: makeTextRuns(`${formatLabelText('date', layout.language)}: ${docDate}`, {
-          bold: datesTypo.bold,
-          size: datesTypo.halfPt,
-          fontFamily: datesTypo.fontFamily,
-          letterSpacingPt: datesTypo.letterSpacing,
-        }),
-      })
-    );
-
-    if (docPayload.type === 'QUOTATION') {
-      metaParagraphs.push(
-        new Paragraph({
-          alignment: datesTypo.docxAlign,
-          spacing: { after: 40, line: datesTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText('validUntil', layout.language)}: ${docPayload.data.validUntilDate}`,
-            {
-              bold: datesTypo.bold,
-              size: datesTypo.halfPt,
-              fontFamily: datesTypo.fontFamily,
-              letterSpacingPt: datesTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    } else if (docPayload.type === 'INVOICE') {
-      metaParagraphs.push(
-        new Paragraph({
-          alignment: datesTypo.docxAlign,
-          spacing: { after: 40, line: datesTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText('dueDate', layout.language)}: ${docPayload.data.dueDate}`,
-            {
-              bold: datesTypo.bold,
-              size: datesTypo.halfPt,
-              fontFamily: datesTypo.fontFamily,
-              letterSpacingPt: datesTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    } else {
-      metaParagraphs.push(
-        new Paragraph({
-          alignment: datesTypo.docxAlign,
-          spacing: { after: 40, line: datesTypo.lineTwips },
-          children: makeTextRuns(
-            `${formatLabelText('paymentMethod', layout.language)}: ${docPayload.data.paymentMethod.replace(/_/g, ' ')}`,
-            {
-              bold: datesTypo.bold,
-              size: datesTypo.halfPt,
-              fontFamily: datesTypo.fontFamily,
-              letterSpacingPt: datesTypo.letterSpacing,
-            }
-          ),
-        })
-      );
-    }
-
-    metaParagraphs.push(
-      new Paragraph({
-        alignment: datesTypo.docxAlign,
-        spacing: { after: 40, line: datesTypo.lineTwips },
-        children: makeTextRuns(`${formatLabelText('currency', layout.language)}: ${documentCurrency}`, {
-          bold: datesTypo.bold,
-          size: datesTypo.halfPt,
-          fontFamily: datesTypo.fontFamily,
-          letterSpacingPt: datesTypo.letterSpacing,
-        }),
-      }),
-      new Paragraph({
-        alignment: datesTypo.docxAlign,
-        spacing: { line: datesTypo.lineTwips },
-        children: makeTextRuns(
-          `${formatLabelText('status', layout.language)}: ${docPayload.data.status}`,
-          {
-            bold: true,
-            size: datesTypo.halfPt,
-            fontFamily: datesTypo.fontFamily,
-            letterSpacingPt: datesTypo.letterSpacing,
-          }
-        ),
-      })
-    );
-  } else {
-    metaParagraphs.push(new Paragraph({ children: [] }));
-  }
-
-  children.push(
-    new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      borders: cellBorders('E2E8F0'),
-      rows: [
-        new TableRow({
-          children: [
-            new TableCell({
-              width: { size: 52, type: WidthType.PERCENTAGE },
-              shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
-              margins: { top: 120, bottom: 120, left: 140, right: 140 },
-              children: partyParagraphs,
-            }),
-            new TableCell({
-              width: { size: 48, type: WidthType.PERCENTAGE },
-              margins: { top: 120, bottom: 120, left: 140, right: 140 },
-              children: metaParagraphs,
-            }),
-          ],
-        }),
-      ],
-    })
-  );
-
-  children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
-
-  // Service Line Items Table (Quotation & Invoice)
-  const thTypo = typoFor('tableHeadings');
-  const tableHeadingsVisible = !useVisual || visualElements.tableHeadings.visible;
-
-  if (docPayload.type !== 'RECEIPT') {
-    const headerCells: TableCell[] = [
-      new TableCell({
-        width: { size: 7, type: WidthType.PERCENTAGE },
-        shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-        margins: { top: 90, bottom: 90, left: 80, right: 80 },
-        children: [
-          new Paragraph({
-            spacing: { line: thTypo.lineTwips },
-            children: makeTextRuns(formatLabelText('serialNo', layout.language), {
-              bold: thTypo.bold,
-              size: thTypo.halfPt,
-              color: 'FFFFFF',
-              fontFamily: thTypo.fontFamily,
-              letterSpacingPt: thTypo.letterSpacing,
-            }),
-          }),
-        ],
-      }),
-      new TableCell({
-        width: {
-          size: layout.showDiscountColumn && layout.showTaxColumn ? 35 : 49,
-          type: WidthType.PERCENTAGE,
-        },
-        shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-        margins: { top: 90, bottom: 90, left: 80, right: 80 },
-        children: [
-          new Paragraph({
-            spacing: { line: thTypo.lineTwips },
-            children: makeTextRuns(formatLabelText('serviceDescription', layout.language), {
-              bold: thTypo.bold,
-              size: thTypo.halfPt,
-              color: 'FFFFFF',
-              fontFamily: thTypo.fontFamily,
-              letterSpacingPt: thTypo.letterSpacing,
-            }),
-          }),
-        ],
-      }),
-      new TableCell({
-        width: { size: 11, type: WidthType.PERCENTAGE },
-        shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-        margins: { top: 90, bottom: 90, left: 80, right: 80 },
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.RIGHT,
-            spacing: { line: thTypo.lineTwips },
-            children: makeTextRuns(formatLabelText('qtyHours', layout.language), {
-              bold: thTypo.bold,
-              size: thTypo.halfPt,
-              color: 'FFFFFF',
-              fontFamily: thTypo.fontFamily,
-              letterSpacingPt: thTypo.letterSpacing,
-            }),
-          }),
-        ],
-      }),
-      new TableCell({
-        width: { size: 14, type: WidthType.PERCENTAGE },
-        shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-        margins: { top: 90, bottom: 90, left: 80, right: 80 },
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.RIGHT,
-            spacing: { line: thTypo.lineTwips },
-            children: makeTextRuns(formatLabelText('rate', layout.language), {
-              bold: thTypo.bold,
-              size: thTypo.halfPt,
-              color: 'FFFFFF',
-              fontFamily: thTypo.fontFamily,
-              letterSpacingPt: thTypo.letterSpacing,
-            }),
-          }),
-        ],
-      }),
-    ];
-
-    if (layout.showDiscountColumn) {
-      headerCells.push(
-        new TableCell({
-          width: { size: 11, type: WidthType.PERCENTAGE },
-          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-          margins: { top: 90, bottom: 90, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              alignment: AlignmentType.RIGHT,
-              spacing: { line: thTypo.lineTwips },
-              children: makeTextRuns(formatLabelText('discount', layout.language), {
-                bold: thTypo.bold,
-                size: thTypo.halfPt,
-                color: 'FFFFFF',
-                fontFamily: thTypo.fontFamily,
-                letterSpacingPt: thTypo.letterSpacing,
-              }),
-            }),
-          ],
-        })
-      );
-    }
-
-    if (layout.showTaxColumn) {
-      headerCells.push(
-        new TableCell({
-          width: { size: 11, type: WidthType.PERCENTAGE },
-          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-          margins: { top: 90, bottom: 90, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              alignment: AlignmentType.RIGHT,
-              spacing: { line: thTypo.lineTwips },
-              children: makeTextRuns(formatLabelText('tax', layout.language), {
-                bold: thTypo.bold,
-                size: thTypo.halfPt,
-                color: 'FFFFFF',
-                fontFamily: thTypo.fontFamily,
-                letterSpacingPt: thTypo.letterSpacing,
-              }),
-            }),
-          ],
-        })
-      );
-    }
-
-    headerCells.push(
-      new TableCell({
-        width: { size: 15, type: WidthType.PERCENTAGE },
-        shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-        margins: { top: 90, bottom: 90, left: 80, right: 80 },
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.RIGHT,
-            spacing: { line: thTypo.lineTwips },
-            children: makeTextRuns(formatLabelText('amount', layout.language), {
-              bold: thTypo.bold,
-              size: thTypo.halfPt,
-              color: 'FFFFFF',
-              fontFamily: thTypo.fontFamily,
-              letterSpacingPt: thTypo.letterSpacing,
-            }),
-          }),
-        ],
-      })
-    );
-
-    const dataRows = docPayload.data.lines.map((line, idx) => {
-      const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
-      const rowCells: TableCell[] = [
-        new TableCell({
-          shading: { type: ShadingType.CLEAR, fill },
-          margins: { top: 80, bottom: 80, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              children: makeTextRuns(String(line.lineNumber || idx + 1), {
-                size: 18,
-                color: '64748B',
-              }),
-            }),
-          ],
-        }),
-        new TableCell({
-          shading: { type: ShadingType.CLEAR, fill },
-          margins: { top: 80, bottom: 80, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              children: makeTextRuns(line.itemDescription, { size: 18, color: '0F172A' }),
-            }),
-          ],
-        }),
-        new TableCell({
-          shading: { type: ShadingType.CLEAR, fill },
-          margins: { top: 80, bottom: 80, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              alignment: AlignmentType.RIGHT,
-              children: makeTextRuns(Number(line.quantity).toFixed(2), { size: 18 }),
-            }),
-          ],
-        }),
-        new TableCell({
-          shading: { type: ShadingType.CLEAR, fill },
-          margins: { top: 80, bottom: 80, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              alignment: AlignmentType.RIGHT,
-              children: makeTextRuns(fmt(line.unitPrice), { size: 18 }),
-            }),
-          ],
-        }),
-      ];
-
-      if (layout.showDiscountColumn) {
-        rowCells.push(
-          new TableCell({
-            shading: { type: ShadingType.CLEAR, fill },
-            margins: { top: 80, bottom: 80, left: 80, right: 80 },
-            children: [
-              new Paragraph({
-                alignment: AlignmentType.RIGHT,
-                children: makeTextRuns(fmt(line.discountAmount), { size: 18 }),
-              }),
-            ],
-          })
-        );
-      }
-
-      if (layout.showTaxColumn) {
-        const taxLabel =
-          layout.serviceLayout === 'detailed'
-            ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
-            : fmt(line.taxAmount);
-        rowCells.push(
-          new TableCell({
-            shading: { type: ShadingType.CLEAR, fill },
-            margins: { top: 80, bottom: 80, left: 80, right: 80 },
-            children: [
-              new Paragraph({
-                alignment: AlignmentType.RIGHT,
-                children: makeTextRuns(taxLabel, { size: 18 }),
-              }),
-            ],
-          })
-        );
-      }
-
-      rowCells.push(
-        new TableCell({
-          shading: { type: ShadingType.CLEAR, fill },
-          margins: { top: 80, bottom: 80, left: 80, right: 80 },
-          children: [
-            new Paragraph({
-              alignment: AlignmentType.RIGHT,
-              children: makeTextRuns(fmt(line.lineTotal), { bold: true, size: 18 }),
-            }),
-          ],
-        })
-      );
-
-      return new TableRow({ cantSplit: true, children: rowCells });
-    });
-
-    children.push(
-      new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        borders: cellBorders('CBD5E1'),
-        rows: [
-          ...(tableHeadingsVisible
-            ? [new TableRow({ tableHeader: true, cantSplit: true, children: headerCells })]
-            : []),
-          ...dataRows,
-        ],
-      })
-    );
-  } else {
-    // Receipt Amount Banner
-    children.push(
-      new Paragraph({
-        spacing: { after: 120 },
-        children: makeTextRuns(
-          `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
-          { bold: true, size: 24, color: '0F172A' }
-        ),
-      })
-    );
-  }
-
-  children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
-
-  // Bank Details & Totals section (supports both legacy positions and Visual Layout Designer
-  // independent xMm/yMm/widthMm/align/typography; when OFF, omits bank block completely)
   const resolvedBankData = resolvePrintableBankDetails({
     document: docPayload,
     layout,
@@ -1160,11 +475,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
   });
   const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
   const bankGeo = resolveBankDetailsLayoutGeometry(layout);
-  const bankTypo = typoFor('bankDetails');
-  const contentWidthMm = Math.max(
-    40,
-    pageWidthMm - layout.margins.leftMm - layout.margins.rightMm
-  );
+  const contentWidthMm = docGeo.contentWidthMm;
 
   const buildBankParagraphs = (block: FormattedBankDetailsBlock): Paragraph[] => {
     const align = bankGeo.useCustomVisualGeometry
@@ -1209,91 +520,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
     ];
   };
 
-  const buildStandaloneBankTable = (
-    block: FormattedBankDetailsBlock,
-    alignRight = false
-  ): Table => {
-    if (bankGeo.useCustomVisualGeometry) {
-      const boxPct = Math.max(24, Math.min(100, Math.round((bankGeo.widthMm / contentWidthMm) * 100)));
-      const leftPct = Math.max(
-        0,
-        Math.min(100 - boxPct, Math.round((bankGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
-      );
-      const rightPct = Math.max(0, 100 - leftPct - boxPct);
-      const cells: TableCell[] = [];
-      if (leftPct > 0) {
-        cells.push(
-          new TableCell({
-            width: { size: leftPct, type: WidthType.PERCENTAGE },
-            borders: noBorders(),
-            children: [new Paragraph({ children: [] })],
-          })
-        );
-      }
-      cells.push(
-        new TableCell({
-          width: { size: boxPct, type: WidthType.PERCENTAGE },
-          borders: cellBorders('E2E8F0'),
-          shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
-          margins: { top: 100, bottom: 100, left: 120, right: 120 },
-          children: buildBankParagraphs(block),
-        })
-      );
-      if (rightPct > 0) {
-        cells.push(
-          new TableCell({
-            width: { size: rightPct, type: WidthType.PERCENTAGE },
-            borders: noBorders(),
-            children: [new Paragraph({ children: [] })],
-          })
-        );
-      }
-      return new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        borders: noBorders(),
-        rows: [new TableRow({ cantSplit: true, children: cells })],
-      });
-    }
-
-    return new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      borders: noBorders(),
-      rows: [
-        new TableRow({
-          cantSplit: true,
-          children: alignRight
-            ? [
-                new TableCell({
-                  width: { size: 46, type: WidthType.PERCENTAGE },
-                  borders: noBorders(),
-                  children: [new Paragraph({ children: [] })],
-                }),
-                new TableCell({
-                  width: { size: 54, type: WidthType.PERCENTAGE },
-                  borders: cellBorders('E2E8F0'),
-                  shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
-                  margins: { top: 100, bottom: 100, left: 120, right: 120 },
-                  children: buildBankParagraphs(block),
-                }),
-              ]
-            : [
-                new TableCell({
-                  width: { size: 100, type: WidthType.PERCENTAGE },
-                  borders: cellBorders('E2E8F0'),
-                  shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
-                  margins: { top: 100, bottom: 100, left: 120, right: 120 },
-                  children: buildBankParagraphs(block),
-                }),
-              ],
-        }),
-      ],
-    });
-  };
-
-  const totalsTypo = typoFor('financialTotals');
-  const totalsVisible = layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
   const totalsAlign = useVisual ? totalsTypo.docxAlign : AlignmentType.RIGHT;
-
   const totalParagraphs: Paragraph[] = [];
   if (totalsVisible) {
     if (docPayload.type !== 'RECEIPT') {
@@ -1434,92 +661,6 @@ export function createWordDocument(context: DocumentExportContext): Document {
     totalParagraphs.push(new Paragraph({ children: [] }));
   }
 
-  const showBankBesideTotals = Boolean(bankBlock && bankGeo.placementZone === 'beside-totals');
-  if (showBankBesideTotals || totalsVisible) {
-    const totalsPct = totalsVisible ? 42 : 0;
-    const maxBankAreaPct = 100 - totalsPct;
-    const rawOffsetPct =
-      showBankBesideTotals && bankGeo.useCustomVisualGeometry
-        ? Math.max(0, Math.round((bankGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
-        : 0;
-    const leftSpacerPct = Math.min(Math.max(0, maxBankAreaPct - 24), rawOffsetPct);
-    const availableForBankPct = Math.max(24, maxBankAreaPct - leftSpacerPct);
-    const desiredBankPct = bankGeo.useCustomVisualGeometry
-      ? Math.max(24, Math.min(availableForBankPct, Math.round((bankGeo.widthMm / contentWidthMm) * 100)))
-      : availableForBankPct;
-    const middleSpacerPct = Math.max(0, availableForBankPct - desiredBankPct);
-
-    const rowCells: TableCell[] = [];
-    if (showBankBesideTotals && leftSpacerPct > 0) {
-      rowCells.push(
-        new TableCell({
-          width: { size: leftSpacerPct, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          children: [new Paragraph({ children: [] })],
-        })
-      );
-    }
-    rowCells.push(
-      new TableCell({
-        width: { size: desiredBankPct, type: WidthType.PERCENTAGE },
-        borders: showBankBesideTotals ? cellBorders('E2E8F0') : noBorders(),
-        shading: showBankBesideTotals
-          ? { type: ShadingType.CLEAR, fill: 'F8FAFC' }
-          : undefined,
-        margins: showBankBesideTotals
-          ? { top: 100, bottom: 100, left: 120, right: 120 }
-          : { top: 0, bottom: 0, left: 0, right: 0 },
-        children:
-          showBankBesideTotals && bankBlock
-            ? buildBankParagraphs(bankBlock)
-            : [new Paragraph({ children: [] })],
-      })
-    );
-    if (middleSpacerPct > 0) {
-      rowCells.push(
-        new TableCell({
-          width: { size: middleSpacerPct, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          children: [new Paragraph({ children: [] })],
-        })
-      );
-    }
-    if (totalsVisible) {
-      rowCells.push(
-        new TableCell({
-          width: { size: totalsPct, type: WidthType.PERCENTAGE },
-          borders: cellBorders('CBD5E1'),
-          margins: { top: 100, bottom: 100, left: 120, right: 120 },
-          children: totalParagraphs,
-        })
-      );
-    }
-
-    children.push(
-      new Table({
-        width: { size: 100, type: WidthType.PERCENTAGE },
-        borders: noBorders(),
-        rows: [
-          new TableRow({
-            cantSplit: true,
-            children: rowCells,
-          }),
-        ],
-      })
-    );
-  }
-
-  if (bankBlock && bankGeo.placementZone === 'below-totals') {
-    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
-    children.push(buildStandaloneBankTable(bankBlock, true));
-  }
-
-  if (bankBlock && bankGeo.placementZone === 'above-terms') {
-    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
-    children.push(buildStandaloneBankTable(bankBlock, false));
-  }
-
-  // Optional Uploaded Payment QR Code (resolved once using Single Source of Truth geometry)
   const qrGeo = resolvePaymentQrLayoutGeometry(layout);
   const showQr = shouldDisplayPaymentQr({
     document: docPayload,
@@ -1564,389 +705,1999 @@ export function createWordDocument(context: DocumentExportContext): Document {
         ]
       : [];
 
-  const buildPositionedQrTable = (imgRun: ImageRun): Table => {
-    const boxPct = Math.max(
-      24,
-      Math.min(100, Math.round(((qrGeo.widthMm + 8) / contentWidthMm) * 100))
-    );
-    const leftPct = qrGeo.useCustomVisualGeometry
-      ? Math.max(
-          0,
-          Math.min(
-            100 - boxPct,
-            Math.round((qrGeo.offsetXFromContentLeftMm / contentWidthMm) * 100)
-          )
-        )
-      : qrGeo.derivedHorizontalPosition === 'left'
-      ? 0
-      : 100 - boxPct;
-    const rightPct = Math.max(0, 100 - leftPct - boxPct);
-    const cells: TableCell[] = [];
-    if (leftPct > 0) {
-      cells.push(
-        new TableCell({
-          width: { size: leftPct, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          children: [new Paragraph({ children: [] })],
-        })
-      );
-    }
-    cells.push(
-      new TableCell({
-        width: { size: boxPct, type: WidthType.PERCENTAGE },
-        borders: cellBorders('CBD5E1'),
-        margins: { top: 80, bottom: 80, left: 100, right: 100 },
-        children: buildQrParagraphs(imgRun, qrDocxAlign),
-      })
-    );
-    if (rightPct > 0) {
-      cells.push(
-        new TableCell({
-          width: { size: rightPct, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          children: [new Paragraph({ children: [] })],
-        })
-      );
-    }
-    return new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
-      borders: noBorders(),
-      rows: [new TableRow({ cantSplit: true, children: cells })],
-    });
-  };
-
-  let qrRenderedInDocx = false;
-  if (showQr && qrGeo.placementZone === 'above-terms') {
-    const qrRunAbove = makeQrImageRun();
-    if (qrRunAbove) {
-      children.push(new Paragraph({ spacing: { before: 60, after: 40 }, children: [] }));
-      children.push(buildPositionedQrTable(qrRunAbove));
-      qrRenderedInDocx = true;
-    }
-  }
-
-  // Notes & Terms
   const notesText = docPayload.data.notes;
   const termsText =
     (docPayload.type !== 'RECEIPT' ? docPayload.data.terms : null) || layout.defaultTermsText;
-  const termsTypo = typoFor('termsAndConditions');
   const termsVisible =
     layout.showTermsAndConditions &&
     Boolean(termsText) &&
     (!useVisual || visualElements.termsAndConditions.visible);
 
-  if (notesText) {
-    children.push(
-      new Paragraph({
-        alignment: termsTypo.docxAlign,
-        spacing: { before: 160, after: 40, line: termsTypo.lineTwips },
-        children: makeTextRuns(formatLabelText('notes', layout.language).toUpperCase(), {
-          bold: true,
-          size: Math.max(14, termsTypo.halfPt - 1),
-          color: '64748B',
-          fontFamily: termsTypo.fontFamily,
+  const signatoryName =
+    layout.signatoryName ||
+    companyProfile?.documentBranding?.signatoryName ||
+    layout.signatureLabel ||
+    formatLabelText('authorizedSignature', layout.language);
+  const signatoryTitle =
+    layout.signatoryTitle || companyProfile?.documentBranding?.signatureTitle || '';
+
+  const footerParts = [
+    layout.footerText || '',
+    layout.showPrintedTimestamp
+      ? `${formatLabelText('generatedOn', layout.language)}: ${printedAtLabel} (${timezone})`
+      : '',
+  ].filter(Boolean);
+
+  const partyParagraphs: Paragraph[] = customerVisible
+    ? [
+        new Paragraph({
+          alignment: customerTypo.docxAlign,
+          spacing: { after: 40, line: customerTypo.lineTwips },
+          children: makeTextRuns(formatLabelText(partyLabelKey, layout.language).toUpperCase(), {
+            bold: true,
+            size: Math.max(14, customerTypo.halfPt - 2),
+            color: '64748B',
+            fontFamily: customerTypo.fontFamily,
+          }),
         }),
-      }),
+        new Paragraph({
+          alignment: customerTypo.docxAlign,
+          spacing: { after: 40, line: customerTypo.lineTwips },
+          children: makeTextRuns(docPayload.data.customerName, {
+            bold: true,
+            size: Math.max(18, customerTypo.halfPt + 3),
+            color: '0F172A',
+            fontFamily: customerTypo.fontFamily,
+            letterSpacingPt: customerTypo.letterSpacing,
+          }),
+        }),
+      ]
+    : [new Paragraph({ children: [] })];
+
+  if (customerVisible && docPayload.type !== 'RECEIPT') {
+    if (layout.showCustomerAddress && docPayload.data.customerAddress) {
+      partyParagraphs.push(
+        new Paragraph({
+          alignment: customerTypo.docxAlign,
+          spacing: { after: 30, line: customerTypo.lineTwips },
+          children: makeTextRuns(docPayload.data.customerAddress, {
+            bold: customerTypo.bold,
+            size: customerTypo.halfPt,
+            color: '475569',
+            fontFamily: customerTypo.fontFamily,
+            letterSpacingPt: customerTypo.letterSpacing,
+          }),
+        })
+      );
+    }
+    if (
+      layout.showCustomerContact &&
+      (docPayload.data.customerEmail || docPayload.data.customerPhone)
+    ) {
+      partyParagraphs.push(
+        new Paragraph({
+          alignment: customerTypo.docxAlign,
+          spacing: { after: 30, line: customerTypo.lineTwips },
+          children: makeTextRuns(
+            [docPayload.data.customerEmail, docPayload.data.customerPhone]
+              .filter(Boolean)
+              .join('  •  '),
+            {
+              bold: customerTypo.bold,
+              size: customerTypo.halfPt,
+              color: '475569',
+              fontFamily: customerTypo.fontFamily,
+              letterSpacingPt: customerTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    }
+    if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
+      partyParagraphs.push(
+        new Paragraph({
+          alignment: customerTypo.docxAlign,
+          spacing: { after: 20, line: customerTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText('taxId', layout.language)}: ${docPayload.data.customerTaxId}`,
+            {
+              bold: customerTypo.bold,
+              size: customerTypo.halfPt,
+              color: '334155',
+              fontFamily: customerTypo.fontFamily,
+              letterSpacingPt: customerTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    }
+  }
+
+  const metaParagraphs: Paragraph[] = [];
+  if (datesVisible) {
+    if (layout.numberPlacement === 'meta-grid' && docNumVisible) {
+      metaParagraphs.push(
+        new Paragraph({
+          alignment: datesTypo.docxAlign,
+          spacing: { after: 40, line: docNumTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText(docNumberLabelKey, layout.language)}: ${docNumber || 'DRAFT PREVIEW'}`,
+            {
+              bold: true,
+              size: docNumTypo.halfPt,
+              fontFamily: docNumTypo.fontFamily,
+              letterSpacingPt: docNumTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    }
+
+    metaParagraphs.push(
       new Paragraph({
-        alignment: termsTypo.docxAlign,
-        spacing: { after: 80, line: termsTypo.lineTwips },
-        children: makeTextRuns(notesText, {
-          bold: termsTypo.bold,
-          size: termsTypo.halfPt,
-          color: '334155',
-          fontFamily: termsTypo.fontFamily,
-          letterSpacingPt: termsTypo.letterSpacing,
+        alignment: datesTypo.docxAlign,
+        spacing: { after: 40, line: datesTypo.lineTwips },
+        children: makeTextRuns(`${formatLabelText('date', layout.language)}: ${docDate}`, {
+          bold: datesTypo.bold,
+          size: datesTypo.halfPt,
+          fontFamily: datesTypo.fontFamily,
+          letterSpacingPt: datesTypo.letterSpacing,
         }),
       })
     );
-  }
 
-  if (termsVisible && termsText) {
-    children.push(
+    if (docPayload.type === 'QUOTATION') {
+      metaParagraphs.push(
+        new Paragraph({
+          alignment: datesTypo.docxAlign,
+          spacing: { after: 40, line: datesTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText('validUntil', layout.language)}: ${docPayload.data.validUntilDate}`,
+            {
+              bold: datesTypo.bold,
+              size: datesTypo.halfPt,
+              fontFamily: datesTypo.fontFamily,
+              letterSpacingPt: datesTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    } else if (docPayload.type === 'INVOICE') {
+      metaParagraphs.push(
+        new Paragraph({
+          alignment: datesTypo.docxAlign,
+          spacing: { after: 40, line: datesTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText('dueDate', layout.language)}: ${docPayload.data.dueDate}`,
+            {
+              bold: datesTypo.bold,
+              size: datesTypo.halfPt,
+              fontFamily: datesTypo.fontFamily,
+              letterSpacingPt: datesTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    } else {
+      metaParagraphs.push(
+        new Paragraph({
+          alignment: datesTypo.docxAlign,
+          spacing: { after: 40, line: datesTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText('paymentMethod', layout.language)}: ${docPayload.data.paymentMethod.replace(/_/g, ' ')}`,
+            {
+              bold: datesTypo.bold,
+              size: datesTypo.halfPt,
+              fontFamily: datesTypo.fontFamily,
+              letterSpacingPt: datesTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    }
+
+    metaParagraphs.push(
       new Paragraph({
-        alignment: termsTypo.docxAlign,
-        spacing: { before: 100, after: 40, line: termsTypo.lineTwips },
+        alignment: datesTypo.docxAlign,
+        spacing: { after: 40, line: datesTypo.lineTwips },
+        children: makeTextRuns(`${formatLabelText('currency', layout.language)}: ${documentCurrency}`, {
+          bold: datesTypo.bold,
+          size: datesTypo.halfPt,
+          fontFamily: datesTypo.fontFamily,
+          letterSpacingPt: datesTypo.letterSpacing,
+        }),
+      }),
+      new Paragraph({
+        alignment: datesTypo.docxAlign,
+        spacing: { line: datesTypo.lineTwips },
         children: makeTextRuns(
-          formatLabelText('termsAndConditions', layout.language).toUpperCase(),
+          `${formatLabelText('status', layout.language)}: ${docPayload.data.status}`,
           {
             bold: true,
-            size: Math.max(14, termsTypo.halfPt - 1),
-            color: '64748B',
-            fontFamily: termsTypo.fontFamily,
+            size: datesTypo.halfPt,
+            fontFamily: datesTypo.fontFamily,
+            letterSpacingPt: datesTypo.letterSpacing,
           }
         ),
-      }),
-      new Paragraph({
-        alignment: termsTypo.docxAlign,
-        spacing: { after: 120, line: termsTypo.lineTwips },
-        children: makeTextRuns(termsText, {
-          bold: termsTypo.bold,
-          size: termsTypo.halfPt,
-          color: '334155',
-          fontFamily: termsTypo.fontFamily,
-          letterSpacingPt: termsTypo.letterSpacing,
-        }),
       })
     );
+  } else {
+    metaParagraphs.push(new Paragraph({ children: [] }));
   }
 
-  if (bankBlock && bankGeo.placementZone === 'below-terms') {
-    children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
-    children.push(buildStandaloneBankTable(bankBlock, false));
-    children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
-  }
+  if (useVisual) {
+    // =========================================================================
+    // UNIFIED VISUAL LAYOUT MODE — Exact Page-Origin OOXML Coordinates (Twips)
+    // =========================================================================
+    const buildAnchoredVisualTable = (opts: {
+      xMm: number;
+      yMm: number;
+      widthMm: number;
+      heightMm: number;
+      paragraphs: Paragraph[];
+      bordered?: boolean;
+      borderColor?: string;
+      fill?: string;
+      cellMargins?: { top: number; bottom: number; left: number; right: number };
+    }): Table => {
+      const widthTwips = Math.max(240, mmToTwips(opts.widthMm));
+      const heightTwips = Math.max(120, mmToTwips(opts.heightMm));
+      return new Table({
+        layout: TableLayoutType.FIXED,
+        width: { size: widthTwips, type: WidthType.DXA },
+        columnWidths: [widthTwips],
+        float: {
+          horizontalAnchor: TableAnchorType.PAGE,
+          verticalAnchor: TableAnchorType.PAGE,
+          absoluteHorizontalPosition: mmToTwips(opts.xMm),
+          absoluteVerticalPosition: mmToTwips(opts.yMm),
+          overlap: OverlapType.OVERLAP,
+        },
+        borders: opts.bordered ? cellBorders(opts.borderColor || 'CBD5E1') : noBorders(),
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            height: { value: heightTwips, rule: HeightRule.ATLEAST },
+            children: [
+              new TableCell({
+                width: { size: widthTwips, type: WidthType.DXA },
+                borders: opts.bordered ? cellBorders(opts.borderColor || 'CBD5E1') : noBorders(),
+                shading: opts.fill
+                  ? { type: ShadingType.CLEAR, fill: opts.fill }
+                  : undefined,
+                margins: opts.cellMargins || { top: 40, bottom: 40, left: 60, right: 60 },
+                children:
+                  opts.paragraphs.length > 0 ? opts.paragraphs : [new Paragraph({ children: [] })],
+              }),
+            ],
+          }),
+        ],
+      });
+    };
 
-  // Signature & Seal Section
-  if (layout.showSignatureSection) {
-    const signatoryName =
-      layout.signatoryName ||
-      companyProfile?.documentBranding?.signatoryName ||
-      layout.signatureLabel ||
-      formatLabelText('authorizedSignature', layout.language);
-    const signatoryTitle =
-      layout.signatoryTitle || companyProfile?.documentBranding?.signatureTitle || '';
+    const buildFlowIndentedVisualTable = (opts: {
+      offsetXMm: number;
+      widthMm: number;
+      heightMm: number;
+      paragraphs: Paragraph[];
+      bordered?: boolean;
+      borderColor?: string;
+      fill?: string;
+      cellMargins?: { top: number; bottom: number; left: number; right: number };
+    }): Table => {
+      const widthTwips = Math.max(240, mmToTwips(opts.widthMm));
+      const heightTwips = Math.max(120, mmToTwips(opts.heightMm));
+      const indentTwips = Math.max(0, mmToTwips(opts.offsetXMm));
+      return new Table({
+        layout: TableLayoutType.FIXED,
+        width: { size: widthTwips, type: WidthType.DXA },
+        columnWidths: [widthTwips],
+        indent: { size: indentTwips, type: WidthType.DXA },
+        borders: opts.bordered ? cellBorders(opts.borderColor || 'CBD5E1') : noBorders(),
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            height: { value: heightTwips, rule: HeightRule.ATLEAST },
+            children: [
+              new TableCell({
+                width: { size: widthTwips, type: WidthType.DXA },
+                borders: opts.bordered ? cellBorders(opts.borderColor || 'CBD5E1') : noBorders(),
+                shading: opts.fill
+                  ? { type: ShadingType.CLEAR, fill: opts.fill }
+                  : undefined,
+                margins: opts.cellMargins || { top: 40, bottom: 40, left: 60, right: 60 },
+                children:
+                  opts.paragraphs.length > 0 ? opts.paragraphs : [new Paragraph({ children: [] })],
+              }),
+            ],
+          }),
+        ],
+      });
+    };
 
-    const sealVisual = visualElements.seal;
-    const sigVisual = visualElements.signature;
-    const sigLabelsVisual = visualElements.signatoryLabels;
-    const sigLabelsTypo = typoFor('signatoryLabels');
-
-    const sealVisible = !useVisual || sealVisual.visible;
-    const sigVisible = !useVisual || sigVisual.visible;
-    const sigLabelsVisible = !useVisual || sigLabelsVisual.visible;
-
-    const sealImgRun = sealVisible
-      ? createRasterImageRun(
-          brandingImages?.seal,
-          sealVisual.widthMm,
-          sealVisual.heightMm,
-          'Company Seal'
-        )
-      : null;
-    const sigImgRun = sigVisible
-      ? createRasterImageRun(
-          brandingImages?.signature,
-          sigVisual.widthMm,
-          sigVisual.heightMm,
-          'Authorized Signature'
-        )
-      : null;
-
-    const sigAlign = toDocxAlignment(sigVisual.align || 'right');
-    const sigLabelAlign = useVisual ? sigLabelsTypo.docxAlign : sigAlign;
-    const sealAlign = toDocxAlignment(sealVisual.align || 'center');
-
-    const qrImgRun = !qrRenderedInDocx ? makeQrImageRun() : null;
-
-    if (qrImgRun && qrGeo.placementZone === 'above-signature') {
-      children.push(buildPositionedQrTable(qrImgRun));
-      qrRenderedInDocx = true;
+    // Optional top strip in the top margin so Page-1 coordinates are never shifted
+    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
+      const parts = [
+        layout.headerText,
+        effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+        resolvedCopyLabel ||
+          (layout.headerText || effectiveDraftPreview
+            ? getDocumentLabel('originalForRecipient', layout.language).primary
+            : null),
+      ].filter(Boolean);
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: docGeo.contentLeftMm,
+          yMm: Math.max(3, docGeo.margins.topMm - 5.5),
+          widthMm: docGeo.contentWidthMm,
+          heightMm: 5,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+          paragraphs: [
+            new Paragraph({
+              children: makeTextRuns(parts.join('  |  '), { size: 15, color: '64748B' }),
+            }),
+          ],
+        })
+      );
     }
 
-    const embedQrOnLeft = Boolean(
-      !qrRenderedInDocx && qrImgRun && qrGeo.placementZone === 'beside-signature'
-    );
-    if (embedQrOnLeft) {
-      qrRenderedInDocx = true;
+    const logoGeo = docGeo.elements.logo;
+    const companyNameGeo = docGeo.elements.companyName;
+    const headerGeo = docGeo.elements.companyHeader;
+    const titleGeo = docGeo.elements.documentTitle;
+    const docNumGeo = docGeo.elements.documentNumber;
+    const customerGeo = docGeo.elements.customerDetails;
+    const datesGeo = docGeo.elements.dates;
+    const tableHeadingsGeo = docGeo.elements.tableHeadings;
+    const totalsGeo = docGeo.elements.financialTotals;
+    const termsGeo = docGeo.elements.termsAndConditions;
+    const sealGeo = docGeo.elements.seal;
+    const sigGeo = docGeo.elements.signature;
+    const sigLabelGeo = docGeo.elements.signatoryLabels;
+    const footerGeo = docGeo.elements.footer;
+
+    // 1. Logo
+    const logoImageRun = logoVisible
+      ? createRasterImageRun(
+          brandingImages?.logo,
+          logoGeo.widthMm,
+          logoGeo.heightMm,
+          `${companyName} Logo`,
+          { lockAspectRatio: logoGeo.lockAspectRatio }
+        )
+      : null;
+    if (logoImageRun) {
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: logoGeo.xMm,
+          yMm: logoGeo.yMm,
+          widthMm: logoGeo.widthMm,
+          heightMm: logoGeo.heightMm,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+          paragraphs: [
+            new Paragraph({
+              alignment: toDocxAlignment(logoGeo.align),
+              children: [logoImageRun],
+            }),
+          ],
+        })
+      );
     }
 
-    if (sealImgRun || sigImgRun || embedQrOnLeft) {
-      const qrLeftAreaPct = 50;
-      const qrRawOffsetPct =
-        embedQrOnLeft && qrGeo.useCustomVisualGeometry
-          ? Math.max(0, Math.round((qrGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
-          : 0;
-      const qrLeftSpacerPct = Math.min(Math.max(0, qrLeftAreaPct - 20), qrRawOffsetPct);
-      const qrCellPct = qrLeftAreaPct - qrLeftSpacerPct;
-
-      const sigRowCells: TableCell[] = [];
-      if (embedQrOnLeft && qrLeftSpacerPct > 0) {
-        sigRowCells.push(
-          new TableCell({
-            width: { size: qrLeftSpacerPct, type: WidthType.PERCENTAGE },
-            borders: noBorders(),
-            children: [new Paragraph({ children: [] })],
+    // 2. Company Name
+    if (companyNameVisible) {
+      const nameParas: Paragraph[] = [
+        new Paragraph({
+          alignment: nameTypo.docxAlign,
+          spacing: { after: 20, line: nameTypo.lineTwips },
+          children: makeTextRuns(companyName, {
+            bold: nameTypo.bold,
+            size: nameTypo.halfPt,
+            color: '0F172A',
+            fontFamily: nameTypo.fontFamily,
+            letterSpacingPt: nameTypo.letterSpacing,
+          }),
+        }),
+      ];
+      if (companyProfile?.legalName && companyProfile.legalName !== companyName) {
+        nameParas.push(
+          new Paragraph({
+            alignment: nameTypo.docxAlign,
+            spacing: { line: nameTypo.lineTwips },
+            children: makeTextRuns(companyProfile.legalName, {
+              size: Math.max(14, nameTypo.halfPt - 8),
+              color: '475569',
+              fontFamily: nameTypo.fontFamily,
+            }),
           })
         );
       }
-      sigRowCells.push(
-        new TableCell({
-          width: { size: qrCellPct, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          margins: embedQrOnLeft ? { top: 80, bottom: 40, right: 120 } : undefined,
-          children: embedQrOnLeft
-            ? buildQrParagraphs(qrImgRun, qrDocxAlign)
-            : [new Paragraph({ children: [] })],
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: companyNameGeo.xMm,
+          yMm: companyNameGeo.yMm,
+          widthMm: companyNameGeo.widthMm,
+          heightMm: companyNameGeo.heightMm,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+          paragraphs: nameParas,
         })
       );
-      sigRowCells.push(
-        new TableCell({
-          width: { size: 22, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          margins: { top: 100, bottom: 40, right: 80 },
-          children: sealImgRun
-            ? [
-                new Paragraph({
-                  alignment: sealAlign,
-                  children: [sealImgRun],
+    }
+
+    // 3. Company Header (Address / Contact / Tax ID)
+    if (companyHeaderVisible) {
+      const headerParas: Paragraph[] = [];
+      if (layout.showCompanyContact) {
+        const addressLines = formatCompanyAddressLines(companyProfile);
+        for (const addrLine of addressLines) {
+          headerParas.push(
+            new Paragraph({
+              alignment: headerTypo.docxAlign,
+              spacing: { after: 20, line: headerTypo.lineTwips },
+              children: makeTextRuns(addrLine, {
+                bold: headerTypo.bold,
+                size: headerTypo.halfPt,
+                color: '475569',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+        const contactParts = resolveCompanyContactParts(companyProfile);
+        if (contactParts.length > 0) {
+          headerParas.push(
+            new Paragraph({
+              alignment: headerTypo.docxAlign,
+              spacing: { after: 20, line: headerTypo.lineTwips },
+              children: makeTextRuns(contactParts.join('  •  '), {
+                bold: headerTypo.bold,
+                size: headerTypo.halfPt,
+                color: '475569',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+      }
+      const resolvedTaxId = resolveCompanyTaxId(companyProfile);
+      if (layout.showCompanyTaxId && resolvedTaxId) {
+        headerParas.push(
+          new Paragraph({
+            alignment: headerTypo.docxAlign,
+            spacing: { line: headerTypo.lineTwips },
+            children: makeTextRuns(
+              `${formatLabelText('taxId', layout.language)}: ${resolvedTaxId}`,
+              {
+                bold: true,
+                size: headerTypo.halfPt,
+                color: '334155',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }
+            ),
+          })
+        );
+      }
+      if (headerParas.length > 0) {
+        children.push(
+          buildAnchoredVisualTable({
+            xMm: headerGeo.xMm,
+            yMm: headerGeo.yMm,
+            widthMm: headerGeo.widthMm,
+            heightMm: headerGeo.heightMm,
+            cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+            paragraphs: headerParas,
+          })
+        );
+      }
+    }
+
+    // 4. Document Title
+    if (titleVisible) {
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: titleGeo.xMm,
+          yMm: titleGeo.yMm,
+          widthMm: titleGeo.widthMm,
+          heightMm: titleGeo.heightMm,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+          paragraphs: [
+            new Paragraph({
+              alignment: titleTypo.docxAlign,
+              spacing: { line: titleTypo.lineTwips },
+              children: makeTextRuns(resolvedTitle.toUpperCase(), {
+                bold: titleTypo.bold,
+                size: titleTypo.halfPt,
+                color: '0F172A',
+                fontFamily: titleTypo.fontFamily,
+                letterSpacingPt: titleTypo.letterSpacing,
+              }),
+            }),
+          ],
+        })
+      );
+    }
+
+    // 5. Document Number
+    if (docNumVisible && layout.numberPlacement !== 'meta-grid') {
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: docNumGeo.xMm,
+          yMm: docNumGeo.yMm,
+          widthMm: docNumGeo.widthMm,
+          heightMm: docNumGeo.heightMm,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+          paragraphs: [
+            new Paragraph({
+              alignment: docNumTypo.docxAlign,
+              spacing: { line: docNumTypo.lineTwips },
+              children: makeTextRuns(
+                `${formatLabelText(docNumberLabelKey, layout.language)}: ${docNumber || 'DRAFT PREVIEW'}`,
+                {
+                  bold: docNumTypo.bold,
+                  size: docNumTypo.halfPt,
+                  color: '1E293B',
+                  fontFamily: docNumTypo.fontFamily,
+                  letterSpacingPt: docNumTypo.letterSpacing,
+                }
+              ),
+            }),
+          ],
+        })
+      );
+    }
+
+    // 6. Customer Details
+    if (customerVisible) {
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: customerGeo.xMm,
+          yMm: customerGeo.yMm,
+          widthMm: customerGeo.widthMm,
+          heightMm: customerGeo.heightMm,
+          bordered: true,
+          borderColor: 'E2E8F0',
+          fill: 'F8FAFC',
+          cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
+          paragraphs: partyParagraphs,
+        })
+      );
+    }
+
+    // 7. Dates & Metadata
+    if (datesVisible) {
+      children.push(
+        buildAnchoredVisualTable({
+          xMm: datesGeo.xMm,
+          yMm: datesGeo.yMm,
+          widthMm: datesGeo.widthMm,
+          heightMm: datesGeo.heightMm,
+          bordered: true,
+          borderColor: 'E2E8F0',
+          cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
+          paragraphs: metaParagraphs,
+        })
+      );
+    }
+
+    // 8. Line Items Table (Flowing multi-page table positioned at exact tableHeadings X/Y/Width)
+    const tableTopOffsetMm = Math.max(0, tableHeadingsGeo.yMm - docGeo.margins.topMm);
+    children.push(
+      new Paragraph({
+        spacing: {
+          before: mmToTwips(tableTopOffsetMm),
+          after: 0,
+          line: 20,
+        },
+        children: [],
+      })
+    );
+
+    const tableTotalTwips = Math.max(1200, tableHeadingsGeo.widthTwips);
+    const tableIndentTwips = Math.max(0, tableHeadingsGeo.offsetXFromContentLeftTwips);
+
+    let estTableHeightMm = 14;
+    if (docPayload.type !== 'RECEIPT') {
+      const colSpecs: Array<{ key: string; label: string; weight: number; align: (typeof AlignmentType)[keyof typeof AlignmentType] }> = [
+        { key: 'sn', label: formatLabelText('serialNo', layout.language), weight: 7, align: AlignmentType.LEFT },
+        {
+          key: 'desc',
+          label: formatLabelText('serviceDescription', layout.language),
+          weight:
+            layout.showDiscountColumn && layout.showTaxColumn
+              ? 35
+              : layout.showDiscountColumn || layout.showTaxColumn
+              ? 46
+              : 57,
+          align: AlignmentType.LEFT,
+        },
+        { key: 'qty', label: formatLabelText('qtyHours', layout.language), weight: 11, align: AlignmentType.RIGHT },
+        { key: 'rate', label: formatLabelText('rate', layout.language), weight: 14, align: AlignmentType.RIGHT },
+      ];
+      if (layout.showDiscountColumn) {
+        colSpecs.push({
+          key: 'disc',
+          label: formatLabelText('discount', layout.language),
+          weight: 11,
+          align: AlignmentType.RIGHT,
+        });
+      }
+      if (layout.showTaxColumn) {
+        colSpecs.push({
+          key: 'tax',
+          label: formatLabelText('tax', layout.language),
+          weight: 11,
+          align: AlignmentType.RIGHT,
+        });
+      }
+      colSpecs.push({
+        key: 'amt',
+        label: formatLabelText('amount', layout.language),
+        weight: 15,
+        align: AlignmentType.RIGHT,
+      });
+
+      const weightSum = colSpecs.reduce((s, c) => s + c.weight, 0);
+      const colWidthsTwips = colSpecs.map((c) =>
+        Math.max(360, Math.round((c.weight / weightSum) * tableTotalTwips))
+      );
+      const widthDiff = tableTotalTwips - colWidthsTwips.reduce((s, w) => s + w, 0);
+      if (colWidthsTwips.length > 1) {
+        colWidthsTwips[1] = Math.max(600, colWidthsTwips[1] + widthDiff);
+      }
+
+      const headerCells = colSpecs.map(
+        (col, idx) =>
+          new TableCell({
+            width: { size: colWidthsTwips[idx], type: WidthType.DXA },
+            shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+            margins: { top: 80, bottom: 80, left: 70, right: 70 },
+            children: [
+              new Paragraph({
+                alignment:
+                  thTypo.align === 'center' ? AlignmentType.CENTER : col.align,
+                spacing: { line: thTypo.lineTwips },
+                children: makeTextRuns(col.label, {
+                  bold: thTypo.bold,
+                  size: thTypo.halfPt,
+                  color: 'FFFFFF',
+                  fontFamily: thTypo.fontFamily,
+                  letterSpacingPt: thTypo.letterSpacing,
                 }),
-              ]
-            : [new Paragraph({ children: [] })],
+              }),
+            ],
+          })
+      );
+
+      let estRowsMm = tableHeadingsVisible ? Math.max(7, tableHeadingsGeo.heightMm) : 0;
+      const descColWidthMm = (colWidthsTwips[1] || 2000) / MM_TO_TWIPS;
+
+      const dataRows = docPayload.data.lines.map((line, idx) => {
+        const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+        const descLines = Math.max(
+          1,
+          Math.ceil((line.itemDescription?.length || 1) / Math.max(12, Math.floor(descColWidthMm / 1.9)))
+        );
+        estRowsMm += Math.max(layout.serviceLayout === 'compact' ? 6.5 : 7.5, descLines * 4.2 + 3);
+
+        const valMap: Record<string, string> = {
+          sn: String(line.lineNumber || idx + 1),
+          desc: line.itemDescription,
+          qty: Number(line.quantity).toFixed(2),
+          rate: fmt(line.unitPrice),
+          disc: fmt(line.discountAmount),
+          tax:
+            layout.serviceLayout === 'detailed'
+              ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
+              : fmt(line.taxAmount),
+          amt: fmt(line.lineTotal),
+        };
+
+        return new TableRow({
+          cantSplit: true,
+          children: colSpecs.map(
+            (col, cIdx) =>
+              new TableCell({
+                width: { size: colWidthsTwips[cIdx], type: WidthType.DXA },
+                shading: { type: ShadingType.CLEAR, fill },
+                margins: { top: 75, bottom: 75, left: 70, right: 70 },
+                children: [
+                  new Paragraph({
+                    alignment: col.align,
+                    children: makeTextRuns(valMap[col.key] || '', {
+                      size: 18,
+                      bold: col.key === 'amt',
+                      color: col.key === 'sn' ? '64748B' : '0F172A',
+                    }),
+                  }),
+                ],
+              })
+          ),
+        });
+      });
+
+      estTableHeightMm = estRowsMm;
+
+      children.push(
+        new Table({
+          layout: TableLayoutType.FIXED,
+          width: { size: tableTotalTwips, type: WidthType.DXA },
+          columnWidths: colWidthsTwips,
+          indent: { size: tableIndentTwips, type: WidthType.DXA },
+          borders: cellBorders('CBD5E1'),
+          rows: [
+            ...(tableHeadingsVisible
+              ? [
+                  new TableRow({
+                    tableHeader: true,
+                    cantSplit: true,
+                    height: { value: tableHeadingsGeo.heightTwips, rule: HeightRule.ATLEAST },
+                    children: headerCells,
+                  }),
+                ]
+              : []),
+            ...dataRows,
+          ],
         })
       );
+    } else {
+      estTableHeightMm = 14;
+      children.push(
+        buildFlowIndentedVisualTable({
+          offsetXMm: tableHeadingsGeo.offsetXFromContentLeftMm,
+          widthMm: tableHeadingsGeo.widthMm,
+          heightMm: 12,
+          bordered: true,
+          borderColor: 'CBD5E1',
+          fill: 'F8FAFC',
+          cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
+          paragraphs: [
+            new Paragraph({
+              children: makeTextRuns(
+                `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
+                { bold: true, size: 24, color: '0F172A' }
+              ),
+            }),
+          ],
+        })
+      );
+    }
+
+    // 9. Post-Table 7 Elements + Footer (single-page exact anchoring vs multi-page safe continuation)
+    const sealImgRun =
+      layout.showSignatureSection && sealGeo.visible
+        ? createRasterImageRun(
+            brandingImages?.seal,
+            sealGeo.widthMm,
+            sealGeo.heightMm,
+            'Company Seal',
+            { lockAspectRatio: sealGeo.lockAspectRatio }
+          )
+        : null;
+    const sigImgRun =
+      layout.showSignatureSection && sigGeo.visible
+        ? createRasterImageRun(
+            brandingImages?.signature,
+            sigGeo.widthMm,
+            sigGeo.heightMm,
+            'Authorized Signature',
+            { lockAspectRatio: sigGeo.lockAspectRatio }
+          )
+        : null;
+    const qrImgRun = makeQrImageRun();
+
+    const postBlocks: PostTableVisualBlockInput[] = [];
+    if (totalsVisible && totalParagraphs.length > 0) {
+      const estTotalsH = Math.max(totalsGeo.heightMm, totalParagraphs.length * 5.2 + 5);
+      postBlocks.push({
+        key: 'financialTotals',
+        xMm: totalsGeo.xMm,
+        yMm: totalsGeo.yMm,
+        widthMm: totalsGeo.widthMm,
+        heightMm: estTotalsH,
+      });
+    }
+    if (bankBlock) {
+      const estBankH = Math.max(bankGeo.heightMm, (bankBlock.rows.length + 1) * 4.8 + 6);
+      postBlocks.push({
+        key: 'bankDetails',
+        xMm: bankGeo.xMm,
+        yMm: bankGeo.yMm,
+        widthMm: bankGeo.widthMm,
+        heightMm: estBankH,
+      });
+    }
+    const hasNotesOrTerms = Boolean(notesText || (termsVisible && termsText));
+    if (hasNotesOrTerms) {
+      const textLen = (notesText?.length || 0) + (termsVisible && termsText ? termsText.length : 0);
+      const charsPerLine = Math.max(18, Math.floor(termsGeo.widthMm / 1.8));
+      const estTermsH = Math.max(
+        termsGeo.heightMm,
+        Math.ceil(textLen / charsPerLine) * 4.2 + (notesText ? 7 : 0) + (termsVisible && termsText ? 7 : 0)
+      );
+      postBlocks.push({
+        key: 'termsAndConditions',
+        xMm: termsGeo.xMm,
+        yMm: termsGeo.yMm,
+        widthMm: termsGeo.widthMm,
+        heightMm: estTermsH,
+      });
+    }
+    if (qrImgRun) {
+      postBlocks.push({
+        key: 'paymentQr',
+        xMm: qrGeo.xMm,
+        yMm: qrGeo.yMm,
+        widthMm: qrGeo.widthMm,
+        heightMm: qrGeo.heightMm + 7,
+      });
+    }
+    if (sealImgRun) {
+      postBlocks.push({
+        key: 'seal',
+        xMm: sealGeo.xMm,
+        yMm: sealGeo.yMm,
+        widthMm: sealGeo.widthMm,
+        heightMm: sealGeo.heightMm,
+      });
+    }
+    if (sigImgRun) {
+      postBlocks.push({
+        key: 'signature',
+        xMm: sigGeo.xMm,
+        yMm: sigGeo.yMm,
+        widthMm: sigGeo.widthMm,
+        heightMm: sigGeo.heightMm,
+      });
+    }
+    if (layout.showSignatureSection && sigLabelGeo.visible) {
+      postBlocks.push({
+        key: 'signatoryLabels',
+        xMm: sigLabelGeo.xMm,
+        yMm: sigLabelGeo.yMm,
+        widthMm: sigLabelGeo.widthMm,
+        heightMm: Math.max(sigLabelGeo.heightMm, signatoryTitle ? 12 : 9),
+      });
+    }
+
+    const footerTopLimitMm =
+      footerVisible && footerParts.length > 0
+        ? Math.min(docGeo.contentBottomMm - 6, footerGeo.yMm - 2)
+        : docGeo.contentBottomMm;
+
+    const placement = resolvePostTableVisualPlacement({
+      blocks: postBlocks,
+      tableBottomMm: tableHeadingsGeo.yMm + estTableHeightMm,
+      footerTopLimitMm,
+      continuationStartYMm: docGeo.margins.topMm + 8,
+    });
+
+    const buildPostBlockContent = (key: VisualElementKey) => {
+      if (key === 'financialTotals') {
+        return {
+          paragraphs: totalParagraphs,
+          bordered: true,
+          borderColor: 'CBD5E1',
+          cellMargins: { top: 80, bottom: 80, left: 100, right: 100 },
+        };
+      }
+      if (key === 'bankDetails' && bankBlock) {
+        return {
+          paragraphs: buildBankParagraphs(bankBlock),
+          bordered: true,
+          borderColor: 'E2E8F0',
+          fill: 'F8FAFC',
+          cellMargins: { top: 80, bottom: 80, left: 100, right: 100 },
+        };
+      }
+      if (key === 'paymentQr' && qrImgRun) {
+        return {
+          paragraphs: buildQrParagraphs(qrImgRun, qrDocxAlign),
+          bordered: true,
+          borderColor: 'CBD5E1',
+          cellMargins: { top: 40, bottom: 40, left: 40, right: 40 },
+        };
+      }
+      if (key === 'termsAndConditions') {
+        const paras: Paragraph[] = [];
+        if (notesText) {
+          paras.push(
+            new Paragraph({
+              alignment: termsTypo.docxAlign,
+              spacing: { after: 30, line: termsTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('notes', layout.language).toUpperCase(), {
+                bold: true,
+                size: Math.max(14, termsTypo.halfPt - 1),
+                color: '64748B',
+                fontFamily: termsTypo.fontFamily,
+              }),
+            }),
+            new Paragraph({
+              alignment: termsTypo.docxAlign,
+              spacing: { after: 60, line: termsTypo.lineTwips },
+              children: makeTextRuns(notesText, {
+                bold: termsTypo.bold,
+                size: termsTypo.halfPt,
+                color: '334155',
+                fontFamily: termsTypo.fontFamily,
+                letterSpacingPt: termsTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+        if (termsVisible && termsText) {
+          paras.push(
+            new Paragraph({
+              alignment: termsTypo.docxAlign,
+              spacing: { after: 30, line: termsTypo.lineTwips },
+              children: makeTextRuns(
+                formatLabelText('termsAndConditions', layout.language).toUpperCase(),
+                {
+                  bold: true,
+                  size: Math.max(14, termsTypo.halfPt - 1),
+                  color: '64748B',
+                  fontFamily: termsTypo.fontFamily,
+                }
+              ),
+            }),
+            new Paragraph({
+              alignment: termsTypo.docxAlign,
+              spacing: { line: termsTypo.lineTwips },
+              children: makeTextRuns(termsText, {
+                bold: termsTypo.bold,
+                size: termsTypo.halfPt,
+                color: '334155',
+                fontFamily: termsTypo.fontFamily,
+                letterSpacingPt: termsTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+        return {
+          paragraphs: paras,
+          bordered: false,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+        };
+      }
+      if (key === 'seal' && sealImgRun) {
+        return {
+          paragraphs: [
+            new Paragraph({
+              alignment: toDocxAlignment(sealGeo.align),
+              children: [sealImgRun],
+            }),
+          ],
+          bordered: false,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+        };
+      }
+      if (key === 'signature' && sigImgRun) {
+        return {
+          paragraphs: [
+            new Paragraph({
+              alignment: toDocxAlignment(sigGeo.align),
+              children: [sigImgRun],
+            }),
+          ],
+          bordered: false,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+        };
+      }
+      if (key === 'signatoryLabels') {
+        const paras: Paragraph[] = [
+          new Paragraph({
+            alignment: sigLabelsTypo.docxAlign,
+            spacing: { after: 20, line: sigLabelsTypo.lineTwips },
+            children: makeTextRuns('__________________________', {
+              size: sigLabelsTypo.halfPt,
+              color: '64748B',
+              fontFamily: sigLabelsTypo.fontFamily,
+            }),
+          }),
+          new Paragraph({
+            alignment: sigLabelsTypo.docxAlign,
+            spacing: { after: 20, line: sigLabelsTypo.lineTwips },
+            children: makeTextRuns(signatoryName, {
+              bold: sigLabelsTypo.bold,
+              size: sigLabelsTypo.halfPt,
+              color: '0F172A',
+              fontFamily: sigLabelsTypo.fontFamily,
+              letterSpacingPt: sigLabelsTypo.letterSpacing,
+            }),
+          }),
+        ];
+        if (signatoryTitle) {
+          paras.push(
+            new Paragraph({
+              alignment: sigLabelsTypo.docxAlign,
+              spacing: { line: sigLabelsTypo.lineTwips },
+              children: makeTextRuns(signatoryTitle, {
+                size: Math.max(13, sigLabelsTypo.halfPt - 2),
+                color: '64748B',
+                fontFamily: sigLabelsTypo.fontFamily,
+              }),
+            })
+          );
+        }
+        return {
+          paragraphs: paras,
+          bordered: false,
+          cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
+        };
+      }
+      return null;
+    };
+
+    if (placement.fitsOnCurrentPage) {
+      for (const b of placement.blocks) {
+        const content = buildPostBlockContent(b.key);
+        if (!content) continue;
+        children.push(
+          buildAnchoredVisualTable({
+            xMm: b.xMm,
+            yMm: b.placedYMm,
+            widthMm: b.placedWidthMm,
+            heightMm: b.heightMm,
+            paragraphs: content.paragraphs,
+            bordered: content.bordered,
+            borderColor: content.borderColor,
+            fill: content.fill,
+            cellMargins: content.cellMargins,
+          })
+        );
+      }
+      if (footerVisible && footerParts.length > 0) {
+        children.push(
+          buildAnchoredVisualTable({
+            xMm: footerGeo.xMm,
+            yMm: footerGeo.yMm,
+            widthMm: footerGeo.widthMm,
+            heightMm: footerGeo.heightMm,
+            cellMargins: { top: 20, bottom: 0, left: 0, right: 0 },
+            paragraphs: [
+              new Paragraph({
+                alignment: footerTypo.docxAlign,
+                spacing: { line: footerTypo.lineTwips },
+                children: makeTextRuns(footerParts.join('  |  '), {
+                  bold: footerTypo.bold,
+                  size: footerTypo.halfPt,
+                  color: '64748B',
+                  fontFamily: footerTypo.fontFamily,
+                  letterSpacingPt: footerTypo.letterSpacing,
+                }),
+              }),
+            ],
+          })
+        );
+      }
+    } else {
+      // Multi-page overflow: never apply Page-1 absolute Y; render cleanly in document flow with exact X/width
+      for (const b of placement.blocks) {
+        const content = buildPostBlockContent(b.key);
+        if (!content) continue;
+        children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+        children.push(
+          buildFlowIndentedVisualTable({
+            offsetXMm: Math.max(0, b.xMm - docGeo.contentLeftMm),
+            widthMm: b.placedWidthMm,
+            heightMm: b.heightMm,
+            paragraphs: content.paragraphs,
+            bordered: content.bordered,
+            borderColor: content.borderColor,
+            fill: content.fill,
+            cellMargins: content.cellMargins,
+          })
+        );
+      }
+      if (footerVisible && footerParts.length > 0) {
+        children.push(new Paragraph({ spacing: { before: 120, after: 40 }, children: [] }));
+        children.push(
+          buildFlowIndentedVisualTable({
+            offsetXMm: footerGeo.offsetXFromContentLeftMm,
+            widthMm: footerGeo.widthMm,
+            heightMm: footerGeo.heightMm,
+            cellMargins: { top: 20, bottom: 0, left: 0, right: 0 },
+            paragraphs: [
+              new Paragraph({
+                alignment: footerTypo.docxAlign,
+                spacing: { line: footerTypo.lineTwips },
+                children: makeTextRuns(footerParts.join('  |  '), {
+                  bold: footerTypo.bold,
+                  size: footerTypo.halfPt,
+                  color: '64748B',
+                  fontFamily: footerTypo.fontFamily,
+                  letterSpacingPt: footerTypo.letterSpacing,
+                }),
+              }),
+            ],
+          })
+        );
+      }
+    }
+  } else {
+    // =========================================================================
+    // LEGACY FLOW MODE (visualLayoutEnabled === false): 100% preserved
+    // =========================================================================
+    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
+      const parts = [
+        layout.headerText,
+        effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+        resolvedCopyLabel ||
+          (layout.headerText || effectiveDraftPreview
+            ? getDocumentLabel('originalForRecipient', layout.language).primary
+            : null),
+      ].filter(Boolean);
+      children.push(
+        new Paragraph({
+          spacing: { after: 120 },
+          children: makeTextRuns(parts.join('  |  '), { size: 16, color: '64748B' }),
+        })
+      );
+    }
+
+    const companyLines: Paragraph[] = [];
+    const logoImageRun = logoVisible
+      ? createRasterImageRun(
+          brandingImages?.logo,
+          logoVisual.widthMm,
+          logoVisual.heightMm,
+          `${companyName} Logo`
+        )
+      : null;
+    if (logoImageRun) {
+      companyLines.push(
+        new Paragraph({
+          alignment: toDocxAlignment(logoVisual.align || layout.logoPosition),
+          spacing: { after: Math.max(40, Math.round((logoVisual.spacingMm || 3) * 20)) },
+          children: [logoImageRun],
+        })
+      );
+    }
+
+    if (companyNameVisible) {
+      companyLines.push(
+        new Paragraph({
+          alignment: nameTypo.docxAlign,
+          spacing: {
+            after: Math.max(30, Math.round((companyNameVisual.spacingMm || 1.5) * 20)),
+            line: nameTypo.lineTwips,
+          },
+          children: makeTextRuns(companyName, {
+            bold: nameTypo.bold,
+            size: nameTypo.halfPt,
+            color: '0F172A',
+            fontFamily: nameTypo.fontFamily,
+            letterSpacingPt: nameTypo.letterSpacing,
+          }),
+        })
+      );
+      if (companyProfile?.legalName && companyProfile.legalName !== companyName) {
+        companyLines.push(
+          new Paragraph({
+            alignment: nameTypo.docxAlign,
+            spacing: { after: 30, line: nameTypo.lineTwips },
+            children: makeTextRuns(companyProfile.legalName, {
+              size: Math.max(14, nameTypo.halfPt - 8),
+              color: '475569',
+              fontFamily: nameTypo.fontFamily,
+            }),
+          })
+        );
+      }
+    }
+
+    const headerAlign = headerTypo.docxAlign;
+    if (companyHeaderVisible) {
+      if (layout.showCompanyContact) {
+        const addressLines = formatCompanyAddressLines(companyProfile);
+        for (const addrLine of addressLines) {
+          companyLines.push(
+            new Paragraph({
+              alignment: headerAlign,
+              spacing: { after: 20, line: headerTypo.lineTwips },
+              children: makeTextRuns(addrLine, {
+                bold: headerTypo.bold,
+                size: headerTypo.halfPt,
+                color: '475569',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+        const contactParts = resolveCompanyContactParts(companyProfile);
+        if (contactParts.length > 0) {
+          companyLines.push(
+            new Paragraph({
+              alignment: headerAlign,
+              spacing: { after: 20, line: headerTypo.lineTwips },
+              children: makeTextRuns(contactParts.join('  •  '), {
+                bold: headerTypo.bold,
+                size: headerTypo.halfPt,
+                color: '475569',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }),
+            })
+          );
+        }
+      }
+      const resolvedTaxId = resolveCompanyTaxId(companyProfile);
+      if (layout.showCompanyTaxId && resolvedTaxId) {
+        companyLines.push(
+          new Paragraph({
+            alignment: headerAlign,
+            spacing: { after: 20, line: headerTypo.lineTwips },
+            children: makeTextRuns(
+              `${formatLabelText('taxId', layout.language)}: ${resolvedTaxId}`,
+              {
+                bold: true,
+                size: headerTypo.halfPt,
+                color: '334155',
+                fontFamily: headerTypo.fontFamily,
+                letterSpacingPt: headerTypo.letterSpacing,
+              }
+            ),
+          })
+        );
+      }
+    }
+    if (companyLines.length === 0) {
+      companyLines.push(new Paragraph({ children: [] }));
+    }
+
+    const titleCellParagraphs: Paragraph[] = [];
+    if (titleVisible) {
+      titleCellParagraphs.push(
+        new Paragraph({
+          alignment: resolvedTitleAlign,
+          spacing: {
+            after: Math.max(40, Math.round((titleVisual.spacingMm || 2) * 20)),
+            line: titleTypo.lineTwips,
+          },
+          children: makeTextRuns(resolvedTitle.toUpperCase(), {
+            bold: titleTypo.bold,
+            size: titleTypo.halfPt,
+            color: '0F172A',
+            fontFamily: titleTypo.fontFamily,
+            letterSpacingPt: titleTypo.letterSpacing,
+          }),
+        })
+      );
+    }
+    if (docNumVisible && layout.numberPlacement !== 'meta-grid') {
+      titleCellParagraphs.push(
+        new Paragraph({
+          alignment: resolvedTitleAlign,
+          spacing: { line: docNumTypo.lineTwips },
+          children: makeTextRuns(
+            `${formatLabelText(docNumberLabelKey, layout.language)}: ${docNumber || 'DRAFT PREVIEW'}`,
+            {
+              bold: docNumTypo.bold,
+              size: docNumTypo.halfPt,
+              color: '1E293B',
+              fontFamily: docNumTypo.fontFamily,
+              letterSpacingPt: docNumTypo.letterSpacing,
+            }
+          ),
+        })
+      );
+    }
+    if (titleCellParagraphs.length === 0) {
+      titleCellParagraphs.push(new Paragraph({ children: [] }));
+    }
+
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: noBorders(),
+        rows: [
+          new TableRow({
+            children: [
+              new TableCell({
+                width: { size: 58, type: WidthType.PERCENTAGE },
+                borders: {
+                  ...noBorders(),
+                  bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
+                },
+                margins: { bottom: 140 },
+                children: companyLines,
+              }),
+              new TableCell({
+                width: { size: 42, type: WidthType.PERCENTAGE },
+                borders: {
+                  ...noBorders(),
+                  bottom: { style: BorderStyle.SINGLE, size: 12, color: '0F172A' },
+                },
+                margins: { bottom: 140 },
+                children: titleCellParagraphs,
+              }),
+            ],
+          }),
+        ],
+      })
+    );
+
+    children.push(new Paragraph({ spacing: { after: 160 }, children: [] }));
+
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: cellBorders('E2E8F0'),
+        rows: [
+          new TableRow({
+            children: [
+              new TableCell({
+                width: { size: 52, type: WidthType.PERCENTAGE },
+                shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+                margins: { top: 120, bottom: 120, left: 140, right: 140 },
+                children: partyParagraphs,
+              }),
+              new TableCell({
+                width: { size: 48, type: WidthType.PERCENTAGE },
+                margins: { top: 120, bottom: 120, left: 140, right: 140 },
+                children: metaParagraphs,
+              }),
+            ],
+          }),
+        ],
+      })
+    );
+
+    children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
+
+    if (docPayload.type !== 'RECEIPT') {
+      const headerCells: TableCell[] = [
+        new TableCell({
+          width: { size: 7, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 90, bottom: 90, left: 80, right: 80 },
+          children: [
+            new Paragraph({
+              spacing: { line: thTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('serialNo', layout.language), {
+                bold: thTypo.bold,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+                letterSpacingPt: thTypo.letterSpacing,
+              }),
+            }),
+          ],
+        }),
+        new TableCell({
+          width: {
+            size: layout.showDiscountColumn && layout.showTaxColumn ? 35 : 49,
+            type: WidthType.PERCENTAGE,
+          },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 90, bottom: 90, left: 80, right: 80 },
+          children: [
+            new Paragraph({
+              spacing: { line: thTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('serviceDescription', layout.language), {
+                bold: thTypo.bold,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+                letterSpacingPt: thTypo.letterSpacing,
+              }),
+            }),
+          ],
+        }),
+        new TableCell({
+          width: { size: 11, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 90, bottom: 90, left: 80, right: 80 },
+          children: [
+            new Paragraph({
+              alignment: AlignmentType.RIGHT,
+              spacing: { line: thTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('qtyHours', layout.language), {
+                bold: thTypo.bold,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+                letterSpacingPt: thTypo.letterSpacing,
+              }),
+            }),
+          ],
+        }),
+        new TableCell({
+          width: { size: 14, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 90, bottom: 90, left: 80, right: 80 },
+          children: [
+            new Paragraph({
+              alignment: AlignmentType.RIGHT,
+              spacing: { line: thTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('rate', layout.language), {
+                bold: thTypo.bold,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+                letterSpacingPt: thTypo.letterSpacing,
+              }),
+            }),
+          ],
+        }),
+      ];
+
+      if (layout.showDiscountColumn) {
+        headerCells.push(
+          new TableCell({
+            width: { size: 11, type: WidthType.PERCENTAGE },
+            shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+            margins: { top: 90, bottom: 90, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                spacing: { line: thTypo.lineTwips },
+                children: makeTextRuns(formatLabelText('discount', layout.language), {
+                  bold: thTypo.bold,
+                  size: thTypo.halfPt,
+                  color: 'FFFFFF',
+                  fontFamily: thTypo.fontFamily,
+                  letterSpacingPt: thTypo.letterSpacing,
+                }),
+              }),
+            ],
+          })
+        );
+      }
+
+      if (layout.showTaxColumn) {
+        headerCells.push(
+          new TableCell({
+            width: { size: 11, type: WidthType.PERCENTAGE },
+            shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+            margins: { top: 90, bottom: 90, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                spacing: { line: thTypo.lineTwips },
+                children: makeTextRuns(formatLabelText('tax', layout.language), {
+                  bold: thTypo.bold,
+                  size: thTypo.halfPt,
+                  color: 'FFFFFF',
+                  fontFamily: thTypo.fontFamily,
+                  letterSpacingPt: thTypo.letterSpacing,
+                }),
+              }),
+            ],
+          })
+        );
+      }
+
+      headerCells.push(
+        new TableCell({
+          width: { size: 15, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 90, bottom: 90, left: 80, right: 80 },
+          children: [
+            new Paragraph({
+              alignment: AlignmentType.RIGHT,
+              spacing: { line: thTypo.lineTwips },
+              children: makeTextRuns(formatLabelText('amount', layout.language), {
+                bold: thTypo.bold,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+                letterSpacingPt: thTypo.letterSpacing,
+              }),
+            }),
+          ],
+        })
+      );
+
+      const dataRows = docPayload.data.lines.map((line, idx) => {
+        const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+        const rowCells: TableCell[] = [
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, fill },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                children: makeTextRuns(String(line.lineNumber || idx + 1), {
+                  size: 18,
+                  color: '64748B',
+                }),
+              }),
+            ],
+          }),
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, fill },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                children: makeTextRuns(line.itemDescription, { size: 18, color: '0F172A' }),
+              }),
+            ],
+          }),
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, fill },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                children: makeTextRuns(Number(line.quantity).toFixed(2), { size: 18 }),
+              }),
+            ],
+          }),
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, fill },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                children: makeTextRuns(fmt(line.unitPrice), { size: 18 }),
+              }),
+            ],
+          }),
+        ];
+
+        if (layout.showDiscountColumn) {
+          rowCells.push(
+            new TableCell({
+              shading: { type: ShadingType.CLEAR, fill },
+              margins: { top: 80, bottom: 80, left: 80, right: 80 },
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.RIGHT,
+                  children: makeTextRuns(fmt(line.discountAmount), { size: 18 }),
+                }),
+              ],
+            })
+          );
+        }
+
+        if (layout.showTaxColumn) {
+          const taxLabel =
+            layout.serviceLayout === 'detailed'
+              ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
+              : fmt(line.taxAmount);
+          rowCells.push(
+            new TableCell({
+              shading: { type: ShadingType.CLEAR, fill },
+              margins: { top: 80, bottom: 80, left: 80, right: 80 },
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.RIGHT,
+                  children: makeTextRuns(taxLabel, { size: 18 }),
+                }),
+              ],
+            })
+          );
+        }
+
+        rowCells.push(
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, fill },
+            margins: { top: 80, bottom: 80, left: 80, right: 80 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                children: makeTextRuns(fmt(line.lineTotal), { bold: true, size: 18 }),
+              }),
+            ],
+          })
+        );
+
+        return new TableRow({ cantSplit: true, children: rowCells });
+      });
+
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          borders: cellBorders('CBD5E1'),
+          rows: [
+            ...(tableHeadingsVisible
+              ? [new TableRow({ tableHeader: true, cantSplit: true, children: headerCells })]
+              : []),
+            ...dataRows,
+          ],
+        })
+      );
+    } else {
+      children.push(
+        new Paragraph({
+          spacing: { after: 120 },
+          children: makeTextRuns(
+            `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
+            { bold: true, size: 24, color: '0F172A' }
+          ),
+        })
+      );
+    }
+
+    children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
+
+    const buildStandaloneBankTable = (
+      block: FormattedBankDetailsBlock,
+      alignRight = false
+    ): Table =>
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: noBorders(),
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            children: alignRight
+              ? [
+                  new TableCell({
+                    width: { size: 46, type: WidthType.PERCENTAGE },
+                    borders: noBorders(),
+                    children: [new Paragraph({ children: [] })],
+                  }),
+                  new TableCell({
+                    width: { size: 54, type: WidthType.PERCENTAGE },
+                    borders: cellBorders('E2E8F0'),
+                    shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+                    margins: { top: 100, bottom: 100, left: 120, right: 120 },
+                    children: buildBankParagraphs(block),
+                  }),
+                ]
+              : [
+                  new TableCell({
+                    width: { size: 100, type: WidthType.PERCENTAGE },
+                    borders: cellBorders('E2E8F0'),
+                    shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+                    margins: { top: 100, bottom: 100, left: 120, right: 120 },
+                    children: buildBankParagraphs(block),
+                  }),
+                ],
+          }),
+        ],
+      });
+
+    const showBankBesideTotals = Boolean(bankBlock && bankGeo.placementZone === 'beside-totals');
+    if (showBankBesideTotals || totalsVisible) {
+      const totalsPct = totalsVisible ? 42 : 0;
+      const bankPct = 100 - totalsPct;
+      const rowCells: TableCell[] = [
+        new TableCell({
+          width: { size: bankPct, type: WidthType.PERCENTAGE },
+          borders: showBankBesideTotals ? cellBorders('E2E8F0') : noBorders(),
+          shading: showBankBesideTotals
+            ? { type: ShadingType.CLEAR, fill: 'F8FAFC' }
+            : undefined,
+          margins: showBankBesideTotals
+            ? { top: 100, bottom: 100, left: 120, right: 120 }
+            : { top: 0, bottom: 0, left: 0, right: 0 },
+          children:
+            showBankBesideTotals && bankBlock
+              ? buildBankParagraphs(bankBlock)
+              : [new Paragraph({ children: [] })],
+        }),
+      ];
+      if (totalsVisible) {
+        rowCells.push(
+          new TableCell({
+            width: { size: totalsPct, type: WidthType.PERCENTAGE },
+            borders: cellBorders('CBD5E1'),
+            margins: { top: 100, bottom: 100, left: 120, right: 120 },
+            children: totalParagraphs,
+          })
+        );
+      }
 
       children.push(
         new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
           borders: noBorders(),
-          rows: [
-            new TableRow({
-              cantSplit: true,
-              children: [
-                ...sigRowCells,
-                new TableCell({
-                  width: { size: 28, type: WidthType.PERCENTAGE },
-                  borders: noBorders(),
-                  margins: { top: 100, bottom: 40 },
-                  children:
-                    sigVisible || sigLabelsVisible
-                      ? [
-                          ...(sigImgRun
-                            ? [
-                                new Paragraph({
-                                  alignment: sigAlign,
-                                  spacing: { after: 30 },
-                                  children: [sigImgRun],
-                                }),
-                              ]
-                            : [
-                                new Paragraph({
-                                  alignment: sigAlign,
-                                  spacing: { before: 120, after: 30 },
-                                  children: [],
-                                }),
-                              ]),
-                          ...(sigLabelsVisible
-                            ? [
-                                new Paragraph({
-                                  alignment: sigLabelAlign,
-                                  spacing: { after: 30, line: sigLabelsTypo.lineTwips },
-                                  children: makeTextRuns('__________________________', {
-                                    size: sigLabelsTypo.halfPt,
-                                    color: '64748B',
-                                    fontFamily: sigLabelsTypo.fontFamily,
-                                  }),
-                                }),
-                                new Paragraph({
-                                  alignment: sigLabelAlign,
-                                  spacing: { after: 20, line: sigLabelsTypo.lineTwips },
-                                  children: makeTextRuns(signatoryName, {
-                                    bold: sigLabelsTypo.bold,
-                                    size: sigLabelsTypo.halfPt,
-                                    color: '0F172A',
-                                    fontFamily: sigLabelsTypo.fontFamily,
-                                    letterSpacingPt: sigLabelsTypo.letterSpacing,
-                                  }),
-                                }),
-                                ...(signatoryTitle
-                                  ? [
-                                      new Paragraph({
-                                        alignment: sigLabelAlign,
-                                        spacing: { line: sigLabelsTypo.lineTwips },
-                                        children: makeTextRuns(signatoryTitle, {
-                                          size: Math.max(13, sigLabelsTypo.halfPt - 2),
-                                          color: '64748B',
-                                          fontFamily: sigLabelsTypo.fontFamily,
-                                        }),
-                                      }),
-                                    ]
-                                  : []),
-                              ]
-                            : []),
-                        ]
-                      : [new Paragraph({ children: [] })],
-                }),
-              ],
-            }),
-          ],
+          rows: [new TableRow({ cantSplit: true, children: rowCells })],
         })
       );
-    } else if (sigLabelsVisible) {
-      children.push(
-        new Paragraph({
-          alignment: sigLabelAlign,
-          spacing: { before: 240, after: 40, line: sigLabelsTypo.lineTwips },
-          children: makeTextRuns(`__________________________`, {
-            size: sigLabelsTypo.halfPt,
-            color: '64748B',
-            fontFamily: sigLabelsTypo.fontFamily,
-          }),
-        }),
-        new Paragraph({
-          alignment: sigLabelAlign,
-          spacing: { after: 20, line: sigLabelsTypo.lineTwips },
-          children: makeTextRuns(signatoryName, {
-            bold: sigLabelsTypo.bold,
-            size: sigLabelsTypo.halfPt,
-            color: '0F172A',
-            fontFamily: sigLabelsTypo.fontFamily,
-            letterSpacingPt: sigLabelsTypo.letterSpacing,
-          }),
-        })
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'below-totals') {
+      children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+      children.push(buildStandaloneBankTable(bankBlock, true));
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'above-terms') {
+      children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+      children.push(buildStandaloneBankTable(bankBlock, false));
+    }
+
+    const buildPositionedQrTable = (imgRun: ImageRun): Table => {
+      const boxPct = Math.max(
+        24,
+        Math.min(100, Math.round(((qrGeo.widthMm + 8) / contentWidthMm) * 100))
       );
-      if (signatoryTitle) {
-        children.push(
-          new Paragraph({
-            alignment: sigLabelAlign,
-            spacing: { after: 80, line: sigLabelsTypo.lineTwips },
-            children: makeTextRuns(signatoryTitle, {
-              size: Math.max(13, sigLabelsTypo.halfPt - 2),
-              color: '64748B',
-              fontFamily: sigLabelsTypo.fontFamily,
-            }),
+      const leftPct = qrGeo.derivedHorizontalPosition === 'left' ? 0 : 100 - boxPct;
+      const rightPct = Math.max(0, 100 - leftPct - boxPct);
+      const cells: TableCell[] = [];
+      if (leftPct > 0) {
+        cells.push(
+          new TableCell({
+            width: { size: leftPct, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            children: [new Paragraph({ children: [] })],
           })
         );
       }
+      cells.push(
+        new TableCell({
+          width: { size: boxPct, type: WidthType.PERCENTAGE },
+          borders: cellBorders('CBD5E1'),
+          margins: { top: 80, bottom: 80, left: 100, right: 100 },
+          children: buildQrParagraphs(imgRun, qrDocxAlign),
+        })
+      );
+      if (rightPct > 0) {
+        cells.push(
+          new TableCell({
+            width: { size: rightPct, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            children: [new Paragraph({ children: [] })],
+          })
+        );
+      }
+      return new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: noBorders(),
+        rows: [new TableRow({ cantSplit: true, children: cells })],
+      });
+    };
+
+    let qrRenderedInDocx = false;
+    if (showQr && qrGeo.placementZone === 'above-terms') {
+      const qrRunAbove = makeQrImageRun();
+      if (qrRunAbove) {
+        children.push(new Paragraph({ spacing: { before: 60, after: 40 }, children: [] }));
+        children.push(buildPositionedQrTable(qrRunAbove));
+        qrRenderedInDocx = true;
+      }
     }
-  }
 
-  if (showQr && !qrRenderedInDocx) {
-    const qrRunAfter = makeQrImageRun();
-    if (qrRunAfter) {
-      children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
-      children.push(buildPositionedQrTable(qrRunAfter));
-      qrRenderedInDocx = true;
-    }
-  }
-
-  if (bankBlock && bankGeo.placementZone === 'below-signature') {
-    children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
-    children.push(buildStandaloneBankTable(bankBlock, false));
-  }
-
-  // Footer & Timestamp
-  const footerTypo = typoFor('footer');
-  const footerVisible = !useVisual || visualElements.footer.visible;
-  if (footerVisible && (layout.footerText || layout.showPrintedTimestamp)) {
-    const footerParts = [
-      layout.footerText || '',
-      layout.showPrintedTimestamp
-        ? `${formatLabelText('generatedOn', layout.language)}: ${printedAtLabel} (${timezone})`
-        : '',
-    ].filter(Boolean);
-    children.push(
-      new Paragraph({
-        alignment: footerTypo.docxAlign,
-        spacing: { before: 180, line: footerTypo.lineTwips },
-        children: makeTextRuns(footerParts.join('  |  '), {
-          bold: footerTypo.bold,
-          size: footerTypo.halfPt,
-          color: '64748B',
-          fontFamily: footerTypo.fontFamily,
-          letterSpacingPt: footerTypo.letterSpacing,
+    if (notesText) {
+      children.push(
+        new Paragraph({
+          alignment: termsTypo.docxAlign,
+          spacing: { before: 160, after: 40, line: termsTypo.lineTwips },
+          children: makeTextRuns(formatLabelText('notes', layout.language).toUpperCase(), {
+            bold: true,
+            size: Math.max(14, termsTypo.halfPt - 1),
+            color: '64748B',
+            fontFamily: termsTypo.fontFamily,
+          }),
         }),
-      })
-    );
+        new Paragraph({
+          alignment: termsTypo.docxAlign,
+          spacing: { after: 80, line: termsTypo.lineTwips },
+          children: makeTextRuns(notesText, {
+            bold: termsTypo.bold,
+            size: termsTypo.halfPt,
+            color: '334155',
+            fontFamily: termsTypo.fontFamily,
+            letterSpacingPt: termsTypo.letterSpacing,
+          }),
+        })
+      );
+    }
+
+    if (termsVisible && termsText) {
+      children.push(
+        new Paragraph({
+          alignment: termsTypo.docxAlign,
+          spacing: { before: 100, after: 40, line: termsTypo.lineTwips },
+          children: makeTextRuns(
+            formatLabelText('termsAndConditions', layout.language).toUpperCase(),
+            {
+              bold: true,
+              size: Math.max(14, termsTypo.halfPt - 1),
+              color: '64748B',
+              fontFamily: termsTypo.fontFamily,
+            }
+          ),
+        }),
+        new Paragraph({
+          alignment: termsTypo.docxAlign,
+          spacing: { after: 120, line: termsTypo.lineTwips },
+          children: makeTextRuns(termsText, {
+            bold: termsTypo.bold,
+            size: termsTypo.halfPt,
+            color: '334155',
+            fontFamily: termsTypo.fontFamily,
+            letterSpacingPt: termsTypo.letterSpacing,
+          }),
+        })
+      );
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'below-terms') {
+      children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+      children.push(buildStandaloneBankTable(bankBlock, false));
+      children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
+    }
+
+    if (layout.showSignatureSection) {
+      const sealVisual = visualElements.seal;
+      const sigVisual = visualElements.signature;
+      const sealImgRun = createRasterImageRun(
+        brandingImages?.seal,
+        sealVisual.widthMm,
+        sealVisual.heightMm,
+        'Company Seal'
+      );
+      const sigImgRun = createRasterImageRun(
+        brandingImages?.signature,
+        sigVisual.widthMm,
+        sigVisual.heightMm,
+        'Authorized Signature'
+      );
+
+      const sigAlign = toDocxAlignment(sigVisual.align || 'right');
+      const sealAlign = toDocxAlignment(sealVisual.align || 'center');
+      const qrImgRun = !qrRenderedInDocx ? makeQrImageRun() : null;
+
+      if (qrImgRun && qrGeo.placementZone === 'above-signature') {
+        children.push(buildPositionedQrTable(qrImgRun));
+        qrRenderedInDocx = true;
+      }
+
+      const embedQrOnLeft = Boolean(
+        !qrRenderedInDocx && qrImgRun && qrGeo.placementZone === 'beside-signature'
+      );
+      if (embedQrOnLeft) {
+        qrRenderedInDocx = true;
+      }
+
+      if (sealImgRun || sigImgRun || embedQrOnLeft) {
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            rows: [
+              new TableRow({
+                cantSplit: true,
+                children: [
+                  new TableCell({
+                    width: { size: 50, type: WidthType.PERCENTAGE },
+                    borders: noBorders(),
+                    margins: embedQrOnLeft ? { top: 80, bottom: 40, right: 120 } : undefined,
+                    children: embedQrOnLeft
+                      ? buildQrParagraphs(qrImgRun, qrDocxAlign)
+                      : [new Paragraph({ children: [] })],
+                  }),
+                  new TableCell({
+                    width: { size: 22, type: WidthType.PERCENTAGE },
+                    borders: noBorders(),
+                    margins: { top: 100, bottom: 40, right: 80 },
+                    children: sealImgRun
+                      ? [new Paragraph({ alignment: sealAlign, children: [sealImgRun] })]
+                      : [new Paragraph({ children: [] })],
+                  }),
+                  new TableCell({
+                    width: { size: 28, type: WidthType.PERCENTAGE },
+                    borders: noBorders(),
+                    margins: { top: 100, bottom: 40 },
+                    children: [
+                      ...(sigImgRun
+                        ? [
+                            new Paragraph({
+                              alignment: sigAlign,
+                              spacing: { after: 30 },
+                              children: [sigImgRun],
+                            }),
+                          ]
+                        : [
+                            new Paragraph({
+                              alignment: sigAlign,
+                              spacing: { before: 120, after: 30 },
+                              children: [],
+                            }),
+                          ]),
+                      new Paragraph({
+                        alignment: sigAlign,
+                        spacing: { after: 30, line: sigLabelsTypo.lineTwips },
+                        children: makeTextRuns('__________________________', {
+                          size: sigLabelsTypo.halfPt,
+                          color: '64748B',
+                          fontFamily: sigLabelsTypo.fontFamily,
+                        }),
+                      }),
+                      new Paragraph({
+                        alignment: sigAlign,
+                        spacing: { after: 20, line: sigLabelsTypo.lineTwips },
+                        children: makeTextRuns(signatoryName, {
+                          bold: sigLabelsTypo.bold,
+                          size: sigLabelsTypo.halfPt,
+                          color: '0F172A',
+                          fontFamily: sigLabelsTypo.fontFamily,
+                          letterSpacingPt: sigLabelsTypo.letterSpacing,
+                        }),
+                      }),
+                      ...(signatoryTitle
+                        ? [
+                            new Paragraph({
+                              alignment: sigAlign,
+                              spacing: { line: sigLabelsTypo.lineTwips },
+                              children: makeTextRuns(signatoryTitle, {
+                                size: Math.max(13, sigLabelsTypo.halfPt - 2),
+                                color: '64748B',
+                                fontFamily: sigLabelsTypo.fontFamily,
+                              }),
+                            }),
+                          ]
+                        : []),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          })
+        );
+      } else {
+        children.push(
+          new Paragraph({
+            alignment: sigAlign,
+            spacing: { before: 240, after: 40, line: sigLabelsTypo.lineTwips },
+            children: makeTextRuns(`__________________________`, {
+              size: sigLabelsTypo.halfPt,
+              color: '64748B',
+              fontFamily: sigLabelsTypo.fontFamily,
+            }),
+          }),
+          new Paragraph({
+            alignment: sigAlign,
+            spacing: { after: 20, line: sigLabelsTypo.lineTwips },
+            children: makeTextRuns(signatoryName, {
+              bold: sigLabelsTypo.bold,
+              size: sigLabelsTypo.halfPt,
+              color: '0F172A',
+              fontFamily: sigLabelsTypo.fontFamily,
+              letterSpacingPt: sigLabelsTypo.letterSpacing,
+            }),
+          })
+        );
+        if (signatoryTitle) {
+          children.push(
+            new Paragraph({
+              alignment: sigAlign,
+              spacing: { after: 80, line: sigLabelsTypo.lineTwips },
+              children: makeTextRuns(signatoryTitle, {
+                size: Math.max(13, sigLabelsTypo.halfPt - 2),
+                color: '64748B',
+                fontFamily: sigLabelsTypo.fontFamily,
+              }),
+            })
+          );
+        }
+      }
+    }
+
+    if (showQr && !qrRenderedInDocx) {
+      const qrRunAfter = makeQrImageRun();
+      if (qrRunAfter) {
+        children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+        children.push(buildPositionedQrTable(qrRunAfter));
+      }
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'below-signature') {
+      children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+      children.push(buildStandaloneBankTable(bankBlock, false));
+    }
+
+    if (footerVisible && footerParts.length > 0) {
+      children.push(
+        new Paragraph({
+          alignment: footerTypo.docxAlign,
+          spacing: { before: 180, line: footerTypo.lineTwips },
+          children: makeTextRuns(footerParts.join('  |  '), {
+            bold: footerTypo.bold,
+            size: footerTypo.halfPt,
+            color: '64748B',
+            fontFamily: footerTypo.fontFamily,
+            letterSpacingPt: footerTypo.letterSpacing,
+          }),
+        })
+      );
+    }
   }
 
   return new Document({

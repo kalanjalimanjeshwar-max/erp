@@ -254,10 +254,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       const deltaXMm = ((ev.clientX - dragSession.startClientX) / rect.width) * paperW;
       const deltaYMm = ((ev.clientY - dragSession.startClientY) / rect.height) * paperH;
       const isText = !isImageVisualElement(dragSession.key);
-      const elementMargins =
-        dragSession.key === 'paymentQr' || dragSession.key === 'bankDetails'
-          ? layout.margins
-          : undefined;
+      const elementMargins = layout.margins;
       const scaleFontWithResize = isText && dragSession.key !== 'bankDetails';
 
       const next =
@@ -722,17 +719,13 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.xMm}
               onChange={(e) => {
-                const selectedMargins =
-                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                    ? layout.margins
-                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, xMm: Number(e.target.value) },
                   paperW,
                   paperH,
                   8,
                   6,
-                  selectedMargins
+                  layout.margins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -749,17 +742,13 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.yMm}
               onChange={(e) => {
-                const selectedMargins =
-                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                    ? layout.margins
-                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, yMm: Number(e.target.value) },
                   paperW,
                   paperH,
                   8,
                   6,
-                  selectedMargins
+                  layout.margins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -777,10 +766,6 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.widthMm}
               onChange={(e) => {
-                const selectedMargins =
-                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                    ? layout.margins
-                    : undefined;
                 const rawW = Math.max(8, Number(e.target.value));
                 const nextAspect = selectedEl.lockAspectRatio
                   ? selectedEl.aspectRatio || 1
@@ -791,7 +776,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                   paperH,
                   8,
                   6,
-                  selectedMargins
+                  layout.margins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -809,10 +794,6 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.heightMm}
               onChange={(e) => {
-                const selectedMargins =
-                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                    ? layout.margins
-                    : undefined;
                 const rawH = Math.max(6, Number(e.target.value));
                 const nextWidth = selectedEl.lockAspectRatio
                   ? rawH * (selectedEl.aspectRatio || 1)
@@ -826,7 +807,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                   paperH,
                   8,
                   6,
-                  selectedMargins
+                  layout.margins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -845,17 +826,13 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.spacingMm}
               onChange={(e) => {
-                const selectedMargins =
-                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                    ? layout.margins
-                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, spacingMm: Number(e.target.value) },
                   paperW,
                   paperH,
                   8,
                   6,
-                  selectedMargins
+                  layout.margins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -1030,10 +1007,6 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 checked={selectedEl.lockAspectRatio}
                 onChange={(e) => {
                   const locked = e.target.checked;
-                  const selectedMargins =
-                    selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
-                      ? layout.margins
-                      : undefined;
                   const qrAsset = companyProfile?.brandingAssets?.paymentQr;
                   const naturalQrRatio =
                     selectedKey === 'paymentQr' &&
@@ -1056,7 +1029,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                     paperH,
                     8,
                     6,
-                    selectedMargins
+                    layout.margins
                   );
                   onUpdateElement(selectedKey, next, true);
                 }}

@@ -615,8 +615,7 @@ export function normalizeDocumentVisualElements(
           }
         : {}),
     };
-    const elementMargins = key === 'paymentQr' || key === 'bankDetails' ? margins : undefined;
-    normalized[key] = clampVisualElementBounds(mergedRaw, widthMm, heightMm, 8, 6, elementMargins);
+    normalized[key] = clampVisualElementBounds(mergedRaw, widthMm, heightMm, 8, 6, margins);
   }
 
   return normalized;

@@ -348,7 +348,14 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             patch.margins !== undefined
           ) {
             for (const k of ALL_VISUAL_ELEMENT_KEYS) {
-              nextElements[k] = clampVisualElementBounds(nextElements[k], dims.widthMm, dims.heightMm);
+              nextElements[k] = clampVisualElementBounds(
+                nextElements[k],
+                dims.widthMm,
+                dims.heightMm,
+                8,
+                6,
+                nextLayout.margins
+              );
             }
           }
           nextLayout.elements = nextElements;

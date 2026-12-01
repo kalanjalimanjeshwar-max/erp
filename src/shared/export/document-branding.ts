@@ -19,11 +19,15 @@ import {
 } from '../print-settings.ts';
 import { getDocumentLabel } from '../print-translations.ts';
 import {
+  ALL_VISUAL_ELEMENT_KEYS,
+  BrandingMarginsMm,
   createDefaultVisualElements,
   getEffectivePaperDimensionsMm,
   getVisualElementTypography,
+  isImageVisualElement,
   normalizeDocumentVisualElements,
   VisualElementConfig,
+  VisualElementKey,
   VisualTextFontFamily,
   VisualTextFontWeight,
 } from '../branding.ts';
@@ -272,6 +276,441 @@ function isElementUnmodifiedFromDefault(
   );
 }
 
+export const MM_TO_PT = 72 / 25.4;
+export const MM_TO_TWIPS = 1440 / 25.4;
+export const MM_TO_EMU = 914400 / 25.4;
+export const MM_TO_PX_96 = 96 / 25.4;
+
+export function mmToPt(mm: number): number {
+  return mm * MM_TO_PT;
+}
+
+export function mmToTwips(mm: number): number {
+  return Math.round(mm * MM_TO_TWIPS);
+}
+
+export function mmToEmu(mm: number): number {
+  return Math.round(mm * MM_TO_EMU);
+}
+
+export function mmToPxAtDpi(mm: number, dpi = 96): number {
+  return (mm * dpi) / 25.4;
+}
+
+export interface ResolvedVisualElementTypography {
+  fontSizePt: number;
+  fontWeight: VisualTextFontWeight;
+  fontFamily: VisualTextFontFamily;
+  lineHeight: number;
+  letterSpacing: number;
+  align: 'left' | 'center' | 'right';
+}
+
+export interface ResolvedVisualElementGeometry {
+  key: VisualElementKey;
+  visible: boolean;
+  isImage: boolean;
+  isCustomFromDefault: boolean;
+  /** Exact page-origin horizontal coordinate in millimetres (clamped within printable margins). */
+  xMm: number;
+  /** Exact page-origin vertical coordinate in millimetres (clamped within printable margins). */
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  /** Offset from left printable margin (`xMm - margins.leftMm`) in mm. */
+  offsetXFromContentLeftMm: number;
+  /** Offset from top printable margin (`yMm - margins.topMm`) in mm. */
+  offsetYFromContentTopMm: number;
+  /** PDF / Canvas logical point coordinates (72 pt/in). */
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  heightPt: number;
+  offsetXFromContentLeftPt: number;
+  offsetYFromContentTopPt: number;
+  /** DOCX OOXML twips (1440 twips/in) & EMUs (914400 EMU/in). */
+  xTwips: number;
+  yTwips: number;
+  widthTwips: number;
+  heightTwips: number;
+  offsetXFromContentLeftTwips: number;
+  offsetYFromContentTopTwips: number;
+  widthEmu: number;
+  heightEmu: number;
+  align: 'left' | 'center' | 'right';
+  lockAspectRatio: boolean;
+  aspectRatio: number;
+  spacingMm: number;
+  typography: ResolvedVisualElementTypography;
+}
+
+export interface ResolvedDocumentVisualGeometry {
+  visualLayoutEnabled: boolean;
+  paperSize: DocumentPrintLayoutConfig['paperSize'];
+  orientation: DocumentPrintLayoutConfig['orientation'];
+  paperWidthMm: number;
+  paperHeightMm: number;
+  paperWidthPt: number;
+  paperHeightPt: number;
+  paperWidthTwips: number;
+  paperHeightTwips: number;
+  margins: BrandingMarginsMm;
+  contentLeftMm: number;
+  contentTopMm: number;
+  contentRightMm: number;
+  contentBottomMm: number;
+  contentWidthMm: number;
+  contentHeightMm: number;
+  contentLeftPt: number;
+  contentTopPt: number;
+  contentRightPt: number;
+  contentBottomPt: number;
+  contentWidthPt: number;
+  contentHeightPt: number;
+  contentWidthTwips: number;
+  contentHeightTwips: number;
+  elements: Record<VisualElementKey, ResolvedVisualElementGeometry>;
+}
+
+function roundMm1(val: number): number {
+  return Math.round(val * 10) / 10;
+}
+
+function resolveAuthoritativeVisualElementVisible(
+  layout: DocumentPrintLayoutConfig,
+  key: VisualElementKey,
+  elVisible: boolean
+): boolean {
+  const useVisual = Boolean(layout.visualLayoutEnabled);
+  const visualAllow = !useVisual || elVisible;
+  switch (key) {
+    case 'logo':
+      return Boolean(layout.showLogo) && visualAllow;
+    case 'companyName':
+      return Boolean(layout.showCompanyName) && visualAllow;
+    case 'financialTotals':
+      return Boolean(layout.showTotalsSummary) && visualAllow;
+    case 'seal':
+    case 'signature':
+    case 'signatoryLabels':
+      return Boolean(layout.showSignatureSection) && visualAllow;
+    case 'paymentQr':
+      return Boolean(layout.showPaymentQr) && visualAllow;
+    case 'bankDetails':
+      return Boolean(layout.showBankDetails) && visualAllow;
+    case 'termsAndConditions':
+      return Boolean(layout.showTermsAndConditions) && visualAllow;
+    default:
+      return visualAllow;
+  }
+}
+
+/**
+ * Unified Single Source of Truth geometry resolver for ALL 16 Visual Layout Designer elements
+ * across Designer Canvas, Browser Print, PDF, DOCX, JPG, and PNG.
+ *
+ * Coordinate Contract:
+ * - Page origin `(0, 0)` is the top-left corner of the physical paper sheet.
+ * - All element coordinates `(xMm, yMm)` and dimensions `(widthMm, heightMm)` are normalized and
+ *   clamped inside the printable area `[leftMm .. paperW - rightMm, topMm .. paperH - bottomMm]`.
+ * - Content-box offsets `(offsetXFromContentLeftMm, offsetYFromContentTopMm)` are derived directly
+ *   from `(xMm - leftMm, yMm - topMm)` so renderers whose local origin is the printable margin box
+ *   (e.g. Browser Print `@page` content area) map to the exact same physical coordinates.
+ */
+export function resolveDocumentVisualGeometry(
+  layout: DocumentPrintLayoutConfig
+): ResolvedDocumentVisualGeometry {
+  const { widthMm: paperWidthMm, heightMm: paperHeightMm } = getEffectivePaperDimensionsMm(
+    layout.paperSize,
+    layout.orientation
+  );
+  const margins: BrandingMarginsMm = {
+    topMm: Math.max(0, Number.isFinite(layout.margins?.topMm) ? layout.margins.topMm : 14),
+    rightMm: Math.max(0, Number.isFinite(layout.margins?.rightMm) ? layout.margins.rightMm : 14),
+    bottomMm: Math.max(0, Number.isFinite(layout.margins?.bottomMm) ? layout.margins.bottomMm : 16),
+    leftMm: Math.max(0, Number.isFinite(layout.margins?.leftMm) ? layout.margins.leftMm : 14),
+  };
+  const contentLeftMm = margins.leftMm;
+  const contentTopMm = margins.topMm;
+  const contentRightMm = Math.max(contentLeftMm + 20, paperWidthMm - margins.rightMm);
+  const contentBottomMm = Math.max(contentTopMm + 20, paperHeightMm - margins.bottomMm);
+  const contentWidthMm = roundMm1(contentRightMm - contentLeftMm);
+  const contentHeightMm = roundMm1(contentBottomMm - contentTopMm);
+
+  const defaults = createDefaultVisualElements(
+    layout.paperSize,
+    layout.orientation,
+    margins
+  );
+  const normalized = normalizeDocumentVisualElements(
+    layout.elements,
+    layout.paperSize,
+    layout.orientation,
+    margins
+  );
+
+  const elements = {} as Record<VisualElementKey, ResolvedVisualElementGeometry>;
+  for (const key of ALL_VISUAL_ELEMENT_KEYS) {
+    const el = normalized[key];
+    const def = defaults[key];
+    const isImage = isImageVisualElement(key);
+    const widthMm = roundMm1(Math.min(contentWidthMm, Math.max(8, el.widthMm)));
+    const heightMm = roundMm1(Math.min(contentHeightMm, Math.max(6, el.heightMm)));
+    const xMm = roundMm1(
+      Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), el.xMm))
+    );
+    const yMm = roundMm1(
+      Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), el.yMm))
+    );
+    const offsetXFromContentLeftMm = roundMm1(Math.max(0, xMm - contentLeftMm));
+    const offsetYFromContentTopMm = roundMm1(Math.max(0, yMm - contentTopMm));
+    const typography = getVisualElementTypography(el, def);
+
+    elements[key] = {
+      key,
+      visible: resolveAuthoritativeVisualElementVisible(layout, key, el.visible),
+      isImage,
+      isCustomFromDefault: !isElementUnmodifiedFromDefault(el, def),
+      xMm,
+      yMm,
+      widthMm,
+      heightMm,
+      offsetXFromContentLeftMm,
+      offsetYFromContentTopMm,
+      xPt: mmToPt(xMm),
+      yPt: mmToPt(yMm),
+      widthPt: mmToPt(widthMm),
+      heightPt: mmToPt(heightMm),
+      offsetXFromContentLeftPt: mmToPt(offsetXFromContentLeftMm),
+      offsetYFromContentTopPt: mmToPt(offsetYFromContentTopMm),
+      xTwips: mmToTwips(xMm),
+      yTwips: mmToTwips(yMm),
+      widthTwips: mmToTwips(widthMm),
+      heightTwips: mmToTwips(heightMm),
+      offsetXFromContentLeftTwips: mmToTwips(offsetXFromContentLeftMm),
+      offsetYFromContentTopTwips: mmToTwips(offsetYFromContentTopMm),
+      widthEmu: mmToEmu(widthMm),
+      heightEmu: mmToEmu(heightMm),
+      align: el.align,
+      lockAspectRatio: Boolean(el.lockAspectRatio),
+      aspectRatio:
+        Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
+          ? Math.round(el.aspectRatio * 10000) / 10000
+          : Math.round((widthMm / Math.max(1, heightMm)) * 10000) / 10000,
+      spacingMm: el.spacingMm,
+      typography,
+    };
+  }
+
+  return {
+    visualLayoutEnabled: Boolean(layout.visualLayoutEnabled),
+    paperSize: layout.paperSize,
+    orientation: layout.orientation,
+    paperWidthMm,
+    paperHeightMm,
+    paperWidthPt: mmToPt(paperWidthMm),
+    paperHeightPt: mmToPt(paperHeightMm),
+    paperWidthTwips: mmToTwips(paperWidthMm),
+    paperHeightTwips: mmToTwips(paperHeightMm),
+    margins,
+    contentLeftMm,
+    contentTopMm,
+    contentRightMm,
+    contentBottomMm,
+    contentWidthMm,
+    contentHeightMm,
+    contentLeftPt: mmToPt(contentLeftMm),
+    contentTopPt: mmToPt(contentTopMm),
+    contentRightPt: mmToPt(contentRightMm),
+    contentBottomPt: mmToPt(contentBottomMm),
+    contentWidthPt: mmToPt(contentWidthMm),
+    contentHeightPt: mmToPt(contentHeightMm),
+    contentWidthTwips: mmToTwips(contentWidthMm),
+    contentHeightTwips: mmToTwips(contentHeightMm),
+    elements,
+  };
+}
+
+export function resolveVisualElementGeometry(
+  layout: DocumentPrintLayoutConfig,
+  key: VisualElementKey
+): ResolvedVisualElementGeometry {
+  return resolveDocumentVisualGeometry(layout).elements[key];
+}
+
+export interface PostTableVisualBlockInput {
+  key: VisualElementKey;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  /** Rendered height in mm (max of configured heightMm and actual content height). */
+  heightMm: number;
+}
+
+export interface PlacedPostTableVisualBlock extends PostTableVisualBlockInput {
+  /** Final page-origin Y in mm (when fitsOnCurrentPage is true) or offset from continuation top. */
+  placedYMm: number;
+  /** Final width in mm after horizontal anti-overlap clamping (e.g. bankDetails beside financialTotals). */
+  placedWidthMm: number;
+}
+
+export interface PostTableVisualPlacementResult {
+  fitsOnCurrentPage: boolean;
+  /** Uniform positive vertical shift applied if items table grew past the earliest post-table block. */
+  verticalShiftMm: number;
+  blocks: PlacedPostTableVisualBlock[];
+}
+
+/**
+ * Shared post-table placement calculator used by PDF, DOCX, Browser Print, and JPG/PNG.
+ *
+ * Rules:
+ * 1. Preserves exact saved `(xMm, yMm)` whenever the items table ends above all post-table blocks
+ *    and every block fits above `footerTopLimitMm`.
+ * 2. If the items table grows downward past the earliest post-table block's `yMm`, computes the
+ *    minimal uniform downward shift `deltaY = max(0, tableBottomMm + gapMm - minBlockYMm)` that
+ *    preserves relative positions among all post-table blocks.
+ * 3. If shifted blocks still fit above `footerTopLimitMm`, places them on the current page.
+ *    Otherwise sets `fitsOnCurrentPage = false` so the renderer paginates cleanly onto the next
+ *    page using continuation coordinates (never applying raw Page-1 `yMm` to Page 2+).
+ * 4. Applies horizontal anti-overlap clamping when `bankDetails` and `financialTotals` overlap in
+ *    both X and Y, keeping both cleanly readable without colliding.
+ */
+export function resolvePostTableVisualPlacement(params: {
+  blocks: PostTableVisualBlockInput[];
+  tableBottomMm: number;
+  footerTopLimitMm: number;
+  continuationStartYMm: number;
+  minGapAfterTableMm?: number;
+  horizontalGapMm?: number;
+}): PostTableVisualPlacementResult {
+  const {
+    blocks,
+    tableBottomMm,
+    footerTopLimitMm,
+    continuationStartYMm,
+    minGapAfterTableMm = 2.5,
+    horizontalGapMm = 4,
+  } = params;
+
+  if (blocks.length === 0) {
+    return { fitsOnCurrentPage: true, verticalShiftMm: 0, blocks: [] };
+  }
+
+  // Horizontal anti-overlap protection between bankDetails & financialTotals when sharing a Y band
+  const totalsBlock = blocks.find((b) => b.key === 'financialTotals');
+  const adjustedInputs = blocks.map((b) => {
+    if (b.key !== 'bankDetails' || !totalsBlock) {
+      return { ...b, placedWidthMm: b.widthMm };
+    }
+    const sharesYBand =
+      b.yMm < totalsBlock.yMm + totalsBlock.heightMm &&
+      b.yMm + b.heightMm > totalsBlock.yMm;
+    if (!sharesYBand) {
+      return { ...b, placedWidthMm: b.widthMm };
+    }
+    // Bank to the left of totals
+    if (b.xMm < totalsBlock.xMm) {
+      const maxWidthBeforeTotals = totalsBlock.xMm - b.xMm - horizontalGapMm;
+      if (maxWidthBeforeTotals >= 24 && b.widthMm > maxWidthBeforeTotals) {
+        return { ...b, placedWidthMm: roundMm1(maxWidthBeforeTotals) };
+      }
+    }
+    return { ...b, placedWidthMm: b.widthMm };
+  });
+
+  // Sort top-to-bottom, left-to-right for deterministic placement and DOM/XML order
+  const sorted = [...adjustedInputs].sort((a, b) => (a.yMm !== b.yMm ? a.yMm - b.yMm : a.xMm - b.xMm));
+  const minBlockYMm = Math.min(...sorted.map((b) => b.yMm));
+  const earliestAllowedTopMm = roundMm1(tableBottomMm + minGapAfterTableMm);
+  const verticalShiftMm = roundMm1(Math.max(0, earliestAllowedTopMm - minBlockYMm));
+
+  const maxBottomOnCurrent = Math.max(
+    ...sorted.map((b) => b.yMm + verticalShiftMm + b.heightMm)
+  );
+  const fitsOnCurrentPage = maxBottomOnCurrent <= footerTopLimitMm + 0.01;
+
+  if (fitsOnCurrentPage) {
+    return {
+      fitsOnCurrentPage: true,
+      verticalShiftMm,
+      blocks: sorted.map((b) => ({
+        ...b,
+        placedYMm: Math.min(
+          roundMm1(b.yMm + verticalShiftMm),
+          Math.floor((footerTopLimitMm - b.heightMm) * 10) / 10
+        ),
+      })),
+    };
+  }
+
+  // Recovery A: Uniform upward pull when blocks were configured near the bottom edge (or grew taller
+  // with multi-line content) yet free vertical space exists below the items table on Page 1.
+  const overflowMm = maxBottomOnCurrent - footerTopLimitMm;
+  const pulledShiftMm = Math.floor((verticalShiftMm - overflowMm) * 10) / 10;
+  if (minBlockYMm + pulledShiftMm >= earliestAllowedTopMm - 0.1) {
+    return {
+      fitsOnCurrentPage: true,
+      verticalShiftMm: pulledShiftMm,
+      blocks: sorted.map((b) => ({
+        ...b,
+        placedYMm: Math.min(
+          Math.floor((footerTopLimitMm - b.heightMm) * 10) / 10,
+          roundMm1(Math.max(earliestAllowedTopMm, b.yMm + pulledShiftMm))
+        ),
+      })),
+    };
+  }
+
+  // Recovery B: Compact non-overlapping vertical pack within [earliestAllowedTopMm, footerTopLimitMm]
+  // to avoid unnecessary Page-2 breaks when ample whitespace exists between post-table blocks.
+  const packed: PlacedPostTableVisualBlock[] = [];
+  for (const b of sorted) {
+    let minY = earliestAllowedTopMm;
+    for (const prev of packed) {
+      const overlapsX =
+        b.xMm < prev.xMm + prev.placedWidthMm - 0.25 &&
+        b.xMm + b.placedWidthMm > prev.xMm + 0.25;
+      if (overlapsX) {
+        minY = Math.max(minY, prev.placedYMm + prev.heightMm + 1.5);
+      }
+    }
+    packed.push({
+      ...b,
+      placedYMm: roundMm1(minY),
+    });
+  }
+  const packedMaxBottom = Math.max(...packed.map((b) => b.placedYMm + b.heightMm));
+  if (packedMaxBottom <= footerTopLimitMm + 0.01) {
+    const slackDownMm = Math.floor(
+      Math.min(
+        Math.max(0, minBlockYMm - earliestAllowedTopMm),
+        Math.max(0, footerTopLimitMm - packedMaxBottom)
+      ) * 10
+    ) / 10;
+    const adjustedPacked =
+      slackDownMm > 0.25
+        ? packed.map((b) => ({ ...b, placedYMm: roundMm1(b.placedYMm + slackDownMm) }))
+        : packed;
+    return {
+      fitsOnCurrentPage: true,
+      verticalShiftMm: roundMm1(adjustedPacked[0].placedYMm - sorted[0].yMm),
+      blocks: adjustedPacked,
+    };
+  }
+
+  // Overflow: preserve exact X & width and relative vertical spacing starting from continuationStartYMm
+  const rebaseDelta = roundMm1(continuationStartYMm - minBlockYMm);
+  return {
+    fitsOnCurrentPage: false,
+    verticalShiftMm: rebaseDelta,
+    blocks: sorted.map((b) => ({
+      ...b,
+      placedYMm: roundMm1(b.yMm + rebaseDelta),
+    })),
+  };
+}
+
 /**
  * Single Source of Truth for Payment QR layout geometry across Print Preview, Browser Print,
  * PDF, JPG, PNG, and DOCX. Preserves legacy `paymentQrSize` / `paymentQrPosition` behavior
@@ -281,16 +720,15 @@ function isElementUnmodifiedFromDefault(
 export function resolvePaymentQrLayoutGeometry(
   layout: DocumentPrintLayoutConfig
 ): ResolvedPaymentQrGeometry {
-  const { widthMm: pageW, heightMm: pageH } = getEffectivePaperDimensionsMm(
-    layout.paperSize,
-    layout.orientation
-  );
-  const contentLeftMm = layout.margins.leftMm;
-  const contentRightMm = pageW - layout.margins.rightMm;
-  const contentTopMm = layout.margins.topMm;
-  const contentBottomMm = pageH - layout.margins.bottomMm;
-  const contentWidthMm = Math.max(40, contentRightMm - contentLeftMm);
-  const contentHeightMm = Math.max(40, contentBottomMm - contentTopMm);
+  const docGeo = resolveDocumentVisualGeometry(layout);
+  const {
+    contentLeftMm,
+    contentRightMm,
+    contentTopMm,
+    contentBottomMm,
+    contentWidthMm,
+    contentHeightMm,
+  } = docGeo;
 
   const defaults = createDefaultVisualElements(
     layout.paperSize,
@@ -424,16 +862,15 @@ export function isAuthoritativeBankDetailsVisible(
 export function resolveBankDetailsLayoutGeometry(
   layout: DocumentPrintLayoutConfig
 ): ResolvedBankDetailsGeometry {
-  const { widthMm: pageW, heightMm: pageH } = getEffectivePaperDimensionsMm(
-    layout.paperSize,
-    layout.orientation
-  );
-  const contentLeftMm = layout.margins.leftMm;
-  const contentRightMm = pageW - layout.margins.rightMm;
-  const contentTopMm = layout.margins.topMm;
-  const contentBottomMm = pageH - layout.margins.bottomMm;
-  const contentWidthMm = Math.max(40, contentRightMm - contentLeftMm);
-  const contentHeightMm = Math.max(40, contentBottomMm - contentTopMm);
+  const docGeo = resolveDocumentVisualGeometry(layout);
+  const {
+    contentLeftMm,
+    contentRightMm,
+    contentTopMm,
+    contentBottomMm,
+    contentWidthMm,
+    contentHeightMm,
+  } = docGeo;
 
   const defaults = createDefaultVisualElements(
     layout.paperSize,

@@ -18,6 +18,8 @@ import {
   BankDetailsPosition,
   DocumentLanguage,
   DocumentPrintLayoutConfig,
+  VisualElementKey,
+  VisualTextFontFamily,
 } from '../../shared/types.ts';
 import {
   buildExportFileName,
@@ -27,13 +29,17 @@ import {
   formatCompanyAddressLines,
   formatCopyLabelText,
   isEffectiveDraftPreview,
+  PostTableVisualBlockInput,
   resolveBankDetailsLayoutGeometry,
   ResolvedBankDetailsGeometry,
+  ResolvedDocumentVisualGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolveDocumentVisualGeometry,
   resolvePaymentQrLayoutGeometry,
   ResolvedPaymentQrGeometry,
+  resolvePostTableVisualPlacement,
   resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../shared/export/document-branding.ts';
@@ -82,6 +88,16 @@ export type TextMeasurerPt = (
   boldOrWeight?: boolean | BankDetailsFontWeight
 ) => number;
 
+export interface PlannedVisualElementPlacement {
+  key: VisualElementKey;
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  heightPt: number;
+  align: 'left' | 'center' | 'right';
+  visible: boolean;
+}
+
 export interface PlannedImagePage<TLine = unknown> {
   pageNumber: number;
   totalPages: number;
@@ -100,6 +116,11 @@ export interface PlannedImagePage<TLine = unknown> {
   includeQrAndSignature: boolean;
   maxContentBottomPt: number;
   footerTopPt: number;
+  visualMode?: boolean;
+  tableXPt?: number;
+  tableStartYPt?: number;
+  tableWidthPt?: number;
+  plannedElements?: PlannedVisualElementPlacement[];
 }
 
 export interface ImagePagePlan<TLine = unknown> {
@@ -117,6 +138,7 @@ export interface ImagePagePlan<TLine = unknown> {
   bankDetailsPosition: BankDetailsPosition | null;
   bankReservedPt: number;
   bankGeometry: ResolvedBankDetailsGeometry;
+  visualGeometry?: ResolvedDocumentVisualGeometry;
   visibility: ImageExportVisibility;
   columns: ImageExportColumnSpec[];
   pages: PlannedImagePage<TLine>[];
@@ -131,6 +153,19 @@ function mmToPt(mm: number): number {
 
 function mmToPx(mm: number, dpi: number): number {
   return Math.round((mm / MM_PER_INCH) * dpi);
+}
+
+function resolveCanvasFontFamily(family: VisualTextFontFamily): string {
+  if (family === 'serif') {
+    return `Georgia, 'Times New Roman', 'Noto Sans Kannada', serif`;
+  }
+  if (family === 'mono') {
+    return `'JetBrains Mono', ui-monospace, Menlo, Consolas, 'Noto Sans Kannada', monospace`;
+  }
+  if (family === 'noto-kannada') {
+    return `'Noto Sans Kannada', 'Plus Jakarta Sans', Arial, sans-serif`;
+  }
+  return `'Plus Jakarta Sans', 'Noto Sans Kannada', Arial, sans-serif`;
 }
 
 /**
@@ -1045,6 +1080,826 @@ export function planImageExportPages(
     activePage.cursorPt += bankBelowSigH;
   }
 
+  const useVisual = Boolean(layout.visualLayoutEnabled);
+  const docVisualGeo = useVisual ? resolveDocumentVisualGeometry(layout) : undefined;
+
+  if (useVisual && docVisualGeo) {
+    const els = docVisualGeo.elements;
+    const visualTableGeo = els.tableHeadings;
+    const visualTableXPt = visualTableGeo.xPt;
+    const visualTableWidthPt = Math.max(100, visualTableGeo.widthPt);
+    const visualColumns =
+      docPayload.type === 'RECEIPT'
+        ? []
+        : resolveImageExportColumns(layout, visualTableWidthPt);
+    const visualDescColWidthPt =
+      visualColumns.find((c) => c.key === 'desc')?.width || visualTableWidthPt * 0.42;
+
+    const visualFooterGeo = els.footer;
+    const resolvedVisualFooterYPt = visibility.showFooter
+      ? Math.min(bottomPt - 12, Math.max(topPt + 60, visualFooterGeo.yPt))
+      : bottomPt;
+    const visualFooterTopPt = visibility.showFooter
+      ? Math.max(topPt + 60, Math.min(bottomPt - 24, resolvedVisualFooterYPt - 6))
+      : Math.max(topPt + 60, bottomPt - 4);
+
+    // Build exact Page-1 header/metadata visual placements
+    const page1HeaderPlacements: PlannedVisualElementPlacement[] = [];
+    const headerOverlapBottoms: number[] = [];
+    const registerHeaderPlacement = (
+      key: VisualElementKey,
+      measuredHPt: number
+    ) => {
+      const el = els[key];
+      const hPt = Math.max(el.heightPt, measuredHPt);
+      page1HeaderPlacements.push({
+        key,
+        xPt: el.xPt,
+        yPt: el.yPt,
+        widthPt: el.widthPt,
+        heightPt: hPt,
+        align: el.align,
+        visible: true,
+      });
+      const overlapsTableX =
+        el.xPt < visualTableXPt + visualTableWidthPt && el.xPt + el.widthPt > visualTableXPt;
+      if (overlapsTableX && el.yPt < visualTableGeo.yPt) {
+        headerOverlapBottoms.push(el.yPt + hPt);
+      }
+    };
+
+    if (hasLogo) {
+      registerHeaderPlacement('logo', els.logo.heightPt);
+    }
+    if (visibility.showCompanyName) {
+      const t = els.companyName.typography;
+      const nameLines = wrapTextByWidth(companyName, els.companyName.widthPt, (s) =>
+        measurePt(s, t.fontSizePt, t.fontWeight)
+      );
+      let h = Math.max(1, nameLines.length) * Math.max(12, t.fontSizePt * t.lineHeight);
+      if (effectiveProfile?.legalName && effectiveProfile.legalName !== companyName) {
+        const legalLines = wrapTextByWidth(effectiveProfile.legalName, els.companyName.widthPt, (s) =>
+          measurePt(s, Math.max(7.5, t.fontSizePt - 4), false)
+        );
+        h += Math.max(1, legalLines.length) * 11;
+      }
+      registerHeaderPlacement('companyName', h);
+    }
+    if (visibility.showCompanyHeader) {
+      const t = els.companyHeader.typography;
+      const step = Math.max(10, t.fontSizePt * t.lineHeight);
+      let h = 0;
+      if (layout.showCompanyContact) {
+        for (const addrLine of formatCompanyAddressLines(effectiveProfile)) {
+          const wrapped = wrapTextByWidth(addrLine, els.companyHeader.widthPt, (s) =>
+            measurePt(s, t.fontSizePt, t.fontWeight)
+          );
+          h += Math.max(1, wrapped.length) * step;
+        }
+        const contactLine = resolveCompanyContactParts(effectiveProfile).join('  •  ');
+        if (contactLine) {
+          const wrapped = wrapTextByWidth(contactLine, els.companyHeader.widthPt, (s) =>
+            measurePt(s, t.fontSizePt, t.fontWeight)
+          );
+          h += Math.max(1, wrapped.length) * step;
+        }
+      }
+      const resolvedTaxId = resolveCompanyTaxId(effectiveProfile);
+      if (layout.showCompanyTaxId && resolvedTaxId) {
+        h += step;
+      }
+      registerHeaderPlacement('companyHeader', h);
+    }
+    if (visibility.showDocumentTitle) {
+      const t = els.documentTitle.typography;
+      const titleLines = wrapTextByWidth(
+        (
+          (docPayload.type !== 'RECEIPT' && docPayload.data.documentTitle?.trim()) ||
+          layout.customDocumentTitle?.trim() ||
+          formatLabel(
+            docPayload.type === 'QUOTATION'
+              ? 'quotation'
+              : docPayload.type === 'INVOICE'
+              ? 'invoice'
+              : 'receipt',
+            layout.language
+          )
+        ).toUpperCase(),
+        els.documentTitle.widthPt,
+        (s) => measurePt(s, t.fontSizePt, t.fontWeight)
+      );
+      registerHeaderPlacement(
+        'documentTitle',
+        Math.max(1, titleLines.length) * Math.max(14, t.fontSizePt * t.lineHeight)
+      );
+    }
+    if (visibility.showDocumentNumber) {
+      const t = els.documentNumber.typography;
+      registerHeaderPlacement('documentNumber', Math.max(22, t.fontSizePt * t.lineHeight + 12));
+    }
+    if (visibility.showCustomerDetails) {
+      const t = els.customerDetails.typography;
+      const step = Math.max(10.5, t.fontSizePt * t.lineHeight);
+      const partyLines: string[] = [docPayload.data.customerName || ''];
+      if (docPayload.type !== 'RECEIPT') {
+        if (layout.showCustomerAddress && docPayload.data.customerAddress) {
+          partyLines.push(docPayload.data.customerAddress);
+        }
+        if (layout.showCustomerContact) {
+          const cLine = [docPayload.data.customerEmail, docPayload.data.customerPhone]
+            .filter(Boolean)
+            .join(' • ');
+          if (cLine) partyLines.push(cLine);
+        }
+        if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
+          partyLines.push(`Tax ID: ${docPayload.data.customerTaxId}`);
+        }
+      }
+      const wrappedParty = partyLines.flatMap((l) =>
+        wrapTextByWidth(l, Math.max(40, els.customerDetails.widthPt - 14), (s) =>
+          measurePt(s, t.fontSizePt, t.fontWeight)
+        )
+      );
+      registerHeaderPlacement('customerDetails', 18 + Math.max(1, wrappedParty.length) * step);
+    }
+    if (visibility.showDates) {
+      const t = els.dates.typography;
+      const step = Math.max(11.5, t.fontSizePt * t.lineHeight);
+      const metaRowCount =
+        docPayload.type === 'RECEIPT'
+          ? 4 + (docPayload.data.referenceNumber ? 1 : 0)
+          : 4;
+      registerHeaderPlacement('dates', 14 + metaRowCount * step);
+    }
+
+    const lowestOverlapHeaderBottomPt =
+      headerOverlapBottoms.length > 0 ? Math.max(...headerOverlapBottoms) : 0;
+    const visualPage1TableStartYPt =
+      lowestOverlapHeaderBottomPt > visualTableGeo.yPt - 2
+        ? Math.min(visualFooterTopPt - 40, lowestOverlapHeaderBottomPt + 4)
+        : visualTableGeo.yPt;
+
+    const visualRowHeightsPt = allItems.map((rawItem) => {
+      if (docPayload.type === 'RECEIPT') {
+        return 20;
+      }
+      const line = rawItem as (typeof docPayload.data.lines)[number];
+      const descLines = wrapTextByWidth(
+        line.itemDescription || '',
+        Math.max(40, visualDescColWidthPt - 10),
+        (s) => measurePt(s, 8.5, false)
+      );
+      return Math.max(18, Math.max(1, descLines.length) * 11 + rowPadPt * 2);
+    });
+
+    interface VisualMutablePage {
+      lines: unknown[];
+      tableStartYPt: number;
+      includeBankAndTotals: boolean;
+      includeBankBottomRight: boolean;
+      includeBankAboveTerms: boolean;
+      includeBankBelowTerms: boolean;
+      includeBankBelowSignature: boolean;
+      includeQrAboveTerms: boolean;
+      notesHeading: boolean;
+      notesLines: string[];
+      termsHeading: boolean;
+      termsLines: string[];
+      includeQrAndSignature: boolean;
+      cursorPt: number;
+      plannedElements: PlannedVisualElementPlacement[];
+    }
+
+    const makeVisualPage = (isFirst: boolean): VisualMutablePage => ({
+      lines: [],
+      tableStartYPt: isFirst ? visualPage1TableStartYPt : continuationStartY,
+      includeBankAndTotals: false,
+      includeBankBottomRight: false,
+      includeBankAboveTerms: false,
+      includeBankBelowTerms: false,
+      includeBankBelowSignature: false,
+      includeQrAboveTerms: false,
+      notesHeading: false,
+      notesLines: [],
+      termsHeading: false,
+      termsLines: [],
+      includeQrAndSignature: false,
+      cursorPt: isFirst ? visualPage1TableStartYPt : continuationStartY,
+      plannedElements: isFirst ? [...page1HeaderPlacements] : [],
+    });
+
+    const vPages: VisualMutablePage[] = [makeVisualPage(true)];
+    let vActive = vPages[0];
+
+    // Paginate line items / receipt allocations starting at exact tableHeadings Y
+    if (allItems.length > 0) {
+      if (
+        vActive.cursorPt + tableHeaderH + visualRowHeightsPt[0] > visualFooterTopPt &&
+        vPages.length === 1 &&
+        vActive.cursorPt > topPt + 40
+      ) {
+        vActive = makeVisualPage(false);
+        vPages.push(vActive);
+      }
+
+      let tableOpen = false;
+      for (let i = 0; i < allItems.length; i++) {
+        const rowH = visualRowHeightsPt[i];
+        const neededH = (tableOpen ? 0 : tableHeaderH) + rowH;
+        if (
+          vActive.cursorPt + neededH > visualFooterTopPt &&
+          (vActive.lines.length > 0 || vPages.length > 1 || vActive.cursorPt > continuationStartY)
+        ) {
+          if (vActive.lines.length > 0) {
+            vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 8);
+          }
+          vActive = makeVisualPage(false);
+          vPages.push(vActive);
+          tableOpen = false;
+        }
+        if (!tableOpen) {
+          vActive.tableStartYPt = vActive.cursorPt;
+          vActive.plannedElements.push({
+            key: 'tableHeadings',
+            xPt: visualTableXPt,
+            yPt: vActive.cursorPt,
+            widthPt: visualTableWidthPt,
+            heightPt: Math.max(visualTableGeo.heightPt, tableHeaderH),
+            align: visualTableGeo.align,
+            visible: visibility.showTableHeadings,
+          });
+          vActive.cursorPt += tableHeaderH;
+          tableOpen = true;
+        }
+        vActive.lines.push(allItems[i]);
+        vActive.cursorPt += rowH;
+      }
+      if (vActive.lines.length > 0) {
+        vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 10);
+      }
+    } else {
+      // Even with 0 lines, record tableHeadings position on Page 1
+      vActive.plannedElements.push({
+        key: 'tableHeadings',
+        xPt: visualTableXPt,
+        yPt: vActive.tableStartYPt,
+        widthPt: visualTableWidthPt,
+        heightPt: visualTableGeo.heightPt,
+        align: visualTableGeo.align,
+        visible: visibility.showTableHeadings,
+      });
+    }
+
+    // Measure post-table blocks using their exact configured widths & typography
+    const totalsGeo = els.financialTotals;
+    const visualTotalsHPt = visibility.showFinancialTotals
+      ? Math.max(totalsGeo.heightPt, totalsBoxH)
+      : 0;
+
+    const bankIsBesideTotals = Boolean(
+      bankBlock &&
+        visibility.showFinancialTotals &&
+        bankZone === 'beside-totals' &&
+        Math.abs(els.bankDetails.yMm - totalsGeo.yMm) <= 12 &&
+        els.bankDetails.xMm < totalsGeo.xMm
+    );
+    const visualBankInitialWPt = bankBlock
+      ? bankIsBesideTotals
+        ? Math.min(bankBoxGeoPt.bankBesideWidth, Math.max(72, totalsGeo.xPt - els.bankDetails.xPt - 8))
+        : els.bankDetails.widthPt
+      : 0;
+    const visualBankHPt = bankBlock
+      ? measureBankBlockPt(bankBlock, visualBankInitialWPt)
+      : 0;
+
+    const termsGeo = els.termsAndConditions;
+    const termsBodyPt = termsGeo.typography.fontSizePt;
+    const termsWeight = termsGeo.typography.fontWeight;
+    const termsLineStepPt = Math.max(10.5, termsBodyPt * termsGeo.typography.lineHeight);
+    const vNotesWrapped = notesText
+      ? wrapTextByWidth(notesText, Math.max(60, termsGeo.widthPt), (s) =>
+          measurePt(s, termsBodyPt, termsWeight)
+        )
+      : [];
+    const vTermsWrapped =
+      visibility.showTermsAndConditions && termsText
+        ? wrapTextByWidth(termsText, Math.max(60, termsGeo.widthPt), (s) =>
+            measurePt(s, termsBodyPt, termsWeight)
+          )
+        : [];
+    const hasVisualTermsOrNotes = vNotesWrapped.length > 0 || vTermsWrapped.length > 0;
+    const visualTermsHPt = hasVisualTermsOrNotes
+      ? Math.max(
+          termsGeo.heightPt,
+          (vNotesWrapped.length > 0 ? 11 + vNotesWrapped.length * termsLineStepPt + 5 : 0) +
+            (vTermsWrapped.length > 0 ? 11 + vTermsWrapped.length * termsLineStepPt + 6 : 0)
+        )
+      : 0;
+
+    const visualQrBoxWPt = effectiveShowQr ? qrBoxWPt : 0;
+    const visualQrBoxHPt = effectiveShowQr ? qrBoxH : 0;
+    const visualSealHPt = hasSeal ? els.seal.heightPt : 0;
+    const visualSigImgHPt = hasSigImage ? els.signature.heightPt : 0;
+    const visualSigLabelHPt = visibility.showSignatoryLabels
+      ? Math.max(
+          els.signatoryLabels.heightPt,
+          10 +
+            Math.max(11, els.signatoryLabels.typography.fontSizePt * els.signatoryLabels.typography.lineHeight) +
+            (sigTitle ? 10 : 0)
+        )
+      : 0;
+
+    const postInputs: PostTableVisualBlockInput[] = [];
+    if (visibility.showFinancialTotals) {
+      postInputs.push({
+        key: 'financialTotals',
+        xMm: totalsGeo.xMm,
+        yMm: totalsGeo.yMm,
+        widthMm: totalsGeo.widthMm,
+        heightMm: visualTotalsHPt / PT_PER_MM,
+      });
+    }
+    if (bankBlock) {
+      postInputs.push({
+        key: 'bankDetails',
+        xMm: els.bankDetails.xMm,
+        yMm: els.bankDetails.yMm,
+        widthMm: visualBankInitialWPt / PT_PER_MM,
+        heightMm: visualBankHPt / PT_PER_MM,
+      });
+    }
+    if (hasVisualTermsOrNotes) {
+      postInputs.push({
+        key: 'termsAndConditions',
+        xMm: termsGeo.xMm,
+        yMm: termsGeo.yMm,
+        widthMm: termsGeo.widthMm,
+        heightMm: visualTermsHPt / PT_PER_MM,
+      });
+    }
+    if (effectiveShowQr) {
+      postInputs.push({
+        key: 'paymentQr',
+        xMm: qrGeo.xMm,
+        yMm: qrGeo.yMm,
+        widthMm: visualQrBoxWPt / PT_PER_MM,
+        heightMm: visualQrBoxHPt / PT_PER_MM,
+      });
+    }
+    if (hasSeal) {
+      postInputs.push({
+        key: 'seal',
+        xMm: els.seal.xMm,
+        yMm: els.seal.yMm,
+        widthMm: els.seal.widthMm,
+        heightMm: visualSealHPt / PT_PER_MM,
+      });
+    }
+    if (hasSigImage) {
+      postInputs.push({
+        key: 'signature',
+        xMm: els.signature.xMm,
+        yMm: els.signature.yMm,
+        widthMm: els.signature.widthMm,
+        heightMm: visualSigImgHPt / PT_PER_MM,
+      });
+    }
+    if (visibility.showSignatoryLabels) {
+      postInputs.push({
+        key: 'signatoryLabels',
+        xMm: els.signatoryLabels.xMm,
+        yMm: els.signatoryLabels.yMm,
+        widthMm: els.signatoryLabels.widthMm,
+        heightMm: visualSigLabelHPt / PT_PER_MM,
+      });
+    }
+
+    let placedOnPage1Exactly = false;
+    if (vPages.length === 1 && postInputs.length > 0) {
+      const tableEndYMm = vActive.cursorPt / PT_PER_MM;
+      const placement = resolvePostTableVisualPlacement({
+        blocks: postInputs,
+        tableBottomMm: tableEndYMm,
+        footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
+        continuationStartYMm: continuationStartY / PT_PER_MM,
+      });
+
+      // Compute final heights & check fit on Page 1 (allowing safe upward clamp for single-page blocks placed too close to footer when space exists above)
+      const candidatePlacements: Array<{
+        key: VisualElementKey;
+        xPt: number;
+        yPt: number;
+        widthPt: number;
+        heightPt: number;
+        align: 'left' | 'center' | 'right';
+      }> = [];
+
+      let fitsPage1 = placement.fitsOnCurrentPage;
+      for (const b of placement.blocks) {
+        let wPt = b.key === 'paymentQr' ? visualQrBoxWPt : mmToPt(b.placedWidthMm);
+        let hPt = mmToPt(b.heightMm);
+        let xPt = mmToPt(b.xMm);
+        if (b.key === 'paymentQr') {
+          xPt = Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(qrGeo.xMm)));
+        }
+        if (b.key === 'bankDetails' && bankBlock) {
+          if (bankIsBesideTotals) {
+            wPt = Math.min(wPt, visualBankInitialWPt);
+          }
+          hPt = measureBankBlockPt(bankBlock, wPt);
+        }
+        const yPt = mmToPt(b.placedYMm);
+        if (yPt + hPt > visualFooterTopPt + 0.25) {
+          fitsPage1 = false;
+        }
+        candidatePlacements.push({
+          key: b.key,
+          xPt,
+          yPt,
+          widthPt: wPt,
+          heightPt: hPt,
+          align: els[b.key].align,
+        });
+      }
+
+      // If overflow happened ONLY because a block's saved yMm was pushed near the bottom margin
+      // (while all blocks fit vertically between tableEnd and visualFooterTopPt), safely clamp it above footerTopPt
+      if (!fitsPage1 && candidatePlacements.length > 0) {
+        const clampedCandidates = candidatePlacements.map((c) => {
+          const maxSafeY = visualFooterTopPt - c.heightPt;
+          const clampedY = c.yPt > maxSafeY ? Math.max(vActive.cursorPt, maxSafeY) : c.yPt;
+          return { ...c, yPt: clampedY };
+        });
+        const allAboveFooter = clampedCandidates.every((c) => c.yPt + c.heightPt <= visualFooterTopPt + 0.25);
+        // Check no pair of non-side-by-side blocks collides vertically after clamping
+        let hasVerticalCollision = false;
+        for (let i = 0; i < clampedCandidates.length && !hasVerticalCollision; i++) {
+          for (let j = i + 1; j < clampedCandidates.length; j++) {
+            const a = clampedCandidates[i];
+            const b = clampedCandidates[j];
+            const overlapX = a.xPt < b.xPt + b.widthPt - 2 && a.xPt + a.widthPt > b.xPt + 2;
+            const overlapY = a.yPt < b.yPt + b.heightPt - 2 && a.yPt + a.heightPt > b.yPt + 2;
+            if (overlapX && overlapY) {
+              hasVerticalCollision = true;
+              break;
+            }
+          }
+        }
+        if (allAboveFooter && !hasVerticalCollision) {
+          candidatePlacements.splice(0, candidatePlacements.length, ...clampedCandidates);
+          fitsPage1 = true;
+        }
+      }
+
+      if (fitsPage1) {
+        placedOnPage1Exactly = true;
+        let maxBottom = vActive.cursorPt;
+        for (const c of candidatePlacements) {
+          vActive.plannedElements.push({
+            key: c.key,
+            xPt: c.xPt,
+            yPt: c.yPt,
+            widthPt: c.widthPt,
+            heightPt: c.heightPt,
+            align: c.align,
+            visible: true,
+          });
+          maxBottom = Math.max(maxBottom, c.yPt + c.heightPt);
+          if (c.key === 'financialTotals') {
+            vActive.includeBankAndTotals = true;
+          } else if (c.key === 'bankDetails') {
+            if (bankZone === 'beside-totals') vActive.includeBankAndTotals = true;
+            else if (bankZone === 'below-totals') vActive.includeBankBottomRight = true;
+            else if (bankZone === 'above-terms') vActive.includeBankAboveTerms = true;
+            else if (bankZone === 'below-terms') vActive.includeBankBelowTerms = true;
+            else if (bankZone === 'below-signature') vActive.includeBankBelowSignature = true;
+          } else if (c.key === 'paymentQr') {
+            if (qrGeo.placementZone === 'above-terms') vActive.includeQrAboveTerms = true;
+            else vActive.includeQrAndSignature = true;
+          } else if (c.key === 'termsAndConditions') {
+            if (vNotesWrapped.length > 0) {
+              vActive.notesHeading = true;
+              vActive.notesLines = [...vNotesWrapped];
+            }
+            if (vTermsWrapped.length > 0) {
+              vActive.termsHeading = true;
+              vActive.termsLines = [...vTermsWrapped];
+            }
+          } else if (c.key === 'seal' || c.key === 'signature' || c.key === 'signatoryLabels') {
+            vActive.includeQrAndSignature = true;
+          }
+        }
+        vActive.cursorPt = Math.min(visualFooterTopPt, maxBottom);
+      }
+    }
+
+    if (!placedOnPage1Exactly && postInputs.length > 0) {
+      // Multi-page continuation placement: NEVER apply Page-1 yMm to Page 2+; preserve X, W, align & typography
+      const ensureVisualSpace = (reqPt: number) => {
+        if (reqPt <= 0) return;
+        if (vActive.cursorPt + reqPt > visualFooterTopPt && vActive.cursorPt > continuationStartY) {
+          vActive = makeVisualPage(false);
+          vPages.push(vActive);
+        }
+      };
+
+      type FlowItem = {
+        sortYMm: number;
+        kind: 'bank-and-totals' | 'single' | 'terms-paginated' | 'sig-cluster';
+        key?: VisualElementKey;
+      };
+      const flowItems: FlowItem[] = [];
+      const handled = new Set<VisualElementKey>();
+
+      if (bankIsBesideTotals && bankBlock && visibility.showFinancialTotals) {
+        flowItems.push({
+          sortYMm: Math.min(els.bankDetails.yMm, totalsGeo.yMm),
+          kind: 'bank-and-totals',
+        });
+        handled.add('bankDetails');
+        handled.add('financialTotals');
+      }
+
+      // Group seal/signature/signatoryLabels when they occupy the same signature cluster
+      const sigKeys: VisualElementKey[] = [];
+      if (hasSeal) sigKeys.push('seal');
+      if (hasSigImage) sigKeys.push('signature');
+      if (visibility.showSignatoryLabels) sigKeys.push('signatoryLabels');
+      if (sigKeys.length > 0) {
+        const minSigYMm = Math.min(...sigKeys.map((k) => els[k].yMm));
+        const maxSigYMm = Math.max(...sigKeys.map((k) => els[k].yMm));
+        if (maxSigYMm - minSigYMm <= 40) {
+          flowItems.push({ sortYMm: minSigYMm, kind: 'sig-cluster' });
+          sigKeys.forEach((k) => handled.add(k));
+        }
+      }
+
+      for (const inp of postInputs) {
+        if (handled.has(inp.key)) continue;
+        if (inp.key === 'termsAndConditions') {
+          flowItems.push({ sortYMm: els.termsAndConditions.yMm, kind: 'terms-paginated' });
+        } else {
+          flowItems.push({ sortYMm: els[inp.key].yMm, kind: 'single', key: inp.key });
+        }
+      }
+      flowItems.sort((a, b) => a.sortYMm - b.sortYMm);
+
+      for (const item of flowItems) {
+        if (item.kind === 'bank-and-totals' && bankBlock) {
+          const rowH = Math.max(visualBankHPt, visualTotalsHPt);
+          ensureVisualSpace(rowH + 10);
+          const rowY = vActive.cursorPt;
+          vActive.includeBankAndTotals = true;
+          vActive.plannedElements.push({
+            key: 'bankDetails',
+            xPt: bankBoxGeoPt.bankBoxX,
+            yPt: rowY,
+            widthPt: visualBankInitialWPt,
+            heightPt: visualBankHPt,
+            align: els.bankDetails.align,
+            visible: true,
+          });
+          vActive.plannedElements.push({
+            key: 'financialTotals',
+            xPt: totalsGeo.xPt,
+            yPt: rowY,
+            widthPt: totalsGeo.widthPt,
+            heightPt: visualTotalsHPt,
+            align: totalsGeo.align,
+            visible: true,
+          });
+          vActive.cursorPt = Math.min(visualFooterTopPt, rowY + rowH + 10);
+        } else if (item.kind === 'terms-paginated') {
+          // Paginate notes & terms line-by-line strictly within termsGeo.widthPt and above visualFooterTopPt
+          if (vNotesWrapped.length > 0) {
+            let idx = 0;
+            while (idx < vNotesWrapped.length) {
+              const headingH = 11;
+              if (vActive.cursorPt + headingH + termsLineStepPt > visualFooterTopPt) {
+                vActive = makeVisualPage(false);
+                vPages.push(vActive);
+              }
+              const startY = vActive.cursorPt;
+              vActive.notesHeading = true;
+              vActive.cursorPt += headingH;
+              const pageNotes: string[] = [];
+              while (idx < vNotesWrapped.length && vActive.cursorPt + termsLineStepPt <= visualFooterTopPt) {
+                pageNotes.push(vNotesWrapped[idx]);
+                vActive.notesLines.push(vNotesWrapped[idx]);
+                vActive.cursorPt += termsLineStepPt;
+                idx++;
+              }
+              vActive.plannedElements.push({
+                key: 'termsAndConditions',
+                xPt: termsGeo.xPt,
+                yPt: startY,
+                widthPt: termsGeo.widthPt,
+                heightPt: Math.max(12, vActive.cursorPt - startY),
+                align: termsGeo.align,
+                visible: true,
+              });
+              if (idx >= vNotesWrapped.length) {
+                vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 5);
+              }
+            }
+          }
+          if (vTermsWrapped.length > 0) {
+            let idx = 0;
+            while (idx < vTermsWrapped.length) {
+              const headingH = 11;
+              if (vActive.cursorPt + headingH + termsLineStepPt > visualFooterTopPt) {
+                vActive = makeVisualPage(false);
+                vPages.push(vActive);
+              }
+              const startY = vActive.cursorPt;
+              vActive.termsHeading = true;
+              vActive.cursorPt += headingH;
+              while (idx < vTermsWrapped.length && vActive.cursorPt + termsLineStepPt <= visualFooterTopPt) {
+                vActive.termsLines.push(vTermsWrapped[idx]);
+                vActive.cursorPt += termsLineStepPt;
+                idx++;
+              }
+              const existingTermsPlacement = vActive.plannedElements.find(
+                (pe) => pe.key === 'termsAndConditions'
+              );
+              if (existingTermsPlacement) {
+                existingTermsPlacement.heightPt = Math.max(
+                  existingTermsPlacement.heightPt,
+                  vActive.cursorPt - existingTermsPlacement.yPt
+                );
+              } else {
+                vActive.plannedElements.push({
+                  key: 'termsAndConditions',
+                  xPt: termsGeo.xPt,
+                  yPt: startY,
+                  widthPt: termsGeo.widthPt,
+                  heightPt: Math.max(12, vActive.cursorPt - startY),
+                  align: termsGeo.align,
+                  visible: true,
+                });
+              }
+              if (idx >= vTermsWrapped.length) {
+                vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 6);
+              }
+            }
+          }
+        } else if (item.kind === 'sig-cluster') {
+          const minClusterYPt = Math.min(...sigKeys.map((k) => els[k].yPt));
+          const maxClusterBottomPt = Math.max(
+            ...sigKeys.map((k) => {
+              const h =
+                k === 'seal'
+                  ? visualSealHPt
+                  : k === 'signature'
+                  ? visualSigImgHPt
+                  : visualSigLabelHPt;
+              return els[k].yPt + h;
+            })
+          );
+          const clusterH = Math.max(18, maxClusterBottomPt - minClusterYPt);
+          ensureVisualSpace(clusterH + 8);
+          const baseY = vActive.cursorPt;
+          vActive.includeQrAndSignature = true;
+          for (const sk of sigKeys) {
+            const h =
+              sk === 'seal'
+                ? visualSealHPt
+                : sk === 'signature'
+                ? visualSigImgHPt
+                : visualSigLabelHPt;
+            const relY = Math.max(0, els[sk].yPt - minClusterYPt);
+            vActive.plannedElements.push({
+              key: sk,
+              xPt: els[sk].xPt,
+              yPt: Math.min(visualFooterTopPt - h, baseY + relY),
+              widthPt: els[sk].widthPt,
+              heightPt: h,
+              align: els[sk].align,
+              visible: true,
+            });
+          }
+          vActive.cursorPt = Math.min(visualFooterTopPt, baseY + clusterH + 8);
+        } else if (item.kind === 'single' && item.key) {
+          const k = item.key;
+          const el = els[k];
+          let wPt = el.widthPt;
+          let hPt = el.heightPt;
+          let xPt = el.xPt;
+          if (k === 'financialTotals') {
+            hPt = visualTotalsHPt;
+          } else if (k === 'bankDetails' && bankBlock) {
+            wPt = els.bankDetails.widthPt;
+            hPt = measureBankBlockPt(bankBlock, wPt);
+          } else if (k === 'paymentQr') {
+            wPt = visualQrBoxWPt;
+            hPt = visualQrBoxHPt;
+            xPt = Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(qrGeo.xMm)));
+          } else if (k === 'signatoryLabels') {
+            hPt = visualSigLabelHPt;
+          }
+          ensureVisualSpace(hPt + 8);
+          const yPt = vActive.cursorPt;
+          vActive.plannedElements.push({
+            key: k,
+            xPt,
+            yPt,
+            widthPt: wPt,
+            heightPt: hPt,
+            align: el.align,
+            visible: true,
+          });
+          if (k === 'financialTotals') vActive.includeBankAndTotals = true;
+          else if (k === 'bankDetails') {
+            if (bankZone === 'beside-totals') vActive.includeBankAndTotals = true;
+            else if (bankZone === 'below-totals') vActive.includeBankBottomRight = true;
+            else if (bankZone === 'above-terms') vActive.includeBankAboveTerms = true;
+            else if (bankZone === 'below-terms') vActive.includeBankBelowTerms = true;
+            else if (bankZone === 'below-signature') vActive.includeBankBelowSignature = true;
+          } else if (k === 'paymentQr') {
+            if (qrGeo.placementZone === 'above-terms') vActive.includeQrAboveTerms = true;
+            else vActive.includeQrAndSignature = true;
+          } else if (k === 'seal' || k === 'signature' || k === 'signatoryLabels') {
+            vActive.includeQrAndSignature = true;
+          }
+          vActive.cursorPt = Math.min(visualFooterTopPt, yPt + hPt + 8);
+        }
+      }
+    }
+
+    // Add footer placement on every page when visible
+    const vTotalPages = vPages.length;
+    for (const vp of vPages) {
+      if (visibility.showFooter) {
+        vp.plannedElements.push({
+          key: 'footer',
+          xPt: visualFooterGeo.xPt,
+          yPt: resolvedVisualFooterYPt,
+          widthPt: visualFooterGeo.widthPt,
+          heightPt: Math.max(visualFooterGeo.heightPt, 14),
+          align: visualFooterGeo.align,
+          visible: true,
+        });
+      }
+    }
+
+    return {
+      widthMm,
+      heightMm,
+      dpi,
+      widthPx,
+      heightPx,
+      effectiveShowQr,
+      effectiveIsDraftPreview: effectiveDraftPreview,
+      qrReservedPt,
+      qrStackedAboveSignature:
+        effectiveShowQr &&
+        visibility.showSignatureBlock &&
+        (qrGeo.placementZone === 'above-signature' || qrCollidesWithSigOrSeal),
+      qrGeometry: qrGeo,
+      effectiveShowBankDetails: Boolean(bankBlock),
+      bankDetailsPosition: bankPos,
+      bankReservedPt: visualBankHPt,
+      bankGeometry: bankGeo,
+      visualGeometry: docVisualGeo,
+      visibility,
+      columns: visualColumns,
+      pages: vPages.map((p, idx) => ({
+        pageNumber: idx + 1,
+        totalPages: vTotalPages,
+        lines: p.lines,
+        includeSummaryAndFooter:
+          p.includeBankAndTotals ||
+          p.includeBankBottomRight ||
+          p.includeBankAboveTerms ||
+          p.includeBankBelowTerms ||
+          p.includeBankBelowSignature ||
+          p.includeQrAboveTerms ||
+          p.notesLines.length > 0 ||
+          p.termsLines.length > 0 ||
+          p.includeQrAndSignature ||
+          idx === vTotalPages - 1,
+        includeBankAndTotals: p.includeBankAndTotals,
+        includeBankBottomRight: p.includeBankBottomRight,
+        includeBankAboveTerms: p.includeBankAboveTerms,
+        includeBankBelowTerms: p.includeBankBelowTerms,
+        includeBankBelowSignature: p.includeBankBelowSignature,
+        includeQrAboveTerms: p.includeQrAboveTerms,
+        notesHeading: p.notesHeading,
+        notesLines: p.notesLines,
+        termsHeading: p.termsHeading,
+        termsLines: p.termsLines,
+        includeQrAndSignature: p.includeQrAndSignature,
+        maxContentBottomPt: Math.min(p.cursorPt, visualFooterTopPt),
+        footerTopPt: visualFooterTopPt,
+        visualMode: true,
+        tableXPt: visualTableXPt,
+        tableStartYPt: p.tableStartYPt,
+        tableWidthPt: visualTableWidthPt,
+        plannedElements: p.plannedElements,
+      })),
+    };
+  }
+
   const totalPages = pages.length;
   return {
     widthMm,
@@ -1367,6 +2222,769 @@ export async function generateDocumentImageExport(
     const contentW = right - left;
     const footerTopPx = pt(page.footerTopPt);
     let y = top;
+
+    // Visual Layout Designer mode: draw every planned element at its exact unified coordinates
+    if (page.visualMode && plan.visualGeometry && page.plannedElements) {
+      const vEls = plan.visualGeometry.elements;
+      const placedMap = new Map<VisualElementKey, PlannedVisualElementPlacement>();
+      for (const pe of page.plannedElements) {
+        if (!placedMap.has(pe.key)) {
+          placedMap.set(pe.key, pe);
+        }
+      }
+
+      const fontStrFor = (key: VisualElementKey, overrideSizePt?: number, overrideWeight?: string) => {
+        const t = vEls[key].typography;
+        const fSize = overrideSizePt ?? t.fontSizePt;
+        const fWeight = overrideWeight ?? t.fontWeight;
+        return `${fWeight} ${pt(fSize)}px ${resolveCanvasFontFamily(t.fontFamily)}`;
+      };
+      const wrapForVisual = (
+        key: VisualElementKey,
+        text: string,
+        maxWidthPx: number,
+        overrideSizePt?: number,
+        overrideWeight?: string
+      ): string[] => {
+        ctx.font = fontStrFor(key, overrideSizePt, overrideWeight);
+        return wrapTextByWidth(text, maxWidthPx / scale, (s) => ctx.measureText(s).width / scale);
+      };
+      const anchorXFor = (xPx: number, wPx: number, align: 'left' | 'center' | 'right', padPx = 0) =>
+        align === 'center' ? xPx + wPx / 2 : align === 'right' ? xPx + wPx - padPx : xPx + padPx;
+
+      // Optional top margin strip (Page 1) or continuation banner (Page 2+) without shifting Page-1 yMm
+      if (page.pageNumber === 1 && (layout.headerText || effectiveDraftPreview || resolvedCopyLabel)) {
+        const stripY = Math.max(pt(3), top - pt(12));
+        ctx.font = `600 ${pt(7.5)}px ${sansFont}`;
+        ctx.fillStyle = '#475569';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'left';
+        const parts = [
+          layout.headerText || null,
+          effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+          resolvedCopyLabel,
+        ].filter(Boolean);
+        ctx.fillText(parts.join('  |  '), left, stripY);
+      } else if (page.pageNumber > 1) {
+        ctx.font = `700 ${pt(8)}px ${sansFont}`;
+        ctx.fillStyle = '#64748b';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `${companyName}  •  ${resolvedTitle.toUpperCase()}  •  ${docNumber || 'DRAFT PREVIEW'} (Page ${page.pageNumber} of ${page.totalPages})`,
+          left,
+          top
+        );
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.5));
+        ctx.beginPath();
+        ctx.moveTo(left, top + pt(13));
+        ctx.lineTo(right, top + pt(13));
+        ctx.stroke();
+      }
+
+      // 1. Logo
+      const pLogo = placedMap.get('logo');
+      if (pLogo && logoImg && visibility.showLogo) {
+        const lx = pt(pLogo.xPt);
+        const ly = pt(pLogo.yPt);
+        const lw = pt(pLogo.widthPt);
+        const lh = pt(pLogo.heightPt);
+        if (vEls.logo.lockAspectRatio) {
+          drawContainedImage(ctx, logoImg, lx, ly, lw, lh, pLogo.align);
+        } else {
+          ctx.drawImage(logoImg, lx, ly, lw, lh);
+        }
+      }
+
+      // 2. Company Name
+      const pCompName = placedMap.get('companyName');
+      if (pCompName && visibility.showCompanyName) {
+        const t = vEls.companyName.typography;
+        const cx = pt(pCompName.xPt);
+        let cy = pt(pCompName.yPt);
+        const cw = pt(pCompName.widthPt);
+        const ax = anchorXFor(cx, cw, pCompName.align);
+        ctx.fillStyle = '#0f172a';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pCompName.align;
+        const step = pt(Math.max(12, t.fontSizePt * t.lineHeight));
+        for (const line of wrapForVisual('companyName', companyName, cw)) {
+          ctx.font = fontStrFor('companyName');
+          ctx.fillText(line, ax, cy);
+          cy += step;
+        }
+        if (effectiveProfile?.legalName && effectiveProfile.legalName !== companyName) {
+          const subSize = Math.max(7.5, t.fontSizePt - 4);
+          ctx.fillStyle = '#475569';
+          for (const line of wrapForVisual('companyName', effectiveProfile.legalName, cw, subSize, '400')) {
+            ctx.font = fontStrFor('companyName', subSize, '400');
+            ctx.fillText(line, ax, cy);
+            cy += pt(11);
+          }
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 3. Company Header
+      const pCompHeader = placedMap.get('companyHeader');
+      if (pCompHeader && visibility.showCompanyHeader) {
+        const t = vEls.companyHeader.typography;
+        const hx = pt(pCompHeader.xPt);
+        let hy = pt(pCompHeader.yPt);
+        const hw = pt(pCompHeader.widthPt);
+        const ax = anchorXFor(hx, hw, pCompHeader.align);
+        const step = pt(Math.max(10, t.fontSizePt * t.lineHeight));
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pCompHeader.align;
+        if (layout.showCompanyContact) {
+          ctx.fillStyle = '#475569';
+          for (const addrLine of formatCompanyAddressLines(effectiveProfile)) {
+            for (const wrapped of wrapForVisual('companyHeader', addrLine, hw)) {
+              ctx.font = fontStrFor('companyHeader');
+              ctx.fillText(wrapped, ax, hy);
+              hy += step;
+            }
+          }
+          const contactLine = resolveCompanyContactParts(effectiveProfile).join('  •  ');
+          if (contactLine) {
+            for (const wrapped of wrapForVisual('companyHeader', contactLine, hw)) {
+              ctx.font = fontStrFor('companyHeader');
+              ctx.fillText(wrapped, ax, hy);
+              hy += step;
+            }
+          }
+        }
+        const resolvedTaxId = resolveCompanyTaxId(effectiveProfile);
+        if (layout.showCompanyTaxId && resolvedTaxId) {
+          ctx.fillStyle = '#334155';
+          ctx.font = fontStrFor('companyHeader', t.fontSizePt, '600');
+          ctx.fillText(`${formatLabel('taxId', layout.language)}: ${resolvedTaxId}`, ax, hy);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 4. Document Title
+      const pTitle = placedMap.get('documentTitle');
+      if (pTitle && visibility.showDocumentTitle) {
+        const t = vEls.documentTitle.typography;
+        const tx = pt(pTitle.xPt);
+        let ty = pt(pTitle.yPt);
+        const tw = pt(pTitle.widthPt);
+        const ax = anchorXFor(tx, tw, pTitle.align);
+        const step = pt(Math.max(14, t.fontSizePt * t.lineHeight));
+        ctx.fillStyle = '#0f172a';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pTitle.align;
+        for (const wrapped of wrapForVisual('documentTitle', resolvedTitle.toUpperCase(), tw)) {
+          ctx.font = fontStrFor('documentTitle');
+          ctx.fillText(wrapped, ax, ty);
+          ty += step;
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 5. Document Number
+      const pDocNum = placedMap.get('documentNumber');
+      if (pDocNum && visibility.showDocumentNumber) {
+        const t = vEls.documentNumber.typography;
+        const nx = pt(pDocNum.xPt);
+        const ny = pt(pDocNum.yPt);
+        const nw = pt(pDocNum.widthPt);
+        const nh = pt(pDocNum.heightPt);
+        const ax = anchorXFor(nx, nw, pDocNum.align, pt(6));
+        ctx.fillStyle = '#f1f5f9';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.fillRect(nx, ny, nw, nh);
+        ctx.strokeRect(nx, ny, nw, nh);
+        const numLabelKey: DocumentPrintLabelKey =
+          docPayload.type === 'QUOTATION'
+            ? 'quotationNumber'
+            : docPayload.type === 'INVOICE'
+            ? 'invoiceNumber'
+            : 'receiptNumber';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pDocNum.align;
+        ctx.font = `600 ${pt(Math.max(6.5, t.fontSizePt - 2))}px ${resolveCanvasFontFamily(t.fontFamily)}`;
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(formatLabel(numLabelKey, layout.language).toUpperCase(), ax, ny + pt(4));
+        ctx.font = fontStrFor('documentNumber');
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(docNumber || 'DRAFT PREVIEW', ax, ny + pt(13));
+        ctx.textAlign = 'left';
+      }
+
+      // 6. Customer Details
+      const pCust = placedMap.get('customerDetails');
+      if (pCust && visibility.showCustomerDetails) {
+        const t = vEls.customerDetails.typography;
+        const bx = pt(pCust.xPt);
+        const by = pt(pCust.yPt);
+        const bw = pt(pCust.widthPt);
+        const bh = pt(pCust.heightPt);
+        const ax = anchorXFor(bx, bw, pCust.align, pt(7));
+        ctx.fillStyle = '#f8fafc';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pCust.align;
+        let py = by + pt(6);
+        const partyHeadingKey: DocumentPrintLabelKey =
+          docPayload.type === 'QUOTATION'
+            ? 'quotedFor'
+            : docPayload.type === 'INVOICE'
+            ? 'billedTo'
+            : 'receivedFrom';
+        ctx.font = `700 ${pt(Math.max(6.5, t.fontSizePt - 1))}px ${resolveCanvasFontFamily(t.fontFamily)}`;
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(formatLabel(partyHeadingKey, layout.language).toUpperCase(), ax, py);
+        py += pt(11);
+        const partyLines: string[] = [docPayload.data.customerName];
+        if (docPayload.type !== 'RECEIPT') {
+          if (layout.showCustomerAddress && docPayload.data.customerAddress) {
+            partyLines.push(docPayload.data.customerAddress);
+          }
+          if (layout.showCustomerContact) {
+            const cLine = [docPayload.data.customerEmail, docPayload.data.customerPhone]
+              .filter(Boolean)
+              .join(' • ');
+            if (cLine) partyLines.push(cLine);
+          }
+          if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
+            partyLines.push(`Tax ID: ${docPayload.data.customerTaxId}`);
+          }
+        }
+        const wrappedParty = partyLines.flatMap((l) =>
+          wrapForVisual('customerDetails', l, Math.max(pt(40), bw - pt(14)))
+        );
+        const step = pt(Math.max(10.5, t.fontSizePt * t.lineHeight));
+        wrappedParty.forEach((line, idx) => {
+          ctx.font =
+            idx === 0
+              ? fontStrFor('customerDetails', t.fontSizePt + 0.5, '700')
+              : fontStrFor('customerDetails');
+          ctx.fillStyle = idx === 0 ? '#0f172a' : '#475569';
+          ctx.fillText(line, ax, py);
+          py += step;
+        });
+        ctx.textAlign = 'left';
+      }
+
+      // 7. Dates & Metadata
+      const pDates = placedMap.get('dates');
+      if (pDates && visibility.showDates) {
+        const t = vEls.dates.typography;
+        const mx = pt(pDates.xPt);
+        const myStart = pt(pDates.yPt);
+        const mw = pt(pDates.widthPt);
+        const mh = pt(pDates.heightPt);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.strokeRect(mx, myStart, mw, mh);
+        const metaRows: Array<[string, string]> = [
+          [
+            formatLabel('date', layout.language),
+            docPayload.type === 'QUOTATION'
+              ? docPayload.data.quotationDate
+              : docPayload.type === 'INVOICE'
+              ? docPayload.data.invoiceDate
+              : docPayload.data.receiptDate,
+          ],
+        ];
+        if (docPayload.type === 'INVOICE') {
+          metaRows.push([formatLabel('dueDate', layout.language), docPayload.data.dueDate]);
+        } else if (docPayload.type === 'QUOTATION') {
+          metaRows.push([formatLabel('validUntil', layout.language), docPayload.data.validUntilDate]);
+        } else {
+          metaRows.push([
+            formatLabel('paymentMethod', layout.language),
+            docPayload.data.paymentMethod.replace(/_/g, ' '),
+          ]);
+          if (docPayload.data.referenceNumber) {
+            metaRows.push([
+              formatLabel('referenceNumber', layout.language),
+              docPayload.data.referenceNumber,
+            ]);
+          }
+        }
+        metaRows.push([formatLabel('currency', layout.language), docCurrency]);
+        metaRows.push([formatLabel('status', layout.language), docPayload.data.status]);
+        const step = pt(Math.max(11.5, t.fontSizePt * t.lineHeight));
+        let my = myStart + pt(6);
+        ctx.textBaseline = 'top';
+        for (const [k, v] of metaRows) {
+          ctx.textAlign = 'left';
+          ctx.font = fontStrFor('dates', t.fontSizePt, '400');
+          ctx.fillStyle = '#64748b';
+          ctx.fillText(`${k}:`, mx + pt(7), my);
+          ctx.textAlign = 'right';
+          ctx.font = fontStrFor('dates', t.fontSizePt, '600');
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(v, mx + mw - pt(7), my);
+          my += step;
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 8. Items Table at exact tableHeadings X/Y/W
+      const tableX = pt(page.tableXPt ?? vEls.tableHeadings.xPt);
+      const tableW = pt(page.tableWidthPt ?? vEls.tableHeadings.widthPt);
+      const tableRight = tableX + tableW;
+      let tableY = pt(page.tableStartYPt ?? vEls.tableHeadings.yPt);
+      if (page.lines.length > 0) {
+        const headerH = pt(20);
+        const thTypo = vEls.tableHeadings.typography;
+        if (docPayload.type !== 'RECEIPT') {
+          const cols = resolveImageExportColumns(layout, tableW);
+          if (visibility.showTableHeadings) {
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(tableX, tableY, tableW, headerH);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = fontStrFor('tableHeadings', Math.min(thTypo.fontSizePt, 8.5), '700');
+            ctx.textBaseline = 'middle';
+            let cx = tableX;
+            for (const col of cols) {
+              ctx.textAlign = col.align;
+              const tx = col.align === 'right' ? cx + col.width - pt(5) : cx + pt(5);
+              ctx.fillText(col.label, tx, tableY + headerH / 2);
+              cx += col.width;
+            }
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            tableY += headerH;
+          }
+
+          const descCol = cols.find((c) => c.key === 'desc') || cols[1];
+          const rowPad = layout.serviceLayout === 'compact' ? pt(4) : pt(6);
+          page.lines.forEach((rawLine, idx) => {
+            const line = rawLine as (typeof docPayload.data.lines)[number];
+            const descLines = wrapForCtx(
+              line.itemDescription || '',
+              Math.max(pt(40), descCol.width - pt(10)),
+              8.5,
+              false
+            );
+            const rowH = Math.max(pt(18), Math.max(1, descLines.length) * pt(11) + rowPad * 2);
+            if (idx % 2 === 1) {
+              ctx.fillStyle = '#f8fafc';
+              ctx.fillRect(tableX, tableY, tableW, rowH);
+            }
+            ctx.fillStyle = '#0f172a';
+            ctx.textBaseline = 'top';
+            let colX = tableX;
+            for (const col of cols) {
+              if (col.key === 'sn') {
+                ctx.textAlign = 'left';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(String(line.lineNumber || idx + 1), colX + pt(5), tableY + rowPad);
+              } else if (col.key === 'desc') {
+                ctx.textAlign = 'left';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                descLines.forEach((dl, di) => {
+                  ctx.fillText(dl, colX + pt(5), tableY + rowPad + di * pt(11));
+                });
+              } else if (col.key === 'qty') {
+                ctx.textAlign = 'right';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(String(line.quantity), colX + col.width - pt(5), tableY + rowPad);
+              } else if (col.key === 'rate') {
+                ctx.textAlign = 'right';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(fmt(line.unitPrice), colX + col.width - pt(5), tableY + rowPad);
+              } else if (col.key === 'disc') {
+                ctx.textAlign = 'right';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(fmt(line.discountAmount), colX + col.width - pt(5), tableY + rowPad);
+              } else if (col.key === 'tax') {
+                ctx.textAlign = 'right';
+                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+                const taxText =
+                  layout.serviceLayout === 'detailed'
+                    ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
+                    : fmt(line.taxAmount);
+                ctx.fillText(taxText, colX + col.width - pt(5), tableY + rowPad);
+              } else if (col.key === 'amt') {
+                ctx.textAlign = 'right';
+                ctx.font = `600 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(fmt(line.lineTotal), colX + col.width - pt(5), tableY + rowPad);
+              }
+              colX += col.width;
+            }
+            ctx.textAlign = 'left';
+            tableY += rowH;
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = Math.max(1, pt(0.5));
+            ctx.beginPath();
+            ctx.moveTo(tableX, tableY);
+            ctx.lineTo(tableRight, tableY);
+            ctx.stroke();
+          });
+        } else {
+          const cols = [
+            { label: '#', width: tableW * 0.08, align: 'left' as const },
+            {
+              label: formatLabel('invoiceNumber', layout.language).toUpperCase(),
+              width: tableW * 0.42,
+              align: 'left' as const,
+            },
+            {
+              label: formatLabel('grandTotal', layout.language).toUpperCase(),
+              width: tableW * 0.25,
+              align: 'right' as const,
+            },
+            {
+              label: formatLabel('amountPaid', layout.language).toUpperCase(),
+              width: tableW * 0.25,
+              align: 'right' as const,
+            },
+          ];
+          if (visibility.showTableHeadings) {
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(tableX, tableY, tableW, headerH);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = fontStrFor('tableHeadings', Math.min(thTypo.fontSizePt, 8.5), '700');
+            ctx.textBaseline = 'middle';
+            let cx = tableX;
+            for (const col of cols) {
+              ctx.textAlign = col.align;
+              ctx.fillText(
+                col.label,
+                col.align === 'right' ? cx + col.width - pt(5) : cx + pt(5),
+                tableY + headerH / 2
+              );
+              cx += col.width;
+            }
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            tableY += headerH;
+          }
+          page.lines.forEach((rawAlloc, idx) => {
+            const alloc = rawAlloc as (typeof docPayload.data.allocations)[number];
+            const rowH = pt(20);
+            if (idx % 2 === 1) {
+              ctx.fillStyle = '#f8fafc';
+              ctx.fillRect(tableX, tableY, tableW, rowH);
+            }
+            ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(String(idx + 1), tableX + pt(5), tableY + pt(5));
+            ctx.fillText(alloc.invoiceNumber, tableX + cols[0].width + pt(5), tableY + pt(5));
+            ctx.textAlign = 'right';
+            ctx.fillText(
+              fmt(alloc.invoiceTotal),
+              tableX + cols[0].width + cols[1].width + cols[2].width - pt(5),
+              tableY + pt(5)
+            );
+            ctx.font = `600 ${pt(8.5)}px ${sansFont}`;
+            ctx.fillText(fmt(alloc.allocatedAmount), tableRight - pt(5), tableY + pt(5));
+            ctx.textAlign = 'left';
+            tableY += rowH;
+          });
+        }
+      }
+
+      // 9. Financial Totals
+      const pTotals = placedMap.get('financialTotals');
+      if (pTotals && visibility.showFinancialTotals) {
+        const tx = pt(pTotals.xPt);
+        const tyStart = pt(pTotals.yPt);
+        const tw = pt(pTotals.widthPt);
+        const totalRows: Array<{ label: string; value: string; bold?: boolean }> =
+          docPayload.type === 'RECEIPT'
+            ? [
+                { label: formatLabel('amountReceived', layout.language), value: fmt(docPayload.data.amount), bold: true },
+                { label: formatLabel('allocatedTotal', layout.language), value: fmt(docPayload.data.allocatedTotal) },
+                { label: formatLabel('unallocatedCredit', layout.language), value: fmt(docPayload.data.unallocatedAmount) },
+              ]
+            : [
+                { label: formatLabel('subtotal', layout.language), value: fmt(docPayload.data.subtotal) },
+                { label: formatLabel('totalDiscount', layout.language), value: `-${fmt(docPayload.data.discountTotal)}` },
+                ...(layout.showTaxBreakdown
+                  ? [{ label: formatLabel('totalTax', layout.language), value: fmt(docPayload.data.taxTotal) }]
+                  : []),
+                { label: formatLabel('grandTotal', layout.language), value: fmt(docPayload.data.total), bold: true },
+                ...(docPayload.type === 'INVOICE'
+                  ? [
+                      { label: formatLabel('amountPaid', layout.language), value: fmt(docPayload.data.amountPaid) },
+                      { label: formatLabel('balanceDue', layout.language), value: fmt(docPayload.data.balanceDue), bold: true },
+                    ]
+                  : []),
+              ];
+        const th = Math.max(pt(pTotals.heightPt), pt(12) + totalRows.length * pt(14));
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.strokeRect(tx, tyStart, tw, th);
+        let ty = tyStart + pt(7);
+        const tFontPt = vEls.financialTotals.typography.fontSizePt;
+        ctx.textBaseline = 'top';
+        for (const tr of totalRows) {
+          ctx.textAlign = 'left';
+          ctx.font = fontStrFor('financialTotals', tr.bold ? tFontPt + 0.5 : tFontPt, tr.bold ? '700' : '400');
+          ctx.fillStyle = tr.bold ? '#0f172a' : '#475569';
+          ctx.fillText(tr.label, tx + pt(7), ty);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(tr.value, tx + tw - pt(7), ty);
+          ty += pt(14);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 10. Bank Details (using shared measureBankDetailsBoxLayout for exact bold/width parity)
+      const pBank = placedMap.get('bankDetails');
+      if (pBank) {
+        const resolvedBankDataForDraw = resolvePrintableBankDetails({
+          document: docPayload,
+          layout,
+          companyBankDetails: context.companyBankDetails,
+          bankAccount,
+          isDraftPreview: effectiveDraftPreview,
+        });
+        const bankBlockForDraw = formatBankDetailsBlock(
+          resolvedBankDataForDraw,
+          layout,
+          layout.language
+        );
+        if (bankBlockForDraw) {
+          const bx = pt(pBank.xPt);
+          const byStart = pt(pBank.yPt);
+          const bw = pt(pBank.widthPt);
+          const bankGeo = plan.bankGeometry;
+          const bankMinHPx = pt(mmToPt(bankGeo.heightMm));
+          const measured = measureBankDetailsBoxLayout({
+            block: bankBlockForDraw,
+            boxWidth: bw,
+            bankGeo,
+            bankMinH: bankMinHPx,
+            toUnitFromPt: pt,
+            wrapText: (text, maxW, fontPt, weight) => wrapForCtx(text, maxW, fontPt, weight),
+          });
+          ctx.fillStyle = '#f8fafc';
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.lineWidth = Math.max(1, pt(0.75));
+          ctx.fillRect(bx, byStart, bw, measured.bankH);
+          ctx.strokeRect(bx, byStart, bw, measured.bankH);
+          const textAnchorX = anchorXFor(bx, bw, measured.align, pt(7));
+          ctx.textBaseline = 'top';
+          ctx.textAlign = measured.align;
+          let by = byStart + pt(6);
+          ctx.font = `700 ${pt(measured.headPt)}px ${sansFont}`;
+          ctx.fillStyle = '#475569';
+          for (const hl of measured.headingLines) {
+            ctx.fillText(hl, textAnchorX, by);
+            by += measured.headStep;
+          }
+          ctx.font = `${measured.bodyWeight} ${pt(measured.bodyPt)}px ${sansFont}`;
+          ctx.fillStyle = '#0f172a';
+          for (const bl of measured.wrappedBankLines) {
+            ctx.fillText(bl, textAnchorX, by);
+            by += measured.rowStep;
+          }
+          ctx.textAlign = 'left';
+        }
+      }
+
+      // 11. Terms & Conditions (+ Notes)
+      const pTerms = placedMap.get('termsAndConditions');
+      if (pTerms && (page.notesLines.length > 0 || page.termsLines.length > 0)) {
+        const tTypo = vEls.termsAndConditions.typography;
+        const tx = pt(pTerms.xPt);
+        let ty = pt(pTerms.yPt);
+        const tw = pt(pTerms.widthPt);
+        const ax = anchorXFor(tx, tw, pTerms.align);
+        const step = pt(Math.max(10.5, tTypo.fontSizePt * tTypo.lineHeight));
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pTerms.align;
+        if (page.notesLines.length > 0) {
+          if (page.notesHeading) {
+            ctx.font = `700 ${pt(Math.max(7, tTypo.fontSizePt - 0.5))}px ${resolveCanvasFontFamily(tTypo.fontFamily)}`;
+            ctx.fillStyle = '#64748b';
+            ctx.fillText(formatLabel('notes', layout.language).toUpperCase(), ax, ty);
+            ty += pt(11);
+          }
+          ctx.font = fontStrFor('termsAndConditions');
+          ctx.fillStyle = '#334155';
+          for (const nl of page.notesLines) {
+            if (ty + step > footerTopPx) break;
+            ctx.fillText(nl, ax, ty);
+            ty += step;
+          }
+          ty += pt(5);
+        }
+        if (visibility.showTermsAndConditions && page.termsLines.length > 0) {
+          if (page.termsHeading) {
+            ctx.font = `700 ${pt(Math.max(7, tTypo.fontSizePt - 0.5))}px ${resolveCanvasFontFamily(tTypo.fontFamily)}`;
+            ctx.fillStyle = '#64748b';
+            ctx.fillText(formatLabel('termsAndConditions', layout.language).toUpperCase(), ax, ty);
+            ty += pt(11);
+          }
+          ctx.font = fontStrFor('termsAndConditions');
+          ctx.fillStyle = '#334155';
+          for (const tl of page.termsLines) {
+            if (ty + step > footerTopPx) break;
+            ctx.fillText(tl, ax, ty);
+            ty += step;
+          }
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 12. Payment QR
+      const pQr = placedMap.get('paymentQr');
+      if (pQr && showQr && qrImg) {
+        const qrGeo = plan.qrGeometry;
+        const qx = pt(pQr.xPt);
+        const qy = pt(pQr.yPt);
+        const qrImgWPx = mm(qrGeo.widthMm);
+        const qrImgHPx = mm(qrGeo.heightMm);
+        const qrBoxPad = pt(6);
+        const qrBoxW = pt(pQr.widthPt);
+        const qrBoxH = qrImgHPx + qrBoxPad * 2 + pt(14);
+        const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.fillRect(qx, qy, qrBoxW, qrBoxH);
+        ctx.strokeRect(qx, qy, qrBoxW, qrBoxH);
+        const innerW = Math.max(pt(12), qrBoxW - qrBoxPad * 2);
+        const drawW = Math.min(innerW, qrImgWPx);
+        const imgX =
+          qrGeo.align === 'left'
+            ? qx + qrBoxPad
+            : qrGeo.align === 'right'
+            ? qx + qrBoxW - qrBoxPad - drawW
+            : qx + (qrBoxW - drawW) / 2;
+        if (qrGeo.lockAspectRatio) {
+          drawContainedImage(ctx, qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx, qrGeo.align);
+        } else {
+          ctx.drawImage(qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx);
+        }
+        ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
+        ctx.fillStyle = '#334155';
+        ctx.textBaseline = 'top';
+        ctx.textAlign = qrGeo.align;
+        ctx.fillText(qrLabelText, anchorXFor(qx, qrBoxW, qrGeo.align, qrBoxPad), qy + qrBoxPad + qrImgHPx + pt(3));
+        ctx.textAlign = 'left';
+      }
+
+      // 13. Seal
+      const pSeal = placedMap.get('seal');
+      if (pSeal && sealImg && visibility.showSeal) {
+        const sx = pt(pSeal.xPt);
+        const sy = pt(pSeal.yPt);
+        const sw = pt(pSeal.widthPt);
+        const sh = pt(pSeal.heightPt);
+        if (vEls.seal.lockAspectRatio) {
+          drawContainedImage(ctx, sealImg, sx, sy, sw, sh, pSeal.align);
+        } else {
+          ctx.drawImage(sealImg, sx, sy, sw, sh);
+        }
+      }
+
+      // 14. Signature
+      const pSig = placedMap.get('signature');
+      if (pSig && sigImg && visibility.showSignature) {
+        const sx = pt(pSig.xPt);
+        const sy = pt(pSig.yPt);
+        const sw = pt(pSig.widthPt);
+        const sh = pt(pSig.heightPt);
+        if (vEls.signature.lockAspectRatio) {
+          drawContainedImage(ctx, sigImg, sx, sy, sw, sh, pSig.align);
+        } else {
+          ctx.drawImage(sigImg, sx, sy, sw, sh);
+        }
+      }
+
+      // 15. Signatory Labels
+      const pSigLabel = placedMap.get('signatoryLabels');
+      if (pSigLabel && visibility.showSignatoryLabels) {
+        const slTypo = vEls.signatoryLabels.typography;
+        const sx = pt(pSigLabel.xPt);
+        let sy = pt(pSigLabel.yPt);
+        const sw = pt(pSigLabel.widthPt);
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = Math.max(1, pt(0.75));
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + sw, sy);
+        ctx.stroke();
+        sy += pt(4);
+        const sigName =
+          layout.signatoryName ||
+          effectiveProfile?.documentBranding?.signatoryName ||
+          layout.signatureLabel ||
+          formatLabel('authorizedSignature', layout.language);
+        const sigTitle =
+          layout.signatoryTitle || effectiveProfile?.documentBranding?.signatureTitle || '';
+        const ax = anchorXFor(sx, sw, pSigLabel.align);
+        ctx.textBaseline = 'top';
+        ctx.textAlign = pSigLabel.align;
+        ctx.font = fontStrFor('signatoryLabels');
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(sigName, ax, sy);
+        sy += pt(Math.max(11, slTypo.fontSizePt * slTypo.lineHeight));
+        if (sigTitle) {
+          ctx.font = fontStrFor('signatoryLabels', Math.max(7, slTypo.fontSizePt - 1), '400');
+          ctx.fillStyle = '#64748b';
+          ctx.fillText(sigTitle, ax, sy);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // 16. Footer
+      const pFooter = placedMap.get('footer');
+      if (pFooter && visibility.showFooter) {
+        const fx = pt(pFooter.xPt);
+        const fy = pt(pFooter.yPt);
+        const fw = pt(pFooter.widthPt);
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = Math.max(1, pt(0.5));
+        ctx.beginPath();
+        ctx.moveTo(fx, fy - pt(4));
+        ctx.lineTo(fx + fw, fy - pt(4));
+        ctx.stroke();
+
+        ctx.font = fontStrFor('footer');
+        ctx.fillStyle = '#64748b';
+        ctx.textBaseline = 'top';
+        const footerParts = [
+          layout.footerText || '',
+          layout.showPrintedTimestamp
+            ? `${formatLabel('generatedOn', layout.language)}: ${printedAtLabel} (${timezone})`
+            : '',
+        ].filter(Boolean);
+        const pageLabel = `Page ${page.pageNumber} of ${page.totalPages}`;
+        if (pFooter.align === 'center') {
+          ctx.textAlign = 'center';
+          ctx.fillText([...footerParts, pageLabel].join('  |  '), fx + fw / 2, fy);
+        } else if (pFooter.align === 'right') {
+          ctx.textAlign = 'right';
+          ctx.fillText([...footerParts, pageLabel].join('  |  '), fx + fw, fy);
+        } else {
+          ctx.textAlign = 'left';
+          if (footerParts.length > 0) {
+            ctx.fillText(footerParts.join('  |  '), fx, fy);
+          }
+          ctx.textAlign = 'right';
+          ctx.fillText(pageLabel, fx + fw, fy);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) =>
+            b ? resolve(b) : reject(new Error(`Failed to encode ${options.format.toUpperCase()} image.`)),
+          mimeType,
+          options.format === 'jpg' ? jpegQuality : undefined
+        );
+      });
+      pageBuffers.push(new Uint8Array(await blob.arrayBuffer()));
+      continue;
+    }
 
     // Optional top banner / copy label
     if (page.pageNumber === 1 && (layout.headerText || effectiveDraftPreview || resolvedCopyLabel)) {

@@ -55,11 +55,14 @@ import {
   isAuthoritativePaymentQrVisible,
   isEffectiveDraftPreview,
   isFullyPaidInvoice,
+  type PostTableVisualBlockInput,
   resolveBankDetailsLayoutGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolveDocumentVisualGeometry,
   resolvePaymentQrLayoutGeometry,
+  resolvePostTableVisualPlacement,
   resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../../shared/export/document-branding.ts';
@@ -321,6 +324,10 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     return () => window.document.removeEventListener('mousedown', handleOutside);
   }, [showDownloadMenu, showExportOptions]);
 
+  const docVisualGeo = useMemo(
+    () => resolveDocumentVisualGeometry(layout),
+    [layout]
+  );
   const visualElements = useMemo(
     () =>
       normalizeDocumentVisualElements(
@@ -798,6 +805,1363 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     }
   };
 
+  const renderVisualSheetBody = () => {
+    const roundMm = (v: number) => Math.round(v * 10) / 10;
+    const els = docVisualGeo.elements;
+    const contentWidthMm = docVisualGeo.contentWidthMm;
+    const contentHeightMm = docVisualGeo.contentHeightMm;
+    const contentLeftMm = docVisualGeo.contentLeftMm;
+    const contentTopMm = docVisualGeo.contentTopMm;
+    const contentRightMm = docVisualGeo.contentRightMm;
+    const contentBottomMm = docVisualGeo.contentBottomMm;
+
+    const showTotalsBox = layout.showTotalsSummary && els.financialTotals.visible;
+    const showBankBox = Boolean(canDisplayBankDetails && bankDetailsBlock && els.bankDetails.visible);
+    const showNotesBlock = Boolean(notesText);
+    const showTermsBlock = Boolean(
+      layout.showTermsAndConditions && termsText && els.termsAndConditions.visible
+    );
+    const showTermsOrNotes = showNotesBlock || showTermsBlock;
+    const showSealBox = Boolean(
+      layout.showSignatureSection && els.seal.visible && resolvedSealUrl
+    );
+    const showSignatureBox = Boolean(
+      layout.showSignatureSection && els.signature.visible && resolvedSignatureUrl
+    );
+    const showSignatoryLabelsBox = Boolean(
+      layout.showSignatureSection && els.signatoryLabels.visible
+    );
+    const showFooterBox = Boolean(
+      els.footer.visible && (layout.footerText || layout.showPrintedTimestamp)
+    );
+
+    const tableGeo = els.tableHeadings;
+    const tableStartOffsetYMm = roundMm(tableGeo.offsetYFromContentTopMm);
+    const tableStartYMm = tableGeo.yMm;
+
+    // Estimate items table height in mm to determine single-page fit vs multi-page overflow
+    const estimateTableHeightMm = (): number => {
+      if (document.type === 'RECEIPT') {
+        const allocCount = document.data.allocations?.length ?? 0;
+        return allocCount > 0 ? 18 + 10 + allocCount * 7.5 : 18;
+      }
+      const headerMm = tableGeo.visible ? 8 : 0;
+      const charsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.42) / 1.7));
+      const padMm = layout.serviceLayout === 'compact' ? 2.6 : 4.4;
+      let rowsMm = 0;
+      for (const line of document.data.lines) {
+        const desc = String(line.itemDescription || '');
+        const descLines = Math.max(
+          1,
+          desc
+            .split('\n')
+            .reduce((acc, part) => acc + Math.max(1, Math.ceil(Math.max(1, part.length) / charsPerLine)), 0)
+        );
+        rowsMm += padMm + descLines * 4.2;
+      }
+      return Math.max(12, headerMm + rowsMm);
+    };
+
+    const estTableHeightMm = estimateTableHeightMm();
+    const estTableEndYMm = roundMm(tableStartYMm + estTableHeightMm);
+
+    const footerHeightMm = showFooterBox ? Math.max(els.footer.heightMm, 9) : 0;
+    const footerPlacedYMm = showFooterBox
+      ? roundMm(Math.min(contentBottomMm - footerHeightMm, Math.max(contentTopMm, els.footer.yMm)))
+      : contentBottomMm;
+    const page1BottomLimitMm = showFooterBox
+      ? roundMm(Math.min(contentBottomMm - footerHeightMm - 3, footerPlacedYMm - 2))
+      : contentBottomMm;
+
+    // Beside-totals row detection (matches Browser Print anti-overlap guarantee across A4/A5/Letter)
+    const totalsGeo = els.financialTotals;
+    const totalsRowGapMm = 4;
+    const isBankBesideTotalsRow = Boolean(
+      showBankBox &&
+        showTotalsBox &&
+        bankGeo.placementZone === 'beside-totals' &&
+        els.bankDetails.xMm < totalsGeo.xMm
+    );
+    const minReadableTotalsMm = Math.round(Math.min(84, contentWidthMm * 0.44) * 10) / 10;
+    const totalsIsFlushRight = totalsGeo.xMm + totalsGeo.widthMm >= contentRightMm - 1.5;
+    const effectiveTotalsWidthMm =
+      isBankBesideTotalsRow && totalsIsFlushRight && totalsGeo.widthMm < minReadableTotalsMm
+        ? minReadableTotalsMm
+        : totalsGeo.widthMm;
+    const maxBankBesideRowMm = isBankBesideTotalsRow
+      ? Math.max(24, Math.round((contentWidthMm - effectiveTotalsWidthMm - totalsRowGapMm) * 10) / 10)
+      : contentWidthMm;
+    const bankBesideOffsetMm = Math.min(
+      els.bankDetails.offsetXFromContentLeftMm,
+      Math.max(0, Math.round((maxBankBesideRowMm - 24) * 10) / 10)
+    );
+    const bankBesideWidthMm = Math.min(
+      els.bankDetails.widthMm,
+      Math.max(24, Math.round((maxBankBesideRowMm - bankBesideOffsetMm) * 10) / 10)
+    );
+
+    const estTotalsHeightMm =
+      document.type === 'RECEIPT'
+        ? Math.max(totalsGeo.heightMm, 22)
+        : document.type === 'INVOICE'
+        ? Math.max(totalsGeo.heightMm, 36)
+        : Math.max(totalsGeo.heightMm, 28);
+    const estBankHeightMm = bankDetailsBlock
+      ? Math.max(els.bankDetails.heightMm, 10 + bankDetailsBlock.rows.length * 4.6)
+      : els.bankDetails.heightMm;
+    const estTermsHeightMm = (() => {
+      const combined = [notesText || '', showTermsBlock ? termsText || '' : ''].filter(Boolean).join('\n');
+      const charsPerLine = Math.max(24, Math.floor(els.termsAndConditions.widthMm / 1.7));
+      const linesCount = Math.max(
+        1,
+        combined
+          .split('\n')
+          .reduce((acc, part) => acc + Math.max(1, Math.ceil(Math.max(1, part.length) / charsPerLine)), 0)
+      );
+      return Math.max(els.termsAndConditions.heightMm, 7 + linesCount * 4.2);
+    })();
+    const qrOuterPadMm = 4;
+    const qrOuterWidthMm = Math.min(contentWidthMm, roundMm(qrGeo.widthMm + qrOuterPadMm));
+    const estQrHeightMm = roundMm(qrGeo.heightMm + (paymentQrLabel ? 8 : 4));
+
+    const postTableInputs: PostTableVisualBlockInput[] = [];
+    if (showTotalsBox) {
+      postTableInputs.push({
+        key: 'financialTotals',
+        xMm: totalsGeo.xMm,
+        yMm: totalsGeo.yMm,
+        widthMm: effectiveTotalsWidthMm,
+        heightMm: estTotalsHeightMm,
+      });
+    }
+    if (showBankBox) {
+      postTableInputs.push({
+        key: 'bankDetails',
+        xMm: els.bankDetails.xMm,
+        yMm: els.bankDetails.yMm,
+        widthMm: isBankBesideTotalsRow ? bankBesideWidthMm : els.bankDetails.widthMm,
+        heightMm: estBankHeightMm,
+      });
+    }
+    if (showTermsOrNotes) {
+      postTableInputs.push({
+        key: 'termsAndConditions',
+        xMm: els.termsAndConditions.xMm,
+        yMm: els.termsAndConditions.yMm,
+        widthMm: els.termsAndConditions.widthMm,
+        heightMm: estTermsHeightMm,
+      });
+    }
+    if (showPaymentQrOnSheet) {
+      postTableInputs.push({
+        key: 'paymentQr',
+        xMm: qrGeo.xMm,
+        yMm: qrGeo.yMm,
+        widthMm: qrOuterWidthMm,
+        heightMm: estQrHeightMm,
+      });
+    }
+    if (showSealBox) {
+      postTableInputs.push({
+        key: 'seal',
+        xMm: els.seal.xMm,
+        yMm: els.seal.yMm,
+        widthMm: els.seal.widthMm,
+        heightMm: els.seal.heightMm,
+      });
+    }
+    if (showSignatureBox) {
+      postTableInputs.push({
+        key: 'signature',
+        xMm: els.signature.xMm,
+        yMm: els.signature.yMm,
+        widthMm: els.signature.widthMm,
+        heightMm: els.signature.heightMm,
+      });
+    }
+    if (showSignatoryLabelsBox) {
+      postTableInputs.push({
+        key: 'signatoryLabels',
+        xMm: els.signatoryLabels.xMm,
+        yMm: els.signatoryLabels.yMm,
+        widthMm: els.signatoryLabels.widthMm,
+        heightMm: Math.max(els.signatoryLabels.heightMm, 12),
+      });
+    }
+
+    const postPlacement = resolvePostTableVisualPlacement({
+      blocks: postTableInputs,
+      tableBottomMm: estTableEndYMm,
+      footerTopLimitMm: page1BottomLimitMm,
+      continuationStartYMm: contentTopMm + 4,
+    });
+
+    const isMultiPage =
+      !postPlacement.fitsOnCurrentPage || estTableEndYMm > page1BottomLimitMm;
+
+    const placedByKey = new Map(postPlacement.blocks.map((b) => [b.key, b]));
+
+    const flexJustifyForAlign = (align: 'left' | 'center' | 'right') =>
+      align === 'center' ? 'justify-center' : align === 'right' ? 'justify-end' : 'justify-start';
+
+    const buildAbsPosStyle = (
+      xMm: number,
+      yMm: number,
+      widthMm: number,
+      heightMm: number
+    ): React.CSSProperties => ({
+      position: 'absolute',
+      left: `${roundMm(xMm - contentLeftMm)}mm`,
+      top: `${roundMm(yMm - contentTopMm)}mm`,
+      width: `${roundMm(widthMm)}mm`,
+      minHeight: `${roundMm(heightMm)}mm`,
+      boxSizing: 'border-box',
+    });
+
+    // Shared header/metadata elements (always positioned at exact Page-1 Designer mm coordinates)
+    const renderHeaderElements = () => (
+      <>
+        {layout.headerText && (
+          <div
+            className="text-[9px] text-slate-500 border-b border-slate-200 pb-0.5 flex items-center justify-between"
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: `${-Math.min(5.5, Math.max(0, layout.margins.topMm - 3))}mm`,
+              width: `${contentWidthMm}mm`,
+              boxSizing: 'border-box',
+            }}
+          >
+            <span>{layout.headerText}</span>
+            {!copyLabelBadgeText && (
+              <span className="uppercase tracking-wider font-medium">
+                {getDocumentLabel('originalForRecipient', layout.language).primary}
+              </span>
+            )}
+          </div>
+        )}
+
+        {copyLabelBadgeText && (
+          <div
+            className="flex justify-end"
+            style={{
+              position: 'absolute',
+              right: 0,
+              top: `${-Math.min(5.5, Math.max(0, layout.margins.topMm - 3))}mm`,
+              zIndex: 5,
+            }}
+          >
+            <span className="inline-block px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border border-slate-400 text-slate-700 rounded bg-slate-50">
+              {copyLabelBadgeText}
+            </span>
+          </div>
+        )}
+
+        {/* 1. Logo */}
+        {layout.showLogo && els.logo.visible && resolvedLogoUrl && (
+          <div
+            data-print-block="logo"
+            data-x-mm={String(els.logo.xMm)}
+            data-y-mm={String(els.logo.yMm)}
+            data-width-mm={String(els.logo.widthMm)}
+            data-height-mm={String(els.logo.heightMm)}
+            data-offset-x-mm={String(els.logo.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.logo.offsetYFromContentTopMm)}
+            data-align={els.logo.align}
+            data-lock-aspect-ratio={String(els.logo.lockAspectRatio)}
+            className={`flex items-start ${flexJustifyForAlign(els.logo.align)}`}
+            style={buildAbsPosStyle(els.logo.xMm, els.logo.yMm, els.logo.widthMm, els.logo.heightMm)}
+          >
+            <img
+              src={resolvedLogoUrl}
+              alt={companyName}
+              className={els.logo.lockAspectRatio ? 'object-contain' : 'object-fill'}
+              style={{
+                width: `${els.logo.widthMm}mm`,
+                height: `${els.logo.heightMm}mm`,
+              }}
+            />
+          </div>
+        )}
+
+        {/* 2. Company Name */}
+        {els.companyName.visible && layout.showCompanyName && (
+          <div
+            data-print-block="companyName"
+            data-x-mm={String(els.companyName.xMm)}
+            data-y-mm={String(els.companyName.yMm)}
+            data-width-mm={String(els.companyName.widthMm)}
+            data-height-mm={String(els.companyName.heightMm)}
+            data-offset-x-mm={String(els.companyName.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.companyName.offsetYFromContentTopMm)}
+            data-align={els.companyName.align}
+            style={{
+              ...buildAbsPosStyle(
+                els.companyName.xMm,
+                els.companyName.yMm,
+                els.companyName.widthMm,
+                els.companyName.heightMm
+              ),
+              ...elStyle('companyName'),
+            }}
+          >
+            <div className="text-slate-900">{companyName}</div>
+            {effectiveProfile?.legalName && effectiveProfile.legalName !== companyName && (
+              <div className="text-[10px] font-normal text-slate-600">
+                {effectiveProfile.legalName}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 3. Company Header */}
+        {els.companyHeader.visible && (
+          <div
+            data-print-block="companyHeader"
+            data-x-mm={String(els.companyHeader.xMm)}
+            data-y-mm={String(els.companyHeader.yMm)}
+            data-width-mm={String(els.companyHeader.widthMm)}
+            data-height-mm={String(els.companyHeader.heightMm)}
+            data-offset-x-mm={String(els.companyHeader.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.companyHeader.offsetYFromContentTopMm)}
+            data-align={els.companyHeader.align}
+            className="text-slate-600"
+            style={{
+              ...buildAbsPosStyle(
+                els.companyHeader.xMm,
+                els.companyHeader.yMm,
+                els.companyHeader.widthMm,
+                els.companyHeader.heightMm
+              ),
+              ...elStyle('companyHeader'),
+            }}
+          >
+            {layout.showCompanyContact && (
+              <div className="space-y-0.5">
+                {companyAddressLines.map((line, index) => (
+                  <div key={`${line}-${index}`}>{line}</div>
+                ))}
+                {companyContactParts.length > 0 && (
+                  <div
+                    className={`flex flex-wrap gap-x-2.5 gap-y-0.5 ${flexJustifyForAlign(
+                      els.companyHeader.align
+                    )}`}
+                  >
+                    {companyContactParts.map((part, idx) => (
+                      <span key={`${part}-${idx}`}>{part}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {layout.showCompanyTaxId && resolvedCompanyTaxId && (
+              <div className="text-slate-700 font-medium mt-0.5">
+                <BilingualText labelKey="taxId" language={layout.language} inline />:{' '}
+                <span className="font-mono">{resolvedCompanyTaxId}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 4. Document Title */}
+        {els.documentTitle.visible && (
+          <div
+            data-print-block="documentTitle"
+            data-x-mm={String(els.documentTitle.xMm)}
+            data-y-mm={String(els.documentTitle.yMm)}
+            data-width-mm={String(els.documentTitle.widthMm)}
+            data-height-mm={String(els.documentTitle.heightMm)}
+            data-offset-x-mm={String(els.documentTitle.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.documentTitle.offsetYFromContentTopMm)}
+            data-align={els.documentTitle.align}
+            style={{
+              ...buildAbsPosStyle(
+                els.documentTitle.xMm,
+                els.documentTitle.yMm,
+                els.documentTitle.widthMm,
+                els.documentTitle.heightMm
+              ),
+              ...elStyle('documentTitle'),
+            }}
+          >
+            <h1 className="uppercase text-slate-900" style={elStyle('documentTitle')}>
+              {documentSpecificTitle || effectiveCustomTitle || defaultTitleEntry.primary}
+            </h1>
+            {defaultTitleEntry.secondary && !documentSpecificTitle && !effectiveCustomTitle && (
+              <div className="font-kannada text-xs font-semibold text-slate-700">
+                {defaultTitleEntry.secondary}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 5. Document Number */}
+        {els.documentNumber.visible && (
+          <div
+            data-print-block="documentNumber"
+            data-x-mm={String(els.documentNumber.xMm)}
+            data-y-mm={String(els.documentNumber.yMm)}
+            data-width-mm={String(els.documentNumber.widthMm)}
+            data-height-mm={String(els.documentNumber.heightMm)}
+            data-offset-x-mm={String(els.documentNumber.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.documentNumber.offsetYFromContentTopMm)}
+            data-align={els.documentNumber.align}
+            className="bg-slate-100 border border-slate-300 rounded px-2 py-1"
+            style={{
+              ...buildAbsPosStyle(
+                els.documentNumber.xMm,
+                els.documentNumber.yMm,
+                els.documentNumber.widthMm,
+                els.documentNumber.heightMm
+              ),
+              ...elStyle('documentNumber'),
+            }}
+          >
+            <div className="text-[9px] uppercase tracking-wider text-slate-500 font-normal">
+              <BilingualText labelKey={docNumberLabelKey} language={layout.language} inline />
+            </div>
+            <div className="font-mono font-bold text-slate-900">{docNumber}</div>
+          </div>
+        )}
+
+        {/* 6. Customer Details */}
+        {els.customerDetails.visible && (
+          <div
+            data-print-block="customerDetails"
+            data-x-mm={String(els.customerDetails.xMm)}
+            data-y-mm={String(els.customerDetails.yMm)}
+            data-width-mm={String(els.customerDetails.widthMm)}
+            data-height-mm={String(els.customerDetails.heightMm)}
+            data-offset-x-mm={String(els.customerDetails.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.customerDetails.offsetYFromContentTopMm)}
+            data-align={els.customerDetails.align}
+            className="border border-slate-200 rounded-md p-2 bg-slate-50/50"
+            style={{
+              ...buildAbsPosStyle(
+                els.customerDetails.xMm,
+                els.customerDetails.yMm,
+                els.customerDetails.widthMm,
+                els.customerDetails.heightMm
+              ),
+              ...elStyle('customerDetails'),
+            }}
+          >
+            <div className="text-[9px] font-bold uppercase tracking-wider text-slate-500 mb-0.5">
+              <BilingualText
+                labelKey={
+                  docType === 'QUOTATION'
+                    ? 'quotedFor'
+                    : docType === 'INVOICE'
+                    ? 'billedTo'
+                    : 'receivedFrom'
+                }
+                language={layout.language}
+                inline
+              />
+            </div>
+            <div className="font-bold text-slate-900">{document.data.customerName}</div>
+            {document.type !== 'RECEIPT' && (
+              <div className="text-slate-600 mt-0.5 space-y-0.5">
+                {layout.showCustomerAddress && document.data.customerAddress && (
+                  <div>{document.data.customerAddress}</div>
+                )}
+                {layout.showCustomerContact &&
+                  (document.data.customerEmail || document.data.customerPhone) && (
+                    <div>
+                      {[document.data.customerEmail, document.data.customerPhone]
+                        .filter(Boolean)
+                        .join(' • ')}
+                    </div>
+                  )}
+                {layout.showCustomerTaxId && document.data.customerTaxId && (
+                  <div className="font-mono text-slate-700">
+                    <BilingualText labelKey="taxId" language={layout.language} inline />:{' '}
+                    {document.data.customerTaxId}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 7. Dates & Metadata */}
+        {els.dates.visible && (
+          <div
+            data-print-block="dates"
+            data-x-mm={String(els.dates.xMm)}
+            data-y-mm={String(els.dates.yMm)}
+            data-width-mm={String(els.dates.widthMm)}
+            data-height-mm={String(els.dates.heightMm)}
+            data-offset-x-mm={String(els.dates.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(els.dates.offsetYFromContentTopMm)}
+            data-align={els.dates.align}
+            className="border border-slate-200 rounded-md p-2 space-y-0.5"
+            style={{
+              ...buildAbsPosStyle(
+                els.dates.xMm,
+                els.dates.yMm,
+                els.dates.widthMm,
+                els.dates.heightMm
+              ),
+              ...elStyle('dates'),
+            }}
+          >
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500">
+                <BilingualText labelKey="date" language={layout.language} inline />:
+              </span>
+              <span className="font-mono font-medium text-slate-900">
+                {document.type === 'QUOTATION'
+                  ? document.data.quotationDate
+                  : document.type === 'INVOICE'
+                  ? document.data.invoiceDate
+                  : document.data.receiptDate}
+              </span>
+            </div>
+            {document.type === 'QUOTATION' && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">
+                  <BilingualText labelKey="validUntil" language={layout.language} inline />:
+                </span>
+                <span className="font-mono font-medium text-slate-900">
+                  {document.data.validUntilDate}
+                </span>
+              </div>
+            )}
+            {document.type === 'INVOICE' && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">
+                  <BilingualText labelKey="dueDate" language={layout.language} inline />:
+                </span>
+                <span className="font-mono font-medium text-slate-900">
+                  {document.data.dueDate}
+                </span>
+              </div>
+            )}
+            {document.type === 'RECEIPT' && (
+              <>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">
+                    <BilingualText labelKey="paymentMethod" language={layout.language} inline />:
+                  </span>
+                  <span className="font-medium text-slate-900">
+                    {document.data.paymentMethod.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                {document.data.referenceNumber && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">
+                      <BilingualText labelKey="referenceNumber" language={layout.language} inline />:
+                    </span>
+                    <span className="font-mono text-slate-900">
+                      {document.data.referenceNumber}
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500">
+                <BilingualText labelKey="currency" language={layout.language} inline />:
+              </span>
+              <span className="font-mono font-semibold text-slate-900">{documentCurrency}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500">
+                <BilingualText labelKey="status" language={layout.language} inline />:
+              </span>
+              <span className="font-semibold uppercase text-slate-900">{document.data.status}</span>
+            </div>
+          </div>
+        )}
+      </>
+    );
+
+    const renderItemsTableContent = () => (
+      <>
+        {document.type !== 'RECEIPT' ? (
+          <table className="w-full border-collapse text-left">
+            {tableGeo.visible && (
+              <thead>
+                <tr
+                  className="bg-slate-900 text-white uppercase tracking-wider"
+                  style={elStyle('tableHeadings')}
+                >
+                  <th className="py-1.5 px-2 w-9 text-left">
+                    <BilingualText labelKey="serialNo" language={layout.language} />
+                  </th>
+                  <th className="py-1.5 px-2 text-left">
+                    <BilingualText labelKey="serviceDescription" language={layout.language} />
+                  </th>
+                  <th className="py-1.5 px-2 text-right w-18">
+                    <BilingualText labelKey="qtyHours" language={layout.language} />
+                  </th>
+                  <th className="py-1.5 px-2 text-right w-22">
+                    <BilingualText labelKey="rate" language={layout.language} />
+                  </th>
+                  {layout.showDiscountColumn && (
+                    <th className="py-1.5 px-2 text-right w-22">
+                      <BilingualText labelKey="discount" language={layout.language} />
+                    </th>
+                  )}
+                  {layout.showTaxColumn && (
+                    <th className="py-1.5 px-2 text-right w-24">
+                      <BilingualText labelKey="tax" language={layout.language} />
+                    </th>
+                  )}
+                  <th className="py-1.5 px-2 text-right w-24">
+                    <BilingualText labelKey="amount" language={layout.language} />
+                  </th>
+                </tr>
+              </thead>
+            )}
+            <tbody className="divide-y divide-slate-200 text-[11px]">
+              {document.data.lines.map((line, idx) => (
+                <tr
+                  key={line.id || idx}
+                  className={idx % 2 === 1 ? 'bg-slate-50/60' : 'bg-white'}
+                >
+                  <td
+                    className={`${
+                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                    } px-2 font-mono text-slate-500 align-top`}
+                  >
+                    {line.lineNumber || idx + 1}
+                  </td>
+                  <td
+                    className={`${
+                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                    } px-2 text-slate-900 align-top`}
+                  >
+                    <div className="font-medium whitespace-pre-line">{line.itemDescription}</div>
+                  </td>
+                  <td
+                    className={`${
+                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                    } px-2 text-right font-mono tabular-nums text-slate-800 align-top`}
+                  >
+                    {Number(line.quantity).toFixed(2)}
+                  </td>
+                  <td
+                    className={`${
+                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                    } px-2 text-right font-mono tabular-nums text-slate-800 align-top`}
+                  >
+                    {fmt(line.unitPrice)}
+                  </td>
+                  {layout.showDiscountColumn && (
+                    <td
+                      className={`${
+                        layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                      } px-2 text-right font-mono tabular-nums text-slate-700 align-top`}
+                    >
+                      {fmt(line.discountAmount)}
+                    </td>
+                  )}
+                  {layout.showTaxColumn && (
+                    <td
+                      className={`${
+                        layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                      } px-2 text-right font-mono tabular-nums text-slate-700 align-top`}
+                    >
+                      {layout.serviceLayout === 'detailed'
+                        ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
+                        : fmt(line.taxAmount)}
+                    </td>
+                  )}
+                  <td
+                    className={`${
+                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                    } px-2 text-right font-mono tabular-nums font-semibold text-slate-900 align-top`}
+                  >
+                    {fmt(line.lineTotal)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="print-avoid-break border border-slate-300 rounded-md p-2.5 bg-slate-50 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="amountReceived" language={layout.language} inline />
+                </div>
+                <div className="text-xs text-slate-600 mt-0.5">
+                  {document.data.receivingLedgerName || 'Cash / Bank Account'}
+                </div>
+              </div>
+              <div className="text-lg font-mono font-bold tabular-nums text-slate-900">
+                {fmt(document.data.amount)}
+              </div>
+            </div>
+            {document.data.allocations && document.data.allocations.length > 0 && (
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                  <BilingualText labelKey="invoiceAllocations" language={layout.language} inline />
+                </div>
+                <table className="w-full border-collapse text-left text-xs">
+                  {tableGeo.visible && (
+                    <thead>
+                      <tr
+                        className="bg-slate-900 text-white uppercase tracking-wider"
+                        style={elStyle('tableHeadings')}
+                      >
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="invoiceNumber" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5 text-right">
+                          <BilingualText labelKey="grandTotal" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5 text-right">
+                          <BilingualText labelKey="amountPaid" language={layout.language} />
+                        </th>
+                      </tr>
+                    </thead>
+                  )}
+                  <tbody className="divide-y divide-slate-200">
+                    {document.data.allocations.map((alloc) => (
+                      <tr key={alloc.id}>
+                        <td className="py-1.5 px-2.5 font-mono font-semibold text-slate-900">
+                          {alloc.invoiceNumber}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-slate-700">
+                          {fmt(alloc.invoiceTotal)}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {fmt(alloc.allocatedAmount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </>
+    );
+
+    const renderTotalsInner = () =>
+      document.type !== 'RECEIPT' ? (
+        <>
+          <div className="flex justify-between gap-2 text-slate-600 font-normal">
+            <BilingualText labelKey="subtotal" language={layout.language} inline />
+            <span className="font-mono tabular-nums">{fmt(document.data.subtotal)}</span>
+          </div>
+          <div className="flex justify-between gap-2 text-slate-600 font-normal">
+            <BilingualText labelKey="totalDiscount" language={layout.language} inline />
+            <span className="font-mono tabular-nums">-{fmt(document.data.discountTotal)}</span>
+          </div>
+          {layout.showTaxBreakdown && (
+            <div className="flex justify-between gap-2 text-slate-600 font-normal">
+              <BilingualText labelKey="totalTax" language={layout.language} inline />
+              <span className="font-mono tabular-nums">{fmt(document.data.taxTotal)}</span>
+            </div>
+          )}
+          <div className="flex justify-between gap-2 font-bold text-[1.12em] text-slate-900 border-t border-slate-300 pt-1.5">
+            <BilingualText labelKey="grandTotal" language={layout.language} inline />
+            <span className="font-mono tabular-nums">{fmt(document.data.total)}</span>
+          </div>
+          {document.type === 'INVOICE' && (
+            <>
+              <div className="flex justify-between gap-2 text-slate-600 font-normal pt-0.5">
+                <BilingualText labelKey="amountPaid" language={layout.language} inline />
+                <span className="font-mono tabular-nums">{fmt(document.data.amountPaid)}</span>
+              </div>
+              <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-200 pt-1">
+                <BilingualText labelKey="balanceDue" language={layout.language} inline />
+                <span className="font-mono tabular-nums">{fmt(document.data.balanceDue)}</span>
+              </div>
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="flex justify-between gap-2 text-slate-600 font-normal">
+            <BilingualText labelKey="amountReceived" language={layout.language} inline />
+            <span className="font-mono tabular-nums">{fmt(document.data.amount)}</span>
+          </div>
+          <div className="flex justify-between gap-2 text-slate-600 font-normal">
+            <BilingualText labelKey="allocatedTotal" language={layout.language} inline />
+            <span className="font-mono tabular-nums">{fmt(document.data.allocatedTotal)}</span>
+          </div>
+          <div className="flex justify-between gap-2 font-bold text-slate-900 border-t border-slate-300 pt-1.5">
+            <BilingualText labelKey="unallocatedCredit" language={layout.language} inline />
+            <span className="font-mono tabular-nums">{fmt(document.data.unallocatedAmount)}</span>
+          </div>
+        </>
+      );
+
+    const renderBankInner = () =>
+      bankDetailsBlock ? (
+        <>
+          <div className="font-bold uppercase tracking-wider text-[0.9em] text-slate-600 mb-1">
+            {bankDetailsBlock.heading}
+          </div>
+          {bankDetailsBlock.rows.map((row) => (
+            <div key={row.key}>
+              <span className="text-slate-500">{row.label}:</span>{' '}
+              <span
+                className={`${row.mono ? 'font-mono' : ''} ${
+                  row.key === 'bankName' ? 'font-semibold' : ''
+                } text-slate-900 break-all`}
+              >
+                {row.value}
+              </span>
+            </div>
+          ))}
+        </>
+      ) : null;
+
+    const renderPostTableBlock = (key: VisualElementKey, flowMode: boolean) => {
+      const placed = placedByKey.get(key);
+      if (!placed) return null;
+      const el = els[key];
+      const placedOffsetXMm = roundMm(placed.xMm - contentLeftMm);
+      const placedOffsetYMm = roundMm(placed.placedYMm - contentTopMm);
+      const flowWrapperStyle = (wMm: number, hMm: number, offsetXMm: number): React.CSSProperties => ({
+        marginLeft: offsetXMm > 0 ? `${offsetXMm}mm` : undefined,
+        width: `${roundMm(wMm)}mm`,
+        maxWidth: '100%',
+        minHeight: `${roundMm(hMm)}mm`,
+        boxSizing: 'border-box',
+      });
+
+      if (key === 'financialTotals') {
+        const wMm = placed.placedWidthMm;
+        const posStyle = flowMode
+          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        return (
+          <div
+            key="financialTotals"
+            data-print-block="financialTotals"
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(wMm)}
+            data-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={el.align}
+            className="print-avoid-break border border-slate-200 rounded-md p-2.5 space-y-1 box-border"
+            style={{
+              ...posStyle,
+              ...elStyle('financialTotals'),
+            }}
+          >
+            {renderTotalsInner()}
+          </div>
+        );
+      }
+
+      if (key === 'bankDetails' && bankDetailsBlock) {
+        const wMm = placed.placedWidthMm;
+        const posStyle = flowMode
+          ? flowWrapperStyle(wMm, bankGeo.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, bankGeo.heightMm);
+        return (
+          <div
+            key="bankDetails"
+            data-print-block="bankDetails"
+            data-placement-zone={bankGeo.placementZone}
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(wMm)}
+            data-height-mm={String(bankGeo.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={bankGeo.align}
+            className="print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words"
+            style={{
+              ...posStyle,
+              ...elStyle('bankDetails'),
+            }}
+          >
+            {renderBankInner()}
+          </div>
+        );
+      }
+
+      if (key === 'termsAndConditions' && showTermsOrNotes) {
+        const wMm = placed.placedWidthMm;
+        const posStyle = flowMode
+          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        return (
+          <div
+            key="termsAndConditions"
+            data-print-block="termsAndConditions"
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(wMm)}
+            data-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={el.align}
+            className="print-avoid-break border-t border-slate-200 pt-2 space-y-1.5 text-slate-700"
+            style={{
+              ...posStyle,
+              ...elStyle('termsAndConditions'),
+            }}
+          >
+            {notesText && (
+              <div>
+                <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
+                  <BilingualText labelKey="notes" language={layout.language} inline />
+                </div>
+                <div className="whitespace-pre-line mt-0.5">{notesText}</div>
+              </div>
+            )}
+            {showTermsBlock && (
+              <div>
+                <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
+                  <BilingualText labelKey="termsAndConditions" language={layout.language} inline />
+                </div>
+                <div className="whitespace-pre-line mt-0.5">{termsText}</div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      if (key === 'paymentQr' && showPaymentQrOnSheet) {
+        const imgAlignClass =
+          qrGeo.align === 'left'
+            ? 'mr-auto'
+            : qrGeo.align === 'right'
+            ? 'ml-auto'
+            : 'mx-auto';
+        const posStyle = flowMode
+          ? flowWrapperStyle(qrOuterWidthMm, qrGeo.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, qrOuterWidthMm, qrGeo.heightMm);
+        return (
+          <div
+            key="paymentQr"
+            data-print-block="paymentQr"
+            data-placement-zone={qrGeo.placementZone}
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-qr-width-mm={String(qrGeo.widthMm)}
+            data-qr-height-mm={String(qrGeo.heightMm)}
+            data-width-mm={String(qrGeo.widthMm)}
+            data-height-mm={String(qrGeo.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={qrGeo.align}
+            data-lock-aspect-ratio={String(qrGeo.lockAspectRatio)}
+            className="print-avoid-break border border-slate-200 rounded-md p-1.5 bg-white shrink-0 inline-block"
+            style={{
+              ...posStyle,
+              textAlign: qrGeo.align,
+            }}
+          >
+            <img
+              src={resolvedPaymentQrUrl}
+              alt={paymentQrLabel || 'UPI Payment QR Code'}
+              className={`${qrGeo.lockAspectRatio ? 'object-contain' : 'object-fill'} ${imgAlignClass}`}
+              style={{
+                width: `${qrGeo.widthMm}mm`,
+                height: `${qrGeo.heightMm}mm`,
+              }}
+            />
+            {paymentQrLabel && (
+              <div className="text-[9.5px] font-semibold text-slate-700 mt-1">
+                {paymentQrLabel}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      if (key === 'seal' && showSealBox) {
+        const posStyle = flowMode
+          ? flowWrapperStyle(el.widthMm, el.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, el.widthMm, el.heightMm);
+        return (
+          <div
+            key="seal"
+            data-print-block="seal"
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(el.widthMm)}
+            data-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={el.align}
+            data-lock-aspect-ratio={String(el.lockAspectRatio)}
+            className={`print-avoid-break flex items-center ${flexJustifyForAlign(el.align)}`}
+            style={posStyle}
+          >
+            <img
+              src={resolvedSealUrl}
+              alt="Company Seal"
+              className={`${el.lockAspectRatio ? 'object-contain' : 'object-fill'} opacity-90`}
+              style={{
+                width: `${el.widthMm}mm`,
+                height: `${el.heightMm}mm`,
+              }}
+            />
+          </div>
+        );
+      }
+
+      if (key === 'signature' && showSignatureBox) {
+        const posStyle = flowMode
+          ? flowWrapperStyle(el.widthMm, el.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, el.widthMm, el.heightMm);
+        return (
+          <div
+            key="signature"
+            data-print-block="signature"
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(el.widthMm)}
+            data-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={el.align}
+            data-lock-aspect-ratio={String(el.lockAspectRatio)}
+            className={`print-avoid-break flex items-end ${flexJustifyForAlign(el.align)}`}
+            style={posStyle}
+          >
+            <img
+              src={resolvedSignatureUrl}
+              alt="Authorized Signature"
+              className={el.lockAspectRatio ? 'object-contain' : 'object-fill'}
+              style={{
+                width: `${el.widthMm}mm`,
+                height: `${el.heightMm}mm`,
+              }}
+            />
+          </div>
+        );
+      }
+
+      if (key === 'signatoryLabels' && showSignatoryLabelsBox) {
+        const wMm = placed.placedWidthMm;
+        const posStyle = flowMode
+          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
+          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        return (
+          <div
+            key="signatoryLabels"
+            data-print-block="signatoryLabels"
+            data-x-mm={String(placed.xMm)}
+            data-y-mm={String(placed.placedYMm)}
+            data-width-mm={String(wMm)}
+            data-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(placedOffsetXMm)}
+            data-offset-y-mm={String(placedOffsetYMm)}
+            data-align={el.align}
+            className="print-avoid-break"
+            style={{
+              ...posStyle,
+              ...elStyle('signatoryLabels'),
+            }}
+          >
+            <div className="border-t border-slate-400 pt-1 text-slate-800">
+              {resolvedSignatoryName || (
+                <span>
+                  {layout.signatureLabel ||
+                    getDocumentLabel('authorizedSignature', layout.language).primary}
+                </span>
+              )}
+            </div>
+            {layout.language !== 'EN' && (
+              <div className="font-kannada text-[0.88em] font-normal text-slate-500">
+                {getDocumentLabel('authorizedSignature', layout.language).secondary ||
+                  getDocumentLabel('authorizedSignature', layout.language).primary}
+              </div>
+            )}
+            {resolvedSignatoryTitle && (
+              <div className="text-[0.88em] font-normal text-slate-500">
+                {resolvedSignatoryTitle}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      return null;
+    };
+
+    const renderBesideTotalsRow = (flowMode: boolean) => {
+      const placedTotals = placedByKey.get('financialTotals');
+      const placedBank = placedByKey.get('bankDetails');
+      if (!placedTotals || !placedBank || !bankDetailsBlock) return null;
+      const rowYMm = Math.min(placedTotals.placedYMm, placedBank.placedYMm);
+      const rowOffsetYMm = roundMm(rowYMm - contentTopMm);
+      const totalsRightGapMm = totalsIsFlushRight
+        ? 0
+        : Math.max(0, roundMm(contentRightMm - (totalsGeo.xMm + effectiveTotalsWidthMm)));
+
+      return (
+        <div
+          key="totals-row"
+          data-print-row="totals-row"
+          data-content-width-mm={String(roundMm(contentWidthMm))}
+          data-row-gap-mm={String(totalsRowGapMm)}
+          className="print-avoid-break flex flex-nowrap justify-between items-start"
+          style={{
+            ...(flowMode
+              ? { width: `${contentWidthMm}mm`, marginBottom: '3mm' }
+              : {
+                  position: 'absolute',
+                  left: 0,
+                  top: `${rowOffsetYMm}mm`,
+                  width: `${contentWidthMm}mm`,
+                }),
+            columnGap: `${totalsRowGapMm}mm`,
+            boxSizing: 'border-box',
+          }}
+        >
+          <div className="shrink-0 min-w-0 max-w-full">
+            <div
+              data-print-block="bankDetails"
+              data-placement-zone={bankGeo.placementZone}
+              data-width-mm={String(bankBesideWidthMm)}
+              data-height-mm={String(bankGeo.heightMm)}
+              data-offset-x-mm={String(bankBesideOffsetMm)}
+              data-x-mm={String(roundMm(contentLeftMm + bankBesideOffsetMm))}
+              data-y-mm={String(placedBank.placedYMm)}
+              data-align={bankGeo.align}
+              className="print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words"
+              style={{
+                ...elStyle('bankDetails'),
+                width: `${bankBesideWidthMm}mm`,
+                maxWidth: '100%',
+                minHeight: `${bankGeo.heightMm}mm`,
+                boxSizing: 'border-box',
+                ...(bankBesideOffsetMm > 0 ? { marginLeft: `${bankBesideOffsetMm}mm` } : {}),
+              }}
+            >
+              {renderBankInner()}
+            </div>
+          </div>
+
+          <div
+            data-print-block="financialTotals"
+            data-width-mm={String(effectiveTotalsWidthMm)}
+            data-height-mm={String(totalsGeo.heightMm)}
+            data-x-mm={String(totalsGeo.xMm)}
+            data-y-mm={String(placedTotals.placedYMm)}
+            data-offset-x-mm={String(totalsGeo.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(roundMm(placedTotals.placedYMm - contentTopMm))}
+            data-align={totalsGeo.align}
+            className="ml-auto border border-slate-200 rounded-md p-2.5 space-y-1 shrink-0 box-border"
+            style={{
+              ...elStyle('financialTotals'),
+              width: `${effectiveTotalsWidthMm}mm`,
+              maxWidth: '100%',
+              minHeight: `${totalsGeo.heightMm}mm`,
+              boxSizing: 'border-box',
+              ...(totalsRightGapMm > 0 ? { marginRight: `${totalsRightGapMm}mm` } : {}),
+            }}
+          >
+            {renderTotalsInner()}
+          </div>
+        </div>
+      );
+    };
+
+    // Order post-table items strictly by ascending placed Y so DOM order mirrors visual top-to-bottom order
+    const orderedPostEntries: Array<{ yMm: number; node: React.ReactNode }> = [];
+    if (isBankBesideTotalsRow) {
+      const placedTotals = placedByKey.get('financialTotals');
+      const placedBank = placedByKey.get('bankDetails');
+      const rowYMm = Math.min(
+        placedTotals?.placedYMm ?? totalsGeo.yMm,
+        placedBank?.placedYMm ?? els.bankDetails.yMm
+      );
+      orderedPostEntries.push({ yMm: rowYMm, node: renderBesideTotalsRow(isMultiPage) });
+    }
+    const sortedPostBlocks = [...postPlacement.blocks].sort((a, b) =>
+      a.placedYMm !== b.placedYMm ? a.placedYMm - b.placedYMm : a.xMm - b.xMm
+    );
+    for (const block of sortedPostBlocks) {
+      if (isBankBesideTotalsRow && (block.key === 'financialTotals' || block.key === 'bankDetails')) {
+        continue;
+      }
+      const rendered = renderPostTableBlock(block.key, isMultiPage);
+      if (rendered) {
+        orderedPostEntries.push({ yMm: block.placedYMm, node: rendered });
+      }
+    }
+    orderedPostEntries.sort((a, b) => a.yMm - b.yMm);
+
+    const footerElement = showFooterBox ? (
+      <div
+        data-print-block="footer"
+        data-x-mm={String(els.footer.xMm)}
+        data-y-mm={String(footerPlacedYMm)}
+        data-width-mm={String(els.footer.widthMm)}
+        data-height-mm={String(els.footer.heightMm)}
+        data-offset-x-mm={String(els.footer.offsetXFromContentLeftMm)}
+        data-offset-y-mm={String(roundMm(footerPlacedYMm - contentTopMm))}
+        data-align={els.footer.align}
+        className={`print-avoid-break border-t border-slate-200 pt-1.5 flex flex-wrap items-center gap-2 text-slate-500 ${
+          els.footer.align === 'center'
+            ? 'justify-center text-center'
+            : els.footer.align === 'right'
+            ? 'justify-end text-right'
+            : 'justify-between text-left'
+        }`}
+        style={{
+          ...(isMultiPage
+            ? {
+                marginLeft:
+                  els.footer.offsetXFromContentLeftMm > 0
+                    ? `${els.footer.offsetXFromContentLeftMm}mm`
+                    : undefined,
+                width: `${els.footer.widthMm}mm`,
+                maxWidth: '100%',
+                marginTop: '4mm',
+                boxSizing: 'border-box',
+              }
+            : buildAbsPosStyle(
+                els.footer.xMm,
+                footerPlacedYMm,
+                els.footer.widthMm,
+                els.footer.heightMm
+              )),
+          ...elStyle('footer'),
+        }}
+      >
+        <span>{layout.footerText}</span>
+        {layout.showPrintedTimestamp && (
+          <span className="font-mono">
+            <BilingualText labelKey="generatedOn" language={layout.language} inline />:{' '}
+            {printedAtLabel} ({timezone})
+          </span>
+        )}
+      </div>
+    ) : null;
+
+    if (!isMultiPage) {
+      return (
+        <div
+          data-visual-layout-mode="single-page"
+          data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
+          data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
+          data-content-width-mm={String(contentWidthMm)}
+          data-content-height-mm={String(contentHeightMm)}
+          className="relative"
+          style={{
+            width: `${contentWidthMm}mm`,
+            minHeight: `${contentHeightMm}mm`,
+            boxSizing: 'border-box',
+          }}
+        >
+          {renderHeaderElements()}
+
+          {/* 8. Service / Line Items Table or Receipt Table */}
+          <div
+            data-print-block="tableHeadings"
+            data-x-mm={String(tableGeo.xMm)}
+            data-y-mm={String(tableGeo.yMm)}
+            data-width-mm={String(tableGeo.widthMm)}
+            data-height-mm={String(tableGeo.heightMm)}
+            data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(tableStartOffsetYMm)}
+            data-align={tableGeo.align}
+            style={{
+              position: 'absolute',
+              left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+              top: `${tableStartOffsetYMm}mm`,
+              width: `${tableGeo.widthMm}mm`,
+              boxSizing: 'border-box',
+            }}
+          >
+            {renderItemsTableContent()}
+          </div>
+
+          {/* 9-15. Post-table Visual Elements */}
+          {orderedPostEntries.map((entry) => entry.node)}
+
+          {/* 16. Footer */}
+          {footerElement}
+        </div>
+      );
+    }
+
+    // Multi-page overflow layout: Page-1 header uses exact visual coordinates; table & post-table flow cleanly across pages
+    const headerKeys: VisualElementKey[] = [
+      'logo',
+      'companyName',
+      'companyHeader',
+      'documentTitle',
+      'documentNumber',
+      'customerDetails',
+      'dates',
+    ];
+    let lowestHeaderOffsetBottomMm = tableStartOffsetYMm;
+    for (const hk of headerKeys) {
+      const hEl = els[hk];
+      if (!hEl.visible) continue;
+      if (hk === 'logo' && (!layout.showLogo || !resolvedLogoUrl)) continue;
+      if (hk === 'companyName' && !layout.showCompanyName) continue;
+      const bottomOffset = roundMm(hEl.offsetYFromContentTopMm + hEl.heightMm);
+      if (bottomOffset > lowestHeaderOffsetBottomMm && hEl.yMm < tableStartYMm) {
+        lowestHeaderOffsetBottomMm = bottomOffset;
+      }
+    }
+    const headerCanvasHeightMm = Math.max(tableStartOffsetYMm, lowestHeaderOffsetBottomMm + 2);
+
+    return (
+      <div
+        data-visual-layout-mode="multi-page"
+        data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
+        data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
+        data-content-width-mm={String(contentWidthMm)}
+        style={{
+          width: `${contentWidthMm}mm`,
+          boxSizing: 'border-box',
+        }}
+      >
+        <div
+          className="relative"
+          style={{
+            width: `${contentWidthMm}mm`,
+            height: `${headerCanvasHeightMm}mm`,
+            boxSizing: 'border-box',
+          }}
+        >
+          {renderHeaderElements()}
+        </div>
+
+        <div
+          data-print-block="tableHeadings"
+          data-x-mm={String(tableGeo.xMm)}
+          data-y-mm={String(tableGeo.yMm)}
+          data-width-mm={String(tableGeo.widthMm)}
+          data-height-mm={String(tableGeo.heightMm)}
+          data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+          data-offset-y-mm={String(tableStartOffsetYMm)}
+          data-align={tableGeo.align}
+          className="mb-3"
+          style={{
+            marginLeft:
+              tableGeo.offsetXFromContentLeftMm > 0
+                ? `${tableGeo.offsetXFromContentLeftMm}mm`
+                : undefined,
+            width: `${tableGeo.widthMm}mm`,
+            maxWidth: '100%',
+            boxSizing: 'border-box',
+          }}
+        >
+          {renderItemsTableContent()}
+        </div>
+
+        <div className="space-y-3">
+          {orderedPostEntries.map((entry) => entry.node)}
+        </div>
+
+        {footerElement}
+      </div>
+    );
+  };
+
   const renderSheet = (forPrintPortal = false) => (
     <div
       className="print-document-sheet font-print-document bg-white text-slate-900 shadow-xl border border-slate-200 mx-auto"
@@ -808,15 +2172,21 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               padding: 0,
             }
           : {
-              width: embedded ? '100%' : `${sheetWidthMm}mm`,
+              width: useVisual ? `${sheetWidthMm}mm` : embedded ? '100%' : `${sheetWidthMm}mm`,
               maxWidth: `${sheetWidthMm}mm`,
-              minHeight: embedded ? undefined : `${sheetMinHeightMm}mm`,
-              padding: embedded
-                ? `${Math.max(12, layout.margins.topMm * 1.3)}px ${Math.max(14, layout.margins.rightMm * 1.3)}px`
-                : `${layout.margins.topMm}mm ${layout.margins.rightMm}mm ${layout.margins.bottomMm}mm ${layout.margins.leftMm}mm`,
+              minHeight: embedded && !useVisual ? undefined : `${sheetMinHeightMm}mm`,
+              padding:
+                embedded && !useVisual
+                  ? `${Math.max(12, layout.margins.topMm * 1.3)}px ${Math.max(14, layout.margins.rightMm * 1.3)}px`
+                  : `${layout.margins.topMm}mm ${layout.margins.rightMm}mm ${layout.margins.bottomMm}mm ${layout.margins.leftMm}mm`,
+              boxSizing: 'border-box',
             }
       }
     >
+      {useVisual ? (
+        renderVisualSheetBody()
+      ) : (
+        <>
       {/* Optional Custom Header Text */}
       {layout.headerText && (
         <div className="text-[9.5px] text-slate-500 border-b border-slate-200 pb-1 mb-2.5 flex items-center justify-between">
@@ -1812,6 +3182,8 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             )}
           </div>
         )}
+        </>
+      )}
     </div>
   );
 
