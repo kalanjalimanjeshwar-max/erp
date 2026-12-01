@@ -2827,7 +2827,7 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
           visible: true,
           xMm: 14,
           yMm: defaults.elements.financialTotals.yMm, // beside-totals zone
-          widthMm: 112, // left of financialTotals (14+112=126 < 130), yet 14.7mm wider than canvas totalsX-bankBoxX-8pt (~97.3mm) -> strongly clamped!
+          widthMm: 116, // stays beside-totals (14+116=130 <= 132-2) yet violates 4mm anti-overlap gap (130 > 128) -> clamped to 114mm by resolvePostTableVisualPlacement!
           heightMm: 22, // intentionally smaller than actual 6 bold wrapped rows
           fontSizePt: 8.5,
           fontWeight: '700',
@@ -2851,6 +2851,7 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
       });
       expect(plan.effectiveShowBankDetails).toBe(true);
       expect(plan.bankGeometry.placementZone).toBe('beside-totals');
+      expect(plan.postTablePlacement?.diagnostics.horizontalCollisionDetected).toBe(true);
 
       // Run full canvas export with weight-aware metrics
       const exported = await generateDocumentImageExport(exportContext, {
@@ -2873,18 +2874,13 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
       expect(bankBoxRect).toBeDefined();
       expect(Math.abs(bankBoxRect.h - plannedBankHeightPx)).toBeLessThan(1.5);
 
-      // Verify clamped width was applied identically in planner (not unclamped 140mm)
-      const contentWidthPt = (plan.widthMm - boldClampedLayout.margins.leftMm - boldClampedLayout.margins.rightMm) * (72 / 25.4);
-      const sharedGeoPt = resolveCanvasBankBoxGeometry({
-        bankGeo: plan.bankGeometry,
-        left: boldClampedLayout.margins.leftMm * (72 / 25.4),
-        right: (plan.widthMm - boldClampedLayout.margins.rightMm) * (72 / 25.4),
-        contentWidth: contentWidthPt,
-        toUnitFromMm: (v) => v * (72 / 25.4),
-        toUnitFromPt: (v) => v,
-      });
-      expect(sharedGeoPt.bankBesideWidth).toBeLessThan(sharedGeoPt.bankBoxWidth);
-      expect(Math.abs(bankBoxRect.w - sharedGeoPt.bankBesideWidth * scale)).toBeLessThan(1.5);
+      // Verify clamped width was applied identically in planner & canvas (clamped strictly below 116mm against financialTotals xMm=132)
+      const plannedBankEl = plan.pages[bankPageIdx].plannedElements!.find(
+        (el) => el.key === 'bankDetails'
+      )!;
+      const unclampedWidthPx = 116 * (72 / 25.4) * scale;
+      expect(plannedBankEl.widthPt * scale).toBeLessThan(unclampedWidthPx - 5);
+      expect(Math.abs(bankBoxRect.w - plannedBankEl.widthPt * scale)).toBeLessThan(1.5);
 
       // Verify Authorized Signatory stays strictly ABOVE Footer top & Footer separator line on every page
       let foundSignatory = false;
@@ -2930,12 +2926,13 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
       expect(plan.bankReservedPt).toBeGreaterThanOrEqual(regularPlan.bankReservedPt);
 
       const formattedBank = formatBankDetailsBlock(longSixRowBank, boldClampedLayout, 'EN')!;
-      for (const testWidthPt of [120, 220, sharedGeoPt.bankBesideWidth]) {
+      const bankMinHPt = plan.bankGeometry.heightMm * (72 / 25.4);
+      for (const testWidthPt of [120, 220, plannedBankEl.widthPt]) {
         const mPt = measureBankDetailsBoxLayout({
           block: formattedBank,
           boxWidth: testWidthPt,
           bankGeo: plan.bankGeometry,
-          bankMinH: sharedGeoPt.bankMinH,
+          bankMinH: bankMinHPt,
           toUnitFromPt: (v) => v,
           wrapText: (text, maxW, fPt, weight) => {
             const words = text.split(/\s+/);
@@ -2958,7 +2955,7 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
           block: formattedBank,
           boxWidth: testWidthPt * scale,
           bankGeo: plan.bankGeometry,
-          bankMinH: sharedGeoPt.bankMinH * scale,
+          bankMinH: bankMinHPt * scale,
           toUnitFromPt: (v) => v * scale,
           wrapText: (text, maxW, fPt, weight) => {
             const words = text.split(/\s+/);

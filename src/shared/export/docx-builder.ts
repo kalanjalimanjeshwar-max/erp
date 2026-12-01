@@ -1488,6 +1488,8 @@ export function createWordDocument(context: DocumentExportContext): Document {
         : null;
     const qrImgRun = makeQrImageRun();
 
+    const bankVisualGeo = docGeo.elements.bankDetails;
+    const qrVisualGeo = docGeo.elements.paymentQr;
     const postBlocks: PostTableVisualBlockInput[] = [];
     if (totalsVisible && totalParagraphs.length > 0) {
       const estTotalsH = Math.max(totalsGeo.heightMm, totalParagraphs.length * 5.2 + 5);
@@ -1500,22 +1502,27 @@ export function createWordDocument(context: DocumentExportContext): Document {
       });
     }
     if (bankBlock) {
-      const estBankH = Math.max(bankGeo.heightMm, (bankBlock.rows.length + 1) * 4.8 + 6);
+      const estBankH = Math.max(bankVisualGeo.heightMm, (bankBlock.rows.length + 1) * 4.8 + 6);
       postBlocks.push({
         key: 'bankDetails',
-        xMm: bankGeo.xMm,
-        yMm: bankGeo.yMm,
-        widthMm: bankGeo.widthMm,
+        xMm: bankVisualGeo.xMm,
+        yMm: bankVisualGeo.yMm,
+        widthMm: bankVisualGeo.widthMm,
         heightMm: estBankH,
       });
     }
     const hasNotesOrTerms = Boolean(notesText || (termsVisible && termsText));
     if (hasNotesOrTerms) {
       const textLen = (notesText?.length || 0) + (termsVisible && termsText ? termsText.length : 0);
+      const newlineCount =
+        ((notesText || '').match(/\r?\n/g)?.length || 0) +
+        (termsVisible && termsText ? termsText.match(/\r?\n/g)?.length || 0 : 0);
       const charsPerLine = Math.max(18, Math.floor(termsGeo.widthMm / 1.8));
       const estTermsH = Math.max(
         termsGeo.heightMm,
-        Math.ceil(textLen / charsPerLine) * 4.2 + (notesText ? 7 : 0) + (termsVisible && termsText ? 7 : 0)
+        (Math.ceil(textLen / charsPerLine) + newlineCount) * 4.2 +
+          (notesText ? 7 : 0) +
+          (termsVisible && termsText ? 7 : 0)
       );
       postBlocks.push({
         key: 'termsAndConditions',
@@ -1528,10 +1535,10 @@ export function createWordDocument(context: DocumentExportContext): Document {
     if (qrImgRun) {
       postBlocks.push({
         key: 'paymentQr',
-        xMm: qrGeo.xMm,
-        yMm: qrGeo.yMm,
-        widthMm: qrGeo.widthMm,
-        heightMm: qrGeo.heightMm + 7,
+        xMm: qrVisualGeo.xMm,
+        yMm: qrVisualGeo.yMm,
+        widthMm: qrVisualGeo.widthMm,
+        heightMm: qrVisualGeo.heightMm + 7,
       });
     }
     if (sealImgRun) {
@@ -1613,19 +1620,27 @@ export function createWordDocument(context: DocumentExportContext): Document {
                 color: '64748B',
                 fontFamily: termsTypo.fontFamily,
               }),
-            }),
-            new Paragraph({
-              alignment: termsTypo.docxAlign,
-              spacing: { after: 60, line: termsTypo.lineTwips },
-              children: makeTextRuns(notesText, {
-                bold: termsTypo.bold,
-                size: termsTypo.halfPt,
-                color: '334155',
-                fontFamily: termsTypo.fontFamily,
-                letterSpacingPt: termsTypo.letterSpacing,
-              }),
             })
           );
+          const noteParas = notesText
+            .split(/\r?\n/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          noteParas.forEach((np, idx) => {
+            paras.push(
+              new Paragraph({
+                alignment: termsTypo.docxAlign,
+                spacing: { after: idx === noteParas.length - 1 ? 60 : 30, line: termsTypo.lineTwips },
+                children: makeTextRuns(np, {
+                  bold: termsTypo.bold,
+                  size: termsTypo.halfPt,
+                  color: '334155',
+                  fontFamily: termsTypo.fontFamily,
+                  letterSpacingPt: termsTypo.letterSpacing,
+                }),
+              })
+            );
+          });
         }
         if (termsVisible && termsText) {
           paras.push(
@@ -1641,19 +1656,27 @@ export function createWordDocument(context: DocumentExportContext): Document {
                   fontFamily: termsTypo.fontFamily,
                 }
               ),
-            }),
-            new Paragraph({
-              alignment: termsTypo.docxAlign,
-              spacing: { line: termsTypo.lineTwips },
-              children: makeTextRuns(termsText, {
-                bold: termsTypo.bold,
-                size: termsTypo.halfPt,
-                color: '334155',
-                fontFamily: termsTypo.fontFamily,
-                letterSpacingPt: termsTypo.letterSpacing,
-              }),
             })
           );
+          const termParas = termsText
+            .split(/\r?\n/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          termParas.forEach((tp, idx) => {
+            paras.push(
+              new Paragraph({
+                alignment: termsTypo.docxAlign,
+                spacing: { after: idx === termParas.length - 1 ? 0 : 30, line: termsTypo.lineTwips },
+                children: makeTextRuns(tp, {
+                  bold: termsTypo.bold,
+                  size: termsTypo.halfPt,
+                  color: '334155',
+                  fontFamily: termsTypo.fontFamily,
+                  letterSpacingPt: termsTypo.letterSpacing,
+                }),
+              })
+            );
+          });
         }
         return {
           paragraphs: paras,
@@ -1736,7 +1759,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
         if (!content) continue;
         children.push(
           buildAnchoredVisualTable({
-            xMm: b.xMm,
+            xMm: b.placedXMm,
             yMm: b.placedYMm,
             widthMm: b.placedWidthMm,
             heightMm: b.heightMm,
@@ -1773,14 +1796,14 @@ export function createWordDocument(context: DocumentExportContext): Document {
         );
       }
     } else {
-      // Multi-page overflow: never apply Page-1 absolute Y; render cleanly in document flow with exact X/width
-      for (const b of placement.blocks) {
+      // Multi-page overflow: never apply Page-1 absolute Y; render continuationBlocks cleanly in document flow with exact placedXMm/placedWidthMm
+      for (const b of placement.continuationBlocks) {
         const content = buildPostBlockContent(b.key);
         if (!content) continue;
         children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
         children.push(
           buildFlowIndentedVisualTable({
-            offsetXMm: Math.max(0, b.xMm - docGeo.contentLeftMm),
+            offsetXMm: Math.max(0, b.placedXMm - docGeo.contentLeftMm),
             widthMm: b.placedWidthMm,
             heightMm: b.heightMm,
             paragraphs: content.paragraphs,

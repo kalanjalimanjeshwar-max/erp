@@ -30,6 +30,7 @@ import {
   formatCopyLabelText,
   isEffectiveDraftPreview,
   PostTableVisualBlockInput,
+  PostTableVisualPlacementResult,
   resolveBankDetailsLayoutGeometry,
   ResolvedBankDetailsGeometry,
   ResolvedDocumentVisualGeometry,
@@ -139,6 +140,7 @@ export interface ImagePagePlan<TLine = unknown> {
   bankReservedPt: number;
   bankGeometry: ResolvedBankDetailsGeometry;
   visualGeometry?: ResolvedDocumentVisualGeometry;
+  postTablePlacement?: PostTableVisualPlacementResult;
   visibility: ImageExportVisibility;
   columns: ImageExportColumnSpec[];
   pages: PlannedImagePage<TLine>[];
@@ -1350,26 +1352,15 @@ export function planImageExportPages(
       });
     }
 
-    // Measure post-table blocks using their exact configured widths & typography
+    // Measure post-table blocks at their exact saved Designer widths (zero silent pre-clamping)
     const totalsGeo = els.financialTotals;
     const visualTotalsHPt = visibility.showFinancialTotals
       ? Math.max(totalsGeo.heightPt, totalsBoxH)
       : 0;
 
-    const bankIsBesideTotals = Boolean(
-      bankBlock &&
-        visibility.showFinancialTotals &&
-        bankZone === 'beside-totals' &&
-        Math.abs(els.bankDetails.yMm - totalsGeo.yMm) <= 12 &&
-        els.bankDetails.xMm < totalsGeo.xMm
-    );
-    const visualBankInitialWPt = bankBlock
-      ? bankIsBesideTotals
-        ? Math.min(bankBoxGeoPt.bankBesideWidth, Math.max(72, totalsGeo.xPt - els.bankDetails.xPt - 8))
-        : els.bankDetails.widthPt
-      : 0;
+    const visualBankSavedWPt = bankBlock ? els.bankDetails.widthPt : 0;
     const visualBankHPt = bankBlock
-      ? measureBankBlockPt(bankBlock, visualBankInitialWPt)
+      ? measureBankBlockPt(bankBlock, visualBankSavedWPt)
       : 0;
 
     const termsGeo = els.termsAndConditions;
@@ -1398,6 +1389,9 @@ export function planImageExportPages(
 
     const visualQrBoxWPt = effectiveShowQr ? qrBoxWPt : 0;
     const visualQrBoxHPt = effectiveShowQr ? qrBoxH : 0;
+    const visualQrClampedXPt = effectiveShowQr
+      ? Math.max(leftPt, Math.min(rightPt - visualQrBoxWPt, els.paymentQr.xPt))
+      : 0;
     const visualSealHPt = hasSeal ? els.seal.heightPt : 0;
     const visualSigImgHPt = hasSigImage ? els.signature.heightPt : 0;
     const visualSigLabelHPt = visibility.showSignatoryLabels
@@ -1424,7 +1418,7 @@ export function planImageExportPages(
         key: 'bankDetails',
         xMm: els.bankDetails.xMm,
         yMm: els.bankDetails.yMm,
-        widthMm: visualBankInitialWPt / PT_PER_MM,
+        widthMm: els.bankDetails.widthMm,
         heightMm: visualBankHPt / PT_PER_MM,
       });
     }
@@ -1440,8 +1434,8 @@ export function planImageExportPages(
     if (effectiveShowQr) {
       postInputs.push({
         key: 'paymentQr',
-        xMm: qrGeo.xMm,
-        yMm: qrGeo.yMm,
+        xMm: visualQrClampedXPt / PT_PER_MM,
+        yMm: els.paymentQr.yMm,
         widthMm: visualQrBoxWPt / PT_PER_MM,
         heightMm: visualQrBoxHPt / PT_PER_MM,
       });
@@ -1474,127 +1468,101 @@ export function planImageExportPages(
       });
     }
 
-    let placedOnPage1Exactly = false;
-    if (vPages.length === 1 && postInputs.length > 0) {
-      const tableEndYMm = vActive.cursorPt / PT_PER_MM;
-      const placement = resolvePostTableVisualPlacement({
+    // Single authoritative post-table placement contract shared with Preview, PDF, and DOCX.
+    // Re-measure bankDetails height ONLY when genuine horizontal collision narrows its width.
+    const computeVisualPostPlacement = (tableBottomPt: number): PostTableVisualPlacementResult => {
+      const tableEndYMm = tableBottomPt / PT_PER_MM;
+      const firstPass = resolvePostTableVisualPlacement({
         blocks: postInputs,
         tableBottomMm: tableEndYMm,
         footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
         continuationStartYMm: continuationStartY / PT_PER_MM,
       });
+      const clampedBank = firstPass.blocks.find((b) => b.key === 'bankDetails');
+      if (bankBlock && clampedBank && clampedBank.horizontallyClamped) {
+        const updatedBankHPt = measureBankBlockPt(bankBlock, mmToPt(clampedBank.placedWidthMm));
+        const updatedInputs = postInputs.map((b) =>
+          b.key === 'bankDetails'
+            ? { ...b, heightMm: updatedBankHPt / PT_PER_MM }
+            : b
+        );
+        return resolvePostTableVisualPlacement({
+          blocks: updatedInputs,
+          tableBottomMm: tableEndYMm,
+          footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
+          continuationStartYMm: continuationStartY / PT_PER_MM,
+        });
+      }
+      return firstPass;
+    };
 
-      // Compute final heights & check fit on Page 1 (allowing safe upward clamp for single-page blocks placed too close to footer when space exists above)
-      const candidatePlacements: Array<{
-        key: VisualElementKey;
-        xPt: number;
-        yPt: number;
-        widthPt: number;
-        heightPt: number;
-        align: 'left' | 'center' | 'right';
-      }> = [];
+    const visualPostPlacement: PostTableVisualPlacementResult | undefined =
+      postInputs.length > 0 ? computeVisualPostPlacement(vActive.cursorPt) : undefined;
+    const placedBankBlock = visualPostPlacement?.blocks.find((b) => b.key === 'bankDetails');
+    const resolvedBankPlacedWPt = placedBankBlock
+      ? mmToPt(placedBankBlock.placedWidthMm)
+      : visualBankSavedWPt;
+    const resolvedBankPlacedHPt = bankBlock
+      ? measureBankBlockPt(bankBlock, resolvedBankPlacedWPt)
+      : 0;
 
-      let fitsPage1 = placement.fitsOnCurrentPage;
-      for (const b of placement.blocks) {
-        let wPt = b.key === 'paymentQr' ? visualQrBoxWPt : mmToPt(b.placedWidthMm);
-        let hPt = mmToPt(b.heightMm);
-        let xPt = mmToPt(b.xMm);
-        if (b.key === 'paymentQr') {
-          xPt = Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(qrGeo.xMm)));
-        }
-        if (b.key === 'bankDetails' && bankBlock) {
-          if (bankIsBesideTotals) {
-            wPt = Math.min(wPt, visualBankInitialWPt);
-          }
-          hPt = measureBankBlockPt(bankBlock, wPt);
-        }
+    let placedOnPage1Exactly = false;
+    if (vPages.length === 1 && visualPostPlacement && visualPostPlacement.fitsOnCurrentPage) {
+      placedOnPage1Exactly = true;
+      let maxBottom = vActive.cursorPt;
+      for (const b of visualPostPlacement.blocks) {
+        const wPt = b.key === 'paymentQr' ? visualQrBoxWPt : mmToPt(b.placedWidthMm);
+        const hPt =
+          b.key === 'bankDetails' && bankBlock
+            ? resolvedBankPlacedHPt
+            : mmToPt(b.heightMm);
+        const xPt =
+          b.key === 'paymentQr'
+            ? Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(b.placedXMm)))
+            : mmToPt(b.placedXMm);
         const yPt = mmToPt(b.placedYMm);
-        if (yPt + hPt > visualFooterTopPt + 0.25) {
-          fitsPage1 = false;
-        }
-        candidatePlacements.push({
+        vActive.plannedElements.push({
           key: b.key,
           xPt,
           yPt,
           widthPt: wPt,
           heightPt: hPt,
           align: els[b.key].align,
+          visible: true,
         });
-      }
-
-      // If overflow happened ONLY because a block's saved yMm was pushed near the bottom margin
-      // (while all blocks fit vertically between tableEnd and visualFooterTopPt), safely clamp it above footerTopPt
-      if (!fitsPage1 && candidatePlacements.length > 0) {
-        const clampedCandidates = candidatePlacements.map((c) => {
-          const maxSafeY = visualFooterTopPt - c.heightPt;
-          const clampedY = c.yPt > maxSafeY ? Math.max(vActive.cursorPt, maxSafeY) : c.yPt;
-          return { ...c, yPt: clampedY };
-        });
-        const allAboveFooter = clampedCandidates.every((c) => c.yPt + c.heightPt <= visualFooterTopPt + 0.25);
-        // Check no pair of non-side-by-side blocks collides vertically after clamping
-        let hasVerticalCollision = false;
-        for (let i = 0; i < clampedCandidates.length && !hasVerticalCollision; i++) {
-          for (let j = i + 1; j < clampedCandidates.length; j++) {
-            const a = clampedCandidates[i];
-            const b = clampedCandidates[j];
-            const overlapX = a.xPt < b.xPt + b.widthPt - 2 && a.xPt + a.widthPt > b.xPt + 2;
-            const overlapY = a.yPt < b.yPt + b.heightPt - 2 && a.yPt + a.heightPt > b.yPt + 2;
-            if (overlapX && overlapY) {
-              hasVerticalCollision = true;
-              break;
-            }
+        maxBottom = Math.max(maxBottom, yPt + hPt);
+        if (b.key === 'financialTotals') {
+          vActive.includeBankAndTotals = true;
+        } else if (b.key === 'bankDetails') {
+          if (bankZone === 'beside-totals') vActive.includeBankAndTotals = true;
+          else if (bankZone === 'below-totals') vActive.includeBankBottomRight = true;
+          else if (bankZone === 'above-terms') vActive.includeBankAboveTerms = true;
+          else if (bankZone === 'below-terms') vActive.includeBankBelowTerms = true;
+          else if (bankZone === 'below-signature') vActive.includeBankBelowSignature = true;
+        } else if (b.key === 'paymentQr') {
+          if (qrGeo.placementZone === 'above-terms') vActive.includeQrAboveTerms = true;
+          else vActive.includeQrAndSignature = true;
+        } else if (b.key === 'termsAndConditions') {
+          if (vNotesWrapped.length > 0) {
+            vActive.notesHeading = true;
+            vActive.notesLines = [...vNotesWrapped];
           }
-        }
-        if (allAboveFooter && !hasVerticalCollision) {
-          candidatePlacements.splice(0, candidatePlacements.length, ...clampedCandidates);
-          fitsPage1 = true;
-        }
-      }
-
-      if (fitsPage1) {
-        placedOnPage1Exactly = true;
-        let maxBottom = vActive.cursorPt;
-        for (const c of candidatePlacements) {
-          vActive.plannedElements.push({
-            key: c.key,
-            xPt: c.xPt,
-            yPt: c.yPt,
-            widthPt: c.widthPt,
-            heightPt: c.heightPt,
-            align: c.align,
-            visible: true,
-          });
-          maxBottom = Math.max(maxBottom, c.yPt + c.heightPt);
-          if (c.key === 'financialTotals') {
-            vActive.includeBankAndTotals = true;
-          } else if (c.key === 'bankDetails') {
-            if (bankZone === 'beside-totals') vActive.includeBankAndTotals = true;
-            else if (bankZone === 'below-totals') vActive.includeBankBottomRight = true;
-            else if (bankZone === 'above-terms') vActive.includeBankAboveTerms = true;
-            else if (bankZone === 'below-terms') vActive.includeBankBelowTerms = true;
-            else if (bankZone === 'below-signature') vActive.includeBankBelowSignature = true;
-          } else if (c.key === 'paymentQr') {
-            if (qrGeo.placementZone === 'above-terms') vActive.includeQrAboveTerms = true;
-            else vActive.includeQrAndSignature = true;
-          } else if (c.key === 'termsAndConditions') {
-            if (vNotesWrapped.length > 0) {
-              vActive.notesHeading = true;
-              vActive.notesLines = [...vNotesWrapped];
-            }
-            if (vTermsWrapped.length > 0) {
-              vActive.termsHeading = true;
-              vActive.termsLines = [...vTermsWrapped];
-            }
-          } else if (c.key === 'seal' || c.key === 'signature' || c.key === 'signatoryLabels') {
-            vActive.includeQrAndSignature = true;
+          if (vTermsWrapped.length > 0) {
+            vActive.termsHeading = true;
+            vActive.termsLines = [...vTermsWrapped];
           }
+        } else if (b.key === 'seal' || b.key === 'signature' || b.key === 'signatoryLabels') {
+          vActive.includeQrAndSignature = true;
         }
-        vActive.cursorPt = Math.min(visualFooterTopPt, maxBottom);
       }
+      vActive.cursorPt = Math.min(visualFooterTopPt, maxBottom);
     }
 
     if (!placedOnPage1Exactly && postInputs.length > 0) {
-      // Multi-page continuation placement: NEVER apply Page-1 yMm to Page 2+; preserve X, W, align & typography
+      // Multi-page continuation placement using shared continuationBlocks ordering & horizontal geometry:
+      // NEVER apply Page-1 yMm to Page 2+; preserve placedXMm, placedWidthMm, align & typography
+      const continuationBlocks = visualPostPlacement?.continuationBlocks || [];
+      const continuationByKey = new Map(continuationBlocks.map((b) => [b.key, b]));
       const ensureVisualSpace = (reqPt: number) => {
         if (reqPt <= 0) return;
         if (vActive.cursorPt + reqPt > visualFooterTopPt && vActive.cursorPt > continuationStartY) {
@@ -1611,7 +1579,16 @@ export function planImageExportPages(
       const flowItems: FlowItem[] = [];
       const handled = new Set<VisualElementKey>();
 
-      if (bankIsBesideTotals && bankBlock && visibility.showFinancialTotals) {
+      const bankAndTotalsShareRow = Boolean(
+        bankBlock &&
+          visibility.showFinancialTotals &&
+          placedBankBlock &&
+          Math.abs(els.bankDetails.yMm - totalsGeo.yMm) <= 12 &&
+          (placedBankBlock.placedXMm + placedBankBlock.placedWidthMm <= totalsGeo.xMm + 0.5 ||
+            totalsGeo.xMm + totalsGeo.widthMm <= placedBankBlock.placedXMm + 0.5)
+      );
+
+      if (bankAndTotalsShareRow && bankBlock && visibility.showFinancialTotals) {
         flowItems.push({
           sortYMm: Math.min(els.bankDetails.yMm, totalsGeo.yMm),
           kind: 'bank-and-totals',
@@ -1634,36 +1611,43 @@ export function planImageExportPages(
         }
       }
 
-      for (const inp of postInputs) {
-        if (handled.has(inp.key)) continue;
-        if (inp.key === 'termsAndConditions') {
+      const orderedKeys =
+        continuationBlocks.length > 0
+          ? continuationBlocks.map((b) => b.key)
+          : postInputs.map((b) => b.key);
+
+      for (const key of orderedKeys) {
+        if (handled.has(key)) continue;
+        if (key === 'termsAndConditions') {
           flowItems.push({ sortYMm: els.termsAndConditions.yMm, kind: 'terms-paginated' });
         } else {
-          flowItems.push({ sortYMm: els[inp.key].yMm, kind: 'single', key: inp.key });
+          flowItems.push({ sortYMm: els[key].yMm, kind: 'single', key });
         }
       }
       flowItems.sort((a, b) => a.sortYMm - b.sortYMm);
 
       for (const item of flowItems) {
         if (item.kind === 'bank-and-totals' && bankBlock) {
-          const rowH = Math.max(visualBankHPt, visualTotalsHPt);
+          const contBank = continuationByKey.get('bankDetails');
+          const contTotals = continuationByKey.get('financialTotals');
+          const rowH = Math.max(resolvedBankPlacedHPt, visualTotalsHPt);
           ensureVisualSpace(rowH + 10);
           const rowY = vActive.cursorPt;
           vActive.includeBankAndTotals = true;
           vActive.plannedElements.push({
             key: 'bankDetails',
-            xPt: bankBoxGeoPt.bankBoxX,
+            xPt: contBank ? mmToPt(contBank.placedXMm) : els.bankDetails.xPt,
             yPt: rowY,
-            widthPt: visualBankInitialWPt,
-            heightPt: visualBankHPt,
+            widthPt: resolvedBankPlacedWPt,
+            heightPt: resolvedBankPlacedHPt,
             align: els.bankDetails.align,
             visible: true,
           });
           vActive.plannedElements.push({
             key: 'financialTotals',
-            xPt: totalsGeo.xPt,
+            xPt: contTotals ? mmToPt(contTotals.placedXMm) : totalsGeo.xPt,
             yPt: rowY,
-            widthPt: totalsGeo.widthPt,
+            widthPt: contTotals ? mmToPt(contTotals.placedWidthMm) : totalsGeo.widthPt,
             heightPt: visualTotalsHPt,
             align: totalsGeo.align,
             visible: true,
@@ -1782,18 +1766,19 @@ export function planImageExportPages(
         } else if (item.kind === 'single' && item.key) {
           const k = item.key;
           const el = els[k];
-          let wPt = el.widthPt;
+          const contBlock = continuationByKey.get(k);
+          let wPt = contBlock ? mmToPt(contBlock.placedWidthMm) : el.widthPt;
           let hPt = el.heightPt;
-          let xPt = el.xPt;
+          let xPt = contBlock ? mmToPt(contBlock.placedXMm) : el.xPt;
           if (k === 'financialTotals') {
             hPt = visualTotalsHPt;
           } else if (k === 'bankDetails' && bankBlock) {
-            wPt = els.bankDetails.widthPt;
-            hPt = measureBankBlockPt(bankBlock, wPt);
+            wPt = resolvedBankPlacedWPt;
+            hPt = resolvedBankPlacedHPt;
           } else if (k === 'paymentQr') {
             wPt = visualQrBoxWPt;
             hPt = visualQrBoxHPt;
-            xPt = Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(qrGeo.xMm)));
+            xPt = Math.max(leftPt, Math.min(rightPt - wPt, contBlock ? mmToPt(contBlock.placedXMm) : els.paymentQr.xPt));
           } else if (k === 'signatoryLabels') {
             hPt = visualSigLabelHPt;
           }
@@ -1858,9 +1843,10 @@ export function planImageExportPages(
       qrGeometry: qrGeo,
       effectiveShowBankDetails: Boolean(bankBlock),
       bankDetailsPosition: bankPos,
-      bankReservedPt: visualBankHPt,
+      bankReservedPt: resolvedBankPlacedHPt,
       bankGeometry: bankGeo,
       visualGeometry: docVisualGeo,
+      postTablePlacement: visualPostPlacement,
       visibility,
       columns: visualColumns,
       pages: vPages.map((p, idx) => ({

@@ -2300,11 +2300,18 @@ export class DocumentExportService {
     const qrBoxW = Math.min(contentWidth, Math.max(qrImgW + qrBoxPad * 2, 76));
     const qrBoxH = qrImgH + qrBoxPad * 2 + 14;
     const qrAlign = qrGeo.align;
-    const qrPreferredX = qrGeo.useCustomVisualGeometry
-      ? Math.max(contentLeft, Math.min(contentRight - qrBoxW, mmToPt(qrGeo.xMm)))
-      : qrGeo.derivedHorizontalPosition === 'left'
-      ? contentLeft
-      : contentRight - qrBoxW;
+    const qrPreferredX =
+      useVisual || qrGeo.useCustomVisualGeometry
+        ? Math.max(
+            contentLeft,
+            Math.min(
+              contentRight - qrBoxW,
+              mmToPt(useVisual ? docGeo.elements.paymentQr.xMm : qrGeo.xMm)
+            )
+          )
+        : qrGeo.derivedHorizontalPosition === 'left'
+        ? contentLeft
+        : contentRight - qrBoxW;
 
     const drawQrBoxAt = (x: number, y: number): number => {
       if (!qrImgSource) return y;
@@ -2387,14 +2394,15 @@ export class DocumentExportService {
       layout.signatoryTitle || companyProfile?.documentBranding?.signatureTitle || '';
 
     if (useVisual) {
-      // Unified Visual Layout Post-Table Placement (all 7 post-table elements honor exact saved X/Y/W/H)
+      // Unified Visual Layout Post-Table Placement (all 7 post-table elements honor exact saved X/Y/W/H from docGeo)
       const visualBlocks: PostTableVisualBlockInput[] = [];
-      const bankVisualW = bankGeo.useCustomVisualGeometry ? mmToPt(bankGeo.widthMm) : contentWidth * 0.52;
-      const bankVisualX = bankGeo.useCustomVisualGeometry
-        ? Math.max(contentLeft, Math.min(contentRight - bankVisualW, mmToPt(bankGeo.xMm)))
-        : bankGeo.placementZone === 'below-totals'
-        ? contentRight - bankVisualW
-        : contentLeft;
+      const bankElGeo = docGeo.elements.bankDetails;
+      const qrElGeo = docGeo.elements.paymentQr;
+      const bankVisualW = mmToPt(bankElGeo.widthMm);
+      const bankVisualX = Math.max(
+        contentLeft,
+        Math.min(contentRight - bankVisualW, mmToPt(bankElGeo.xMm))
+      );
 
       // Measure terms + notes at termsGeo.widthPt
       const termsW = termsGeo.widthPt;
@@ -2474,7 +2482,7 @@ export class DocumentExportService {
         visualBlocks.push({
           key: 'bankDetails',
           xMm: bankVisualX / MM_TO_PT,
-          yMm: bankGeo.yMm,
+          yMm: bankElGeo.yMm,
           widthMm: prelimBankW / MM_TO_PT,
           heightMm: prelimBankH / MM_TO_PT,
         });
@@ -2494,7 +2502,7 @@ export class DocumentExportService {
         visualBlocks.push({
           key: 'paymentQr',
           xMm: qrPreferredX / MM_TO_PT,
-          yMm: qrGeo.yMm,
+          yMm: qrElGeo.yMm,
           widthMm: qrBoxW / MM_TO_PT,
           heightMm: qrBoxH / MM_TO_PT,
         });
@@ -2530,9 +2538,9 @@ export class DocumentExportService {
         });
       }
 
-      // Re-measure bankDetails height if horizontal anti-overlap clamping narrowed its width
-      const computeVisualPlacement = (tableBottomPt: number) => {
-        const contStartMm = (margins.top + 22) / MM_TO_PT;
+      // Re-measure bankDetails height ONLY if genuine horizontal anti-overlap clamping narrowed its width
+      const computeVisualPlacement = (tableBottomPt: number, continuationStartPt?: number) => {
+        const contStartMm = (continuationStartPt ?? margins.top + 22) / MM_TO_PT;
         const firstPass = resolvePostTableVisualPlacement({
           blocks: visualBlocks,
           tableBottomMm: tableBottomPt / MM_TO_PT,
@@ -2540,11 +2548,11 @@ export class DocumentExportService {
           continuationStartYMm: contStartMm,
         });
         const clampedBank = firstPass.blocks.find((b) => b.key === 'bankDetails');
-        if (bankBlock && clampedBank && Math.abs(clampedBank.placedWidthMm - clampedBank.widthMm) > 0.1) {
+        if (bankBlock && clampedBank && clampedBank.horizontallyClamped) {
           const updatedBankH = measureBankBoxHeight(bankBlock, mmToPt(clampedBank.placedWidthMm));
           const updatedBlocks = visualBlocks.map((b) =>
             b.key === 'bankDetails'
-              ? { ...b, widthMm: clampedBank.placedWidthMm, heightMm: updatedBankH / MM_TO_PT }
+              ? { ...b, heightMm: updatedBankH / MM_TO_PT }
               : b
           );
           return resolvePostTableVisualPlacement({
@@ -2694,74 +2702,87 @@ export class DocumentExportService {
         return byPt;
       };
 
-      const isStillPageOne = doc.bufferedPageRange().count === 1;
-      if (isStillPageOne) {
-        const placement = computeVisualPlacement(cursorY);
-        if (placement.fitsOnCurrentPage) {
-          let maxEndY = cursorY;
-          for (const b of placement.blocks) {
-            const endY = renderVisualPostBlock(
-              b.key,
-              mmToPt(b.xMm),
-              mmToPt(b.placedYMm),
-              mmToPt(b.placedWidthMm)
-            );
-            if (endY > maxEndY) maxEndY = endY;
-          }
-          cursorY = maxEndY + 6;
+      const renderPaginatedTermsInFlow = (bxPt: number, bwPt: number): void => {
+        const renderTextSection = (heading: string, body: string) => {
+          const paragraphs = body
+            .split(/\r?\n/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          if (paragraphs.length === 0) return;
+          const firstParaH = measureMixedHeight(
+            paragraphs[0],
+            bwPt,
+            termsTypo.fontSizePt,
+            termsTypo.bold,
+            termsTypo.fontFamily,
+            termsTypo.lineGap,
+            termsTypo.letterSpacing
+          );
           doc.y = cursorY;
-        } else {
-          // Paginate post-table blocks cleanly onto continuation page(s), never applying Page-1 yMm
-          cursorY = startContinuationPage();
-          const contMinYMm =
-            placement.blocks.length > 0 ? Math.min(...placement.blocks.map((b) => b.yMm)) : 0;
-          const contSpanMm =
-            placement.blocks.length > 0
-              ? Math.max(...placement.blocks.map((b) => b.yMm - contMinYMm + b.heightMm))
-              : 0;
-          if (cursorY + mmToPt(contSpanMm) <= bottomLimit + 0.5) {
-            let maxEndY = cursorY;
-            for (const b of placement.blocks) {
-              const targetY = cursorY + mmToPt(b.yMm - contMinYMm);
-              const endY = renderVisualPostBlock(
-                b.key,
-                mmToPt(b.xMm),
-                targetY,
-                mmToPt(b.placedWidthMm)
-              );
-              if (endY > maxEndY) maxEndY = endY;
-            }
-            cursorY = maxEndY + 6;
+          cursorY = ensurePageSpace(14 + Math.min(firstParaH, 40));
+          cursorY = writeMixedText(heading, bxPt, cursorY, {
+            width: bwPt,
+            align: termsTypo.align,
+            fontSize: Math.max(6.5, termsTypo.fontSizePt - 1),
+            bold: true,
+            fontFamily: termsTypo.fontFamily,
+            color: '#64748b',
+          });
+          cursorY += 1.5;
+          for (const para of paragraphs) {
+            const paraH = measureMixedHeight(
+              para,
+              bwPt,
+              termsTypo.fontSizePt,
+              termsTypo.bold,
+              termsTypo.fontFamily,
+              termsTypo.lineGap,
+              termsTypo.letterSpacing
+            );
             doc.y = cursorY;
-          } else {
-            // Very tall post-table blocks: flow sequentially preserving exact X & width, with page checks
-            for (const b of placement.blocks) {
-              const bH = mmToPt(b.heightMm);
-              doc.y = cursorY;
-              cursorY = ensurePageSpace(bH + 6);
-              cursorY =
-                renderVisualPostBlock(b.key, mmToPt(b.xMm), cursorY, mmToPt(b.placedWidthMm)) + 6;
-              doc.y = cursorY;
-            }
+            cursorY = ensurePageSpace(paraH + 4);
+            cursorY = writeMixedText(para, bxPt, cursorY, {
+              width: bwPt,
+              align: termsTypo.align,
+              fontSize: termsTypo.fontSizePt,
+              bold: termsTypo.bold,
+              fontFamily: termsTypo.fontFamily,
+              lineGap: termsTypo.lineGap,
+              characterSpacing: termsTypo.letterSpacing,
+              color: '#334155',
+            });
+            cursorY += 3;
           }
+          cursorY += 3;
+          doc.y = cursorY;
+        };
+
+        if (notesText) {
+          renderTextSection(formatLabelText('notes', layout.language).toUpperCase(), notesText);
         }
-      } else {
-        // Items table already overflowed to Page 2+: never apply raw Page-1 yMm!
-        const placement = computeVisualPlacement(cursorY);
-        const contMinYMm =
-          placement.blocks.length > 0 ? Math.min(...placement.blocks.map((b) => b.yMm)) : 0;
-        const contSpanMm =
-          placement.blocks.length > 0
-            ? Math.max(...placement.blocks.map((b) => b.yMm - contMinYMm + b.heightMm))
-            : 0;
-        const startYOnCont = cursorY + 8;
-        if (startYOnCont + mmToPt(contSpanMm) <= bottomLimit + 0.5) {
-          let maxEndY = startYOnCont;
-          for (const b of placement.blocks) {
-            const targetY = startYOnCont + mmToPt(b.yMm - contMinYMm);
+        if (termsVisible && termsText) {
+          renderTextSection(
+            formatLabelText('termsAndConditions', layout.language).toUpperCase(),
+            termsText
+          );
+        }
+      };
+
+      const renderContinuationBlocks = (
+        contBlocks: ReturnType<typeof computeVisualPlacement>['continuationBlocks'],
+        startY: number
+      ): void => {
+        if (contBlocks.length === 0) return;
+        const contMinY = Math.min(...contBlocks.map((b) => b.placedYMm));
+        const contMaxBottom = Math.max(...contBlocks.map((b) => b.placedYMm + b.heightMm));
+        const contSpanPt = mmToPt(contMaxBottom - contMinY);
+        if (startY + contSpanPt <= bottomLimit + 0.5) {
+          let maxEndY = startY;
+          for (const b of contBlocks) {
+            const targetY = startY + mmToPt(b.placedYMm - contMinY);
             const endY = renderVisualPostBlock(
               b.key,
-              mmToPt(b.xMm),
+              mmToPt(b.placedXMm),
               targetY,
               mmToPt(b.placedWidthMm)
             );
@@ -2770,16 +2791,49 @@ export class DocumentExportService {
           cursorY = maxEndY + 6;
           doc.y = cursorY;
         } else {
-          cursorY += 8;
-          for (const b of placement.blocks) {
+          cursorY = startY;
+          doc.y = cursorY;
+          for (const b of contBlocks) {
+            if (b.key === 'termsAndConditions') {
+              renderPaginatedTermsInFlow(mmToPt(b.placedXMm), mmToPt(b.placedWidthMm));
+              continue;
+            }
             const bH = mmToPt(b.heightMm);
             doc.y = cursorY;
             cursorY = ensurePageSpace(bH + 6);
             cursorY =
-              renderVisualPostBlock(b.key, mmToPt(b.xMm), cursorY, mmToPt(b.placedWidthMm)) + 6;
+              renderVisualPostBlock(b.key, mmToPt(b.placedXMm), cursorY, mmToPt(b.placedWidthMm)) + 6;
             doc.y = cursorY;
           }
         }
+      };
+
+      const isStillPageOne = doc.bufferedPageRange().count === 1;
+      if (isStillPageOne) {
+        const placement = computeVisualPlacement(cursorY);
+        if (placement.fitsOnCurrentPage) {
+          let maxEndY = cursorY;
+          for (const b of placement.blocks) {
+            const endY = renderVisualPostBlock(
+              b.key,
+              mmToPt(b.placedXMm),
+              mmToPt(b.placedYMm),
+              mmToPt(b.placedWidthMm)
+            );
+            if (endY > maxEndY) maxEndY = endY;
+          }
+          cursorY = maxEndY + 6;
+          doc.y = cursorY;
+        } else {
+          // Page-1 overflow: paginate post-table blocks cleanly onto continuation page(s) using continuationBlocks
+          cursorY = startContinuationPage();
+          renderContinuationBlocks(placement.continuationBlocks, cursorY);
+        }
+      } else {
+        // Items table already overflowed to Page 2+: NEVER apply raw Page-1 yMm!
+        const startYOnCont = cursorY + 8;
+        const placement = computeVisualPlacement(cursorY, startYOnCont);
+        renderContinuationBlocks(placement.continuationBlocks, startYOnCont);
       }
     } else {
       // Legacy flow mode (visualLayoutEnabled === false): 100% preserved

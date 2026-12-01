@@ -839,30 +839,37 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     const tableStartOffsetYMm = roundMm(tableGeo.offsetYFromContentTopMm);
     const tableStartYMm = tableGeo.yMm;
 
-    // Estimate items table height in mm to determine single-page fit vs multi-page overflow
-    const estimateTableHeightMm = (): number => {
-      if (document.type === 'RECEIPT') {
-        const allocCount = document.data.allocations?.length ?? 0;
-        return allocCount > 0 ? 18 + 10 + allocCount * 7.5 : 18;
-      }
-      const headerMm = tableGeo.visible ? 8 : 0;
-      const charsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.42) / 1.7));
-      const padMm = layout.serviceLayout === 'compact' ? 2.6 : 4.4;
-      let rowsMm = 0;
-      for (const line of document.data.lines) {
-        const desc = String(line.itemDescription || '');
-        const descLines = Math.max(
-          1,
-          desc
-            .split('\n')
-            .reduce((acc, part) => acc + Math.max(1, Math.ceil(Math.max(1, part.length) / charsPerLine)), 0)
-        );
-        rowsMm += padMm + descLines * 4.2;
-      }
-      return Math.max(12, headerMm + rowsMm);
-    };
+    // Compute per-line heights in mm so both single-page fit checks and multi-page slicing use the exact same metrics
+    const tableHeaderHeightMm = tableGeo.visible ? 8 : 0;
+    const tableDescCharsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.42) / 1.7));
+    const tableRowPadMm = layout.serviceLayout === 'compact' ? 2.6 : 4.4;
+    const lineHeightsMm: number[] =
+      document.type !== 'RECEIPT'
+        ? document.data.lines.map((line) => {
+            const desc = String(line.itemDescription || '');
+            const descLines = Math.max(
+              1,
+              desc
+                .split('\n')
+                .reduce(
+                  (acc, part) =>
+                    acc + Math.max(1, Math.ceil(Math.max(1, part.length) / tableDescCharsPerLine)),
+                  0
+                )
+            );
+            return roundMm(tableRowPadMm + descLines * 4.2);
+          })
+        : [];
 
-    const estTableHeightMm = estimateTableHeightMm();
+    const estTableHeightMm =
+      document.type === 'RECEIPT'
+        ? (document.data.allocations?.length ?? 0) > 0
+          ? 18 + 10 + (document.data.allocations?.length ?? 0) * 7.5
+          : 18
+        : Math.max(
+            12,
+            roundMm(tableHeaderHeightMm + lineHeightsMm.reduce((sum, h) => sum + h, 0))
+          );
     const estTableEndYMm = roundMm(tableStartYMm + estTableHeightMm);
 
     const footerHeightMm = showFooterBox ? Math.max(els.footer.heightMm, 9) : 0;
@@ -872,23 +879,42 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     const page1BottomLimitMm = showFooterBox
       ? roundMm(Math.min(contentBottomMm - footerHeightMm - 3, footerPlacedYMm - 2))
       : contentBottomMm;
+    const continuationTopYMm = roundMm(contentTopMm + 10);
 
-    // Beside-totals row detection (matches Browser Print anti-overlap guarantee across A4/A5/Letter)
     const totalsGeo = els.financialTotals;
+    const estTotalsHeightMm =
+      document.type === 'RECEIPT'
+        ? Math.max(totalsGeo.heightMm, 22)
+        : document.type === 'INVOICE'
+        ? Math.max(totalsGeo.heightMm, 36)
+        : Math.max(totalsGeo.heightMm, 28);
+    const estBankHeightMm = bankDetailsBlock
+      ? Math.max(els.bankDetails.heightMm, 10 + bankDetailsBlock.rows.length * 4.6)
+      : els.bankDetails.heightMm;
+
+    // Beside-totals collision detection: ONLY use the anti-overlap flex row when Bank Details
+    // genuinely collides horizontally with Financial Totals (never override non-colliding Designer geometry)
     const totalsRowGapMm = 4;
-    const isBankBesideTotalsRow = Boolean(
-      showBankBox &&
-        showTotalsBox &&
-        bankGeo.placementZone === 'beside-totals' &&
-        els.bankDetails.xMm < totalsGeo.xMm
-    );
     const minReadableTotalsMm = Math.round(Math.min(84, contentWidthMm * 0.44) * 10) / 10;
     const totalsIsFlushRight = totalsGeo.xMm + totalsGeo.widthMm >= contentRightMm - 1.5;
-    const effectiveTotalsWidthMm =
-      isBankBesideTotalsRow && totalsIsFlushRight && totalsGeo.widthMm < minReadableTotalsMm
+    const candidateTotalsWidthMm =
+      totalsIsFlushRight && totalsGeo.widthMm < minReadableTotalsMm
         ? minReadableTotalsMm
         : totalsGeo.widthMm;
-    const maxBankBesideRowMm = isBankBesideTotalsRow
+    const candidateTotalsLeftMm = totalsIsFlushRight
+      ? roundMm(contentRightMm - candidateTotalsWidthMm)
+      : totalsGeo.xMm;
+    const isBankBesideTotalsCollision = Boolean(
+      showBankBox &&
+        showTotalsBox &&
+        els.bankDetails.xMm < totalsGeo.xMm &&
+        Math.abs(els.bankDetails.yMm - totalsGeo.yMm) <= Math.max(estBankHeightMm, estTotalsHeightMm) &&
+        els.bankDetails.xMm + els.bankDetails.widthMm > candidateTotalsLeftMm - totalsRowGapMm
+    );
+    const effectiveTotalsWidthMm = isBankBesideTotalsCollision
+      ? candidateTotalsWidthMm
+      : totalsGeo.widthMm;
+    const maxBankBesideRowMm = isBankBesideTotalsCollision
       ? Math.max(24, Math.round((contentWidthMm - effectiveTotalsWidthMm - totalsRowGapMm) * 10) / 10)
       : contentWidthMm;
     const bankBesideOffsetMm = Math.min(
@@ -900,23 +926,17 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       Math.max(24, Math.round((maxBankBesideRowMm - bankBesideOffsetMm) * 10) / 10)
     );
 
-    const estTotalsHeightMm =
-      document.type === 'RECEIPT'
-        ? Math.max(totalsGeo.heightMm, 22)
-        : document.type === 'INVOICE'
-        ? Math.max(totalsGeo.heightMm, 36)
-        : Math.max(totalsGeo.heightMm, 28);
-    const estBankHeightMm = bankDetailsBlock
-      ? Math.max(els.bankDetails.heightMm, 10 + bankDetailsBlock.rows.length * 4.6)
-      : els.bankDetails.heightMm;
+    const termsCharsPerLine = Math.max(24, Math.floor(els.termsAndConditions.widthMm / 1.7));
     const estTermsHeightMm = (() => {
       const combined = [notesText || '', showTermsBlock ? termsText || '' : ''].filter(Boolean).join('\n');
-      const charsPerLine = Math.max(24, Math.floor(els.termsAndConditions.widthMm / 1.7));
       const linesCount = Math.max(
         1,
         combined
           .split('\n')
-          .reduce((acc, part) => acc + Math.max(1, Math.ceil(Math.max(1, part.length) / charsPerLine)), 0)
+          .reduce(
+            (acc, part) => acc + Math.max(1, Math.ceil(Math.max(1, part.length) / termsCharsPerLine)),
+            0
+          )
       );
       return Math.max(els.termsAndConditions.heightMm, 7 + linesCount * 4.2);
     })();
@@ -939,7 +959,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         key: 'bankDetails',
         xMm: els.bankDetails.xMm,
         yMm: els.bankDetails.yMm,
-        widthMm: isBankBesideTotalsRow ? bankBesideWidthMm : els.bankDetails.widthMm,
+        widthMm: isBankBesideTotalsCollision ? bankBesideWidthMm : els.bankDetails.widthMm,
         heightMm: estBankHeightMm,
       });
     }
@@ -993,7 +1013,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       blocks: postTableInputs,
       tableBottomMm: estTableEndYMm,
       footerTopLimitMm: page1BottomLimitMm,
-      continuationStartYMm: contentTopMm + 4,
+      continuationStartYMm: continuationTopYMm,
     });
 
     const isMultiPage =
@@ -1065,10 +1085,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.logo.yMm)}
             data-width-mm={String(els.logo.widthMm)}
             data-height-mm={String(els.logo.heightMm)}
+            data-saved-x-mm={String(els.logo.xMm)}
+            data-saved-y-mm={String(els.logo.yMm)}
+            data-saved-width-mm={String(els.logo.widthMm)}
             data-offset-x-mm={String(els.logo.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.logo.offsetYFromContentTopMm)}
             data-align={els.logo.align}
             data-lock-aspect-ratio={String(els.logo.lockAspectRatio)}
+            data-placement-status="exact"
             className={`flex items-start ${flexJustifyForAlign(els.logo.align)}`}
             style={buildAbsPosStyle(els.logo.xMm, els.logo.yMm, els.logo.widthMm, els.logo.heightMm)}
           >
@@ -1092,9 +1116,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.companyName.yMm)}
             data-width-mm={String(els.companyName.widthMm)}
             data-height-mm={String(els.companyName.heightMm)}
+            data-saved-x-mm={String(els.companyName.xMm)}
+            data-saved-y-mm={String(els.companyName.yMm)}
+            data-saved-width-mm={String(els.companyName.widthMm)}
             data-offset-x-mm={String(els.companyName.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.companyName.offsetYFromContentTopMm)}
             data-align={els.companyName.align}
+            data-placement-status="exact"
             style={{
               ...buildAbsPosStyle(
                 els.companyName.xMm,
@@ -1122,9 +1150,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.companyHeader.yMm)}
             data-width-mm={String(els.companyHeader.widthMm)}
             data-height-mm={String(els.companyHeader.heightMm)}
+            data-saved-x-mm={String(els.companyHeader.xMm)}
+            data-saved-y-mm={String(els.companyHeader.yMm)}
+            data-saved-width-mm={String(els.companyHeader.widthMm)}
             data-offset-x-mm={String(els.companyHeader.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.companyHeader.offsetYFromContentTopMm)}
             data-align={els.companyHeader.align}
+            data-placement-status="exact"
             className="text-slate-600"
             style={{
               ...buildAbsPosStyle(
@@ -1171,9 +1203,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.documentTitle.yMm)}
             data-width-mm={String(els.documentTitle.widthMm)}
             data-height-mm={String(els.documentTitle.heightMm)}
+            data-saved-x-mm={String(els.documentTitle.xMm)}
+            data-saved-y-mm={String(els.documentTitle.yMm)}
+            data-saved-width-mm={String(els.documentTitle.widthMm)}
             data-offset-x-mm={String(els.documentTitle.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.documentTitle.offsetYFromContentTopMm)}
             data-align={els.documentTitle.align}
+            data-placement-status="exact"
             style={{
               ...buildAbsPosStyle(
                 els.documentTitle.xMm,
@@ -1203,9 +1239,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.documentNumber.yMm)}
             data-width-mm={String(els.documentNumber.widthMm)}
             data-height-mm={String(els.documentNumber.heightMm)}
+            data-saved-x-mm={String(els.documentNumber.xMm)}
+            data-saved-y-mm={String(els.documentNumber.yMm)}
+            data-saved-width-mm={String(els.documentNumber.widthMm)}
             data-offset-x-mm={String(els.documentNumber.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.documentNumber.offsetYFromContentTopMm)}
             data-align={els.documentNumber.align}
+            data-placement-status="exact"
             className="bg-slate-100 border border-slate-300 rounded px-2 py-1"
             style={{
               ...buildAbsPosStyle(
@@ -1232,9 +1272,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.customerDetails.yMm)}
             data-width-mm={String(els.customerDetails.widthMm)}
             data-height-mm={String(els.customerDetails.heightMm)}
+            data-saved-x-mm={String(els.customerDetails.xMm)}
+            data-saved-y-mm={String(els.customerDetails.yMm)}
+            data-saved-width-mm={String(els.customerDetails.widthMm)}
             data-offset-x-mm={String(els.customerDetails.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.customerDetails.offsetYFromContentTopMm)}
             data-align={els.customerDetails.align}
+            data-placement-status="exact"
             className="border border-slate-200 rounded-md p-2 bg-slate-50/50"
             style={{
               ...buildAbsPosStyle(
@@ -1292,9 +1336,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(els.dates.yMm)}
             data-width-mm={String(els.dates.widthMm)}
             data-height-mm={String(els.dates.heightMm)}
+            data-saved-x-mm={String(els.dates.xMm)}
+            data-saved-y-mm={String(els.dates.yMm)}
+            data-saved-width-mm={String(els.dates.widthMm)}
             data-offset-x-mm={String(els.dates.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(els.dates.offsetYFromContentTopMm)}
             data-align={els.dates.align}
+            data-placement-status="exact"
             className="border border-slate-200 rounded-md p-2 space-y-0.5"
             style={{
               ...buildAbsPosStyle(
@@ -1377,7 +1425,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       </>
     );
 
-    const renderItemsTableContent = () => (
+    const renderItemsTableContent = (lineStartIdx = 0, lineEndIdx?: number) => (
       <>
         {document.type !== 'RECEIPT' ? (
           <table className="w-full border-collapse text-left">
@@ -1416,18 +1464,22 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               </thead>
             )}
             <tbody className="divide-y divide-slate-200 text-[11px]">
-              {document.data.lines.map((line, idx) => (
-                <tr
-                  key={line.id || idx}
-                  className={idx % 2 === 1 ? 'bg-slate-50/60' : 'bg-white'}
-                >
-                  <td
-                    className={`${
-                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                    } px-2 font-mono text-slate-500 align-top`}
-                  >
-                    {line.lineNumber || idx + 1}
-                  </td>
+              {document.data.lines
+                .slice(lineStartIdx, lineEndIdx)
+                .map((line, sliceIdx) => {
+                  const idx = lineStartIdx + sliceIdx;
+                  return (
+                    <tr
+                      key={line.id || idx}
+                      className={idx % 2 === 1 ? 'bg-slate-50/60' : 'bg-white'}
+                    >
+                      <td
+                        className={`${
+                          layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                        } px-2 font-mono text-slate-500 align-top`}
+                      >
+                        {line.lineNumber || idx + 1}
+                      </td>
                   <td
                     className={`${
                       layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
@@ -1477,7 +1529,8 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                     {fmt(line.lineTotal)}
                   </td>
                 </tr>
-              ))}
+                  );
+                })}
             </tbody>
           </table>
         ) : (
@@ -1614,36 +1667,56 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         </>
       ) : null;
 
-    const renderPostTableBlock = (key: VisualElementKey, flowMode: boolean) => {
+    const renderPostTableBlock = (
+      key: VisualElementKey,
+      overridePlacement?: {
+        xMm: number;
+        yMm: number;
+        widthMm: number;
+        heightMm: number;
+        placementStatus: string;
+        savedXMm: number;
+        savedYMm: number;
+        savedWidthMm: number;
+        savedHeightMm: number;
+        termsOverrideText?: string | null;
+        notesOverrideText?: string | null;
+      }
+    ) => {
       const placed = placedByKey.get(key);
-      if (!placed) return null;
+      if (!placed && !overridePlacement) return null;
       const el = els[key];
-      const placedOffsetXMm = roundMm(placed.xMm - contentLeftMm);
-      const placedOffsetYMm = roundMm(placed.placedYMm - contentTopMm);
-      const flowWrapperStyle = (wMm: number, hMm: number, offsetXMm: number): React.CSSProperties => ({
-        marginLeft: offsetXMm > 0 ? `${offsetXMm}mm` : undefined,
-        width: `${roundMm(wMm)}mm`,
-        maxWidth: '100%',
-        minHeight: `${roundMm(hMm)}mm`,
-        boxSizing: 'border-box',
-      });
+      const activeXMm = overridePlacement ? overridePlacement.xMm : placed!.placedXMm;
+      const activeYMm = overridePlacement ? overridePlacement.yMm : placed!.placedYMm;
+      const activeWidthMm = overridePlacement ? overridePlacement.widthMm : placed!.placedWidthMm;
+      const activeStatus = overridePlacement
+        ? overridePlacement.placementStatus
+        : placed!.placementStatus;
+      const savedXMm = overridePlacement ? overridePlacement.savedXMm : placed!.savedXMm;
+      const savedYMm = overridePlacement ? overridePlacement.savedYMm : placed!.savedYMm;
+      const savedWidthMm = overridePlacement ? overridePlacement.savedWidthMm : placed!.savedWidthMm;
+      const savedHeightMm = overridePlacement ? overridePlacement.savedHeightMm : el.heightMm;
+      const placedOffsetXMm = roundMm(activeXMm - contentLeftMm);
+      const placedOffsetYMm = roundMm(activeYMm - contentTopMm);
 
       if (key === 'financialTotals') {
-        const wMm = placed.placedWidthMm;
-        const posStyle = flowMode
-          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, activeWidthMm, el.heightMm);
         return (
           <div
-            key="financialTotals"
+            key={`financialTotals-${activeYMm}`}
             data-print-block="financialTotals"
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
-            data-width-mm={String(wMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
+            data-width-mm={String(activeWidthMm)}
             data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(savedWidthMm)}
+            data-saved-height-mm={String(savedHeightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={el.align}
+            data-placement-status={activeStatus}
             className="print-avoid-break border border-slate-200 rounded-md p-2.5 space-y-1 box-border"
             style={{
               ...posStyle,
@@ -1656,22 +1729,24 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
 
       if (key === 'bankDetails' && bankDetailsBlock) {
-        const wMm = placed.placedWidthMm;
-        const posStyle = flowMode
-          ? flowWrapperStyle(wMm, bankGeo.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, bankGeo.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, activeWidthMm, bankGeo.heightMm);
         return (
           <div
-            key="bankDetails"
+            key={`bankDetails-${activeYMm}`}
             data-print-block="bankDetails"
             data-placement-zone={bankGeo.placementZone}
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
-            data-width-mm={String(wMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
+            data-width-mm={String(activeWidthMm)}
             data-height-mm={String(bankGeo.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(savedWidthMm)}
+            data-saved-height-mm={String(bankGeo.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={bankGeo.align}
+            data-placement-status={activeStatus}
             className="print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words"
             style={{
               ...posStyle,
@@ -1684,41 +1759,53 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
 
       if (key === 'termsAndConditions' && showTermsOrNotes) {
-        const wMm = placed.placedWidthMm;
-        const posStyle = flowMode
-          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        const activeNotes =
+          overridePlacement && overridePlacement.notesOverrideText !== undefined
+            ? overridePlacement.notesOverrideText
+            : notesText;
+        const activeTerms =
+          overridePlacement && overridePlacement.termsOverrideText !== undefined
+            ? overridePlacement.termsOverrideText
+            : showTermsBlock
+            ? termsText
+            : null;
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, activeWidthMm, el.heightMm);
         return (
           <div
-            key="termsAndConditions"
+            key={`termsAndConditions-${activeYMm}`}
             data-print-block="termsAndConditions"
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
-            data-width-mm={String(wMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
+            data-width-mm={String(activeWidthMm)}
             data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(savedWidthMm)}
+            data-saved-height-mm={String(el.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={el.align}
+            data-placement-status={activeStatus}
             className="print-avoid-break border-t border-slate-200 pt-2 space-y-1.5 text-slate-700"
             style={{
               ...posStyle,
               ...elStyle('termsAndConditions'),
             }}
           >
-            {notesText && (
+            {activeNotes && (
               <div>
                 <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
                   <BilingualText labelKey="notes" language={layout.language} inline />
                 </div>
-                <div className="whitespace-pre-line mt-0.5">{notesText}</div>
+                <div className="whitespace-pre-line mt-0.5">{activeNotes}</div>
               </div>
             )}
-            {showTermsBlock && (
+            {activeTerms && (
               <div>
                 <div className="font-bold uppercase text-[0.88em] tracking-wider text-slate-500">
                   <BilingualText labelKey="termsAndConditions" language={layout.language} inline />
                 </div>
-                <div className="whitespace-pre-line mt-0.5">{termsText}</div>
+                <div className="whitespace-pre-line mt-0.5">{activeTerms}</div>
               </div>
             )}
           </div>
@@ -1732,24 +1819,27 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             : qrGeo.align === 'right'
             ? 'ml-auto'
             : 'mx-auto';
-        const posStyle = flowMode
-          ? flowWrapperStyle(qrOuterWidthMm, qrGeo.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, qrOuterWidthMm, qrGeo.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, qrOuterWidthMm, qrGeo.heightMm);
         return (
           <div
-            key="paymentQr"
+            key={`paymentQr-${activeYMm}`}
             data-print-block="paymentQr"
             data-placement-zone={qrGeo.placementZone}
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
             data-qr-width-mm={String(qrGeo.widthMm)}
             data-qr-height-mm={String(qrGeo.heightMm)}
             data-width-mm={String(qrGeo.widthMm)}
             data-height-mm={String(qrGeo.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(qrGeo.widthMm)}
+            data-saved-height-mm={String(qrGeo.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={qrGeo.align}
             data-lock-aspect-ratio={String(qrGeo.lockAspectRatio)}
+            data-placement-status={activeStatus}
             className="print-avoid-break border border-slate-200 rounded-md p-1.5 bg-white shrink-0 inline-block"
             style={{
               ...posStyle,
@@ -1775,21 +1865,24 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
 
       if (key === 'seal' && showSealBox) {
-        const posStyle = flowMode
-          ? flowWrapperStyle(el.widthMm, el.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, el.widthMm, el.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, el.widthMm, el.heightMm);
         return (
           <div
-            key="seal"
+            key={`seal-${activeYMm}`}
             data-print-block="seal"
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
             data-width-mm={String(el.widthMm)}
             data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(el.widthMm)}
+            data-saved-height-mm={String(el.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={el.align}
             data-lock-aspect-ratio={String(el.lockAspectRatio)}
+            data-placement-status={activeStatus}
             className={`print-avoid-break flex items-center ${flexJustifyForAlign(el.align)}`}
             style={posStyle}
           >
@@ -1807,21 +1900,24 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
 
       if (key === 'signature' && showSignatureBox) {
-        const posStyle = flowMode
-          ? flowWrapperStyle(el.widthMm, el.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, el.widthMm, el.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, el.widthMm, el.heightMm);
         return (
           <div
-            key="signature"
+            key={`signature-${activeYMm}`}
             data-print-block="signature"
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
             data-width-mm={String(el.widthMm)}
             data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(el.widthMm)}
+            data-saved-height-mm={String(el.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={el.align}
             data-lock-aspect-ratio={String(el.lockAspectRatio)}
+            data-placement-status={activeStatus}
             className={`print-avoid-break flex items-end ${flexJustifyForAlign(el.align)}`}
             style={posStyle}
           >
@@ -1839,21 +1935,23 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
 
       if (key === 'signatoryLabels' && showSignatoryLabelsBox) {
-        const wMm = placed.placedWidthMm;
-        const posStyle = flowMode
-          ? flowWrapperStyle(wMm, el.heightMm, placedOffsetXMm)
-          : buildAbsPosStyle(placed.xMm, placed.placedYMm, wMm, el.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, activeWidthMm, el.heightMm);
         return (
           <div
-            key="signatoryLabels"
+            key={`signatoryLabels-${activeYMm}`}
             data-print-block="signatoryLabels"
-            data-x-mm={String(placed.xMm)}
-            data-y-mm={String(placed.placedYMm)}
-            data-width-mm={String(wMm)}
+            data-x-mm={String(activeXMm)}
+            data-y-mm={String(activeYMm)}
+            data-width-mm={String(activeWidthMm)}
             data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(savedXMm)}
+            data-saved-y-mm={String(savedYMm)}
+            data-saved-width-mm={String(savedWidthMm)}
+            data-saved-height-mm={String(el.heightMm)}
             data-offset-x-mm={String(placedOffsetXMm)}
             data-offset-y-mm={String(placedOffsetYMm)}
             data-align={el.align}
+            data-placement-status={activeStatus}
             className="print-avoid-break"
             style={{
               ...posStyle,
@@ -1886,11 +1984,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       return null;
     };
 
-    const renderBesideTotalsRow = (flowMode: boolean) => {
+    const renderBesideTotalsCollisionRow = (overrideRowYMm?: number) => {
       const placedTotals = placedByKey.get('financialTotals');
       const placedBank = placedByKey.get('bankDetails');
       if (!placedTotals || !placedBank || !bankDetailsBlock) return null;
-      const rowYMm = Math.min(placedTotals.placedYMm, placedBank.placedYMm);
+      const rowYMm =
+        overrideRowYMm !== undefined
+          ? overrideRowYMm
+          : Math.min(placedTotals.placedYMm, placedBank.placedYMm);
       const rowOffsetYMm = roundMm(rowYMm - contentTopMm);
       const totalsRightGapMm = totalsIsFlushRight
         ? 0
@@ -1898,20 +1999,17 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
 
       return (
         <div
-          key="totals-row"
+          key={`totals-row-${rowYMm}`}
           data-print-row="totals-row"
           data-content-width-mm={String(roundMm(contentWidthMm))}
           data-row-gap-mm={String(totalsRowGapMm)}
+          data-placement-status="clamped-horizontal-collision"
           className="print-avoid-break flex flex-nowrap justify-between items-start"
           style={{
-            ...(flowMode
-              ? { width: `${contentWidthMm}mm`, marginBottom: '3mm' }
-              : {
-                  position: 'absolute',
-                  left: 0,
-                  top: `${rowOffsetYMm}mm`,
-                  width: `${contentWidthMm}mm`,
-                }),
+            position: 'absolute',
+            left: 0,
+            top: `${rowOffsetYMm}mm`,
+            width: `${contentWidthMm}mm`,
             columnGap: `${totalsRowGapMm}mm`,
             boxSizing: 'border-box',
           }}
@@ -1922,10 +2020,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               data-placement-zone={bankGeo.placementZone}
               data-width-mm={String(bankBesideWidthMm)}
               data-height-mm={String(bankGeo.heightMm)}
+              data-saved-x-mm={String(els.bankDetails.xMm)}
+              data-saved-y-mm={String(els.bankDetails.yMm)}
+              data-saved-width-mm={String(els.bankDetails.widthMm)}
               data-offset-x-mm={String(bankBesideOffsetMm)}
               data-x-mm={String(roundMm(contentLeftMm + bankBesideOffsetMm))}
-              data-y-mm={String(placedBank.placedYMm)}
+              data-y-mm={String(rowYMm)}
               data-align={bankGeo.align}
+              data-placement-status="clamped-horizontal-collision"
               className="print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words"
               style={{
                 ...elStyle('bankDetails'),
@@ -1944,11 +2046,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-print-block="financialTotals"
             data-width-mm={String(effectiveTotalsWidthMm)}
             data-height-mm={String(totalsGeo.heightMm)}
+            data-saved-x-mm={String(totalsGeo.xMm)}
+            data-saved-y-mm={String(totalsGeo.yMm)}
+            data-saved-width-mm={String(totalsGeo.widthMm)}
             data-x-mm={String(totalsGeo.xMm)}
-            data-y-mm={String(placedTotals.placedYMm)}
+            data-y-mm={String(rowYMm)}
             data-offset-x-mm={String(totalsGeo.offsetXFromContentLeftMm)}
-            data-offset-y-mm={String(roundMm(placedTotals.placedYMm - contentTopMm))}
+            data-offset-y-mm={String(roundMm(rowYMm - contentTopMm))}
             data-align={totalsGeo.align}
+            data-placement-status="clamped-horizontal-collision"
             className="ml-auto border border-slate-200 rounded-md p-2.5 space-y-1 shrink-0 box-border"
             style={{
               ...elStyle('financialTotals'),
@@ -1965,87 +2071,103 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       );
     };
 
-    // Order post-table items strictly by ascending placed Y so DOM order mirrors visual top-to-bottom order
-    const orderedPostEntries: Array<{ yMm: number; node: React.ReactNode }> = [];
-    if (isBankBesideTotalsRow) {
-      const placedTotals = placedByKey.get('financialTotals');
-      const placedBank = placedByKey.get('bankDetails');
-      const rowYMm = Math.min(
-        placedTotals?.placedYMm ?? totalsGeo.yMm,
-        placedBank?.placedYMm ?? els.bankDetails.yMm
-      );
-      orderedPostEntries.push({ yMm: rowYMm, node: renderBesideTotalsRow(isMultiPage) });
-    }
-    const sortedPostBlocks = [...postPlacement.blocks].sort((a, b) =>
-      a.placedYMm !== b.placedYMm ? a.placedYMm - b.placedYMm : a.xMm - b.xMm
-    );
-    for (const block of sortedPostBlocks) {
-      if (isBankBesideTotalsRow && (block.key === 'financialTotals' || block.key === 'bankDetails')) {
-        continue;
-      }
-      const rendered = renderPostTableBlock(block.key, isMultiPage);
-      if (rendered) {
-        orderedPostEntries.push({ yMm: block.placedYMm, node: rendered });
-      }
-    }
-    orderedPostEntries.sort((a, b) => a.yMm - b.yMm);
-
-    const footerElement = showFooterBox ? (
-      <div
-        data-print-block="footer"
-        data-x-mm={String(els.footer.xMm)}
-        data-y-mm={String(footerPlacedYMm)}
-        data-width-mm={String(els.footer.widthMm)}
-        data-height-mm={String(els.footer.heightMm)}
-        data-offset-x-mm={String(els.footer.offsetXFromContentLeftMm)}
-        data-offset-y-mm={String(roundMm(footerPlacedYMm - contentTopMm))}
-        data-align={els.footer.align}
-        className={`print-avoid-break border-t border-slate-200 pt-1.5 flex flex-wrap items-center gap-2 text-slate-500 ${
-          els.footer.align === 'center'
-            ? 'justify-center text-center'
-            : els.footer.align === 'right'
-            ? 'justify-end text-right'
-            : 'justify-between text-left'
-        }`}
-        style={{
-          ...(isMultiPage
-            ? {
-                marginLeft:
-                  els.footer.offsetXFromContentLeftMm > 0
-                    ? `${els.footer.offsetXFromContentLeftMm}mm`
-                    : undefined,
-                width: `${els.footer.widthMm}mm`,
-                maxWidth: '100%',
-                marginTop: '4mm',
-                boxSizing: 'border-box',
-              }
-            : buildAbsPosStyle(
-                els.footer.xMm,
-                footerPlacedYMm,
-                els.footer.widthMm,
-                els.footer.heightMm
-              )),
-          ...elStyle('footer'),
-        }}
-      >
-        <span>{layout.footerText}</span>
-        {layout.showPrintedTimestamp && (
-          <span className="font-mono">
-            <BilingualText labelKey="generatedOn" language={layout.language} inline />:{' '}
-            {printedAtLabel} ({timezone})
+    const renderFooterAtAbsolutePos = (pageNumber?: number, totalPages?: number) => {
+      if (!showFooterBox) return null;
+      return (
+        <div
+          key={`footer-p-${pageNumber ?? 1}`}
+          data-print-block="footer"
+          data-x-mm={String(els.footer.xMm)}
+          data-y-mm={String(footerPlacedYMm)}
+          data-width-mm={String(els.footer.widthMm)}
+          data-height-mm={String(els.footer.heightMm)}
+          data-saved-x-mm={String(els.footer.xMm)}
+          data-saved-y-mm={String(els.footer.yMm)}
+          data-saved-width-mm={String(els.footer.widthMm)}
+          data-saved-height-mm={String(els.footer.heightMm)}
+          data-offset-x-mm={String(els.footer.offsetXFromContentLeftMm)}
+          data-offset-y-mm={String(roundMm(footerPlacedYMm - contentTopMm))}
+          data-align={els.footer.align}
+          data-placement-status={
+            Math.abs(footerPlacedYMm - els.footer.yMm) > 0.05 ? 'clamped-footer-fit' : 'exact'
+          }
+          className={`print-avoid-break border-t border-slate-200 pt-1.5 flex flex-wrap items-center gap-2 text-slate-500 ${
+            els.footer.align === 'center'
+              ? 'justify-center text-center'
+              : els.footer.align === 'right'
+              ? 'justify-end text-right'
+              : 'justify-between text-left'
+          }`}
+          style={{
+            ...buildAbsPosStyle(
+              els.footer.xMm,
+              footerPlacedYMm,
+              els.footer.widthMm,
+              els.footer.heightMm
+            ),
+            ...elStyle('footer'),
+          }}
+        >
+          <span>{layout.footerText}</span>
+          <span className="flex items-center gap-2 font-mono">
+            {layout.showPrintedTimestamp && (
+              <span>
+                <BilingualText labelKey="generatedOn" language={layout.language} inline />:{' '}
+                {printedAtLabel} ({timezone})
+              </span>
+            )}
+            {totalPages && totalPages > 1 && (
+              <span>
+                Page {pageNumber} of {totalPages}
+              </span>
+            )}
           </span>
-        )}
-      </div>
-    ) : null;
+        </div>
+      );
+    };
 
     if (!isMultiPage) {
+      // Order post-table items strictly by ascending placed Y so DOM order mirrors visual top-to-bottom order
+      const orderedPostEntries: Array<{ yMm: number; node: React.ReactNode }> = [];
+      if (isBankBesideTotalsCollision) {
+        const placedTotals = placedByKey.get('financialTotals');
+        const placedBank = placedByKey.get('bankDetails');
+        const rowYMm = Math.min(
+          placedTotals?.placedYMm ?? totalsGeo.yMm,
+          placedBank?.placedYMm ?? els.bankDetails.yMm
+        );
+        orderedPostEntries.push({ yMm: rowYMm, node: renderBesideTotalsCollisionRow(rowYMm) });
+      }
+      const sortedPostBlocks = [...postPlacement.blocks].sort((a, b) =>
+        a.placedYMm !== b.placedYMm ? a.placedYMm - b.placedYMm : a.placedXMm - b.placedXMm
+      );
+      for (const block of sortedPostBlocks) {
+        if (
+          isBankBesideTotalsCollision &&
+          (block.key === 'financialTotals' || block.key === 'bankDetails')
+        ) {
+          continue;
+        }
+        const rendered = renderPostTableBlock(block.key);
+        if (rendered) {
+          orderedPostEntries.push({ yMm: block.placedYMm, node: rendered });
+        }
+      }
+      orderedPostEntries.sort((a, b) => a.yMm - b.yMm);
+
       return (
         <div
           data-visual-layout-mode="single-page"
+          data-page-count="1"
+          data-placement-mode={postPlacement.placementMode}
+          data-exact-saved-layout={String(postPlacement.isExactSavedLayout)}
+          data-page1-overflow="false"
+          data-overflow-reason={postPlacement.diagnostics.overflowReason}
           data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
           data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
           data-content-width-mm={String(contentWidthMm)}
           data-content-height-mm={String(contentHeightMm)}
+          data-visual-page="1"
           className="relative"
           style={{
             width: `${contentWidthMm}mm`,
@@ -2062,9 +2184,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-y-mm={String(tableGeo.yMm)}
             data-width-mm={String(tableGeo.widthMm)}
             data-height-mm={String(tableGeo.heightMm)}
+            data-saved-x-mm={String(tableGeo.xMm)}
+            data-saved-y-mm={String(tableGeo.yMm)}
+            data-saved-width-mm={String(tableGeo.widthMm)}
             data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
             data-offset-y-mm={String(tableStartOffsetYMm)}
             data-align={tableGeo.align}
+            data-placement-status="exact"
             style={{
               position: 'absolute',
               left: `${tableGeo.offsetXFromContentLeftMm}mm`,
@@ -2080,84 +2206,370 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           {orderedPostEntries.map((entry) => entry.node)}
 
           {/* 16. Footer */}
-          {footerElement}
+          {renderFooterAtAbsolutePos(1, 1)}
         </div>
       );
     }
 
-    // Multi-page overflow layout: Page-1 header uses exact visual coordinates; table & post-table flow cleanly across pages
-    const headerKeys: VisualElementKey[] = [
-      'logo',
-      'companyName',
-      'companyHeader',
-      'documentTitle',
-      'documentNumber',
-      'customerDetails',
-      'dates',
-    ];
-    let lowestHeaderOffsetBottomMm = tableStartOffsetYMm;
-    for (const hk of headerKeys) {
-      const hEl = els[hk];
-      if (!hEl.visible) continue;
-      if (hk === 'logo' && (!layout.showLogo || !resolvedLogoUrl)) continue;
-      if (hk === 'companyName' && !layout.showCompanyName) continue;
-      const bottomOffset = roundMm(hEl.offsetYFromContentTopMm + hEl.heightMm);
-      if (bottomOffset > lowestHeaderOffsetBottomMm && hEl.yMm < tableStartYMm) {
-        lowestHeaderOffsetBottomMm = bottomOffset;
-      }
+    // =========================================================================
+    // MULTI-PAGE VISUAL PAGINATION:
+    // - Page 1 preserves exact page-origin absolute Designer coordinates for ALL
+    //   visible header elements, tableHeadings start, and Footer.
+    // - Page 2+ uses discrete page-origin visual sheets with safe continuation
+    //   coordinates (never reuses raw Page-1 yMm, never uses flowWrapperStyle,
+    //   never overlaps the Footer).
+    // =========================================================================
+    interface VisualPrintPage {
+      pageNumber: number;
+      lineSlice?: { start: number; end: number; tableTopYMm: number };
+      includeReceiptTable?: boolean;
+      cursorYMm: number;
+      postNodes: React.ReactNode[];
     }
-    const headerCanvasHeightMm = Math.max(tableStartOffsetYMm, lowestHeaderOffsetBottomMm + 2);
+
+    const pages: VisualPrintPage[] = [
+      {
+        pageNumber: 1,
+        cursorYMm: tableStartYMm,
+        postNodes: [],
+      },
+    ];
+    let currentPage = pages[0];
+
+    const startNextVisualPage = (): VisualPrintPage => {
+      const next: VisualPrintPage = {
+        pageNumber: pages.length + 1,
+        cursorYMm: continuationTopYMm,
+        postNodes: [],
+      };
+      pages.push(next);
+      currentPage = next;
+      return next;
+    };
+
+    // 1. Paginate line items cleanly above page1BottomLimitMm
+    if (document.type !== 'RECEIPT') {
+      const totalLines = document.data.lines.length;
+      if (totalLines > 0) {
+        let idx = 0;
+        while (idx < totalLines) {
+          const tableStartForPage = currentPage.cursorYMm;
+          const availForTable = page1BottomLimitMm - tableStartForPage;
+          if (availForTable < tableHeaderHeightMm + lineHeightsMm[idx] && currentPage.pageNumber === 1 && tableStartForPage > contentTopMm + 16) {
+            startNextVisualPage();
+            continue;
+          }
+          let usedMm = tableHeaderHeightMm;
+          const sliceStart = idx;
+          while (idx < totalLines) {
+            const nextH = lineHeightsMm[idx];
+            if (idx > sliceStart && tableStartForPage + usedMm + nextH > page1BottomLimitMm) {
+              break;
+            }
+            usedMm += nextH;
+            idx += 1;
+          }
+          currentPage.lineSlice = {
+            start: sliceStart,
+            end: idx,
+            tableTopYMm: tableStartForPage,
+          };
+          currentPage.cursorYMm = roundMm(Math.min(page1BottomLimitMm, tableStartForPage + usedMm + 3));
+          if (idx < totalLines) {
+            startNextVisualPage();
+          }
+        }
+      } else {
+        currentPage.lineSlice = { start: 0, end: 0, tableTopYMm: tableStartYMm };
+        currentPage.cursorYMm = roundMm(tableStartYMm + Math.max(12, tableHeaderHeightMm));
+      }
+    } else {
+      currentPage.includeReceiptTable = true;
+      currentPage.cursorYMm = roundMm(Math.min(page1BottomLimitMm, tableStartYMm + estTableHeightMm + 3));
+    }
+
+    // 2. Place post-table blocks on continuation pages using clean continuation coordinates
+    //    (NEVER reuses raw Page-1 yMm on Page 2+, NEVER overflows Footer)
+    const contBlocks = postPlacement.continuationBlocks;
+    const maxContUsableHeightMm = Math.max(24, roundMm(page1BottomLimitMm - continuationTopYMm));
+
+    // Group horizontal bands that share overlapping Y ranges in the Designer so side-by-side
+    // elements (e.g. bankDetails + financialTotals, or seal + signature) stay aligned on Page 2+
+    const handledKeys = new Set<VisualElementKey>();
+    const contGroups: Array<{
+      minSavedYMm: number;
+      blocks: typeof contBlocks;
+    }> = [];
+
+    for (const block of contBlocks) {
+      if (handledKeys.has(block.key)) continue;
+      if (block.key === 'termsAndConditions' && block.savedHeightMm > maxContUsableHeightMm) {
+        contGroups.push({ minSavedYMm: block.savedYMm, blocks: [block] });
+        handledKeys.add(block.key);
+        continue;
+      }
+      const group = [block];
+      handledKeys.add(block.key);
+      for (const other of contBlocks) {
+        if (handledKeys.has(other.key)) continue;
+        if (other.key === 'termsAndConditions' && other.savedHeightMm > maxContUsableHeightMm) {
+          continue;
+        }
+        const overlapsBandY =
+          other.savedYMm < block.savedYMm + block.savedHeightMm &&
+          other.savedYMm + other.savedHeightMm > block.savedYMm;
+        const distinctX =
+          other.placedXMm + other.placedWidthMm <= block.placedXMm + 0.5 ||
+          block.placedXMm + block.placedWidthMm <= other.placedXMm + 0.5;
+        if (overlapsBandY && distinctX) {
+          group.push(other);
+          handledKeys.add(other.key);
+        }
+      }
+      contGroups.push({
+        minSavedYMm: Math.min(...group.map((g) => g.savedYMm)),
+        blocks: group,
+      });
+    }
+    contGroups.sort((a, b) => a.minSavedYMm - b.minSavedYMm);
+
+    for (const group of contGroups) {
+      // Special safe pagination for very long Terms & Conditions exceeding one page height
+      if (
+        group.blocks.length === 1 &&
+        group.blocks[0].key === 'termsAndConditions' &&
+        group.blocks[0].savedHeightMm > maxContUsableHeightMm
+      ) {
+        const tb = group.blocks[0];
+        const rawParagraphs = (showTermsBlock && termsText ? termsText : '').split('\n');
+        let pendingNotes: string | null = notesText || null;
+        let paraIdx = 0;
+
+        while (pendingNotes !== null || paraIdx < rawParagraphs.length) {
+          const availH = page1BottomLimitMm - currentPage.cursorYMm;
+          if (availH < 18 && currentPage.cursorYMm > continuationTopYMm) {
+            startNextVisualPage();
+          }
+          const startY = currentPage.cursorYMm;
+          let usedH = 0;
+          let sliceNotes: string | null = null;
+          if (pendingNotes) {
+            const notesLinesCount = Math.max(
+              1,
+              pendingNotes
+                .split('\n')
+                .reduce(
+                  (acc, p) => acc + Math.max(1, Math.ceil(Math.max(1, p.length) / termsCharsPerLine)),
+                  0
+                )
+            );
+            const notesH = 6 + notesLinesCount * 4.2;
+            sliceNotes = pendingNotes;
+            pendingNotes = null;
+            usedH += notesH;
+          }
+          const pageParas: string[] = [];
+          while (paraIdx < rawParagraphs.length) {
+            const p = rawParagraphs[paraIdx];
+            const pLines = Math.max(1, Math.ceil(Math.max(1, p.length) / termsCharsPerLine));
+            const pH = (pageParas.length === 0 ? 6 : 0) + pLines * 4.2;
+            if (pageParas.length > 0 && startY + usedH + pH > page1BottomLimitMm) {
+              break;
+            }
+            pageParas.push(p);
+            usedH += pH;
+            paraIdx += 1;
+          }
+          const sliceTerms = pageParas.length > 0 ? pageParas.join('\n') : null;
+          const node = renderPostTableBlock('termsAndConditions', {
+            xMm: tb.placedXMm,
+            yMm: startY,
+            widthMm: tb.placedWidthMm,
+            heightMm: Math.min(page1BottomLimitMm - startY, Math.max(els.termsAndConditions.heightMm, usedH)),
+            placementStatus: 'overflow-continuation',
+            savedXMm: tb.savedXMm,
+            savedYMm: tb.savedYMm,
+            savedWidthMm: tb.savedWidthMm,
+            savedHeightMm: tb.savedHeightMm,
+            notesOverrideText: sliceNotes,
+            termsOverrideText: sliceTerms,
+          });
+          if (node) currentPage.postNodes.push(node);
+          currentPage.cursorYMm = roundMm(Math.min(page1BottomLimitMm, startY + usedH + 3));
+          if (paraIdx < rawParagraphs.length) {
+            startNextVisualPage();
+          }
+        }
+        continue;
+      }
+
+      const groupMinY = Math.min(...group.blocks.map((b) => b.savedYMm));
+      const groupSpanH = Math.max(
+        ...group.blocks.map((b) => b.savedYMm - groupMinY + b.savedHeightMm)
+      );
+      if (
+        currentPage.cursorYMm + groupSpanH > page1BottomLimitMm &&
+        (currentPage.pageNumber === 1 || currentPage.cursorYMm > continuationTopYMm)
+      ) {
+        startNextVisualPage();
+      }
+      const baseContY = currentPage.cursorYMm;
+
+      const hasCollisionPair =
+        isBankBesideTotalsCollision &&
+        group.blocks.some((b) => b.key === 'bankDetails') &&
+        group.blocks.some((b) => b.key === 'financialTotals');
+
+      if (hasCollisionPair) {
+        const collisionNode = renderBesideTotalsCollisionRow(baseContY);
+        if (collisionNode) currentPage.postNodes.push(collisionNode);
+      }
+
+      for (const b of group.blocks) {
+        if (hasCollisionPair && (b.key === 'bankDetails' || b.key === 'financialTotals')) {
+          continue;
+        }
+        const relY = Math.max(0, roundMm(b.savedYMm - groupMinY));
+        const placedContY = roundMm(
+          Math.min(page1BottomLimitMm - b.savedHeightMm, baseContY + relY)
+        );
+        const safeContY = Math.max(continuationTopYMm, placedContY);
+        const node = renderPostTableBlock(b.key, {
+          xMm: b.placedXMm,
+          yMm: safeContY,
+          widthMm: b.placedWidthMm,
+          heightMm: b.savedHeightMm,
+          placementStatus: currentPage.pageNumber > 1 ? 'overflow-continuation' : b.placementStatus,
+          savedXMm: b.savedXMm,
+          savedYMm: b.savedYMm,
+          savedWidthMm: b.savedWidthMm,
+          savedHeightMm: b.savedHeightMm,
+        });
+        if (node) currentPage.postNodes.push(node);
+      }
+      currentPage.cursorYMm = roundMm(Math.min(page1BottomLimitMm, baseContY + groupSpanH + 3));
+    }
+
+    const totalPages = pages.length;
 
     return (
       <div
         data-visual-layout-mode="multi-page"
+        data-page-count={String(totalPages)}
+        data-placement-mode={postPlacement.placementMode}
+        data-exact-saved-layout="false"
+        data-page1-overflow="true"
+        data-overflow-reason={postPlacement.diagnostics.overflowReason}
         data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
         data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
         data-content-width-mm={String(contentWidthMm)}
+        data-content-height-mm={String(contentHeightMm)}
         style={{
           width: `${contentWidthMm}mm`,
           boxSizing: 'border-box',
         }}
       >
-        <div
-          className="relative"
-          style={{
-            width: `${contentWidthMm}mm`,
-            height: `${headerCanvasHeightMm}mm`,
-            boxSizing: 'border-box',
-          }}
-        >
-          {renderHeaderElements()}
-        </div>
+        {pages.map((pg) => {
+          const isPage1 = pg.pageNumber === 1;
+          return (
+            <div
+              key={`visual-page-${pg.pageNumber}`}
+              data-visual-page={String(pg.pageNumber)}
+              className="relative"
+              style={{
+                width: `${contentWidthMm}mm`,
+                minHeight: `${contentHeightMm}mm`,
+                boxSizing: 'border-box',
+                ...(isPage1
+                  ? {}
+                  : {
+                      breakBefore: 'page',
+                      pageBreakBefore: 'always',
+                      marginTop: '6mm',
+                    }),
+              }}
+            >
+              {isPage1 ? (
+                renderHeaderElements()
+              ) : (
+                <div
+                  data-continuation-header={String(pg.pageNumber)}
+                  className="flex items-center justify-between text-[9px] text-slate-500 border-b border-slate-200 pb-0.5"
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
+                    width: `${contentWidthMm}mm`,
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  <span className="font-semibold text-slate-700">
+                    {companyName} — {docNumber || 'DRAFT PREVIEW'}
+                  </span>
+                  <span className="font-mono">
+                    Page {pg.pageNumber} of {totalPages}
+                  </span>
+                </div>
+              )}
 
-        <div
-          data-print-block="tableHeadings"
-          data-x-mm={String(tableGeo.xMm)}
-          data-y-mm={String(tableGeo.yMm)}
-          data-width-mm={String(tableGeo.widthMm)}
-          data-height-mm={String(tableGeo.heightMm)}
-          data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
-          data-offset-y-mm={String(tableStartOffsetYMm)}
-          data-align={tableGeo.align}
-          className="mb-3"
-          style={{
-            marginLeft:
-              tableGeo.offsetXFromContentLeftMm > 0
-                ? `${tableGeo.offsetXFromContentLeftMm}mm`
-                : undefined,
-            width: `${tableGeo.widthMm}mm`,
-            maxWidth: '100%',
-            boxSizing: 'border-box',
-          }}
-        >
-          {renderItemsTableContent()}
-        </div>
+              {pg.lineSlice && (
+                <div
+                  data-print-block="tableHeadings"
+                  data-x-mm={String(tableGeo.xMm)}
+                  data-y-mm={String(pg.lineSlice.tableTopYMm)}
+                  data-width-mm={String(tableGeo.widthMm)}
+                  data-height-mm={String(tableGeo.heightMm)}
+                  data-saved-x-mm={String(tableGeo.xMm)}
+                  data-saved-y-mm={String(tableGeo.yMm)}
+                  data-saved-width-mm={String(tableGeo.widthMm)}
+                  data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+                  data-offset-y-mm={String(roundMm(pg.lineSlice.tableTopYMm - contentTopMm))}
+                  data-align={tableGeo.align}
+                  data-placement-status={isPage1 ? 'exact' : 'overflow-continuation'}
+                  style={{
+                    position: 'absolute',
+                    left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+                    top: `${roundMm(pg.lineSlice.tableTopYMm - contentTopMm)}mm`,
+                    width: `${tableGeo.widthMm}mm`,
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  {renderItemsTableContent(pg.lineSlice.start, pg.lineSlice.end)}
+                </div>
+              )}
 
-        <div className="space-y-3">
-          {orderedPostEntries.map((entry) => entry.node)}
-        </div>
+              {pg.includeReceiptTable && (
+                <div
+                  data-print-block="tableHeadings"
+                  data-x-mm={String(tableGeo.xMm)}
+                  data-y-mm={String(tableGeo.yMm)}
+                  data-width-mm={String(tableGeo.widthMm)}
+                  data-height-mm={String(tableGeo.heightMm)}
+                  data-saved-x-mm={String(tableGeo.xMm)}
+                  data-saved-y-mm={String(tableGeo.yMm)}
+                  data-saved-width-mm={String(tableGeo.widthMm)}
+                  data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+                  data-offset-y-mm={String(tableStartOffsetYMm)}
+                  data-align={tableGeo.align}
+                  data-placement-status="exact"
+                  style={{
+                    position: 'absolute',
+                    left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+                    top: `${tableStartOffsetYMm}mm`,
+                    width: `${tableGeo.widthMm}mm`,
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  {renderItemsTableContent()}
+                </div>
+              )}
 
-        {footerElement}
+              {pg.postNodes}
+
+              {renderFooterAtAbsolutePos(pg.pageNumber, totalPages)}
+            </div>
+          );
+        })}
       </div>
     );
   };

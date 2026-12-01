@@ -547,34 +547,83 @@ export interface PostTableVisualBlockInput {
   heightMm: number;
 }
 
+export type PostTableBlockPlacementStatus =
+  | 'exact'
+  | 'shifted-table-overlap'
+  | 'clamped-footer-fit'
+  | 'clamped-horizontal-collision'
+  | 'overflow-continuation';
+
+export type PostTableOverflowReason =
+  | 'none'
+  | 'table-overlap'
+  | 'footer-overflow'
+  | 'table-and-footer-overflow';
+
+export interface PostTableCollisionReport {
+  tableOverlapDetected: boolean;
+  footerOverflowDetected: boolean;
+  horizontalCollisionDetected: boolean;
+  overlappingBlockKeys: VisualElementKey[];
+  footerOverflowBlockKeys: VisualElementKey[];
+  horizontallyClampedBlockKeys: VisualElementKey[];
+  overflowReason: PostTableOverflowReason;
+}
+
 export interface PlacedPostTableVisualBlock extends PostTableVisualBlockInput {
-  /** Final page-origin Y in mm (when fitsOnCurrentPage is true) or offset from continuation top. */
+  /** Immutable saved Designer page-origin X in mm. */
+  savedXMm: number;
+  /** Immutable saved Designer page-origin Y in mm. */
+  savedYMm: number;
+  /** Immutable saved Designer width in mm. */
+  savedWidthMm: number;
+  /** Immutable saved Designer/measured height in mm. */
+  savedHeightMm: number;
+  /** Final rendered X in mm (matches savedXMm). */
+  placedXMm: number;
+  /** Final page-origin Y in mm (when fitsOnCurrentPage is true) or continuation Y in mm. */
   placedYMm: number;
-  /** Final width in mm after horizontal anti-overlap clamping (e.g. bankDetails beside financialTotals). */
+  /** Final width in mm (matches savedWidthMm unless horizontal anti-overlap clamping applied). */
   placedWidthMm: number;
+  /** Explicit placement status declaring exact preservation vs collision/overflow adjustment. */
+  placementStatus: PostTableBlockPlacementStatus;
+  /** True only when placedXMm, placedYMm, and placedWidthMm strictly match saved Designer values. */
+  isExactSavedPosition: boolean;
+  /** True when the items table extended past this block's savedYMm on Page 1. */
+  overlapsTable: boolean;
+  /** True when this block's savedYMm + heightMm exceeded footerTopLimitMm on Page 1. */
+  overflowsFooter: boolean;
+  /** True when horizontal collision clamping reduced widthMm (e.g. bankDetails vs financialTotals). */
+  horizontallyClamped: boolean;
 }
 
 export interface PostTableVisualPlacementResult {
   fitsOnCurrentPage: boolean;
-  /** Uniform positive vertical shift applied if items table grew past the earliest post-table block. */
+  /** True ONLY when every block fits on Page 1 at its exact saved (xMm, yMm, widthMm) without adjustment. */
+  isExactSavedLayout: boolean;
+  /** Explicit placement strategy: exact Page-1 coordinates, collision-adjusted Page-1, or Page-2+ continuation. */
+  placementMode: 'exact-page-1' | 'adjusted-page-1' | 'continuation-page-2-plus';
+  /** Uniform positive/negative vertical shift applied (0 when exact on Page 1). */
   verticalShiftMm: number;
+  /** Explicit structured diagnostics for table overlap, footer overflow, and horizontal collision. */
+  diagnostics: PostTableCollisionReport;
+  /** Placed blocks for active rendering (Page-1 when fitsOnCurrentPage is true; continuation when false). */
   blocks: PlacedPostTableVisualBlock[];
+  /** Explicit Page-2+ continuation layout (always computed separately from Page-1 page-origin Y). */
+  continuationBlocks: PlacedPostTableVisualBlock[];
 }
 
 /**
- * Shared post-table placement calculator used by PDF, DOCX, Browser Print, and JPG/PNG.
+ * Shared post-table placement calculator used by Browser Print Preview, Browser Print,
+ * PDF, DOCX, JPG, and PNG.
  *
- * Rules:
- * 1. Preserves exact saved `(xMm, yMm)` whenever the items table ends above all post-table blocks
- *    and every block fits above `footerTopLimitMm`.
- * 2. If the items table grows downward past the earliest post-table block's `yMm`, computes the
- *    minimal uniform downward shift `deltaY = max(0, tableBottomMm + gapMm - minBlockYMm)` that
- *    preserves relative positions among all post-table blocks.
- * 3. If shifted blocks still fit above `footerTopLimitMm`, places them on the current page.
- *    Otherwise sets `fitsOnCurrentPage = false` so the renderer paginates cleanly onto the next
- *    page using continuation coordinates (never applying raw Page-1 `yMm` to Page 2+).
- * 4. Applies horizontal anti-overlap clamping when `bankDetails` and `financialTotals` overlap in
- *    both X and Y, keeping both cleanly readable without colliding.
+ * Explicitly separates three concerns:
+ * 1. Saved Designer Geometry (`savedXMm`, `savedYMm`, `savedWidthMm`, `savedHeightMm`) — never mutated.
+ * 2. Page-1 Collision / Overflow Detection (`diagnostics`: table overlap, footer overflow, horizontal collision).
+ * 3. Page-2+ Continuation Placement (`continuationBlocks`) — never applies raw Page-1 `yMm` onto Page 2+.
+ *
+ * When all blocks fit cleanly on Page 1 with zero table/footer/horizontal collisions, returns
+ * `isExactSavedLayout: true`, `placementMode: 'exact-page-1'`, and exact unmodified saved coordinates.
  */
 export function resolvePostTableVisualPlacement(params: {
   blocks: PostTableVisualBlockInput[];
@@ -583,6 +632,7 @@ export function resolvePostTableVisualPlacement(params: {
   continuationStartYMm: number;
   minGapAfterTableMm?: number;
   horizontalGapMm?: number;
+  allowPage1FooterRecovery?: boolean;
 }): PostTableVisualPlacementResult {
   const {
     blocks,
@@ -591,123 +641,336 @@ export function resolvePostTableVisualPlacement(params: {
     continuationStartYMm,
     minGapAfterTableMm = 2.5,
     horizontalGapMm = 4,
+    allowPage1FooterRecovery = true,
   } = params;
 
+  const emptyDiagnostics: PostTableCollisionReport = {
+    tableOverlapDetected: false,
+    footerOverflowDetected: false,
+    horizontalCollisionDetected: false,
+    overlappingBlockKeys: [],
+    footerOverflowBlockKeys: [],
+    horizontallyClampedBlockKeys: [],
+    overflowReason: 'none',
+  };
+
   if (blocks.length === 0) {
-    return { fitsOnCurrentPage: true, verticalShiftMm: 0, blocks: [] };
+    return {
+      fitsOnCurrentPage: true,
+      isExactSavedLayout: true,
+      placementMode: 'exact-page-1',
+      verticalShiftMm: 0,
+      diagnostics: emptyDiagnostics,
+      blocks: [],
+      continuationBlocks: [],
+    };
   }
 
-  // Horizontal anti-overlap protection between bankDetails & financialTotals when sharing a Y band
+  // -------------------------------------------------------------------------
+  // Phase 1: Pure collision & overflow detection against saved Designer geometry
+  // -------------------------------------------------------------------------
   const totalsBlock = blocks.find((b) => b.key === 'financialTotals');
-  const adjustedInputs = blocks.map((b) => {
-    if (b.key !== 'bankDetails' || !totalsBlock) {
-      return { ...b, placedWidthMm: b.widthMm };
-    }
-    const sharesYBand =
-      b.yMm < totalsBlock.yMm + totalsBlock.heightMm &&
-      b.yMm + b.heightMm > totalsBlock.yMm;
-    if (!sharesYBand) {
-      return { ...b, placedWidthMm: b.widthMm };
-    }
-    // Bank to the left of totals
-    if (b.xMm < totalsBlock.xMm) {
-      const maxWidthBeforeTotals = totalsBlock.xMm - b.xMm - horizontalGapMm;
-      if (maxWidthBeforeTotals >= 24 && b.widthMm > maxWidthBeforeTotals) {
-        return { ...b, placedWidthMm: roundMm1(maxWidthBeforeTotals) };
+  const earliestAllowedTopMm = roundMm1(tableBottomMm + minGapAfterTableMm);
+
+  const inspected = blocks.map((b) => {
+    let adjustedWidthMm = b.widthMm;
+    let horizontallyClamped = false;
+
+    // Only clamp bankDetails width when it genuinely collides horizontally with financialTotals
+    if (b.key === 'bankDetails' && totalsBlock) {
+      const sharesYBand =
+        b.yMm < totalsBlock.yMm + totalsBlock.heightMm &&
+        b.yMm + b.heightMm > totalsBlock.yMm;
+      if (sharesYBand && b.xMm < totalsBlock.xMm) {
+        const maxWidthBeforeTotals = totalsBlock.xMm - b.xMm - horizontalGapMm;
+        if (maxWidthBeforeTotals >= 24 && b.widthMm > maxWidthBeforeTotals + 0.05) {
+          adjustedWidthMm = roundMm1(maxWidthBeforeTotals);
+          horizontallyClamped = true;
+        }
       }
     }
-    return { ...b, placedWidthMm: b.widthMm };
+
+    const overlapsTable = b.yMm < earliestAllowedTopMm - 0.05;
+    const overflowsFooter = b.yMm + b.heightMm > footerTopLimitMm + 0.01;
+
+    return {
+      ...b,
+      savedXMm: b.xMm,
+      savedYMm: b.yMm,
+      savedWidthMm: b.widthMm,
+      savedHeightMm: b.heightMm,
+      placedXMm: b.xMm,
+      placedWidthMm: adjustedWidthMm,
+      overlapsTable,
+      overflowsFooter,
+      horizontallyClamped,
+    };
   });
 
   // Sort top-to-bottom, left-to-right for deterministic placement and DOM/XML order
-  const sorted = [...adjustedInputs].sort((a, b) => (a.yMm !== b.yMm ? a.yMm - b.yMm : a.xMm - b.xMm));
-  const minBlockYMm = Math.min(...sorted.map((b) => b.yMm));
-  const earliestAllowedTopMm = roundMm1(tableBottomMm + minGapAfterTableMm);
-  const verticalShiftMm = roundMm1(Math.max(0, earliestAllowedTopMm - minBlockYMm));
-
-  const maxBottomOnCurrent = Math.max(
-    ...sorted.map((b) => b.yMm + verticalShiftMm + b.heightMm)
+  const sorted = [...inspected].sort((a, b) =>
+    a.savedYMm !== b.savedYMm ? a.savedYMm - b.savedYMm : a.savedXMm - b.savedXMm
   );
-  const fitsOnCurrentPage = maxBottomOnCurrent <= footerTopLimitMm + 0.01;
 
-  if (fitsOnCurrentPage) {
+  const overlappingBlockKeys = sorted.filter((b) => b.overlapsTable).map((b) => b.key);
+  const footerOverflowBlockKeys = sorted.filter((b) => b.overflowsFooter).map((b) => b.key);
+  const horizontallyClampedBlockKeys = sorted
+    .filter((b) => b.horizontallyClamped)
+    .map((b) => b.key);
+
+  const tableOverlapDetected = overlappingBlockKeys.length > 0;
+  const footerOverflowDetected = footerOverflowBlockKeys.length > 0;
+  const horizontalCollisionDetected = horizontallyClampedBlockKeys.length > 0;
+  const overflowReason: PostTableOverflowReason =
+    tableOverlapDetected && footerOverflowDetected
+      ? 'table-and-footer-overflow'
+      : tableOverlapDetected
+      ? 'table-overlap'
+      : footerOverflowDetected
+      ? 'footer-overflow'
+      : 'none';
+
+  const diagnostics: PostTableCollisionReport = {
+    tableOverlapDetected,
+    footerOverflowDetected,
+    horizontalCollisionDetected,
+    overlappingBlockKeys,
+    footerOverflowBlockKeys,
+    horizontallyClampedBlockKeys,
+    overflowReason,
+  };
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Build explicit Page-2+ continuation layout (never raw Page-1 yMm)
+  // -------------------------------------------------------------------------
+  const minBlockYMm = Math.min(...sorted.map((b) => b.savedYMm));
+  const rebaseDelta = roundMm1(continuationStartYMm - minBlockYMm);
+  const continuationBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => ({
+    ...b,
+    placedYMm: roundMm1(b.savedYMm + rebaseDelta),
+    placementStatus: 'overflow-continuation',
+    isExactSavedPosition: false,
+  }));
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Exact Page-1 placement (zero table overlap & zero footer overflow)
+  // -------------------------------------------------------------------------
+  if (!tableOverlapDetected && !footerOverflowDetected) {
+    const exactBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => ({
+      ...b,
+      placedYMm: b.savedYMm,
+      placementStatus: b.horizontallyClamped ? 'clamped-horizontal-collision' : 'exact',
+      isExactSavedPosition: !b.horizontallyClamped,
+    }));
     return {
       fitsOnCurrentPage: true,
+      isExactSavedLayout: !horizontalCollisionDetected,
+      placementMode: horizontalCollisionDetected ? 'adjusted-page-1' : 'exact-page-1',
+      verticalShiftMm: 0,
+      diagnostics,
+      blocks: exactBlocks,
+      continuationBlocks,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Minimal table-overlap downward shift (explicitly reported)
+  // -------------------------------------------------------------------------
+  const verticalShiftMm = roundMm1(Math.max(0, earliestAllowedTopMm - minBlockYMm));
+  const maxBottomAfterTableShift = Math.max(
+    ...sorted.map((b) => b.savedYMm + verticalShiftMm + b.savedHeightMm)
+  );
+  if (maxBottomAfterTableShift <= footerTopLimitMm + 0.01) {
+    const shiftedBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => {
+      const shiftedY = Math.min(
+        roundMm1(b.savedYMm + verticalShiftMm),
+        Math.floor((footerTopLimitMm - b.savedHeightMm) * 10) / 10
+      );
+      const changedY = Math.abs(shiftedY - b.savedYMm) > 0.05;
+      return {
+        ...b,
+        placedYMm: shiftedY,
+        placementStatus: changedY
+          ? 'shifted-table-overlap'
+          : b.horizontallyClamped
+          ? 'clamped-horizontal-collision'
+          : 'exact',
+        isExactSavedPosition: !changedY && !b.horizontallyClamped,
+      };
+    });
+    return {
+      fitsOnCurrentPage: true,
+      isExactSavedLayout: false,
+      placementMode: 'adjusted-page-1',
       verticalShiftMm,
-      blocks: sorted.map((b) => ({
-        ...b,
-        placedYMm: Math.min(
-          roundMm1(b.yMm + verticalShiftMm),
-          Math.floor((footerTopLimitMm - b.heightMm) * 10) / 10
-        ),
-      })),
+      diagnostics,
+      blocks: shiftedBlocks,
+      continuationBlocks,
     };
   }
 
-  // Recovery A: Uniform upward pull when blocks were configured near the bottom edge (or grew taller
-  // with multi-line content) yet free vertical space exists below the items table on Page 1.
-  const overflowMm = maxBottomOnCurrent - footerTopLimitMm;
-  const pulledShiftMm = Math.floor((verticalShiftMm - overflowMm) * 10) / 10;
-  if (minBlockYMm + pulledShiftMm >= earliestAllowedTopMm - 0.1) {
-    return {
-      fitsOnCurrentPage: true,
-      verticalShiftMm: pulledShiftMm,
-      blocks: sorted.map((b) => ({
-        ...b,
-        placedYMm: Math.min(
-          Math.floor((footerTopLimitMm - b.heightMm) * 10) / 10,
-          roundMm1(Math.max(earliestAllowedTopMm, b.yMm + pulledShiftMm))
-        ),
-      })),
-    };
-  }
+  // -------------------------------------------------------------------------
+  // Phase 5: Explicit Page-1 footer-fit recovery (when free vertical space exists
+  // above the overflowing block on Page 1 — preserves non-overflowing blocks' Y first!)
+  // -------------------------------------------------------------------------
+  if (allowPage1FooterRecovery) {
+    const horizontalOverlap = (
+      a: { placedXMm: number; placedWidthMm: number },
+      b: { placedXMm: number; placedWidthMm: number }
+    ) =>
+      a.placedXMm < b.placedXMm + b.placedWidthMm - 0.25 &&
+      a.placedXMm + a.placedWidthMm > b.placedXMm + 0.25;
 
-  // Recovery B: Compact non-overlapping vertical pack within [earliestAllowedTopMm, footerTopLimitMm]
-  // to avoid unnecessary Page-2 breaks when ample whitespace exists between post-table blocks.
-  const packed: PlacedPostTableVisualBlock[] = [];
-  for (const b of sorted) {
-    let minY = earliestAllowedTopMm;
-    for (const prev of packed) {
-      const overlapsX =
-        b.xMm < prev.xMm + prev.placedWidthMm - 0.25 &&
-        b.xMm + b.placedWidthMm > prev.xMm + 0.25;
-      if (overlapsX) {
-        minY = Math.max(minY, prev.placedYMm + prev.heightMm + 1.5);
+    // Strategy A: Targeted upward clamp ONLY for blocks overflowing footer (pushing colliding
+    // blocks above them only if needed), preserving untouched blocks at their exact saved Y!
+    const targetedY = sorted.map((b) => roundMm1(b.savedYMm + verticalShiftMm));
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const maxTopForI = Math.floor((footerTopLimitMm - sorted[i].savedHeightMm) * 10) / 10;
+      if (targetedY[i] > maxTopForI) {
+        targetedY[i] = maxTopForI;
+      }
+      // Push any earlier horizontally-overlapping block upward if block i moved into it
+      for (let j = i - 1; j >= 0; j--) {
+        if (!horizontalOverlap(sorted[i], sorted[j])) continue;
+        const maxTopForJ = Math.floor((targetedY[i] - sorted[j].savedHeightMm - 1.5) * 10) / 10;
+        if (targetedY[j] > maxTopForJ) {
+          targetedY[j] = maxTopForJ;
+        }
       }
     }
-    packed.push({
-      ...b,
-      placedYMm: roundMm1(minY),
-    });
-  }
-  const packedMaxBottom = Math.max(...packed.map((b) => b.placedYMm + b.heightMm));
-  if (packedMaxBottom <= footerTopLimitMm + 0.01) {
-    const slackDownMm = Math.floor(
-      Math.min(
-        Math.max(0, minBlockYMm - earliestAllowedTopMm),
-        Math.max(0, footerTopLimitMm - packedMaxBottom)
-      ) * 10
-    ) / 10;
-    const adjustedPacked =
-      slackDownMm > 0.25
-        ? packed.map((b) => ({ ...b, placedYMm: roundMm1(b.placedYMm + slackDownMm) }))
-        : packed;
-    return {
-      fitsOnCurrentPage: true,
-      verticalShiftMm: roundMm1(adjustedPacked[0].placedYMm - sorted[0].yMm),
-      blocks: adjustedPacked,
-    };
+    const targetedFitsTop = targetedY.every((y) => y >= earliestAllowedTopMm - 0.1);
+    const targetedFitsBottom = sorted.every(
+      (b, idx) => targetedY[idx] + b.savedHeightMm <= footerTopLimitMm + 0.01
+    );
+    if (targetedFitsTop && targetedFitsBottom) {
+      const targetedBlocks: PlacedPostTableVisualBlock[] = sorted.map((b, idx) => {
+        const y = roundMm1(Math.max(earliestAllowedTopMm, targetedY[idx]));
+        const changedY = Math.abs(y - b.savedYMm) > 0.05;
+        return {
+          ...b,
+          placedYMm: y,
+          placementStatus: changedY
+            ? 'clamped-footer-fit'
+            : b.horizontallyClamped
+            ? 'clamped-horizontal-collision'
+            : 'exact',
+          isExactSavedPosition: !changedY && !b.horizontallyClamped,
+        };
+      });
+      return {
+        fitsOnCurrentPage: true,
+        isExactSavedLayout: false,
+        placementMode: 'adjusted-page-1',
+        verticalShiftMm: roundMm1(targetedBlocks[0].placedYMm - sorted[0].savedYMm),
+        diagnostics,
+        blocks: targetedBlocks,
+        continuationBlocks,
+      };
+    }
+
+    // Strategy B: Uniform upward pull when relative spacing across the post-table group fits on Page 1
+    const overflowMm = maxBottomAfterTableShift - footerTopLimitMm;
+    const pulledShiftMm = Math.floor((verticalShiftMm - overflowMm) * 10) / 10;
+    if (minBlockYMm + pulledShiftMm >= earliestAllowedTopMm - 0.1) {
+      const pulledBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => {
+        const y = Math.min(
+          Math.floor((footerTopLimitMm - b.savedHeightMm) * 10) / 10,
+          roundMm1(Math.max(earliestAllowedTopMm, b.savedYMm + pulledShiftMm))
+        );
+        const changedY = Math.abs(y - b.savedYMm) > 0.05;
+        return {
+          ...b,
+          placedYMm: y,
+          placementStatus: changedY
+            ? 'clamped-footer-fit'
+            : b.horizontallyClamped
+            ? 'clamped-horizontal-collision'
+            : 'exact',
+          isExactSavedPosition: !changedY && !b.horizontallyClamped,
+        };
+      });
+      return {
+        fitsOnCurrentPage: true,
+        isExactSavedLayout: false,
+        placementMode: 'adjusted-page-1',
+        verticalShiftMm: pulledShiftMm,
+        diagnostics,
+        blocks: pulledBlocks,
+        continuationBlocks,
+      };
+    }
+
+    // Strategy C: Compact non-overlapping vertical pack within [earliestAllowedTopMm, footerTopLimitMm]
+    const packed: PlacedPostTableVisualBlock[] = [];
+    for (const b of sorted) {
+      let minY = earliestAllowedTopMm;
+      for (const prev of packed) {
+        if (horizontalOverlap(b, prev)) {
+          minY = Math.max(minY, prev.placedYMm + prev.savedHeightMm + 1.5);
+        }
+      }
+      const y = roundMm1(minY);
+      const changedY = Math.abs(y - b.savedYMm) > 0.05;
+      packed.push({
+        ...b,
+        placedYMm: y,
+        placementStatus: changedY
+          ? 'clamped-footer-fit'
+          : b.horizontallyClamped
+          ? 'clamped-horizontal-collision'
+          : 'exact',
+        isExactSavedPosition: !changedY && !b.horizontallyClamped,
+      });
+    }
+    const packedMaxBottom = Math.max(...packed.map((b) => b.placedYMm + b.savedHeightMm));
+    if (packedMaxBottom <= footerTopLimitMm + 0.01) {
+      const slackDownMm =
+        Math.floor(
+          Math.min(
+            Math.max(0, minBlockYMm - earliestAllowedTopMm),
+            Math.max(0, footerTopLimitMm - packedMaxBottom)
+          ) * 10
+        ) / 10;
+      const adjustedPacked =
+        slackDownMm > 0.25
+          ? packed.map((b) => {
+              const y = roundMm1(b.placedYMm + slackDownMm);
+              const changedY = Math.abs(y - b.savedYMm) > 0.05;
+              return {
+                ...b,
+                placedYMm: y,
+                placementStatus: changedY
+                  ? ('clamped-footer-fit' as PostTableBlockPlacementStatus)
+                  : b.horizontallyClamped
+                  ? ('clamped-horizontal-collision' as PostTableBlockPlacementStatus)
+                  : ('exact' as PostTableBlockPlacementStatus),
+                isExactSavedPosition: !changedY && !b.horizontallyClamped,
+              };
+            })
+          : packed;
+      return {
+        fitsOnCurrentPage: true,
+        isExactSavedLayout: false,
+        placementMode: 'adjusted-page-1',
+        verticalShiftMm: roundMm1(adjustedPacked[0].placedYMm - sorted[0].savedYMm),
+        diagnostics,
+        blocks: adjustedPacked,
+        continuationBlocks,
+      };
+    }
   }
 
-  // Overflow: preserve exact X & width and relative vertical spacing starting from continuationStartYMm
-  const rebaseDelta = roundMm1(continuationStartYMm - minBlockYMm);
+  // -------------------------------------------------------------------------
+  // Phase 6: Genuine Page-1 overflow — paginate cleanly onto Page 2+
+  // -------------------------------------------------------------------------
   return {
     fitsOnCurrentPage: false,
+    isExactSavedLayout: false,
+    placementMode: 'continuation-page-2-plus',
     verticalShiftMm: rebaseDelta,
-    blocks: sorted.map((b) => ({
-      ...b,
-      placedYMm: roundMm1(b.yMm + rebaseDelta),
-    })),
+    diagnostics,
+    blocks: continuationBlocks,
+    continuationBlocks,
   };
 }
 

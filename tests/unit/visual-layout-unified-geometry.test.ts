@@ -631,30 +631,51 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     );
 
     expect(html).toContain('data-visual-layout-mode="single-page"');
+    expect(html).toContain('data-page-count="1"');
+    expect(html).toContain('data-placement-mode="exact-page-1"');
+    expect(html).toContain('data-exact-saved-layout="true"');
+    // Non-colliding bankDetails (x=18,w=90 -> right=108) and financialTotals (x=120,w=72) must NOT be forced into a flex row
+    expect(html).not.toContain('data-print-row="totals-row"');
 
-    // Every single one of the 16 elements must emit its exact data-print-block & coordinates
+    // Every single one of the 16 elements must emit its exact data-print-block, saved & placed coordinates, and inline CSS
     for (const key of ALL_16_KEYS) {
       expect(html, `Missing data-print-block="${key}"`).toContain(`data-print-block="${key}"`);
-      const blockRegex = new RegExp(`data-print-block="${key}"[^>]*>`);
+      const blockRegex = new RegExp(`<div[^>]*data-print-block="${key}"[^>]*>`);
       const match = html.match(blockRegex);
       expect(match, `Missing element tag for ${key}`).not.toBeNull();
       const tag = match![0];
       const expected = docGeo.elements[key];
-      if (key !== 'bankDetails' && key !== 'financialTotals' && key !== 'footer') {
-        expect(tag, `X mismatch for ${key}`).toContain(`data-x-mm="${expected.xMm}"`);
-        expect(tag, `Y mismatch for ${key}`).toContain(`data-y-mm="${expected.yMm}"`);
-        expect(tag, `Align mismatch for ${key}`).toContain(`data-align="${expected.align}"`);
+      expect(tag, `X mismatch for ${key}`).toContain(`data-x-mm="${expected.xMm}"`);
+      expect(tag, `Y mismatch for ${key}`).toContain(`data-y-mm="${expected.yMm}"`);
+      expect(tag, `Saved X mismatch for ${key}`).toContain(`data-saved-x-mm="${expected.xMm}"`);
+      expect(tag, `Saved Y mismatch for ${key}`).toContain(`data-saved-y-mm="${expected.yMm}"`);
+      expect(tag, `Align mismatch for ${key}`).toContain(`data-align="${expected.align}"`);
+      expect(tag, `Absolute positioning missing for ${key}`).toContain('position:absolute');
+      expect(tag, `Inline left mismatch for ${key}`).toContain(
+        `left:${expected.offsetXFromContentLeftMm}mm`
+      );
+      expect(tag, `Inline top mismatch for ${key}`).toContain(
+        `top:${expected.offsetYFromContentTopMm}mm`
+      );
+      if (key === 'paymentQr') {
+        expect(tag).toContain(`data-qr-width-mm="${expected.widthMm}"`);
+        expect(tag).toContain(`width:${expected.widthMm + 4}mm`);
+      } else {
+        expect(tag, `Inline width mismatch for ${key}`).toContain(`width:${expected.widthMm}mm`);
       }
       if (key === 'signature') {
         expect(tag).toContain('data-lock-aspect-ratio="false"');
       }
     }
 
-    // Verify independent seal, signature, and signatoryLabels positioning in inline CSS
+    // Verify independent seal, signature, signatoryLabels, bankDetails, financialTotals, and footer CSS
     expect(html).toContain('left:10mm;top:204mm;width:24mm'); // seal: x=24-14=10, y=218-14=204, w=24
     expect(html).toContain('left:112mm;top:202mm;width:46mm'); // signature: x=126-14=112, y=216-14=202, w=46
     expect(html).toContain('left:108mm;top:222mm;width:58mm'); // signatoryLabels: x=122-14=108, y=236-14=222, w=58
     expect(html).toContain('left:4mm;top:72mm;width:174mm'); // tableHeadings: x=18-14=4, y=86-14=72, w=174
+    expect(html).toContain('left:4mm;top:118mm;width:90mm'); // bankDetails: x=18-14=4, y=132-14=118, w=90
+    expect(html).toContain('left:106mm;top:118mm;width:72mm'); // financialTotals: x=120-14=106, y=132-14=118, w=72
+    expect(html).toContain('left:6mm;top:256mm;width:170mm'); // footer: x=20-14=6, y=270-14=256, w=170
   });
 
   it('4. Channel 2 (PDF Export) positions ALL 16 elements at exact unified PDF point coordinates', async () => {
@@ -1272,4 +1293,570 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     });
     expect(extractPdfContentStreams(paidPdf)).not.toContain('Scan UPI QR');
   });
+
+  it('11. Multi-page Browser Print Preview uses discrete visual pages with exact Page-1 absolute geometry and safe Page-2+ continuation (zero flowWrapperStyle, zero marginTop:4mm footer)', () => {
+    const layout = buildCustomAll16Layout();
+    const docGeo = resolveDocumentVisualGeometry(layout);
+    const longInvoice = buildSampleInvoice({}, 32);
+
+    const html = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: longInvoice },
+        companyProfile: buildSampleProfile(),
+        layoutOverride: layout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: { id: 'u-1', companyId: 'comp-unified-1', email: 'a@b.c', name: 'A', role: 'SUPER_ADMIN' } as any,
+      })
+    );
+
+    expect(html).toContain('data-visual-layout-mode="multi-page"');
+    expect(html).toContain('data-visual-page="1"');
+    expect(html).toContain('data-visual-page="2"');
+    expect(html).toContain('data-page1-overflow="true"');
+
+    // Page 1 header & table elements keep the EXACT same position:absolute coordinates as single-page mode
+    const page1Keys: VisualElementKey[] = [
+      'logo',
+      'companyName',
+      'companyHeader',
+      'documentTitle',
+      'documentNumber',
+      'customerDetails',
+      'dates',
+      'tableHeadings',
+    ];
+    for (const key of page1Keys) {
+      const expected = docGeo.elements[key];
+      const m = html.match(new RegExp(`<div[^>]*data-print-block="${key}"[^>]*>`));
+      expect(m, `Missing multi-page Page-1 block ${key}`).not.toBeNull();
+      expect(m![0]).toContain('position:absolute');
+      expect(m![0]).toContain(`left:${expected.offsetXFromContentLeftMm}mm`);
+      expect(m![0]).toContain(`top:${expected.offsetYFromContentTopMm}mm`);
+      expect(m![0]).toContain(`width:${expected.widthMm}mm`);
+    }
+
+    // Post-table elements appear on continuation page(s) with position:absolute, exact saved X/width, and safe continuation Y (never raw Page-1 yMm=236mm)
+    const sigLabelMatch = html.match(/<div[^>]*data-print-block="signatoryLabels"[^>]*>/);
+    expect(sigLabelMatch).not.toBeNull();
+    expect(sigLabelMatch![0]).toContain('position:absolute');
+    expect(sigLabelMatch![0]).toContain('data-saved-y-mm="236"');
+    expect(sigLabelMatch![0]).not.toContain('top:222mm'); // must NOT reuse Page-1 offset top (236-14=222mm)
+
+    // Footer is rendered at exact absolute bottom coordinates on every discrete visual page (never margin-top:4mm)
+    const footerMatches = [...html.matchAll(/<div[^>]*data-print-block="footer"[^>]*>/g)];
+    expect(footerMatches.length).toBeGreaterThanOrEqual(2);
+    for (const fm of footerMatches) {
+      expect(fm[0]).toContain('position:absolute');
+      expect(fm[0]).toContain(`left:${docGeo.elements.footer.offsetXFromContentLeftMm}mm`);
+      expect(fm[0]).toContain(`top:${docGeo.elements.footer.offsetYFromContentTopMm}mm`);
+      expect(fm[0]).not.toContain('margin-top:4mm');
+    }
+  });
+
+  it('12. Cross-channel Page-1 parity across all 6 channels (Browser Print Preview, Browser Print, PDF, DOCX, JPG, PNG) including default Designer visual positions', async () => {
+    const defaults = createDefaultPrintSettings().layouts.INVOICE;
+    const margins = { topMm: 14, rightMm: 14, bottomMm: 16, leftMm: 14 };
+    const defaultElements = createDefaultVisualElements('A4', 'portrait', margins);
+    const defaultVisualLayout: DocumentPrintLayoutConfig = {
+      ...defaults,
+      paperSize: 'A4',
+      orientation: 'portrait',
+      margins,
+      visualLayoutEnabled: true,
+      showLogo: true,
+      showCompanyName: true,
+      showCompanyContact: true,
+      showCompanyTaxId: true,
+      showTotalsSummary: true,
+      showBankDetails: true,
+      showTermsAndConditions: true,
+      showPaymentQr: true,
+      paymentQrLabel: 'Scan UPI QR',
+      showSignatureSection: true,
+      footerText: 'Parity Verification Footer',
+      showPrintedTimestamp: false,
+      paymentQrUrl: SAMPLE_PNG_DATA_URI,
+      sealUrl: SAMPLE_PNG_DATA_URI,
+      signatureUrl: SAMPLE_PNG_DATA_URI,
+      elements: defaultElements,
+    };
+    const docGeo = resolveDocumentVisualGeometry(defaultVisualLayout);
+    const invoice = buildSampleInvoice();
+    const profile = buildSampleProfile();
+    const user = { id: 'u-1', companyId: 'comp-unified-1', email: 'a@b.c', name: 'A', role: 'SUPER_ADMIN' } as any;
+
+    // 1. Browser Print Preview (embedded=true) vs 2. Browser Print (embedded=false)
+    const previewHtml = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: invoice },
+        companyProfile: profile,
+        layoutOverride: defaultVisualLayout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+    const printHtml = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: invoice },
+        companyProfile: profile,
+        layoutOverride: defaultVisualLayout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: false,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+
+    for (const key of ALL_16_KEYS) {
+      const el = docGeo.elements[key];
+      const pMatch = previewHtml.match(new RegExp(`<div[^>]*data-print-block="${key}"[^>]*>`));
+      const prMatch = printHtml.match(new RegExp(`<div[^>]*data-print-block="${key}"[^>]*>`));
+      expect(pMatch, `Preview missing ${key}`).not.toBeNull();
+      expect(prMatch, `Print missing ${key}`).not.toBeNull();
+      expect(pMatch![0]).toContain(`left:${el.offsetXFromContentLeftMm}mm`);
+      expect(prMatch![0]).toContain(`left:${el.offsetXFromContentLeftMm}mm`);
+      if (key === 'paymentQr') {
+        expect(pMatch![0]).toContain(`data-qr-width-mm="${el.widthMm}"`);
+        expect(prMatch![0]).toContain(`data-qr-width-mm="${el.widthMm}"`);
+      } else {
+        expect(pMatch![0]).toContain(`width:${el.widthMm}mm`);
+        expect(prMatch![0]).toContain(`width:${el.widthMm}mm`);
+      }
+    }
+
+    // 3. PDF: default Designer bankDetails width (85mm, NOT legacy contentWidth*0.52 = 94.64mm) & QR xMm directly from docGeo
+    const pdfBuf = await (
+      DocumentExportService as unknown as { renderPdfBuffer: (p: unknown) => Promise<Buffer> }
+    ).renderPdfBuffer({
+      document: { type: 'INVOICE', data: invoice },
+      companyProfile: profile,
+      layout: defaultVisualLayout,
+      bankAccount: null,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: {
+        logo: SAMPLE_PNG_BYTES,
+        seal: SAMPLE_PNG_BYTES,
+        signature: SAMPLE_PNG_BYTES,
+        paymentQr: SAMPLE_PNG_BYTES,
+      },
+      isDraftPreview: true,
+    });
+    expect(countPdfPages(pdfBuf)).toBe(1);
+    const pdfStream = extractPdfContentStreams(pdfBuf);
+    const pdfNums = [...pdfStream.matchAll(/\b(\d+\.\d+|\d+)\b/g)].map((m) => Number(m[1]));
+    const hasPdfPt = (ptVal: number, tol = 0.25) => pdfNums.some((n) => Math.abs(n - ptVal) <= tol);
+    // Bank details box right edge at x + width (roundedRect radius 4 -> x + w - 4)
+    expect(hasPdfPt(docGeo.elements.bankDetails.xPt + 4)).toBe(true);
+    expect(hasPdfPt(docGeo.elements.bankDetails.xPt + docGeo.elements.bankDetails.widthPt - 4)).toBe(true);
+    // Financial totals box
+    expect(hasPdfPt(docGeo.elements.financialTotals.xPt + 4)).toBe(true);
+    // Payment QR box (flush-right default QR clamps outer 6pt-padded card cleanly within contentRight)
+    const expectedPdfQrBoxW = Math.min(
+      docGeo.contentWidthPt,
+      Math.max(docGeo.elements.paymentQr.widthPt + 12, 76)
+    );
+    const expectedPdfQrXPt = Math.max(
+      docGeo.contentLeftPt,
+      Math.min(docGeo.contentRightPt - expectedPdfQrBoxW, docGeo.elements.paymentQr.xPt)
+    );
+    expect(hasPdfPt(expectedPdfQrXPt + 4)).toBe(true);
+    // Footer rule
+    expect(hasPdfPt(docGeo.elements.footer.xPt)).toBe(true);
+
+    // 4. DOCX: exact twips for bankDetails, financialTotals, paymentQr, footer
+    const docxBuf = await generateDocxBuffer({
+      document: { type: 'INVOICE', data: invoice },
+      companyProfile: profile,
+      layoutOverride: defaultVisualLayout,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: {
+        logo: SAMPLE_PNG_BYTES,
+        seal: SAMPLE_PNG_BYTES,
+        signature: SAMPLE_PNG_BYTES,
+        paymentQr: SAMPLE_PNG_BYTES,
+      },
+      isDraftPreview: true,
+    });
+    const docxXml = extractZipEntries(docxBuf).get('word/document.xml')?.toString('utf8') ?? '';
+    expect(docxXml).toContain(`w:tblpX="${docGeo.elements.bankDetails.xTwips}"`);
+    expect(docxXml).toContain(`w:w="${docGeo.elements.bankDetails.widthTwips}"`);
+    expect(docxXml).toContain(`w:tblpX="${docGeo.elements.financialTotals.xTwips}"`);
+    expect(docxXml).toContain(`w:tblpX="${docGeo.elements.paymentQr.xTwips}"`);
+    expect(docxXml).toContain(`w:tblpX="${docGeo.elements.footer.xTwips}"`);
+
+    // 5 & 6. JPG & PNG: exact Canvas plan + draw parity with zero horizontal clamping on non-colliding default layout
+    const plan = planImageExportPages(
+      {
+        document: { type: 'INVOICE', data: invoice },
+        companyProfile: profile,
+        layoutOverride: defaultVisualLayout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        brandingImages: {
+          logo: SAMPLE_PNG_BYTES,
+          seal: SAMPLE_PNG_BYTES,
+          signature: SAMPLE_PNG_BYTES,
+          paymentQr: SAMPLE_PNG_BYTES,
+        },
+        isDraftPreview: true,
+      },
+      'standard'
+    );
+    expect(plan.postTablePlacement).toBeDefined();
+    expect(plan.postTablePlacement!.diagnostics.horizontalCollisionDetected).toBe(false);
+    const bankPlanned = plan.pages[0].plannedElements!.find((e) => e.key === 'bankDetails')!;
+    const totalsPlanned = plan.pages[0].plannedElements!.find((e) => e.key === 'financialTotals')!;
+    expect(bankPlanned.xPt).toBeCloseTo(docGeo.elements.bankDetails.xPt, 1);
+    expect(bankPlanned.widthPt).toBeCloseTo(docGeo.elements.bankDetails.widthPt, 1);
+    expect(totalsPlanned.xPt).toBeCloseTo(docGeo.elements.financialTotals.xPt, 1);
+    expect(totalsPlanned.widthPt).toBeCloseTo(docGeo.elements.financialTotals.widthPt, 1);
+
+    const scale = 150 / 72;
+    for (const fmt of ['jpg', 'png'] as const) {
+      const env = installRecordingCanvasEnv();
+      try {
+        const res = await generateDocumentImageExport(
+          {
+            document: { type: 'INVOICE', data: invoice },
+            companyProfile: profile,
+            layoutOverride: defaultVisualLayout,
+            companyBankDetails: SAMPLE_BANK_DETAILS,
+            brandingImages: {
+              logo: SAMPLE_PNG_BYTES,
+              seal: SAMPLE_PNG_BYTES,
+              signature: SAMPLE_PNG_BYTES,
+              paymentQr: SAMPLE_PNG_BYTES,
+            },
+            isDraftPreview: true,
+          },
+          { format: fmt, quality: 'standard' }
+        );
+        expect(res.pageCount).toBe(1);
+        const log = env.pages[0];
+        const bankRect = log.rects.find(
+          (r) =>
+            r.kind === 'stroke' &&
+            Math.abs(r.x - docGeo.elements.bankDetails.xPt * scale) < 1.5 &&
+            Math.abs(r.w - docGeo.elements.bankDetails.widthPt * scale) < 1.5
+        );
+        expect(bankRect, `${fmt.toUpperCase()} bankDetails rect mismatch`).toBeDefined();
+        const totalsRect = log.rects.find(
+          (r) =>
+            r.kind === 'stroke' &&
+            Math.abs(r.x - docGeo.elements.financialTotals.xPt * scale) < 1.5 &&
+            Math.abs(r.w - docGeo.elements.financialTotals.widthPt * scale) < 1.5
+        );
+        expect(totalsRect, `${fmt.toUpperCase()} financialTotals rect mismatch`).toBeDefined();
+      } finally {
+        env.restore();
+      }
+    }
+  });
+
+  it('13. Bank Details + Financial Totals preserve independent X/Y/width when non-colliding, and explicitly report horizontal collision when overlapping', () => {
+    const base = buildCustomAll16Layout();
+    const invoice = buildSampleInvoice();
+    const profile = buildSampleProfile();
+    const user = { id: 'u-1', companyId: 'comp-unified-1', email: 'a@b.c', name: 'A', role: 'SUPER_ADMIN' } as any;
+
+    // Case A: Non-colliding with independent Y coordinates (bankDetails y=132 w=82, financialTotals y=140 w=72)
+    const nonCollidingLayout: DocumentPrintLayoutConfig = {
+      ...base,
+      elements: {
+        ...base.elements,
+        bankDetails: { ...base.elements.bankDetails, xMm: 18, yMm: 132, widthMm: 82, heightMm: 30 },
+        financialTotals: { ...base.elements.financialTotals, xMm: 122, yMm: 140, widthMm: 72, heightMm: 34 },
+      },
+    };
+    const nonCollidingHtml = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: invoice },
+        companyProfile: profile,
+        layoutOverride: nonCollidingLayout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+    expect(nonCollidingHtml).not.toContain('data-print-row="totals-row"');
+    const bankTagA = nonCollidingHtml.match(/<div[^>]*data-print-block="bankDetails"[^>]*>/)![0];
+    const totalsTagA = nonCollidingHtml.match(/<div[^>]*data-print-block="financialTotals"[^>]*>/)![0];
+    expect(bankTagA).toContain('left:4mm;top:118mm;width:82mm');
+    expect(totalsTagA).toContain('left:108mm;top:126mm;width:72mm');
+    expect(bankTagA).toContain('data-placement-status="exact"');
+    expect(totalsTagA).toContain('data-placement-status="exact"');
+
+    const nonCollidingPlan = planImageExportPages({
+      document: { type: 'INVOICE', data: invoice },
+      companyProfile: profile,
+      layoutOverride: nonCollidingLayout,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: { paymentQr: SAMPLE_PNG_BYTES },
+      isDraftPreview: true,
+    });
+    expect(nonCollidingPlan.postTablePlacement!.isExactSavedLayout).toBe(true);
+    expect(nonCollidingPlan.postTablePlacement!.diagnostics.horizontalCollisionDetected).toBe(false);
+    const planBankA = nonCollidingPlan.pages[0].plannedElements!.find((e) => e.key === 'bankDetails')!;
+    const planTotalsA = nonCollidingPlan.pages[0].plannedElements!.find((e) => e.key === 'financialTotals')!;
+    expect(planBankA.yPt).toBeCloseTo(132 * MM_TO_PT, 1);
+    expect(planTotalsA.yPt).toBeCloseTo(140 * MM_TO_PT, 1);
+    expect(planBankA.widthPt).toBeCloseTo(82 * MM_TO_PT, 1);
+    expect(planTotalsA.widthPt).toBeCloseTo(72 * MM_TO_PT, 1);
+
+    // Case B: Genuinely overlapping horizontally (bankDetails x=24 w=95 -> right=119 collides with financialTotals x=115 w=76)
+    const collidingLayout: DocumentPrintLayoutConfig = {
+      ...base,
+      elements: {
+        ...base.elements,
+        bankDetails: { ...base.elements.bankDetails, xMm: 24, yMm: 132, widthMm: 95, heightMm: 30 },
+        financialTotals: { ...base.elements.financialTotals, xMm: 115, yMm: 132, widthMm: 76, heightMm: 34 },
+      },
+    };
+    const collidingHtml = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: invoice },
+        companyProfile: profile,
+        layoutOverride: collidingLayout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+    expect(collidingHtml).toContain('data-print-row="totals-row"');
+
+    const collidingPlan = planImageExportPages({
+      document: { type: 'INVOICE', data: invoice },
+      companyProfile: profile,
+      layoutOverride: collidingLayout,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: { paymentQr: SAMPLE_PNG_BYTES },
+      isDraftPreview: true,
+    });
+    expect(collidingPlan.postTablePlacement!.diagnostics.horizontalCollisionDetected).toBe(true);
+    expect(collidingPlan.postTablePlacement!.diagnostics.horizontallyClampedBlockKeys).toContain('bankDetails');
+    const clampedBank = collidingPlan.postTablePlacement!.blocks.find((b) => b.key === 'bankDetails')!;
+    expect(clampedBank.savedWidthMm).toBe(95);
+    expect(clampedBank.placedWidthMm).toBeLessThan(95);
+    expect(clampedBank.placedXMm + clampedBank.placedWidthMm).toBeLessThanOrEqual(115 - 3.9);
+  });
+
+  it('14. Long multi-paragraph Terms & Conditions overflow Page 1 cleanly onto continuation pages across Preview, PDF, DOCX, JPG, and PNG without footer overlap', async () => {
+    const layout = buildCustomAll16Layout();
+    const longTerms = Array.from(
+      { length: 18 },
+      (_, idx) =>
+        `Clause ${idx + 1}: All precision components supplied under this invoice are subject to strict ISO-9001 quality verification, 30-day warranty inspection protocols, arbitration in Bengaluru jurisdiction, and applicable GST compliance documentation.`
+    ).join('\n');
+    const longTermsInvoice = buildSampleInvoice({ terms: longTerms }, 2);
+    const profile = buildSampleProfile();
+    const user = { id: 'u-1', companyId: 'comp-unified-1', email: 'a@b.c', name: 'A', role: 'SUPER_ADMIN' } as any;
+
+    // 1. Preview paginates cleanly across discrete visual pages with all clauses intact and footer at exact absolute bottom
+    const html = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: longTermsInvoice },
+        companyProfile: profile,
+        layoutOverride: layout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+    expect(html).toContain('data-visual-layout-mode="multi-page"');
+    expect(html).toContain('data-visual-page="2"');
+    expect(html).toContain('Clause 1:');
+    expect(html).toContain('Clause 18:');
+
+    // 2. PDF paginates long terms across >= 2 pages cleanly
+    const pdfBuf = await (
+      DocumentExportService as unknown as { renderPdfBuffer: (p: unknown) => Promise<Buffer> }
+    ).renderPdfBuffer({
+      document: { type: 'INVOICE', data: longTermsInvoice },
+      companyProfile: profile,
+      layout,
+      bankAccount: null,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: {
+        logo: SAMPLE_PNG_BYTES,
+        seal: SAMPLE_PNG_BYTES,
+        signature: SAMPLE_PNG_BYTES,
+        paymentQr: SAMPLE_PNG_BYTES,
+      },
+      isDraftPreview: true,
+    });
+    expect(countPdfPages(pdfBuf)).toBeGreaterThanOrEqual(2);
+
+    // 3. DOCX emits separate paragraphs in flowing continuation table (no Page-1 tblpY bleed)
+    const docxBuf = await generateDocxBuffer({
+      document: { type: 'INVOICE', data: longTermsInvoice },
+      companyProfile: profile,
+      layoutOverride: layout,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: {
+        logo: SAMPLE_PNG_BYTES,
+        seal: SAMPLE_PNG_BYTES,
+        signature: SAMPLE_PNG_BYTES,
+        paymentQr: SAMPLE_PNG_BYTES,
+      },
+      isDraftPreview: true,
+    });
+    const docxXml = extractZipEntries(docxBuf).get('word/document.xml')?.toString('utf8') ?? '';
+    const docxText = docxXml.replace(/<[^>]+>/g, '');
+    expect(docxText).toContain('Clause 1:');
+    expect(docxText).toContain('Clause 18:');
+    expect(docxXml).not.toContain(`w:tblpY="${Math.round(236 * MM_TO_TWIPS)}"`);
+
+    // 4 & 5. JPG & PNG plan & draw multi-page ZIP with zero footer overlap on every page
+    const imgPlan = planImageExportPages({
+      document: { type: 'INVOICE', data: longTermsInvoice },
+      companyProfile: profile,
+      layoutOverride: layout,
+      companyBankDetails: SAMPLE_BANK_DETAILS,
+      brandingImages: {
+        logo: SAMPLE_PNG_BYTES,
+        seal: SAMPLE_PNG_BYTES,
+        signature: SAMPLE_PNG_BYTES,
+        paymentQr: SAMPLE_PNG_BYTES,
+      },
+      isDraftPreview: true,
+    });
+    expect(imgPlan.pages.length).toBeGreaterThanOrEqual(2);
+    expect(imgPlan.postTablePlacement!.fitsOnCurrentPage).toBe(false);
+    expect(imgPlan.postTablePlacement!.placementMode).toBe('continuation-page-2-plus');
+    for (const p of imgPlan.pages) {
+      expect(p.maxContentBottomPt).toBeLessThanOrEqual(p.footerTopPt + 0.5);
+    }
+
+    const env = installRecordingCanvasEnv();
+    try {
+      const jpgRes = await generateDocumentImageExport(
+        {
+          document: { type: 'INVOICE', data: longTermsInvoice },
+          companyProfile: profile,
+          layoutOverride: layout,
+          companyBankDetails: SAMPLE_BANK_DETAILS,
+          brandingImages: {
+            logo: SAMPLE_PNG_BYTES,
+            seal: SAMPLE_PNG_BYTES,
+            signature: SAMPLE_PNG_BYTES,
+            paymentQr: SAMPLE_PNG_BYTES,
+          },
+          isDraftPreview: true,
+        },
+        { format: 'jpg', quality: 'standard' }
+      );
+      expect(jpgRes.isZip).toBe(true);
+      expect(jpgRes.pageCount).toBe(imgPlan.pages.length);
+      const scale = 150 / 72;
+      for (let i = 0; i < imgPlan.pages.length; i++) {
+        const footerTopPx = imgPlan.pages[i].footerTopPt * scale;
+        const nonFooter = env.pages[i].texts.filter(
+          (t) =>
+            !t.text.includes('Apex Precision Computer Generated Invoice') &&
+            !t.text.startsWith('Page ')
+        );
+        for (const t of nonFooter) {
+          expect(t.y).toBeLessThan(footerTopPx);
+        }
+      }
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('15. resolvePostTableVisualPlacement strictly separates saved geometry, Page-1 collision/overflow diagnostics, and Page-2+ continuation placement', () => {
+    // 15A. Exact fit — zero drift, isExactSavedLayout === true
+    const exact = resolvePostTableVisualPlacement({
+      blocks: [
+        { key: 'bankDetails', xMm: 18, yMm: 140, widthMm: 82, heightMm: 28 },
+        { key: 'financialTotals', xMm: 120, yMm: 140, widthMm: 72, heightMm: 32 },
+        { key: 'termsAndConditions', xMm: 18, yMm: 180, widthMm: 110, heightMm: 22 },
+      ],
+      tableBottomMm: 120,
+      footerTopLimitMm: 264,
+      continuationStartYMm: 20,
+    });
+    expect(exact.fitsOnCurrentPage).toBe(true);
+    expect(exact.isExactSavedLayout).toBe(true);
+    expect(exact.placementMode).toBe('exact-page-1');
+    expect(exact.diagnostics.tableOverlapDetected).toBe(false);
+    expect(exact.diagnostics.footerOverflowDetected).toBe(false);
+    expect(exact.diagnostics.horizontalCollisionDetected).toBe(false);
+    for (const b of exact.blocks) {
+      expect(b.isExactSavedPosition).toBe(true);
+      expect(b.placementStatus).toBe('exact');
+      expect(b.placedXMm).toBe(b.savedXMm);
+      expect(b.placedYMm).toBe(b.savedYMm);
+      expect(b.placedWidthMm).toBe(b.savedWidthMm);
+    }
+
+    // 15B. Table overlap — explicit diagnostics, savedYMm immutable, shifted cleanly below table
+    const tableShift = resolvePostTableVisualPlacement({
+      blocks: [
+        { key: 'financialTotals', xMm: 120, yMm: 140, widthMm: 72, heightMm: 30 },
+        { key: 'termsAndConditions', xMm: 18, yMm: 176, widthMm: 110, heightMm: 20 },
+      ],
+      tableBottomMm: 162,
+      footerTopLimitMm: 264,
+      continuationStartYMm: 20,
+    });
+    expect(tableShift.fitsOnCurrentPage).toBe(true);
+    expect(tableShift.isExactSavedLayout).toBe(false);
+    expect(tableShift.placementMode).toBe('adjusted-page-1');
+    expect(tableShift.diagnostics.tableOverlapDetected).toBe(true);
+    expect(tableShift.diagnostics.overlappingBlockKeys).toContain('financialTotals');
+    const shiftedTotals = tableShift.blocks.find((b) => b.key === 'financialTotals')!;
+    expect(shiftedTotals.savedYMm).toBe(140);
+    expect(shiftedTotals.placedYMm).toBeGreaterThanOrEqual(164.5);
+    expect(shiftedTotals.placementStatus).toBe('shifted-table-overlap');
+
+    // 15C. Targeted Page-1 footer-fit recovery — only overflowing block pulled up; untouched sibling stays at exact savedYMm
+    const footerRecovery = resolvePostTableVisualPlacement({
+      blocks: [
+        { key: 'financialTotals', xMm: 120, yMm: 135, widthMm: 72, heightMm: 30 },
+        { key: 'bankDetails', xMm: 18, yMm: 245, widthMm: 82, heightMm: 34 },
+      ],
+      tableBottomMm: 115,
+      footerTopLimitMm: 264,
+      continuationStartYMm: 20,
+    });
+    expect(footerRecovery.fitsOnCurrentPage).toBe(true);
+    expect(footerRecovery.isExactSavedLayout).toBe(false);
+    expect(footerRecovery.placementMode).toBe('adjusted-page-1');
+    expect(footerRecovery.diagnostics.footerOverflowDetected).toBe(true);
+    expect(footerRecovery.diagnostics.footerOverflowBlockKeys).toContain('bankDetails');
+    const untouchedTotals = footerRecovery.blocks.find((b) => b.key === 'financialTotals')!;
+    const recoveredBank = footerRecovery.blocks.find((b) => b.key === 'bankDetails')!;
+    expect(untouchedTotals.placedYMm).toBe(135);
+    expect(untouchedTotals.isExactSavedPosition).toBe(true);
+    expect(recoveredBank.savedYMm).toBe(245);
+    expect(recoveredBank.placedYMm + recoveredBank.heightMm).toBeLessThanOrEqual(264.01);
+    expect(recoveredBank.placementStatus).toBe('clamped-footer-fit');
+
+    // 15D. True Page-1 overflow — explicit continuation-page-2-plus mode and safe continuationBlocks
+    const overflow = resolvePostTableVisualPlacement({
+      blocks: [
+        { key: 'financialTotals', xMm: 120, yMm: 180, widthMm: 72, heightMm: 36 },
+        { key: 'termsAndConditions', xMm: 18, yMm: 222, widthMm: 110, heightMm: 95 },
+      ],
+      tableBottomMm: 235,
+      footerTopLimitMm: 264,
+      continuationStartYMm: 22,
+    });
+    expect(overflow.fitsOnCurrentPage).toBe(false);
+    expect(overflow.isExactSavedLayout).toBe(false);
+    expect(overflow.placementMode).toBe('continuation-page-2-plus');
+    expect(overflow.diagnostics.overflowReason).toBeTruthy();
+    expect(overflow.continuationBlocks.length).toBe(2);
+    expect(overflow.continuationBlocks[0].placedYMm).toBe(22);
+    expect(overflow.continuationBlocks[0].savedYMm).toBe(180);
+    expect(overflow.continuationBlocks[0].placementStatus).toBe('overflow-continuation');
+  });
 });
+
