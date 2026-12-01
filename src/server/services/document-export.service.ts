@@ -31,13 +31,22 @@ import {
   formatCompanyAddressLines,
   formatCopyLabelText,
   generateDocxBuffer,
+  resolveBankDetailsLayoutGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveEffectivePrintLayout,
-  resolvePaymentQrDisplaySizeMm,
+  resolvePaymentQrLayoutGeometry,
   resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../shared/export/docx-builder.js';
+import {
+  hasFrozenHistoricalSnapshot,
+  isAuthoritativeBankDetailsVisible,
+  isAuthoritativePaymentQrVisible,
+  isEffectiveDraftPreview,
+  isFullyPaidInvoice,
+  normalizeExactDecimalBalanceString,
+} from '../../shared/export/document-branding.js';
 import { DocumentBrandingSnapshot } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
 import { CompanyService } from './company.service.js';
@@ -307,12 +316,12 @@ export class DocumentExportService {
   }> {
     const hasFrozenSnapshotShowFlag = typeof snapshot?.layout?.showBankDetails === 'boolean';
     const effectiveShowAllowed = hasFrozenSnapshotShowFlag
-      ? Boolean(snapshot!.layout!.showBankDetails)
+      ? isAuthoritativeBankDetailsVisible(snapshot!.layout!)
       : Boolean(options?.isDesignerSample)
-        ? Boolean(layout.showBankDetails)
-        : Boolean(options?.authoritativeShowBankDetails ?? layout.showBankDetails);
+        ? isAuthoritativeBankDetailsVisible(layout)
+        : Boolean(options?.authoritativeShowBankDetails ?? isAuthoritativeBankDetailsVisible(layout));
 
-    if (!layout.showBankDetails || !effectiveShowAllowed) {
+    if (!isAuthoritativeBankDetailsVisible(layout) || !effectiveShowAllowed) {
       return { companyBankDetails: null, legacyBankAccount: null };
     }
 
@@ -394,50 +403,109 @@ export class DocumentExportService {
   }
 
   /**
-   * Resolves authoritative document existence, tenant ownership, status, and historical branding snapshot
-   * strictly from server-side records scoped to `actor.companyId`.
+   * Validates raw document ID before normalization (D2-2):
+   * - `undefined` or explicit `""` => explicit no-ID payload (`docId: ''`).
+   * - `null`, non-string values (number, object, array, boolean), or whitespace-only
+   *   strings (`" "`, `"\t"`) => rejected immediately with HTTP 400 so malformed IDs
+   *   never collapse into unsaved/designer previews.
+   */
+  private static validateAndNormalizeDocumentId(rawId: unknown): {
+    docId: string;
+    isExplicitNoId: boolean;
+  } {
+    if (rawId === undefined || rawId === '') {
+      return { docId: '', isExplicitNoId: true };
+    }
+    if (typeof rawId !== 'string') {
+      const err = new Error('Invalid document ID: must be a non-empty string.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+    const trimmed = rawId.trim();
+    if (!trimmed) {
+      const err = new Error('Invalid document ID: whitespace-only document ID is not permitted.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+    return { docId: trimmed, isExplicitNoId: false };
+  }
+
+  /**
+   * Validates an optional security-sensitive request flag strictly (M3-B):
+   * - `undefined` => `false`
+   * - literal boolean `true` / `false` => returned as-is
+   * - any other value (`"true"`, `"false"`, `"1"`, `1`, `{}`, `[]`, `null`) => HTTP 400
+   *   BEFORE any permission check, database query, bank decryption, or QR asset fetch.
+   */
+  private static validateOptionalStrictBoolean(raw: unknown, fieldName: string): boolean {
+    if (raw === undefined) {
+      return false;
+    }
+    if (typeof raw !== 'boolean') {
+      const err = new Error(`Invalid ${fieldName}: must be a boolean.`);
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+    return raw === true;
+  }
+
+  /**
+   * Resolves authoritative document existence, tenant ownership, status, invoice balanceDue,
+   * and historical branding snapshot strictly from server-side records scoped to `actor.companyId`.
    *
-   * Security invariants (B1):
-   * - Never trusts client-supplied `docPayload.data.brandingSnapshot` (rejects forged/mismatched bank details).
-   * - Never trusts client-supplied `status` (e.g. forged `DRAFT`) to bypass frozen historical snapshots.
-   * - Rejects cross-tenant document requests (403) and unknown document IDs when DB is authoritative (404).
-   * - Preserves legitimate unsaved draft preview (`isDraftPreview: true` without an ID).
-   * - Legacy policy: verified issued documents without a persisted snapshot row do NOT trust client snapshots
-   *   and instead use server-authoritative print settings + active approved server branding/bank settings.
+   * Security invariants (B1 + Round 6/7 M1, M3, D1-2, D2-1, D2-2, D2-3):
+   * - Strictly validates boolean flags (`isDesignerSample`, `isDraftPreview`) and raw document ID
+   *   BEFORE any permission, DB, bank, or QR lookup (HTTP 400 on malformed types/whitespace IDs).
+   * - Treats no-ID previews as privileged Print Settings designer samples requiring literal
+   *   `isDesignerSample === true` AND `SUPER_ADMIN` or `COMPANY:EDIT` permission (403 otherwise).
+   * - Never allows `isDraftPreview === true` alone to authorize a no-ID export.
+   * - Enforces `[docType]:VIEW` on all persisted document exports (COMPANY:EDIT alone never
+   *   grants access to persisted documents).
+   * - Loads authoritative `status` and (for INVOICE) exact Decimal `balanceDue` from Prisma in
+   *   BOTH production and test mode; never falls back to client `balanceDue` when DB omits it.
+   * - Rejects cross-tenant document requests (403) and nonexistent document IDs (404).
    */
   private static async resolveAuthoritativeDocumentState(
     actor: AuthUser,
     docPayload: ExportableDocumentPayload,
-    isDraftPreview?: boolean,
-    isDesignerSample?: boolean
+    rawIsDraftPreview?: unknown,
+    rawIsDesignerSample?: unknown
   ): Promise<{
+    normalizedDocId: string;
     effectiveIsDraftPreview: boolean;
     authoritativeStatus: string;
+    authoritativeBalanceDue?: string | null;
     snapshot: DocumentBrandingSnapshot | null;
   }> {
     const rawData = docPayload.data as {
-      id?: string;
+      id?: unknown;
       companyId?: string;
       status?: string;
+      balanceDue?: unknown;
       brandingSnapshot?: DocumentBrandingSnapshot | null;
     };
 
     const isTestEnv =
       process.env.VITEST === 'true' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true';
 
-    if (!isTestEnv && rawData.companyId && rawData.companyId !== actor.companyId) {
-      const err = new Error('Access denied: Document belongs to another company.');
-      (err as { statusCode?: number }).statusCode = 403;
-      throw err;
-    }
+    // M3-B: Strictly validate boolean flags before any DB, permission, bank, or QR access.
+    const isDesignerSample = this.validateOptionalStrictBoolean(
+      rawIsDesignerSample,
+      'isDesignerSample'
+    );
+    const isDraftPreview = this.validateOptionalStrictBoolean(
+      rawIsDraftPreview,
+      'isDraftPreview'
+    );
 
-    const docId = typeof rawData.id === 'string' ? rawData.id.trim() : '';
+    // D2-2: Validate raw ID strictly before any permission, DB, bank, or QR lookup.
+    const { docId } = this.validateAndNormalizeDocumentId(rawData.id);
 
-    // Narrow, explicitly identified Print Settings designer sample flow:
-    // - Requires SUPER_ADMIN or COMPANY:EDIT permission.
-    // - Must NOT carry any persisted document ID (cannot be abused to bypass checks on real issued docs).
+    // Narrow, explicitly identified Print Settings designer sample flow (D2-1 + D2-3 + M3-B):
+    // - Requires literal `isDesignerSample === true` AND SUPER_ADMIN or COMPANY:EDIT permission.
+    // - Must NOT carry any persisted document ID (cannot be abused to bypass checks on real docs).
     // - Never accepts client-supplied bank details snapshots.
-    if (isDesignerSample) {
+    if (isDesignerSample === true) {
       const canDesignPrintTemplates =
         actor.role === 'SUPER_ADMIN' ||
         (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
@@ -462,29 +530,35 @@ export class DocumentExportService {
         throw err;
       }
       return {
+        normalizedDocId: '',
         effectiveIsDraftPreview: true,
         authoritativeStatus: 'DRAFT',
+        authoritativeBalanceDue: undefined,
         snapshot: null,
       };
     }
 
-    // Reject client-supplied forged bankDetails snapshot on unsaved draft previews as well.
-    if (isDraftPreview && !docId) {
-      if (rawData.brandingSnapshot?.bankDetails && typeof rawData.brandingSnapshot.bankDetails === 'object') {
-        const err = new Error('Untrusted client-supplied bank details snapshot is not permitted.');
+    // D2-1: No-ID preview is a privileged designer-sample operation; never authorize it merely
+    // because `isDraftPreview === true` (prevents read-only VIEW users from exporting unsaved payloads).
+    if (!docId) {
+      if (isDraftPreview === true) {
+        const err = new Error(
+          'Access denied: Unsaved no-ID draft preview requires explicit designer sample context and COMPANY:EDIT permission.'
+        );
         (err as { statusCode?: number }).statusCode = 403;
         throw err;
       }
-      return {
-        effectiveIsDraftPreview: true,
-        authoritativeStatus: 'DRAFT',
-        snapshot: null,
-      };
-    }
-
-    if (!docId) {
       const err = new Error('Document ID is required for document export.');
       (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    // Persisted document exports always enforce document-specific VIEW permission (D2-3).
+    await this.assertCanExportDocument(actor, docPayload.type);
+
+    if (!isTestEnv && rawData.companyId && rawData.companyId !== actor.companyId) {
+      const err = new Error('Access denied: Document belongs to another company.');
+      (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
 
@@ -498,17 +572,25 @@ export class DocumentExportService {
     const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
 
     let authoritativeStatus: string = rawData.status || (docPayload.type === 'RECEIPT' ? 'POSTED' : 'ISSUED');
-    let effectiveIsDraftPreview = Boolean(isDraftPreview);
+    let authoritativeBalanceDue: string | null | undefined = undefined;
+    // Persisted documents with non-DRAFT status must never gain draft-preview privileges.
+    let effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
 
     if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
+      const selectFields =
+        docPayload.type === 'INVOICE'
+          ? { id: true, companyId: true, status: true, balanceDue: true }
+          : { id: true, companyId: true, status: true };
+
       const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
         id: string;
         companyId: string;
         status: string;
+        balanceDue?: unknown;
       } | null>)({
         where: { id: docId },
-        select: { id: true, companyId: true, status: true },
-      })) as { id: string; companyId: string; status: string } | null;
+        select: selectFields,
+      })) as { id: string; companyId: string; status: string; balanceDue?: unknown } | null;
 
       if (dbRecord === null || (!isTestEnv && !dbRecord)) {
         const err = new Error(`${docPayload.type} document not found.`);
@@ -524,7 +606,18 @@ export class DocumentExportService {
 
         authoritativeStatus = dbRecord.status;
         // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
-        effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
+        effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+
+        // M1 + M3-A: Always overwrite persisted invoice balanceDue with exact authoritative DB
+        // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
+        // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
+        // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
+        if (docPayload.type === 'INVOICE') {
+          authoritativeBalanceDue =
+            dbRecord.balanceDue !== undefined
+              ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
+              : null;
+        }
       }
     }
 
@@ -599,8 +692,10 @@ export class DocumentExportService {
     }
 
     return {
+      normalizedDocId: docId,
       effectiveIsDraftPreview,
       authoritativeStatus,
+      authoritativeBalanceDue,
       snapshot: serverSnapshot,
     };
   }
@@ -620,16 +715,39 @@ export class DocumentExportService {
       throw err;
     }
 
-    const docPayload = request.document;
-    await this.assertCanExportDocument(actor, docPayload.type);
+    if (
+      request.document.type !== 'INVOICE' &&
+      request.document.type !== 'QUOTATION' &&
+      request.document.type !== 'RECEIPT'
+    ) {
+      const err = new Error('Invalid document type. Expected INVOICE, QUOTATION, or RECEIPT.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
 
-    const { effectiveIsDraftPreview, authoritativeStatus, snapshot } =
-      await this.resolveAuthoritativeDocumentState(
-        actor,
-        docPayload,
-        request.isDraftPreview,
-        request.isDesignerSample
-      );
+    if (
+      request.includePaymentQr !== undefined &&
+      typeof request.includePaymentQr !== 'boolean'
+    ) {
+      const err = new Error('Invalid includePaymentQr: must be a boolean.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    const docPayload = request.document;
+
+    const {
+      normalizedDocId,
+      effectiveIsDraftPreview,
+      authoritativeStatus,
+      authoritativeBalanceDue,
+      snapshot,
+    } = await this.resolveAuthoritativeDocumentState(
+      actor,
+      docPayload,
+      request.isDraftPreview,
+      request.isDesignerSample
+    );
 
     const rawCompanyProfile = await this.resolveCompanyProfile(actor.companyId);
 
@@ -645,7 +763,7 @@ export class DocumentExportService {
       companyProfile,
       undefined
     );
-    const allowDesignerBankOverride = Boolean(request.isDesignerSample) && !snapshot;
+    const allowDesignerBankOverride = request.isDesignerSample === true && !snapshot;
 
     // W5 + Audit Round 4 Fix 1:
     // - Issued document snapshots freeze historical bank details settings against layoutOverride.
@@ -667,6 +785,10 @@ export class DocumentExportService {
           showBankDetails: snapshotLayout.showBankDetails,
           bankDetailsLabel: snapshotLayout.bankDetailsLabel,
           bankDetailsPosition: snapshotLayout.bankDetailsPosition,
+          showPaymentQr: snapshotLayout.showPaymentQr,
+          paymentQrLabel: snapshotLayout.paymentQrLabel,
+          paymentQrSize: snapshotLayout.paymentQrSize,
+          paymentQrPosition: snapshotLayout.paymentQrPosition,
         }
       : allowDesignerBankOverride
         ? {
@@ -676,14 +798,29 @@ export class DocumentExportService {
         : {
             ...authoritativeLayout,
             ...(request.layoutOverride || {}),
+            visualLayoutEnabled: authoritativeLayout.visualLayoutEnabled,
             showBankDetails: authoritativeLayout.showBankDetails,
             bankDetailsLabel: authoritativeLayout.bankDetailsLabel,
             bankDetailsPosition: authoritativeLayout.bankDetailsPosition,
+            showPaymentQr: authoritativeLayout.showPaymentQr,
+            paymentQrLabel: authoritativeLayout.paymentQrLabel,
+            paymentQrSize: authoritativeLayout.paymentQrSize,
+            paymentQrPosition: authoritativeLayout.paymentQrPosition,
+            ...(request.layoutOverride?.elements || authoritativeLayout.elements
+              ? {
+                  elements: {
+                    ...authoritativeLayout.elements,
+                    ...(request.layoutOverride?.elements || {}),
+                    bankDetails: authoritativeLayout.elements.bankDetails,
+                    paymentQr: authoritativeLayout.elements.paymentQr,
+                  },
+                }
+              : {}),
           };
 
     const { companyBankDetails, legacyBankAccount: bankAccount } =
       await this.resolveAuthorizedBankDetails(actor, docPayload.type, baseLayout, snapshot, {
-        authoritativeShowBankDetails: authoritativeLayout.showBankDetails,
+        authoritativeShowBankDetails: isAuthoritativeBankDetailsVisible(authoritativeLayout),
         isDesignerSample: allowDesignerBankOverride,
       });
 
@@ -739,14 +876,55 @@ export class DocumentExportService {
       paymentQrUrl: authoritativePaymentQrUrl || '',
     };
 
+    // Strip any untrusted client brandingSnapshot and attach ONLY server-authoritative id, status,
+    // exact Decimal balanceDue (for persisted invoices), and snapshot.
+    const sanitizedDocPayload: ExportableDocumentPayload = {
+      ...docPayload,
+      data: {
+        ...docPayload.data,
+        id: normalizedDocId,
+        status: authoritativeStatus,
+        ...(docPayload.type === 'INVOICE' && authoritativeBalanceDue !== undefined
+          ? { balanceDue: authoritativeBalanceDue }
+          : {}),
+        brandingSnapshot: snapshot ?? undefined,
+      },
+    } as ExportableDocumentPayload;
+
+    // Authoritative Payment QR gate (Round 3 Fix D + Round 5 Fix D1/D2):
+    // - Never let request.includePaymentQr=true bypass authoritative showPaymentQr=false,
+    //   hidden visual element, paid-invoice auto-hide, or a frozen historical snapshot.
+    // - Always derive preview vs historical-snapshot state from trusted server-side `effectiveIsDraftPreview`.
+    // - Only fetch the PAYMENT_QR binary when authoritative visibility permits display.
+    const authoritativeQrAllowed = isAuthoritativePaymentQrVisible(layout);
+    const isFrozenHistoricalDoc = hasFrozenHistoricalSnapshot(
+      sanitizedDocPayload,
+      effectiveIsDraftPreview
+    );
+    const isPaidInvoice = isFullyPaidInvoice(sanitizedDocPayload);
+    const effectiveIncludePaymentQr =
+      authoritativeQrAllowed && !isFrozenHistoricalDoc && !isPaidInvoice
+        ? request.includePaymentQr
+        : undefined;
+
+    const effectiveShowPaymentQr = shouldDisplayPaymentQr({
+      document: sanitizedDocPayload,
+      layout,
+      qrSource: authoritativePaymentQrUrl,
+      includePaymentQrOverride: effectiveIncludePaymentQr,
+      isDraftPreview: effectiveIsDraftPreview,
+    });
+
     const [logoBuf, sealBuf, signatureBuf, paymentQrBuf] = await Promise.all([
       BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedLogoUrl),
       BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedSealUrl),
       BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedSignatureUrl),
-      BrandingAssetService.resolveExportImageBuffer(actor.companyId, authoritativePaymentQrUrl, {
-        allowedAssetTypes: ['PAYMENT_QR'],
-        allowLocalFallback: false,
-      }),
+      effectiveShowPaymentQr
+        ? BrandingAssetService.resolveExportImageBuffer(actor.companyId, authoritativePaymentQrUrl, {
+            allowedAssetTypes: ['PAYMENT_QR'],
+            allowLocalFallback: false,
+          })
+        : Promise.resolve(null),
     ]);
 
     const brandingImages: DocumentExportBrandingImages = {
@@ -755,16 +933,6 @@ export class DocumentExportService {
       signature: signatureBuf,
       paymentQr: paymentQrBuf,
     };
-
-    // Strip any untrusted client brandingSnapshot and attach ONLY the server-authoritative snapshot.
-    const sanitizedDocPayload: ExportableDocumentPayload = {
-      ...docPayload,
-      data: {
-        ...docPayload.data,
-        status: authoritativeStatus,
-        brandingSnapshot: snapshot ?? undefined,
-      },
-    } as ExportableDocumentPayload;
 
     const fileName = buildExportFileName(sanitizedDocPayload, format, effectiveIsDraftPreview);
 
@@ -781,7 +949,7 @@ export class DocumentExportService {
         isDraftPreview: effectiveIsDraftPreview,
         brandingImages,
         copyLabel: request.copyLabel,
-        includePaymentQr: request.includePaymentQr,
+        includePaymentQr: effectiveIncludePaymentQr,
       });
       mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     } else {
@@ -794,7 +962,7 @@ export class DocumentExportService {
         isDraftPreview: effectiveIsDraftPreview,
         brandingImages,
         copyLabel: request.copyLabel,
-        includePaymentQr: request.includePaymentQr,
+        includePaymentQr: effectiveIncludePaymentQr,
       });
       mimeType = 'application/pdf';
     }
@@ -809,7 +977,7 @@ export class DocumentExportService {
     });
     const renderedBankBlock = formatBankDetailsBlock(renderedBankData, layout, layout.language);
 
-    const docId = docPayload.data.id || 'unsaved-preview';
+    const docId = normalizedDocId || 'unsaved-preview';
     const docNumber =
       docPayload.type === 'QUOTATION'
         ? docPayload.data.quotationNumber
@@ -1174,13 +1342,15 @@ export class DocumentExportService {
 
     const resolvedCopyLabel = formatCopyLabelText(copyLabel);
 
+    const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
+
     // Optional top header bar (or explicit ORIGINAL / DUPLICATE copy label)
-    if (layout.headerText || isDraftPreview || resolvedCopyLabel) {
+    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
       const topParts = [
         layout.headerText || null,
-        isDraftPreview ? 'DRAFT PREVIEW' : null,
+        effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
         resolvedCopyLabel ||
-          (layout.headerText || isDraftPreview
+          (layout.headerText || effectiveDraftPreview
             ? getDocumentLabel('originalForRecipient', layout.language).primary
             : null),
       ].filter(Boolean);
@@ -1800,18 +1970,36 @@ export class DocumentExportService {
       layout,
       companyBankDetails: params.companyBankDetails,
       bankAccount,
-      isDraftPreview,
+      isDraftPreview: effectiveDraftPreview,
     });
     const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
+    const bankGeo = resolveBankDetailsLayoutGeometry(layout);
+    const bankTypo = typoFor('bankDetails');
 
     const measureBankBoxHeight = (block: FormattedBankDetailsBlock, boxWidth: number): number => {
       const innerW = Math.max(60, boxWidth - 16);
+      const headPt = bankGeo.useCustomVisualGeometry ? Math.max(6.5, bankTypo.fontSizePt - 0.5) : 7.5;
+      const bodyPt = bankGeo.useCustomVisualGeometry ? bankTypo.fontSizePt : 8;
+      const bodyBold = bankGeo.useCustomVisualGeometry ? bankTypo.bold : false;
+      const bodyFam = bankGeo.useCustomVisualGeometry ? bankTypo.fontFamily : 'sans';
+      const bodyGap = bankGeo.useCustomVisualGeometry ? bankTypo.lineGap : undefined;
+      const bodySp = bankGeo.useCustomVisualGeometry ? bankTypo.letterSpacing : undefined;
       let h = 8;
-      h += measureMixedHeight(block.heading.toUpperCase(), innerW, 7.5, true) + 3;
+      h += measureMixedHeight(block.heading.toUpperCase(), innerW, headPt, true, bodyFam) + 3;
       for (const row of block.rows) {
-        h += measureMixedHeight(`${row.label}: ${row.value}`, innerW, 8, false) + 1.5;
+        h +=
+          measureMixedHeight(
+            `${row.label}: ${row.value}`,
+            innerW,
+            bodyPt,
+            bodyBold,
+            bodyFam,
+            bodyGap,
+            bodySp
+          ) + 1.5;
       }
-      return h + 6;
+      const minH = bankGeo.useCustomVisualGeometry ? mmToPt(bankGeo.heightMm) : 0;
+      return Math.max(h + 6, minH);
     };
 
     const drawBankBoxAt = (
@@ -1825,15 +2013,22 @@ export class DocumentExportService {
       let by = y + 6;
       by = writeMixedText(block.heading.toUpperCase(), x + 8, by, {
         width: boxWidth - 16,
-        fontSize: 7.5,
         bold: true,
+        align: bankGeo.useCustomVisualGeometry ? bankGeo.align : 'left',
+        fontSize: bankGeo.useCustomVisualGeometry ? Math.max(6.5, bankTypo.fontSizePt - 0.5) : 7.5,
+        fontFamily: bankGeo.useCustomVisualGeometry ? bankTypo.fontFamily : 'sans',
         color: '#475569',
       });
       by += 2.5;
       for (const row of block.rows) {
         by = writeMixedText(`${row.label}: ${row.value}`, x + 8, by, {
           width: boxWidth - 16,
-          fontSize: 8,
+          align: bankGeo.useCustomVisualGeometry ? bankGeo.align : 'left',
+          fontSize: bankGeo.useCustomVisualGeometry ? bankTypo.fontSizePt : 8,
+          bold: bankGeo.useCustomVisualGeometry ? bankTypo.bold : false,
+          fontFamily: bankGeo.useCustomVisualGeometry ? bankTypo.fontFamily : 'sans',
+          lineGap: bankGeo.useCustomVisualGeometry ? bankTypo.lineGap : undefined,
+          characterSpacing: bankGeo.useCustomVisualGeometry ? bankTypo.letterSpacing : undefined,
           color: '#0f172a',
         });
         by += 1.5;
@@ -1841,12 +2036,21 @@ export class DocumentExportService {
       return y + boxH;
     };
 
-    const bankW = contentWidth * 0.52;
+    const bankW = bankGeo.useCustomVisualGeometry
+      ? Math.min(contentWidth, Math.max(72, mmToPt(bankGeo.widthMm)))
+      : contentWidth * 0.52;
+    const bankBoxX = bankGeo.useCustomVisualGeometry
+      ? Math.max(contentLeft, Math.min(contentRight - bankW, mmToPt(bankGeo.xMm)))
+      : contentLeft;
     const totalsW = contentWidth * 0.44;
     const totalsX = contentRight - totalsW;
 
-    const showBankLeft = Boolean(bankBlock && bankBlock.position === 'bottom-left');
-    const bankLeftBoxH = showBankLeft && bankBlock ? measureBankBoxHeight(bankBlock, bankW) : 0;
+    const showBankLeft = Boolean(bankBlock && bankGeo.placementZone === 'beside-totals');
+    const bankLeftW =
+      showBankLeft && bankGeo.useCustomVisualGeometry
+        ? Math.min(bankW, Math.max(72, totalsX - bankBoxX - 8))
+        : bankW;
+    const bankLeftBoxH = showBankLeft && bankBlock ? measureBankBoxHeight(bankBlock, bankLeftW) : 0;
 
     const totalRows: Array<{ label: string; value: string; bold?: boolean; topBorder?: boolean }> = [];
     if (totalsVisible) {
@@ -1915,7 +2119,7 @@ export class DocumentExportService {
 
       let bankEndY = summaryStartY;
       if (showBankLeft && bankBlock) {
-        bankEndY = drawBankBoxAt(bankBlock, contentLeft, summaryStartY, bankW);
+        bankEndY = drawBankBoxAt(bankBlock, bankBoxX, summaryStartY, bankLeftW);
       }
 
       let totalsEndY = summaryStartY;
@@ -1961,21 +2165,96 @@ export class DocumentExportService {
       doc.y = cursorY;
     }
 
-    if (bankBlock && bankBlock.position === 'bottom-right') {
-      const boxH = measureBankBoxHeight(bankBlock, bankW);
-      cursorY = ensurePageSpace(boxH + 8);
-      cursorY = drawBankBoxAt(bankBlock, contentRight - bankW, cursorY, bankW) + 8;
-      doc.y = cursorY;
-    }
+    const resolveSafeVisualTargetY = (
+      targetMm: number,
+      boxH: number,
+      reserveBelowPt = 0
+    ): number => {
+      // Never apply Page-1 Designer absolute yMm onto Page 2+ of a multi-page document;
+      // continuation pages must flow naturally from the current cursor without artificial blank gaps.
+      if (doc.bufferedPageRange().count > 1) {
+        return cursorY;
+      }
+      const targetPt = mmToPt(targetMm);
+      const maxSafeY = bottomLimit - boxH - Math.max(0, reserveBelowPt);
+      if (targetPt >= cursorY && maxSafeY >= cursorY) {
+        return Math.min(targetPt, maxSafeY);
+      }
+      return cursorY;
+    };
 
-    if (bankBlock && bankBlock.position === 'above-terms') {
-      const boxH = measureBankBoxHeight(bankBlock, contentWidth);
-      cursorY = ensurePageSpace(boxH + 8);
-      cursorY = drawBankBoxAt(bankBlock, contentLeft, cursorY, contentWidth) + 8;
-      doc.y = cursorY;
-    }
+    // Optional Uploaded Payment QR Code (resolved BEFORE downstream reservations so Bank/QR/Terms/Signature
+    // single-page vertical budgets account for every active block without causing unnecessary Page-2 breaks)
+    const qrGeo = resolvePaymentQrLayoutGeometry(layout);
+    const qrImgSource = isSupportedPdfImageBuffer(
+      brandingImages?.paymentQr as Buffer | null | undefined
+    )
+      ? (brandingImages?.paymentQr as Buffer)
+      : null;
+    const showQr = shouldDisplayPaymentQr({
+      document: docPayload,
+      layout,
+      qrSource: qrImgSource,
+      includePaymentQrOverride: includePaymentQr,
+      isDraftPreview: effectiveDraftPreview,
+    });
+    const qrImgW = mmToPt(qrGeo.widthMm);
+    const qrImgH = mmToPt(qrGeo.heightMm);
+    const qrBoxPad = 6;
+    const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
+    const qrBoxW = Math.min(contentWidth, Math.max(qrImgW + qrBoxPad * 2, 76));
+    const qrBoxH = qrImgH + qrBoxPad * 2 + 14;
+    const qrAlign = qrGeo.align;
+    const qrPreferredX = qrGeo.useCustomVisualGeometry
+      ? Math.max(contentLeft, Math.min(contentRight - qrBoxW, mmToPt(qrGeo.xMm)))
+      : qrGeo.derivedHorizontalPosition === 'left'
+      ? contentLeft
+      : contentRight - qrBoxW;
+    let qrRenderedInPdf = false;
 
-    // Notes & Terms
+    const drawQrBoxAt = (x: number, y: number): number => {
+      if (!qrImgSource) return y;
+      doc
+        .roundedRect(x, y, qrBoxW, qrBoxH, 4)
+        .fillAndStroke('#ffffff', '#cbd5e1');
+      const innerW = Math.max(12, qrBoxW - qrBoxPad * 2);
+      const drawW = Math.min(innerW, qrImgW);
+      const drawH = qrGeo.lockAspectRatio
+        ? Math.max(12, drawW / Math.max(0.1, qrGeo.aspectRatio))
+        : qrImgH;
+      const imgX =
+        qrAlign === 'left'
+          ? x + qrBoxPad
+          : qrAlign === 'right'
+          ? x + qrBoxW - qrBoxPad - drawW
+          : x + (qrBoxW - drawW) / 2;
+      try {
+        if (qrGeo.lockAspectRatio) {
+          doc.image(qrImgSource, imgX, y + qrBoxPad, {
+            fit: [drawW, Math.min(qrImgH, drawH)],
+            ...(qrAlign === 'center' || qrAlign === 'right' ? { align: qrAlign } : {}),
+            valign: 'center',
+          });
+        } else {
+          doc.image(qrImgSource, imgX, y + qrBoxPad, {
+            width: drawW,
+            height: qrImgH,
+          });
+        }
+      } catch {
+        // ignore unreadable image
+      }
+      writeMixedText(qrLabelText, x + 4, y + qrBoxPad + qrImgH + 3, {
+        width: qrBoxW - 8,
+        align: qrAlign,
+        fontSize: 7.5,
+        bold: true,
+        color: '#334155',
+      });
+      return y + qrBoxH;
+    };
+
+    // Actual wrapped Notes & Terms heights (measured with exact PDF typography — no hardcoded estimates)
     const notesText = docPayload.data.notes;
     const termsText =
       (docPayload.type !== 'RECEIPT' ? docPayload.data.terms : null) || layout.defaultTermsText;
@@ -1984,6 +2263,142 @@ export class DocumentExportService {
       layout.showTermsAndConditions &&
       Boolean(termsText) &&
       (!useVisual || visualElements.termsAndConditions.visible);
+
+    const measuredNotesReserveH = notesText
+      ? 12 +
+        measureMixedHeight(
+          notesText,
+          contentWidth,
+          termsTypo.fontSizePt,
+          termsTypo.bold,
+          termsTypo.fontFamily,
+          termsTypo.lineGap,
+          termsTypo.letterSpacing
+        ) +
+        6
+      : 0;
+    const measuredTermsReserveH =
+      termsVisible && termsText
+        ? 12 +
+          measureMixedHeight(
+            termsText,
+            contentWidth,
+            termsTypo.fontSizePt,
+            termsTypo.bold,
+            termsTypo.fontFamily,
+            termsTypo.lineGap,
+            termsTypo.letterSpacing
+          ) +
+          8
+        : 0;
+    const estNotesAndTermsH = measuredNotesReserveH + measuredTermsReserveH;
+
+    const estSigMetrics = (() => {
+      if (!layout.showSignatureSection) {
+        return { sigReserveH: 0, leftmostSigX: contentRight };
+      }
+      const sealElEst = visualElements.seal;
+      const sigElEst = visualElements.signature;
+      const sigLabelElEst = visualElements.signatoryLabels;
+      const sealVisibleEst = !useVisual || sealElEst.visible;
+      const sigVisibleEst = !useVisual || sigElEst.visible;
+      const sigLabelsVisibleEst = !useVisual || sigLabelElEst.visible;
+      const sealWEst = useVisual ? Math.max(22, mmToPt(sealElEst.widthMm)) : 44;
+      const sealHEst = useVisual
+        ? Math.max(22, Math.min(60, mmToPt(sealElEst.heightMm)))
+        : 40;
+      const sigImgWEst = useVisual ? Math.max(36, mmToPt(sigElEst.widthMm)) : 112;
+      const sigImgHEst = useVisual
+        ? Math.max(16, Math.min(48, mmToPt(sigElEst.heightMm)))
+        : 28;
+      const labelsEst = sigLabelsVisibleEst ? 26 : 0;
+      const sealXEst = useVisual
+        ? Math.max(contentLeft, Math.min(contentRight - sealWEst, mmToPt(sealElEst.xMm)))
+        : contentRight - 210;
+      const sigWEst = Math.max(120, sigImgWEst);
+      const sigXEst = useVisual
+        ? Math.max(contentLeft, Math.min(contentRight - sigWEst, mmToPt(sigElEst.xMm)))
+        : contentRight - 150;
+      const leftmostSigX = Math.min(sealVisibleEst ? sealXEst : sigXEst, sigXEst);
+      const sigReserveH =
+        Math.max(sealVisibleEst ? sealHEst : 0, (sigVisibleEst ? sigImgHEst : 0) + labelsEst) + 12;
+      return { sigReserveH, leftmostSigX };
+    })();
+    const estSigReserveH = estSigMetrics.sigReserveH;
+    const estQrAboveTermsH = showQr && qrGeo.placementZone === 'above-terms' ? qrBoxH + 8 : 0;
+    const estQrInSigSection = showQr && qrGeo.placementZone !== 'above-terms';
+    const estQrCollidesSig =
+      estQrInSigSection &&
+      layout.showSignatureSection &&
+      qrGeo.placementZone === 'beside-signature' &&
+      qrPreferredX + qrBoxW + 10 > estSigMetrics.leftmostSigX;
+    const estQrAndSigReserveH = (() => {
+      if (estQrInSigSection && layout.showSignatureSection) {
+        if (
+          qrGeo.placementZone === 'above-signature' ||
+          qrGeo.placementZone === 'below-signature' ||
+          estQrCollidesSig
+        ) {
+          return qrBoxH + 8 + estSigReserveH;
+        }
+        return Math.max(estSigReserveH, qrBoxH + 8);
+      }
+      if (estQrInSigSection) return qrBoxH + 8;
+      return estSigReserveH;
+    })();
+    const estBankBelowTermsH =
+      bankBlock && bankGeo.placementZone === 'below-terms'
+        ? measureBankBoxHeight(bankBlock, bankGeo.useCustomVisualGeometry ? bankW : contentWidth) + 8
+        : 0;
+    const estBankBelowSigH =
+      bankBlock && bankGeo.placementZone === 'below-signature'
+        ? measureBankBoxHeight(bankBlock, bankGeo.useCustomVisualGeometry ? bankW : contentWidth) + 8
+        : 0;
+
+    if (bankBlock && bankGeo.placementZone === 'below-totals') {
+      const boxH = measureBankBoxHeight(bankBlock, bankW);
+      cursorY = ensurePageSpace(boxH + 8);
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxX : contentRight - bankW;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(
+            bankGeo.yMm,
+            boxH,
+            estQrAboveTermsH + estNotesAndTermsH + estQrAndSigReserveH + estBankBelowSigH + 12
+          )
+        : cursorY;
+      cursorY = drawBankBoxAt(bankBlock, bx, by, bankW) + 8;
+      doc.y = cursorY;
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'above-terms') {
+      const boxW = bankGeo.useCustomVisualGeometry ? bankW : contentWidth;
+      const boxH = measureBankBoxHeight(bankBlock, boxW);
+      cursorY = ensurePageSpace(boxH + 8);
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxX : contentLeft;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(
+            bankGeo.yMm,
+            boxH,
+            estQrAboveTermsH + estNotesAndTermsH + estQrAndSigReserveH + estBankBelowSigH + 12
+          )
+        : cursorY;
+      cursorY = drawBankBoxAt(bankBlock, bx, by, boxW) + 8;
+      doc.y = cursorY;
+    }
+
+    if (showQr && qrGeo.placementZone === 'above-terms') {
+      cursorY = ensurePageSpace(qrBoxH + 8);
+      const qy = qrGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(
+            qrGeo.yMm,
+            qrBoxH,
+            estNotesAndTermsH + estBankBelowTermsH + estSigReserveH + estBankBelowSigH + 16
+          )
+        : cursorY;
+      cursorY = drawQrBoxAt(qrPreferredX, qy) + 8;
+      doc.y = cursorY;
+      qrRenderedInPdf = true;
+    }
 
     if (notesText) {
       const notesH =
@@ -2060,57 +2475,21 @@ export class DocumentExportService {
       doc.y = cursorY;
     }
 
-    if (bankBlock && bankBlock.position === 'below-terms') {
-      const boxH = measureBankBoxHeight(bankBlock, contentWidth);
+    if (bankBlock && bankGeo.placementZone === 'below-terms') {
+      const boxW = bankGeo.useCustomVisualGeometry ? bankW : contentWidth;
+      const boxH = measureBankBoxHeight(bankBlock, boxW);
       cursorY = ensurePageSpace(boxH + 8);
-      cursorY = drawBankBoxAt(bankBlock, contentLeft, cursorY, contentWidth) + 8;
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxX : contentLeft;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(
+            bankGeo.yMm,
+            boxH,
+            estQrAndSigReserveH + estBankBelowSigH + 12
+          )
+        : cursorY;
+      cursorY = drawBankBoxAt(bankBlock, bx, by, boxW) + 8;
       doc.y = cursorY;
     }
-
-    // Optional Uploaded Payment QR Code (disabled by default; strictly uses server-validated buffer)
-    const qrImgSource = isSupportedPdfImageBuffer(
-      brandingImages?.paymentQr as Buffer | null | undefined
-    )
-      ? (brandingImages?.paymentQr as Buffer)
-      : null;
-    const showQr = shouldDisplayPaymentQr({
-      document: docPayload,
-      layout,
-      qrSource: qrImgSource,
-      includePaymentQrOverride: includePaymentQr,
-    });
-    const qrImgPt = mmToPt(resolvePaymentQrDisplaySizeMm(layout.paymentQrSize));
-    const qrBoxPad = 6;
-    const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
-    const qrBoxW = Math.max(qrImgPt + qrBoxPad * 2, 76);
-    const qrBoxH = qrImgPt + qrBoxPad * 2 + 14;
-    const qrPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
-    let qrRenderedWithSignature = false;
-
-    const drawQrBoxAt = (x: number, y: number): number => {
-      if (!qrImgSource) return y;
-      doc
-        .roundedRect(x, y, qrBoxW, qrBoxH, 4)
-        .fillAndStroke('#ffffff', '#cbd5e1');
-      const imgX = x + (qrBoxW - qrImgPt) / 2;
-      try {
-        doc.image(qrImgSource, imgX, y + qrBoxPad, {
-          fit: [qrImgPt, qrImgPt],
-          align: 'center',
-          valign: 'center',
-        });
-      } catch {
-        // ignore unreadable image
-      }
-      writeMixedText(qrLabelText, x + 4, y + qrBoxPad + qrImgPt + 3, {
-        width: qrBoxW - 8,
-        align: 'center',
-        fontSize: 7.5,
-        bold: true,
-        color: '#334155',
-      });
-      return y + qrBoxH;
-    };
 
     // Authorized Signature & Seal
     if (layout.showSignatureSection) {
@@ -2141,14 +2520,29 @@ export class DocumentExportService {
 
       const leftmostSigX = Math.min(sealVisible ? sealX : sigX, sigX);
       const canPlaceQrBesideSignature =
-        showQr && qrPos === 'bottom-left' && contentLeft + qrBoxW + 10 < leftmostSigX;
+        showQr &&
+        !qrRenderedInPdf &&
+        qrGeo.placementZone === 'beside-signature' &&
+        qrPreferredX + qrBoxW + 10 <= leftmostSigX;
 
-      if (showQr && !canPlaceQrBesideSignature) {
+      if (showQr && !qrRenderedInPdf && qrGeo.placementZone === 'above-signature') {
         cursorY = ensurePageSpace(qrBoxH + 8);
-        const qrX = qrPos === 'bottom-left' ? contentLeft : contentRight - qrBoxW;
-        cursorY = drawQrBoxAt(qrX, cursorY) + 8;
+        const qy = qrGeo.useCustomVisualGeometry
+          ? resolveSafeVisualTargetY(qrGeo.yMm, qrBoxH, sigBlockNeeded + estBankBelowSigH + 12)
+          : cursorY;
+        cursorY = drawQrBoxAt(qrPreferredX, qy) + 8;
         doc.y = cursorY;
-        qrRenderedWithSignature = true;
+        qrRenderedInPdf = true;
+      } else if (
+        showQr &&
+        !qrRenderedInPdf &&
+        qrGeo.placementZone === 'beside-signature' &&
+        !canPlaceQrBesideSignature
+      ) {
+        cursorY = ensurePageSpace(qrBoxH + 8);
+        cursorY = drawQrBoxAt(qrPreferredX, cursorY) + 8;
+        doc.y = cursorY;
+        qrRenderedInPdf = true;
       }
 
       const blockNeeded = canPlaceQrBesideSignature
@@ -2160,8 +2554,11 @@ export class DocumentExportService {
 
       let qrEndY = cursorY;
       if (canPlaceQrBesideSignature) {
-        qrEndY = drawQrBoxAt(contentLeft, cursorY);
-        qrRenderedWithSignature = true;
+        const qy = qrGeo.useCustomVisualGeometry
+          ? resolveSafeVisualTargetY(qrGeo.yMm, qrBoxH, estBankBelowSigH + 8)
+          : cursorY;
+        qrEndY = drawQrBoxAt(qrPreferredX, qy);
+        qrRenderedInPdf = true;
       }
 
       const sealImgSource = isSupportedPdfImageBuffer(brandingImages?.seal as Buffer | null | undefined)
@@ -2249,10 +2646,25 @@ export class DocumentExportService {
       doc.y = cursorY;
     }
 
-    if (showQr && !qrRenderedWithSignature) {
+    if (showQr && !qrRenderedInPdf) {
       cursorY = ensurePageSpace(qrBoxH + 8);
-      const qrX = qrPos === 'bottom-left' ? contentLeft : contentRight - qrBoxW;
-      cursorY = drawQrBoxAt(qrX, cursorY) + 6;
+      const qy = qrGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(qrGeo.yMm, qrBoxH, estBankBelowSigH + 8)
+        : cursorY;
+      cursorY = drawQrBoxAt(qrPreferredX, qy) + 6;
+      doc.y = cursorY;
+      qrRenderedInPdf = true;
+    }
+
+    if (bankBlock && bankGeo.placementZone === 'below-signature') {
+      const boxW = bankGeo.useCustomVisualGeometry ? bankW : contentWidth;
+      const boxH = measureBankBoxHeight(bankBlock, boxW);
+      cursorY = ensurePageSpace(boxH + 8);
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxX : contentLeft;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeVisualTargetY(bankGeo.yMm, boxH)
+        : cursorY;
+      cursorY = drawBankBoxAt(bankBlock, bx, by, boxW) + 6;
       doc.y = cursorY;
     }
 

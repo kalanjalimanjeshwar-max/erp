@@ -16,7 +16,9 @@ export type VisualElementKey =
   | 'dates'
   | 'tableHeadings'
   | 'financialTotals'
+  | 'bankDetails'
   | 'termsAndConditions'
+  | 'paymentQr'
   | 'seal'
   | 'signature'
   | 'signatoryLabels'
@@ -32,7 +34,9 @@ export const ALL_VISUAL_ELEMENT_KEYS: VisualElementKey[] = [
   'dates',
   'tableHeadings',
   'financialTotals',
+  'bankDetails',
   'termsAndConditions',
+  'paymentQr',
   'seal',
   'signature',
   'signatoryLabels',
@@ -106,7 +110,9 @@ export interface DocumentVisualElements {
   dates: VisualElementConfig;
   tableHeadings: VisualElementConfig;
   financialTotals: VisualElementConfig;
+  bankDetails: VisualElementConfig;
   termsAndConditions: VisualElementConfig;
+  paymentQr: VisualElementConfig;
   seal: VisualElementConfig;
   signature: VisualElementConfig;
   signatoryLabels: VisualElementConfig;
@@ -216,6 +222,12 @@ export function createDefaultVisualElements(
   const footerTop = Math.max(sigTop + 26, heightMm - margins.bottomMm - 8);
 
   const halfW = roundMm((contentW - 4) / 2);
+  const qrDefaultSize = compactScale ? 22 : 28;
+  const qrDefaultY = roundMm(
+    Math.min(footerTop - qrDefaultSize - 2, Math.max(termsTop + 18, sigTop - qrDefaultSize - 4))
+  );
+  const bankDefaultW = roundMm(contentW * 0.5);
+  const bankDefaultH = compactScale ? 24 : 28;
 
   return {
     logo: {
@@ -357,6 +369,22 @@ export function createDefaultVisualElements(
       lineHeight: 1.35,
       letterSpacing: 0,
     },
+    bankDetails: {
+      visible: true,
+      xMm: roundMm(margins.leftMm),
+      yMm: roundMm(totalsTop),
+      widthMm: bankDefaultW,
+      heightMm: bankDefaultH,
+      aspectRatio: roundMm(bankDefaultW / bankDefaultH),
+      lockAspectRatio: false,
+      align: 'left',
+      spacingMm: 3,
+      fontSizePt: compactScale ? 7.5 : 8,
+      fontWeight: '400',
+      fontFamily: 'sans',
+      lineHeight: 1.35,
+      letterSpacing: 0,
+    },
     termsAndConditions: {
       visible: true,
       xMm: roundMm(margins.leftMm),
@@ -372,6 +400,17 @@ export function createDefaultVisualElements(
       fontFamily: 'sans',
       lineHeight: 1.35,
       letterSpacing: 0,
+    },
+    paymentQr: {
+      visible: true,
+      xMm: roundMm(widthMm - margins.rightMm - qrDefaultSize),
+      yMm: qrDefaultY,
+      widthMm: qrDefaultSize,
+      heightMm: qrDefaultSize,
+      aspectRatio: 1,
+      lockAspectRatio: true,
+      align: 'center',
+      spacingMm: 2,
     },
     seal: {
       visible: true,
@@ -431,7 +470,7 @@ export function createDefaultVisualElements(
 }
 
 export function isImageVisualElement(key: VisualElementKey): boolean {
-  return key === 'logo' || key === 'seal' || key === 'signature';
+  return key === 'logo' || key === 'seal' || key === 'signature' || key === 'paymentQr';
 }
 
 export function getVisualElementTypography(
@@ -458,17 +497,31 @@ export function getVisualElementTypography(
   };
 }
 
+function roundAspectRatio(v: number): number {
+  if (!Number.isFinite(v) || v <= 0) return 1;
+  return Math.round(Math.max(0.1, v) * 10000) / 10000;
+}
+
 export function clampVisualElementBounds(
   el: VisualElementConfig,
   paperWidthMm: number,
   paperHeightMm: number,
   minWidthMm = 8,
-  minHeightMm = 6
+  minHeightMm = 6,
+  margins?: BrandingMarginsMm
 ): VisualElementConfig {
   const safeMinW = Math.max(4, minWidthMm);
   const safeMinH = Math.max(4, minHeightMm);
-  const maxW = Math.max(safeMinW, paperWidthMm - 4);
-  const maxH = Math.max(safeMinH, paperHeightMm - 4);
+  const minX = margins ? Math.max(0, margins.leftMm) : 0;
+  const minY = margins ? Math.max(0, margins.topMm) : 0;
+  const maxRight = margins
+    ? Math.max(minX + safeMinW, paperWidthMm - Math.max(0, margins.rightMm))
+    : paperWidthMm;
+  const maxBottom = margins
+    ? Math.max(minY + safeMinH, paperHeightMm - Math.max(0, margins.bottomMm))
+    : paperHeightMm;
+  const maxW = margins ? Math.max(safeMinW, maxRight - minX) : Math.max(safeMinW, paperWidthMm - 4);
+  const maxH = margins ? Math.max(safeMinH, maxBottom - minY) : Math.max(safeMinH, paperHeightMm - 4);
 
   let widthMm = Number.isFinite(el.widthMm) ? Math.min(maxW, Math.max(safeMinW, el.widthMm)) : 30;
   let heightMm = Number.isFinite(el.heightMm) ? Math.min(maxH, Math.max(safeMinH, el.heightMm)) : 16;
@@ -484,10 +537,10 @@ export function clampVisualElementBounds(
     }
   }
 
-  const maxX = Math.max(0, paperWidthMm - widthMm);
-  const maxY = Math.max(0, paperHeightMm - heightMm);
-  const xMm = Number.isFinite(el.xMm) ? Math.min(maxX, Math.max(0, el.xMm)) : 0;
-  const yMm = Number.isFinite(el.yMm) ? Math.min(maxY, Math.max(0, el.yMm)) : 0;
+  const maxX = Math.max(minX, maxRight - widthMm);
+  const maxY = Math.max(minY, maxBottom - heightMm);
+  const xMm = Number.isFinite(el.xMm) ? Math.min(maxX, Math.max(minX, el.xMm)) : minX;
+  const yMm = Number.isFinite(el.yMm) ? Math.min(maxY, Math.max(minY, el.yMm)) : minY;
 
   return {
     ...el,
@@ -497,8 +550,8 @@ export function clampVisualElementBounds(
     heightMm: roundMm(heightMm),
     aspectRatio:
       el.aspectRatio && Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
-        ? el.aspectRatio
-        : Math.max(0.1, widthMm / Math.max(1, heightMm)),
+        ? roundAspectRatio(el.aspectRatio)
+        : roundAspectRatio(widthMm / Math.max(1, heightMm)),
     spacingMm: Number.isFinite(el.spacingMm) ? Math.min(30, Math.max(0, roundMm(el.spacingMm))) : 3,
     ...(el.fontSizePt !== undefined ? { fontSizePt: clampFontSizePt(el.fontSizePt) } : {}),
     ...(el.fontWeight !== undefined ? { fontWeight: normalizeFontWeight(el.fontWeight) } : {}),
@@ -562,7 +615,8 @@ export function normalizeDocumentVisualElements(
           }
         : {}),
     };
-    normalized[key] = clampVisualElementBounds(mergedRaw, widthMm, heightMm);
+    const elementMargins = key === 'paymentQr' || key === 'bankDetails' ? margins : undefined;
+    normalized[key] = clampVisualElementBounds(mergedRaw, widthMm, heightMm, 8, 6, elementMargins);
   }
 
   return normalized;
@@ -573,7 +627,8 @@ export function moveVisualElement(
   deltaXMm: number,
   deltaYMm: number,
   paperWidthMm: number,
-  paperHeightMm: number
+  paperHeightMm: number,
+  margins?: BrandingMarginsMm
 ): VisualElementConfig {
   return clampVisualElementBounds(
     {
@@ -582,7 +637,10 @@ export function moveVisualElement(
       yMm: el.yMm + deltaYMm,
     },
     paperWidthMm,
-    paperHeightMm
+    paperHeightMm,
+    8,
+    6,
+    margins
   );
 }
 
@@ -600,12 +658,18 @@ export function resizeVisualElementFromHandle(
   paperHeightMm: number,
   minWidthMm = 10,
   minHeightMm = 6,
-  scaleFontWithResize = false
+  scaleFontWithResize = false,
+  margins?: BrandingMarginsMm
 ): VisualElementConfig {
   const ratio =
     el.aspectRatio && Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
-      ? el.aspectRatio
-      : Math.max(0.1, el.widthMm / Math.max(1, el.heightMm));
+      ? roundAspectRatio(el.aspectRatio)
+      : roundAspectRatio(el.widthMm / Math.max(1, el.heightMm));
+
+  const minX = margins ? Math.max(0, margins.leftMm) : 0;
+  const minY = margins ? Math.max(0, margins.topMm) : 0;
+  const maxRight = margins ? Math.max(minX + minWidthMm, paperWidthMm - Math.max(0, margins.rightMm)) : paperWidthMm;
+  const maxBottom = margins ? Math.max(minY + minHeightMm, paperHeightMm - Math.max(0, margins.bottomMm)) : paperHeightMm;
 
   const right = el.xMm + el.widthMm;
   const bottom = el.yMm + el.heightMm;
@@ -621,6 +685,9 @@ export function resizeVisualElementFromHandle(
   const rawWidth = affectsWest ? el.widthMm - deltaXMm : el.widthMm + deltaXMm;
   const rawHeight = affectsNorth ? el.heightMm - deltaYMm : el.heightMm + deltaYMm;
 
+  const maxAvailW = Math.max(minWidthMm, affectsWest ? right - minX : maxRight - el.xMm);
+  const maxAvailH = Math.max(minHeightMm, affectsNorth ? bottom - minY : maxBottom - el.yMm);
+
   if (el.lockAspectRatio) {
     // Use dominant horizontal or vertical change scaled by aspect ratio
     const widthFromDeltaW = Math.max(minWidthMm, rawWidth);
@@ -634,10 +701,7 @@ export function resizeVisualElementFromHandle(
       nextWidth = nextHeight * ratio;
     }
 
-    // Clamp to max available inside paper relative to anchored edges
-    const maxAvailW = affectsWest ? right : paperWidthMm - el.xMm;
-    const maxAvailH = affectsNorth ? bottom : paperHeightMm - el.yMm;
-
+    // Clamp to max available inside printable area relative to anchored edges
     if (nextWidth > maxAvailW) {
       nextWidth = maxAvailW;
       nextHeight = nextWidth / ratio;
@@ -650,8 +714,8 @@ export function resizeVisualElementFromHandle(
     nextX = affectsWest ? right - nextWidth : el.xMm;
     nextY = affectsNorth ? bottom - nextHeight : el.yMm;
   } else {
-    nextWidth = Math.max(minWidthMm, Math.min(affectsWest ? right : paperWidthMm - el.xMm, rawWidth));
-    nextHeight = Math.max(minHeightMm, Math.min(affectsNorth ? bottom : paperHeightMm - el.yMm, rawHeight));
+    nextWidth = Math.max(minWidthMm, Math.min(maxAvailW, rawWidth));
+    nextHeight = Math.max(minHeightMm, Math.min(maxAvailH, rawHeight));
     nextX = affectsWest ? right - nextWidth : el.xMm;
     nextY = affectsNorth ? bottom - nextHeight : el.yMm;
   }
@@ -665,6 +729,10 @@ export function resizeVisualElementFromHandle(
     nextFontSizePt = clampFontSizePt(el.fontSizePt * geoScale, el.fontSizePt);
   }
 
+  const nextAspectRatio = el.lockAspectRatio
+    ? ratio
+    : roundAspectRatio(nextWidth / Math.max(1, nextHeight));
+
   return clampVisualElementBounds(
     {
       ...el,
@@ -672,12 +740,14 @@ export function resizeVisualElementFromHandle(
       yMm: nextY,
       widthMm: nextWidth,
       heightMm: nextHeight,
+      aspectRatio: nextAspectRatio,
       ...(nextFontSizePt !== undefined ? { fontSizePt: nextFontSizePt } : {}),
     },
     paperWidthMm,
     paperHeightMm,
     minWidthMm,
-    minHeightMm
+    minHeightMm,
+    margins
   );
 }
 

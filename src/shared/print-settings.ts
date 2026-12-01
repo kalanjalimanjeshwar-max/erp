@@ -346,10 +346,149 @@ function mergeSingleLayout(
     leftMm: clampMargin(incoming.margins?.leftMm, base.margins.leftMm),
   };
 
+  const resolvedShowBankDetails =
+    typeof incoming.showBankDetails === 'boolean'
+      ? incoming.showBankDetails
+      : base.showBankDetails;
+  const resolvedBankDetailsPosition: BankDetailsPosition =
+    incoming.bankDetailsPosition === 'bottom-left' ||
+    incoming.bankDetailsPosition === 'bottom-right' ||
+    incoming.bankDetailsPosition === 'above-terms' ||
+    incoming.bankDetailsPosition === 'below-terms'
+      ? incoming.bankDetailsPosition
+      : base.bankDetailsPosition ?? 'bottom-left';
+
+  const resolvedShowPaymentQr = incoming.showPaymentQr ?? base.showPaymentQr ?? false;
+  const resolvedPaymentQrSize: PaymentQrSize =
+    incoming.paymentQrSize === 'sm' ||
+    incoming.paymentQrSize === 'md' ||
+    incoming.paymentQrSize === 'lg'
+      ? incoming.paymentQrSize
+      : base.paymentQrSize ?? 'md';
+  const resolvedPaymentQrPosition: PaymentQrPosition =
+    incoming.paymentQrPosition === 'bottom-left' ||
+    incoming.paymentQrPosition === 'bottom-right'
+      ? incoming.paymentQrPosition
+      : base.paymentQrPosition ?? 'bottom-right';
+
   const defaultElementsForPaper = createDefaultVisualElements(paperSize, orientation, margins);
+  const { widthMm: paperW } = getEffectivePaperDimensionsMm(paperSize, orientation);
+  const contentW = Math.max(80, paperW - margins.leftMm - margins.rightMm);
+
+  const hasExplicitIncomingQr = Boolean(
+    incoming.elements &&
+      typeof incoming.elements === 'object' &&
+      incoming.elements.paymentQr &&
+      typeof incoming.elements.paymentQr === 'object'
+  );
+  const hasExplicitIncomingBank = Boolean(
+    incoming.elements &&
+      typeof incoming.elements === 'object' &&
+      incoming.elements.bankDetails &&
+      typeof incoming.elements.bankDetails === 'object'
+  );
+
+  // Derive legacy-compatible starting geometry for saved templates that pre-date
+  // independent paymentQr / bankDetails visual element controls.
+  const qrLegacySizeMm =
+    resolvedPaymentQrSize === 'sm' ? 22 : resolvedPaymentQrSize === 'lg' ? 36 : 28;
+  const legacyQrElement = {
+    ...defaultElementsForPaper.paymentQr,
+    visible: Boolean(resolvedShowPaymentQr),
+    widthMm: qrLegacySizeMm,
+    heightMm: qrLegacySizeMm,
+    aspectRatio: 1,
+    lockAspectRatio: true,
+    xMm:
+      resolvedPaymentQrPosition === 'bottom-left'
+        ? margins.leftMm
+        : Math.max(margins.leftMm, paperW - margins.rightMm - qrLegacySizeMm),
+    align:
+      resolvedPaymentQrPosition === 'bottom-left' ? ('left' as const) : ('center' as const),
+  };
+
+  const legacyBankElement = (() => {
+    const def = defaultElementsForPaper.bankDetails;
+    if (resolvedBankDetailsPosition === 'bottom-right') {
+      const bw = Math.round(contentW * 0.5 * 10) / 10;
+      return {
+        ...def,
+        visible: Boolean(resolvedShowBankDetails),
+        xMm: Math.max(margins.leftMm, paperW - margins.rightMm - bw),
+        yMm: Math.min(
+          defaultElementsForPaper.termsAndConditions.yMm - 2,
+          defaultElementsForPaper.financialTotals.yMm + defaultElementsForPaper.financialTotals.heightMm + 2
+        ),
+        widthMm: bw,
+      };
+    }
+    if (resolvedBankDetailsPosition === 'above-terms') {
+      return {
+        ...def,
+        visible: Boolean(resolvedShowBankDetails),
+        xMm: margins.leftMm,
+        yMm: Math.max(
+          defaultElementsForPaper.financialTotals.yMm + 4,
+          defaultElementsForPaper.termsAndConditions.yMm - def.heightMm - 2
+        ),
+        widthMm: contentW,
+      };
+    }
+    if (resolvedBankDetailsPosition === 'below-terms') {
+      return {
+        ...def,
+        visible: Boolean(resolvedShowBankDetails),
+        xMm: margins.leftMm,
+        yMm: defaultElementsForPaper.termsAndConditions.yMm + defaultElementsForPaper.termsAndConditions.heightMm + 3,
+        widthMm: contentW,
+      };
+    }
+    return {
+      ...def,
+      visible: Boolean(resolvedShowBankDetails),
+    };
+  })();
+
+  const effectiveVisualLayoutEnabled = incoming.visualLayoutEnabled ?? base.visualLayoutEnabled;
+  const effectiveShowBankDetails =
+    resolvedShowBankDetails &&
+    !(
+      effectiveVisualLayoutEnabled &&
+      hasExplicitIncomingBank &&
+      incoming.elements?.bankDetails?.visible === false
+    );
+
+  const incomingElementsPatched: Partial<DocumentVisualElements> | undefined =
+    incoming.elements && typeof incoming.elements === 'object'
+      ? {
+          ...incoming.elements,
+          paymentQr: hasExplicitIncomingQr
+            ? {
+                ...incoming.elements.paymentQr,
+                visible:
+                  incoming.showPaymentQr === false
+                    ? false
+                    : incoming.elements.paymentQr?.visible ?? Boolean(resolvedShowPaymentQr),
+              }
+            : legacyQrElement,
+          bankDetails: hasExplicitIncomingBank
+            ? {
+                ...incoming.elements.bankDetails,
+                visible:
+                  !effectiveShowBankDetails
+                    ? false
+                    : incoming.elements.bankDetails?.visible ?? true,
+              }
+            : legacyBankElement,
+        }
+      : {
+          paymentQr: legacyQrElement,
+          bankDetails: legacyBankElement,
+        };
+
   const elements = mergeVisualElements(
     incoming.elements ? base.elements : defaultElementsForPaper,
-    incoming.elements,
+    incomingElementsPatched,
     paperSize,
     orientation,
     margins
@@ -383,21 +522,12 @@ function mergeSingleLayout(
     showTaxColumn: incoming.showTaxColumn ?? base.showTaxColumn,
     showTaxBreakdown: incoming.showTaxBreakdown ?? base.showTaxBreakdown,
     showTotalsSummary: incoming.showTotalsSummary ?? base.showTotalsSummary,
-    showBankDetails:
-      typeof incoming.showBankDetails === 'boolean'
-        ? incoming.showBankDetails
-        : base.showBankDetails,
+    showBankDetails: effectiveShowBankDetails,
     bankDetailsLabel:
       typeof incoming.bankDetailsLabel === 'string'
         ? incoming.bankDetailsLabel.replace(/[\r\n\t]+/g, ' ').slice(0, 80)
         : base.bankDetailsLabel ?? '',
-    bankDetailsPosition:
-      incoming.bankDetailsPosition === 'bottom-left' ||
-      incoming.bankDetailsPosition === 'bottom-right' ||
-      incoming.bankDetailsPosition === 'above-terms' ||
-      incoming.bankDetailsPosition === 'below-terms'
-        ? incoming.bankDetailsPosition
-        : base.bankDetailsPosition ?? 'bottom-left',
+    bankDetailsPosition: resolvedBankDetailsPosition,
     showTermsAndConditions: incoming.showTermsAndConditions ?? base.showTermsAndConditions,
     defaultTermsText:
       typeof incoming.defaultTermsText === 'string'
@@ -420,22 +550,13 @@ function mergeSingleLayout(
       incoming.signatureUrl !== undefined ? sanitizeBrandingUrl(incoming.signatureUrl) : base.signatureUrl,
     sealUrl: incoming.sealUrl !== undefined ? sanitizeBrandingUrl(incoming.sealUrl) : base.sealUrl,
     showPrintedTimestamp: incoming.showPrintedTimestamp ?? base.showPrintedTimestamp,
-    showPaymentQr: incoming.showPaymentQr ?? base.showPaymentQr ?? false,
+    showPaymentQr: resolvedShowPaymentQr,
     paymentQrLabel:
       typeof incoming.paymentQrLabel === 'string'
         ? incoming.paymentQrLabel.slice(0, 80)
         : base.paymentQrLabel ?? 'Scan to Pay',
-    paymentQrSize:
-      incoming.paymentQrSize === 'sm' ||
-      incoming.paymentQrSize === 'md' ||
-      incoming.paymentQrSize === 'lg'
-        ? incoming.paymentQrSize
-        : base.paymentQrSize ?? 'md',
-    paymentQrPosition:
-      incoming.paymentQrPosition === 'bottom-left' ||
-      incoming.paymentQrPosition === 'bottom-right'
-        ? incoming.paymentQrPosition
-        : base.paymentQrPosition ?? 'bottom-right',
+    paymentQrSize: resolvedPaymentQrSize,
+    paymentQrPosition: resolvedPaymentQrPosition,
     paymentQrUrl:
       incoming.paymentQrUrl !== undefined
         ? sanitizeBrandingUrl(incoming.paymentQrUrl)

@@ -168,6 +168,31 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
       ]);
 
       const merged = mergeDocumentPrintSettings(loadedPrint, companyProfile || undefined);
+      const qrAsset = companyProfile?.brandingAssets?.paymentQr;
+      if (qrAsset && qrAsset.widthPx > 0 && qrAsset.heightPx > 0) {
+        const naturalRatio = Math.round((qrAsset.widthPx / qrAsset.heightPx) * 10000) / 10000;
+        if (Math.abs(naturalRatio - 1) > 0.01) {
+          (['QUOTATION', 'INVOICE', 'RECEIPT'] as DocumentPrintType[]).forEach((dt) => {
+            const l = merged.layouts[dt];
+            const el = l.elements.paymentQr;
+            if (el.lockAspectRatio && Math.abs((el.aspectRatio || 1) - 1) < 0.01) {
+              const dims = getEffectivePaperDimensionsMm(l.paperSize, l.orientation);
+              l.elements.paymentQr = clampVisualElementBounds(
+                {
+                  ...el,
+                  aspectRatio: naturalRatio,
+                  heightMm: Math.round((el.widthMm / naturalRatio) * 10) / 10,
+                },
+                dims.widthMm,
+                dims.heightMm,
+                8,
+                6,
+                l.margins
+              );
+            }
+          });
+        }
+      }
       setSettings(merged);
       setSavedSnapshotJson(JSON.stringify(merged));
       setHistoryPast([]);
@@ -201,7 +226,17 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           ...current,
           ...patch,
         };
-        if (patch.paperSize !== undefined || patch.orientation !== undefined || patch.margins !== undefined) {
+        const shouldSyncVisualElements =
+          patch.paperSize !== undefined ||
+          patch.orientation !== undefined ||
+          patch.margins !== undefined ||
+          patch.showPaymentQr !== undefined ||
+          patch.paymentQrSize !== undefined ||
+          patch.paymentQrPosition !== undefined ||
+          patch.showBankDetails !== undefined ||
+          patch.bankDetailsPosition !== undefined;
+
+        if (shouldSyncVisualElements) {
           const dims = getEffectivePaperDimensionsMm(
             nextLayout.paperSize,
             nextLayout.orientation
@@ -212,11 +247,111 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             nextLayout.orientation,
             nextLayout.margins
           );
-          const clamped = { ...base };
-          for (const k of ALL_VISUAL_ELEMENT_KEYS) {
-            clamped[k] = clampVisualElementBounds(base[k], dims.widthMm, dims.heightMm);
+          const nextElements = { ...base };
+          const contentW = Math.max(
+            40,
+            dims.widthMm - nextLayout.margins.leftMm - nextLayout.margins.rightMm
+          );
+
+          if (
+            patch.showPaymentQr !== undefined ||
+            patch.paymentQrSize !== undefined ||
+            patch.paymentQrPosition !== undefined
+          ) {
+            const qrCur = { ...nextElements.paymentQr };
+            if (patch.showPaymentQr !== undefined) {
+              qrCur.visible = Boolean(patch.showPaymentQr);
+            }
+            if (patch.paymentQrSize !== undefined) {
+              const sz = patch.paymentQrSize === 'sm' ? 22 : patch.paymentQrSize === 'lg' ? 36 : 28;
+              const qrAsset = companyProfile?.brandingAssets?.paymentQr;
+              const ratio =
+                qrCur.lockAspectRatio
+                  ? qrAsset && qrAsset.widthPx > 0 && qrAsset.heightPx > 0
+                    ? Math.round((qrAsset.widthPx / qrAsset.heightPx) * 10000) / 10000
+                    : qrCur.aspectRatio || 1
+                  : 1;
+              qrCur.widthMm = sz;
+              qrCur.heightMm = Math.round((sz / Math.max(0.1, ratio)) * 10) / 10;
+              qrCur.aspectRatio = ratio;
+            }
+            if (patch.paymentQrPosition !== undefined) {
+              qrCur.xMm =
+                patch.paymentQrPosition === 'bottom-left'
+                  ? nextLayout.margins.leftMm
+                  : Math.max(
+                      nextLayout.margins.leftMm,
+                      dims.widthMm - nextLayout.margins.rightMm - qrCur.widthMm
+                    );
+              qrCur.align = patch.paymentQrPosition === 'bottom-left' ? 'left' : 'center';
+            }
+            nextElements.paymentQr = clampVisualElementBounds(
+              qrCur,
+              dims.widthMm,
+              dims.heightMm,
+              8,
+              6,
+              nextLayout.margins
+            );
           }
-          nextLayout.elements = clamped;
+
+          if (patch.showBankDetails !== undefined || patch.bankDetailsPosition !== undefined) {
+            const bankCur = { ...nextElements.bankDetails };
+            if (patch.showBankDetails !== undefined) {
+              bankCur.visible = Boolean(patch.showBankDetails);
+            }
+            if (patch.bankDetailsPosition !== undefined) {
+              if (patch.bankDetailsPosition === 'bottom-left') {
+                bankCur.xMm = nextLayout.margins.leftMm;
+                bankCur.yMm = nextElements.financialTotals.yMm;
+                bankCur.widthMm = Math.round(contentW * 0.5 * 10) / 10;
+              } else if (patch.bankDetailsPosition === 'bottom-right') {
+                const bw = Math.round(contentW * 0.5 * 10) / 10;
+                bankCur.xMm = Math.max(
+                  nextLayout.margins.leftMm,
+                  dims.widthMm - nextLayout.margins.rightMm - bw
+                );
+                bankCur.yMm = Math.min(
+                  nextElements.termsAndConditions.yMm - 2,
+                  nextElements.financialTotals.yMm + nextElements.financialTotals.heightMm + 2
+                );
+                bankCur.widthMm = bw;
+              } else if (patch.bankDetailsPosition === 'above-terms') {
+                bankCur.xMm = nextLayout.margins.leftMm;
+                bankCur.yMm = Math.max(
+                  nextElements.financialTotals.yMm + 4,
+                  nextElements.termsAndConditions.yMm - bankCur.heightMm - 2
+                );
+                bankCur.widthMm = contentW;
+              } else if (patch.bankDetailsPosition === 'below-terms') {
+                bankCur.xMm = nextLayout.margins.leftMm;
+                bankCur.yMm =
+                  nextElements.termsAndConditions.yMm +
+                  nextElements.termsAndConditions.heightMm +
+                  3;
+                bankCur.widthMm = contentW;
+              }
+            }
+            nextElements.bankDetails = clampVisualElementBounds(
+              bankCur,
+              dims.widthMm,
+              dims.heightMm,
+              8,
+              6,
+              nextLayout.margins
+            );
+          }
+
+          if (
+            patch.paperSize !== undefined ||
+            patch.orientation !== undefined ||
+            patch.margins !== undefined
+          ) {
+            for (const k of ALL_VISUAL_ELEMENT_KEYS) {
+              nextElements[k] = clampVisualElementBounds(nextElements[k], dims.widthMm, dims.heightMm);
+            }
+          }
+          nextLayout.elements = nextElements;
         }
         return {
           ...prev,
@@ -243,12 +378,19 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
         target.orientation,
         target.margins
       );
+      const syncTogglePatch: Partial<DocumentPrintLayoutConfig> =
+        key === 'paymentQr'
+          ? { showPaymentQr: nextEl.visible }
+          : key === 'bankDetails'
+          ? { showBankDetails: nextEl.visible }
+          : {};
       return {
         ...prev,
         layouts: {
           ...prev.layouts,
           [activeDocType]: {
             ...target,
+            ...syncTogglePatch,
             visualLayoutEnabled: true,
             elements: {
               ...baseElements,
@@ -1221,9 +1363,22 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                 </select>
               </div>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Hidden automatically on fully paid invoices by default; can be overridden per export in Print Preview.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-slate-500">
+                Payment QR is hidden automatically when an invoice is fully paid and cannot be overridden. Historical snapshot-backed issued invoices preserve their frozen export behavior; per-export QR override in Print Preview is available only where authoritative document rules permit it.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedElementKey('paymentQr');
+                  setDesignerMode('CANVAS');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LayoutGrid className="w-3 h-3" />
+                <span>Position &amp; Resize on Canvas</span>
+              </button>
+            </div>
           </div>
 
           {/* 6. Bank Details on Print (Explicit ON/OFF per Document Type — Default OFF) */}
@@ -1325,9 +1480,22 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                 </select>
               </div>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Defaults to OFF for new/unconfigured settings. When OFF, no bank section or blank space is rendered. Operates independently of UPI Payment QR Code across Print, PDF, JPG, PNG, DOCX, and XLSX exports.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-slate-500">
+                Defaults to OFF for new/unconfigured settings. When OFF, no bank section or blank space is rendered. Operates independently of UPI Payment QR Code across Print, PDF, JPG, PNG, DOCX, and XLSX exports.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedElementKey('bankDetails');
+                  setDesignerMode('CANVAS');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LayoutGrid className="w-3 h-3" />
+                <span>Position &amp; Resize on Canvas</span>
+              </button>
+            </div>
           </div>
 
           {/* Action Buttons */}
@@ -1419,6 +1587,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                 docType={activeDocType}
                 layout={currentLayout}
                 companyProfile={companyProfile}
+                companyBankDetails={companyBankDetails}
                 selectedKey={selectedElementKey}
                 disabled={!canEdit}
                 onSelectElement={setSelectedElementKey}

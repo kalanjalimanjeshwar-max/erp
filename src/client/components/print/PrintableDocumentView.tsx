@@ -51,10 +51,15 @@ import {
   formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
+  hasFrozenHistoricalSnapshot,
+  isAuthoritativePaymentQrVisible,
+  isEffectiveDraftPreview,
+  isFullyPaidInvoice,
+  resolveBankDetailsLayoutGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
-  resolvePaymentQrDisplaySizeMm,
+  resolvePaymentQrLayoutGeometry,
   resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../../shared/export/document-branding.ts';
@@ -232,15 +237,27 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
   const downloadMenuRef = useRef<HTMLDivElement | null>(null);
   const exportOptionsRef = useRef<HTMLDivElement | null>(null);
 
+  const rawDocId = (document.data as { id?: unknown }).id;
+  const hasPersistedDocId = typeof rawDocId === 'string' && rawDocId.trim().length > 0;
+  // Never strip a real persisted document ID or grant designer-sample mode to persisted documents.
+  const effectiveIsDesignerSample = isDesignerSample === true && !hasPersistedDocId;
+  const effectiveIsDraftPreview = useMemo(
+    () =>
+      effectiveIsDesignerSample
+        ? true
+        : isEffectiveDraftPreview(document, isDraftPreview),
+    [document, effectiveIsDesignerSample, isDraftPreview]
+  );
+
   const resolvedBranding = useMemo(
     () =>
       resolveDocumentEffectiveBranding(
         document,
         companyProfile,
         layoutOverride,
-        isDraftPreview
+        effectiveIsDraftPreview
       ),
-    [document, companyProfile, layoutOverride, isDraftPreview]
+    [document, companyProfile, layoutOverride, effectiveIsDraftPreview]
   );
 
   const effectiveProfile = resolvedBranding.effectiveProfile;
@@ -372,7 +389,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       return;
     }
 
-    if (!layout.showBankDetails || !isAuthorizedBankViewer) {
+    const isBankVisibleOnLayout =
+      Boolean(layout.showBankDetails) && (!useVisual || visualElements.bankDetails.visible);
+    if (!isBankVisibleOnLayout || !isAuthorizedBankViewer) {
       setOnDemandBankDetails(null);
       setServerBankDenied(false);
       return;
@@ -387,17 +406,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     }
 
     let cancelled = false;
-    const rawDocId = (document.data as { id?: string | null }).id;
-    const docId =
-      !isDesignerSample && typeof rawDocId === 'string' && rawDocId.trim()
-        ? rawDocId.trim()
-        : undefined;
+    const docId = hasPersistedDocId ? (rawDocId as string).trim() : undefined;
     api
       .getCompanyBankDetails('print', {
         docType,
         docId,
-        isDraftPreview: isDesignerSample ? true : isDraftPreview,
-        previewEnabled: Boolean(allowUncommittedBankPreview || isDraftPreview || isDesignerSample),
+        isDraftPreview: effectiveIsDraftPreview,
+        previewEnabled: !docId && Boolean(allowUncommittedBankPreview || effectiveIsDesignerSample),
       })
       .then((res) => {
         if (cancelled) return;
@@ -419,12 +434,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
   }, [
     companyBankDetails,
     layout.showBankDetails,
+    useVisual,
+    visualElements.bankDetails.visible,
     isAuthorizedBankViewer,
     currentUser?.isPreview,
     docType,
     documentResetKey,
-    isDraftPreview,
-    isDesignerSample,
+    hasPersistedDocId,
+    effectiveIsDraftPreview,
+    effectiveIsDesignerSample,
     allowUncommittedBankPreview,
   ]);
 
@@ -441,7 +459,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             layout,
             companyBankDetails: effectiveCompanyBankDetails,
             bankAccount: effectiveLegacyBankAccount,
-            isDraftPreview,
+            isDraftPreview: effectiveIsDraftPreview,
           })
         : null,
     [
@@ -451,7 +469,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       layout,
       effectiveCompanyBankDetails,
       effectiveLegacyBankAccount,
-      isDraftPreview,
+      effectiveIsDraftPreview,
     ]
   );
   const bankDetailsBlock = useMemo(
@@ -570,14 +588,25 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     [effectiveProfile]
   );
   const copyLabelBadgeText = formatCopyLabelText(copyLabel || undefined);
+  const qrGeo = useMemo(() => resolvePaymentQrLayoutGeometry(layout), [layout]);
+  const bankGeo = useMemo(() => resolveBankDetailsLayoutGeometry(layout), [layout]);
+  const isFrozenSnapshotDocument = useMemo(
+    () => hasFrozenHistoricalSnapshot(document, effectiveIsDraftPreview),
+    [document, effectiveIsDraftPreview]
+  );
+  const isPaidInvoiceDocument = useMemo(
+    () => isFullyPaidInvoice(document),
+    [document]
+  );
+  const effectiveIncludePaymentQrOverride =
+    isFrozenSnapshotDocument || isPaidInvoiceDocument ? undefined : includePaymentQrOverride;
   const showPaymentQrOnSheet = shouldDisplayPaymentQr({
     layout,
     document,
     qrSource: resolvedPaymentQrUrl,
-    includePaymentQrOverride,
+    includePaymentQrOverride: effectiveIncludePaymentQrOverride,
+    isDraftPreview: effectiveIsDraftPreview,
   });
-  const paymentQrSizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
-  const paymentQrPosition = layout.paymentQrPosition || 'bottom-right';
   const paymentQrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim();
 
   const termsText =
@@ -623,20 +652,17 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     }
     try {
       setExportingFormat('pdf');
-      const exportDocPayload: PrintableDocumentPayload = isDesignerSample
-        ? ({ ...document, data: { ...document.data, id: '' } } as PrintableDocumentPayload)
-        : document;
       const { blob, fileName } = await api.exportDocumentPdf({
-        document: exportDocPayload,
+        document,
         layoutOverride: layout,
-        isDraftPreview: isDesignerSample ? true : isDraftPreview,
-        ...(isDesignerSample ? { isDesignerSample: true } : {}),
+        isDraftPreview: effectiveIsDraftPreview,
+        ...(effectiveIsDesignerSample ? { isDesignerSample: true } : {}),
         copyLabel: copyLabel || undefined,
-        includePaymentQr: includePaymentQrOverride,
+        includePaymentQr: effectiveIncludePaymentQrOverride,
       });
       triggerBlobDownload(
         blob,
-        fileName || buildExportFileName(document, 'pdf', isDraftPreview)
+        fileName || buildExportFileName(document, 'pdf', effectiveIsDraftPreview)
       );
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -675,29 +701,29 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           bankAccount: effectiveLegacyBankAccount,
           companyBankDetails:
             isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
-          isDraftPreview,
+          isDraftPreview: effectiveIsDraftPreview,
           brandingImages,
           copyLabel: copyLabel || undefined,
-          includePaymentQr: includePaymentQrOverride,
+          includePaymentQr: effectiveIncludePaymentQrOverride,
         });
-        triggerBlobDownload(blob, buildExportFileName(document, 'docx', isDraftPreview));
+        triggerBlobDownload(
+          blob,
+          buildExportFileName(document, 'docx', effectiveIsDraftPreview)
+        );
         return;
       }
 
-      const exportDocPayload: PrintableDocumentPayload = isDesignerSample
-        ? ({ ...document, data: { ...document.data, id: '' } } as PrintableDocumentPayload)
-        : document;
       const { blob, fileName } = await api.exportDocumentDocx({
-        document: exportDocPayload,
+        document,
         layoutOverride: layout,
-        isDraftPreview: isDesignerSample ? true : isDraftPreview,
-        ...(isDesignerSample ? { isDesignerSample: true } : {}),
+        isDraftPreview: effectiveIsDraftPreview,
+        ...(effectiveIsDesignerSample ? { isDesignerSample: true } : {}),
         copyLabel: copyLabel || undefined,
-        includePaymentQr: includePaymentQrOverride,
+        includePaymentQr: effectiveIncludePaymentQrOverride,
       });
       triggerBlobDownload(
         blob,
-        fileName || buildExportFileName(document, 'docx', isDraftPreview)
+        fileName || buildExportFileName(document, 'docx', effectiveIsDraftPreview)
       );
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -723,11 +749,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         bankAccount: effectiveLegacyBankAccount,
         companyBankDetails:
           isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
-        isDraftPreview,
+        isDraftPreview: effectiveIsDraftPreview,
         copyLabel: copyLabel || undefined,
-        includePaymentQr: includePaymentQrOverride,
+        includePaymentQr: effectiveIncludePaymentQrOverride,
       });
-      triggerBlobDownload(blob, buildExportFileName(document, 'xlsx', isDraftPreview));
+      triggerBlobDownload(
+        blob,
+        buildExportFileName(document, 'xlsx', effectiveIsDraftPreview)
+      );
     } catch (err: unknown) {
       setExportError(
         err instanceof Error ? err.message : 'Failed to export Excel spreadsheet.'
@@ -751,9 +780,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           bankAccount: effectiveLegacyBankAccount,
           companyBankDetails:
             isAuthorizedBankViewer && !serverBankDenied ? effectiveCompanyBankDetails : null,
-          isDraftPreview,
+          isDraftPreview: effectiveIsDraftPreview,
           copyLabel: copyLabel || undefined,
-          includePaymentQr: includePaymentQrOverride,
+          includePaymentQr: effectiveIncludePaymentQrOverride,
         },
         { format, quality: imageQuality }
       );
@@ -1261,19 +1290,137 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         </div>
       )}
 
-      {/* Totals Summary + Bank Details Row (collapses cleanly when Bank Details is OFF) */}
+      {/* Totals Summary + Bank Details + Payment QR + Signature (consistent with Designer mm geometry) */}
       {(() => {
+        const paperDimsMm = getEffectivePaperDimensionsMm(layout.paperSize, layout.orientation);
+        const contentWidthMm = Math.max(
+          40,
+          paperDimsMm.widthMm - layout.margins.leftMm - layout.margins.rightMm
+        );
         const showTotalsBox =
           layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
-        const showBankLeft = Boolean(
-          canDisplayBankDetails && bankDetailsBlock && bankDetailsBlock.position === 'bottom-left'
+        const showBankBesideTotals = Boolean(
+          canDisplayBankDetails && bankDetailsBlock && bankGeo.placementZone === 'beside-totals'
         );
-        const renderBankCard = (extraClass = '') =>
-          bankDetailsBlock ? (
+
+        // Constrain side-by-side row budgets strictly inside printable width across A4, A5 & Letter
+        const totalsRowGapMm = 4;
+        const totalsReserveMm = showTotalsBox
+          ? Math.round(Math.min(84, contentWidthMm * 0.44) * 10) / 10
+          : 0;
+        const maxBankBesideRowMm = showTotalsBox
+          ? Math.max(24, Math.round((contentWidthMm - totalsReserveMm - totalsRowGapMm) * 10) / 10)
+          : contentWidthMm;
+        const bankBesideOffsetMm = Math.min(
+          bankGeo.offsetXFromContentLeftMm,
+          Math.max(0, Math.round((maxBankBesideRowMm - 24) * 10) / 10)
+        );
+        const bankBesideWidthMm = Math.min(
+          bankGeo.widthMm,
+          Math.max(24, Math.round((maxBankBesideRowMm - bankBesideOffsetMm) * 10) / 10)
+        );
+
+        const hasVisibleSeal = Boolean(
+          layout.showSignatureSection && (!useVisual || visualElements.seal.visible) && resolvedSealUrl
+        );
+        const sigReserveMm = layout.showSignatureSection
+          ? Math.round(
+              Math.max(46, visualElements.signature.widthMm + 6) +
+                (hasVisibleSeal ? Math.max(20, visualElements.seal.widthMm + 5) : 0)
+            )
+          : 0;
+        const qrOuterPadMm = 4; // 1.5mm padding + border on each side
+        const qrOuterWidthMm = Math.min(contentWidthMm, Math.round((qrGeo.widthMm + qrOuterPadMm) * 10) / 10);
+        const qrBesideMaxRowMm = layout.showSignatureSection
+          ? Math.max(16, contentWidthMm - sigReserveMm - 4)
+          : contentWidthMm;
+        const qrCollidesWithSigInPrint =
+          showPaymentQrOnSheet &&
+          layout.showSignatureSection &&
+          qrGeo.placementZone === 'beside-signature' &&
+          qrGeo.offsetXFromContentLeftMm + qrOuterWidthMm > qrBesideMaxRowMm;
+        const qrBesideOffsetMm = Math.min(
+          qrGeo.offsetXFromContentLeftMm,
+          Math.max(0, qrBesideMaxRowMm - qrOuterWidthMm)
+        );
+
+        // Bounded vertical spacing derived from yMm delta within the element's placement zone
+        const computeBoundedTopOffsetMm = (
+          yMm: number,
+          zoneBaselineYMm: number,
+          useCustom: boolean
+        ): number => {
+          if (!useCustom) return 0;
+          const delta = Math.round((yMm - zoneBaselineYMm) * 10) / 10;
+          if (delta <= 1) return 0;
+          return Math.min(24, delta);
+        };
+
+        const bankZoneBaselineYMm =
+          bankGeo.placementZone === 'beside-totals'
+            ? visualElements.financialTotals.yMm
+            : bankGeo.placementZone === 'below-totals' || bankGeo.placementZone === 'above-terms'
+            ? visualElements.financialTotals.yMm + visualElements.financialTotals.heightMm
+            : bankGeo.placementZone === 'below-terms'
+            ? visualElements.termsAndConditions.yMm + visualElements.termsAndConditions.heightMm
+            : visualElements.signature.yMm + visualElements.signature.heightMm;
+
+        const qrZoneBaselineYMm =
+          qrGeo.placementZone === 'above-terms'
+            ? visualElements.financialTotals.yMm + visualElements.financialTotals.heightMm
+            : qrGeo.placementZone === 'below-signature'
+            ? visualElements.signature.yMm + visualElements.signature.heightMm
+            : visualElements.termsAndConditions.yMm + visualElements.termsAndConditions.heightMm;
+
+        const bankTopOffsetMm = computeBoundedTopOffsetMm(
+          bankGeo.yMm,
+          bankZoneBaselineYMm,
+          bankGeo.useCustomVisualGeometry
+        );
+        const qrTopOffsetMm = computeBoundedTopOffsetMm(
+          qrGeo.yMm,
+          qrZoneBaselineYMm,
+          qrGeo.useCustomVisualGeometry
+        );
+
+        const renderBankCard = (
+          extraClass = '',
+          applyCustomOffset = false,
+          isBesideTotals = false
+        ) => {
+          if (!bankDetailsBlock) return null;
+          const effectiveWidthMm = isBesideTotals ? bankBesideWidthMm : bankGeo.widthMm;
+          const effectiveOffsetMm = isBesideTotals
+            ? bankBesideOffsetMm
+            : bankGeo.offsetXFromContentLeftMm;
+          const cardStyle: React.CSSProperties = bankGeo.useCustomVisualGeometry
+            ? {
+                ...elStyle('bankDetails'),
+                width: `${effectiveWidthMm}mm`,
+                maxWidth: '100%',
+                minHeight: `${bankGeo.heightMm}mm`,
+                boxSizing: 'border-box',
+                ...(applyCustomOffset && effectiveOffsetMm > 0
+                  ? { marginLeft: `${effectiveOffsetMm}mm` }
+                  : {}),
+                ...(applyCustomOffset && !isBesideTotals && bankTopOffsetMm > 0
+                  ? { marginTop: `${bankTopOffsetMm}mm` }
+                  : {}),
+              }
+            : {};
+          return (
             <div
+              data-print-block="bankDetails"
+              data-placement-zone={bankGeo.placementZone}
+              data-width-mm={String(effectiveWidthMm)}
+              data-height-mm={String(bankGeo.heightMm)}
+              data-offset-x-mm={String(effectiveOffsetMm)}
+              data-y-mm={String(bankGeo.yMm)}
+              data-align={bankGeo.align}
               className={`print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words ${extraClass}`}
+              style={cardStyle}
             >
-              <div className="font-bold uppercase tracking-wider text-[9.5px] text-slate-600 mb-1">
+              <div className="font-bold uppercase tracking-wider text-[0.9em] text-slate-600 mb-1">
                 {bankDetailsBlock.heading}
               </div>
               {bankDetailsBlock.rows.map((row) => (
@@ -1289,23 +1436,104 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                 </div>
               ))}
             </div>
-          ) : null;
+          );
+        };
+
+        const renderPaymentQrCard = (applyCustomOffset = false, isBesideSignature = false) => {
+          if (!showPaymentQrOnSheet) return null;
+          const imgAlignClass =
+            qrGeo.align === 'left'
+              ? 'mr-auto'
+              : qrGeo.align === 'right'
+              ? 'ml-auto'
+              : 'mx-auto';
+          const effectiveOffsetMm = isBesideSignature
+            ? qrBesideOffsetMm
+            : qrGeo.offsetXFromContentLeftMm;
+          const boxStyle: React.CSSProperties = {
+            textAlign: qrGeo.align,
+            width: `${qrOuterWidthMm}mm`,
+            boxSizing: 'border-box',
+            ...(applyCustomOffset && qrGeo.useCustomVisualGeometry && effectiveOffsetMm > 0
+              ? { marginLeft: `${effectiveOffsetMm}mm` }
+              : {}),
+            ...(applyCustomOffset && qrGeo.useCustomVisualGeometry && !isBesideSignature && qrTopOffsetMm > 0
+              ? { marginTop: `${qrTopOffsetMm}mm` }
+              : {}),
+          };
+          return (
+            <div
+              data-print-block="paymentQr"
+              data-placement-zone={qrGeo.placementZone}
+              data-qr-width-mm={String(qrGeo.widthMm)}
+              data-qr-height-mm={String(qrGeo.heightMm)}
+              data-offset-x-mm={String(effectiveOffsetMm)}
+              data-y-mm={String(qrGeo.yMm)}
+              data-align={qrGeo.align}
+              data-lock-aspect-ratio={String(qrGeo.lockAspectRatio)}
+              className="print-avoid-break border border-slate-200 rounded-md p-1.5 bg-white shrink-0 inline-block"
+              style={boxStyle}
+            >
+              <img
+                src={resolvedPaymentQrUrl}
+                alt={paymentQrLabel || 'UPI Payment QR Code'}
+                className={`${qrGeo.lockAspectRatio ? 'object-contain' : 'object-fill'} ${imgAlignClass}`}
+                style={{
+                  width: `${qrGeo.widthMm}mm`,
+                  height: `${qrGeo.heightMm}mm`,
+                }}
+              />
+              {paymentQrLabel && (
+                <div className="text-[9.5px] font-semibold text-slate-700 mt-1">
+                  {paymentQrLabel}
+                </div>
+              )}
+            </div>
+          );
+        };
+
+        const qrBesideSignature =
+          showPaymentQrOnSheet &&
+          qrGeo.placementZone === 'beside-signature' &&
+          !qrCollidesWithSigInPrint;
+        const qrAboveSignature =
+          showPaymentQrOnSheet &&
+          (qrGeo.placementZone === 'above-signature' || qrCollidesWithSigInPrint);
+        const qrBelowSignature =
+          showPaymentQrOnSheet && qrGeo.placementZone === 'below-signature';
 
         return (
           <>
-            {(showBankLeft || showTotalsBox) && (
+            {(showBankBesideTotals || showTotalsBox) && (
               <div
+                data-print-row="totals-row"
+                data-content-width-mm={String(Math.round(contentWidthMm * 10) / 10)}
+                data-row-gap-mm={showBankBesideTotals ? String(totalsRowGapMm) : '0'}
                 className={`print-avoid-break mb-4 items-start ${
-                  showBankLeft ? 'grid grid-cols-2 gap-4' : 'flex justify-end'
+                  showBankBesideTotals
+                    ? 'flex flex-nowrap justify-between'
+                    : 'flex justify-end'
                 }`}
+                style={showBankBesideTotals ? { columnGap: `${totalsRowGapMm}mm` } : undefined}
               >
-                {showBankLeft && <div>{renderBankCard()}</div>}
+                {showBankBesideTotals && (
+                  <div className={bankGeo.useCustomVisualGeometry ? 'shrink-0 min-w-0 max-w-full' : 'flex-1 min-w-0'}>
+                    {renderBankCard('', true, true)}
+                  </div>
+                )}
 
                 {/* Totals Box */}
                 {showTotalsBox && (
                   <div
-                    className="ml-auto w-full max-w-xs border border-slate-200 rounded-md p-2.5 space-y-1"
-                    style={elStyle('financialTotals')}
+                    data-print-block="financialTotals"
+                    data-width-mm={String(totalsReserveMm)}
+                    className="ml-auto border border-slate-200 rounded-md p-2.5 space-y-1 shrink-0 box-border"
+                    style={{
+                      ...elStyle('financialTotals'),
+                      width: `${totalsReserveMm}mm`,
+                      maxWidth: '100%',
+                      boxSizing: 'border-box',
+                    }}
                   >
                     {document.type !== 'RECEIPT' ? (
                       <>
@@ -1373,17 +1601,33 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
 
             {canDisplayBankDetails &&
               bankDetailsBlock &&
-              bankDetailsBlock.position === 'bottom-right' && (
-                <div className="flex justify-end mb-4">
-                  {renderBankCard('w-full max-w-sm')}
+              bankGeo.placementZone === 'below-totals' && (
+                <div className={`mb-4 ${bankGeo.useCustomVisualGeometry ? '' : 'flex justify-end'}`}>
+                  {renderBankCard(bankGeo.useCustomVisualGeometry ? '' : 'w-full max-w-sm', true)}
                 </div>
               )}
 
             {canDisplayBankDetails &&
               bankDetailsBlock &&
-              bankDetailsBlock.position === 'above-terms' && (
-                <div className="mb-4">{renderBankCard('w-full')}</div>
+              bankGeo.placementZone === 'above-terms' && (
+                <div className="mb-4">
+                  {renderBankCard(bankGeo.useCustomVisualGeometry ? '' : 'w-full', true)}
+                </div>
               )}
+
+            {showPaymentQrOnSheet && qrGeo.placementZone === 'above-terms' && (
+              <div
+                className={`mb-4 ${
+                  !qrGeo.useCustomVisualGeometry
+                    ? qrGeo.derivedHorizontalPosition === 'left'
+                      ? 'flex justify-start'
+                      : 'flex justify-end'
+                    : ''
+                }`}
+              >
+                {renderPaymentQrCard(true)}
+              </div>
+            )}
 
             {/* Notes & Terms */}
             {(notesText ||
@@ -1417,136 +1661,134 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
 
             {canDisplayBankDetails &&
               bankDetailsBlock &&
-              bankDetailsBlock.position === 'below-terms' && (
-                <div className="mb-4">{renderBankCard('w-full')}</div>
-              )}
-          </>
-        );
-      })()}
-
-      {/* Optional Uploaded UPI Payment QR + Authorized Signature & Seal */}
-      {(layout.showSignatureSection || showPaymentQrOnSheet) && (
-        <div
-          className={`print-avoid-break flex flex-wrap items-end gap-5 pt-2 pb-2 ${
-            showPaymentQrOnSheet && layout.showSignatureSection
-              ? paymentQrPosition === 'bottom-left'
-                ? 'justify-between'
-                : 'justify-end'
-              : showPaymentQrOnSheet
-              ? paymentQrPosition === 'bottom-left'
-                ? 'justify-start'
-                : 'justify-end'
-              : visualElements.signature.align === 'left'
-              ? 'justify-start'
-              : visualElements.signature.align === 'center'
-              ? 'justify-center'
-              : 'justify-end'
-          }`}
-        >
-          {showPaymentQrOnSheet && paymentQrPosition === 'bottom-left' && (
-            <div className="border border-slate-200 rounded-md p-2 bg-white text-center shrink-0">
-              <img
-                src={resolvedPaymentQrUrl}
-                alt={paymentQrLabel || 'UPI Payment QR Code'}
-                className="object-contain mx-auto"
-                style={{
-                  width: `${paymentQrSizeMm}mm`,
-                  height: `${paymentQrSizeMm}mm`,
-                }}
-              />
-              {paymentQrLabel && (
-                <div className="text-[9.5px] font-semibold text-slate-700 mt-1">
-                  {paymentQrLabel}
+              bankGeo.placementZone === 'below-terms' && (
+                <div className="mb-4">
+                  {renderBankCard(bankGeo.useCustomVisualGeometry ? '' : 'w-full', true)}
                 </div>
               )}
-            </div>
-          )}
 
-          {layout.showSignatureSection && (
-            <div className="flex items-end gap-5">
-              {(!useVisual || visualElements.seal.visible) && resolvedSealUrl && (
-                <img
-                  src={resolvedSealUrl}
-                  alt="Company Seal"
-                  className={useVisual ? 'object-contain opacity-90' : 'h-14 w-14 object-contain opacity-85'}
-                  style={
-                    useVisual
-                      ? {
-                          width: `${visualElements.seal.widthMm}mm`,
-                          height: `${visualElements.seal.heightMm}mm`,
-                        }
-                      : undefined
-                  }
-                />
-              )}
-              {(!useVisual || visualElements.signature.visible || visualElements.signatoryLabels.visible) && (
-                <div className="text-center min-w-[165px]">
-                  {(!useVisual || visualElements.signature.visible) &&
-                    (resolvedSignatureUrl ? (
+            {qrAboveSignature && (
+              <div
+                className={`mb-3 ${
+                  !qrGeo.useCustomVisualGeometry ? 'flex justify-end' : ''
+                }`}
+              >
+                {renderPaymentQrCard(true)}
+              </div>
+            )}
+
+            {/* Authorized Signature & Seal (+ optional beside-signature Payment QR) */}
+            {(layout.showSignatureSection || qrBesideSignature) && (
+              <div
+                className={`print-avoid-break flex items-end gap-4 pt-2 pb-2 ${
+                  qrBesideSignature && layout.showSignatureSection
+                    ? 'flex-nowrap justify-between'
+                    : qrBesideSignature
+                    ? qrGeo.useCustomVisualGeometry
+                      ? 'flex-wrap justify-start'
+                      : qrGeo.derivedHorizontalPosition === 'left'
+                      ? 'flex-wrap justify-start'
+                      : 'flex-wrap justify-end'
+                    : visualElements.signature.align === 'left'
+                    ? 'flex-wrap justify-start'
+                    : visualElements.signature.align === 'center'
+                    ? 'flex-wrap justify-center'
+                    : 'flex-wrap justify-end'
+                }`}
+              >
+                {qrBesideSignature && renderPaymentQrCard(true, true)}
+
+                {layout.showSignatureSection && (
+                  <div className="flex items-end gap-5">
+                    {(!useVisual || visualElements.seal.visible) && resolvedSealUrl && (
                       <img
-                        src={resolvedSignatureUrl}
-                        alt="Authorized Signature"
-                        className={useVisual ? 'mx-auto object-contain mb-1' : 'h-11 mx-auto object-contain mb-1'}
+                        src={resolvedSealUrl}
+                        alt="Company Seal"
+                        className={useVisual ? 'object-contain opacity-90' : 'h-14 w-14 object-contain opacity-85'}
                         style={
                           useVisual
                             ? {
-                                width: `${visualElements.signature.widthMm}mm`,
-                                height: `${visualElements.signature.heightMm}mm`,
+                                width: `${visualElements.seal.widthMm}mm`,
+                                height: `${visualElements.seal.heightMm}mm`,
                               }
                             : undefined
                         }
                       />
-                    ) : (
-                      <div className="h-8" />
-                    ))}
-                  {(!useVisual || visualElements.signatoryLabels.visible) && (
-                    <div style={elStyle('signatoryLabels')}>
-                      <div className="border-t border-slate-400 pt-1 text-slate-800">
-                        {resolvedSignatoryName || (
-                          <span>
-                            {layout.signatureLabel ||
-                              getDocumentLabel('authorizedSignature', layout.language).primary}
-                          </span>
+                    )}
+                    {(!useVisual || visualElements.signature.visible || visualElements.signatoryLabels.visible) && (
+                      <div className="text-center min-w-[165px]">
+                        {(!useVisual || visualElements.signature.visible) &&
+                          (resolvedSignatureUrl ? (
+                            <img
+                              src={resolvedSignatureUrl}
+                              alt="Authorized Signature"
+                              className={useVisual ? 'mx-auto object-contain mb-1' : 'h-11 mx-auto object-contain mb-1'}
+                              style={
+                                useVisual
+                                  ? {
+                                      width: `${visualElements.signature.widthMm}mm`,
+                                      height: `${visualElements.signature.heightMm}mm`,
+                                    }
+                                  : undefined
+                              }
+                            />
+                          ) : (
+                            <div className="h-8" />
+                          ))}
+                        {(!useVisual || visualElements.signatoryLabels.visible) && (
+                          <div style={elStyle('signatoryLabels')}>
+                            <div className="border-t border-slate-400 pt-1 text-slate-800">
+                              {resolvedSignatoryName || (
+                                <span>
+                                  {layout.signatureLabel ||
+                                    getDocumentLabel('authorizedSignature', layout.language).primary}
+                                </span>
+                              )}
+                            </div>
+                            {layout.language !== 'EN' && (
+                              <div className="font-kannada text-[0.88em] font-normal text-slate-500">
+                                {getDocumentLabel('authorizedSignature', layout.language).secondary ||
+                                  getDocumentLabel('authorizedSignature', layout.language).primary}
+                              </div>
+                            )}
+                            {resolvedSignatoryTitle && (
+                              <div className="text-[0.88em] font-normal text-slate-500">
+                                {resolvedSignatoryTitle}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
-                      {layout.language !== 'EN' && (
-                        <div className="font-kannada text-[0.88em] font-normal text-slate-500">
-                          {getDocumentLabel('authorizedSignature', layout.language).secondary ||
-                            getDocumentLabel('authorizedSignature', layout.language).primary}
-                        </div>
-                      )}
-                      {resolvedSignatoryTitle && (
-                        <div className="text-[0.88em] font-normal text-slate-500">
-                          {resolvedSignatoryTitle}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
-          {showPaymentQrOnSheet && paymentQrPosition === 'bottom-right' && (
-            <div className="border border-slate-200 rounded-md p-2 bg-white text-center shrink-0">
-              <img
-                src={resolvedPaymentQrUrl}
-                alt={paymentQrLabel || 'UPI Payment QR Code'}
-                className="object-contain mx-auto"
-                style={{
-                  width: `${paymentQrSizeMm}mm`,
-                  height: `${paymentQrSizeMm}mm`,
-                }}
-              />
-              {paymentQrLabel && (
-                <div className="text-[9.5px] font-semibold text-slate-700 mt-1">
-                  {paymentQrLabel}
+            {qrBelowSignature && (
+              <div
+                className={`mt-2 mb-2 ${
+                  !qrGeo.useCustomVisualGeometry
+                    ? qrGeo.derivedHorizontalPosition === 'left'
+                      ? 'flex justify-start'
+                      : 'flex justify-end'
+                    : ''
+                }`}
+              >
+                {renderPaymentQrCard(true)}
+              </div>
+            )}
+
+            {canDisplayBankDetails &&
+              bankDetailsBlock &&
+              bankGeo.placementZone === 'below-signature' && (
+                <div className="mt-2 mb-3">
+                  {renderBankCard(bankGeo.useCustomVisualGeometry ? '' : 'w-full', true)}
                 </div>
               )}
-            </div>
-          )}
-        </div>
-      )}
+          </>
+        );
+      })()}
 
       {/* Footer */}
       {(!useVisual || visualElements.footer.visible) &&
@@ -1623,7 +1865,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>Currency: {documentCurrency}</span>
-                  {isDraftPreview && (
+                  {effectiveIsDraftPreview && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="text-amber-300 font-medium">Unsaved Draft Preview</span>
@@ -1761,17 +2003,20 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                       </div>
                     </div>
 
-                    {resolvedPaymentQrUrl && (
-                      <label className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 cursor-pointer">
-                        <span className="text-[11px] text-slate-300">Include Payment QR</span>
-                        <input
-                          type="checkbox"
-                          checked={showPaymentQrOnSheet}
-                          onChange={(e) => setIncludePaymentQrOverride(e.target.checked)}
-                          className="rounded border-slate-700 bg-slate-900 text-indigo-600"
-                        />
-                      </label>
-                    )}
+                    {!isFrozenSnapshotDocument &&
+                      !isPaidInvoiceDocument &&
+                      resolvedPaymentQrUrl &&
+                      isAuthoritativePaymentQrVisible(layout) && (
+                        <label className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 cursor-pointer">
+                          <span className="text-[11px] text-slate-300">Include Payment QR</span>
+                          <input
+                            type="checkbox"
+                            checked={showPaymentQrOnSheet}
+                            onChange={(e) => setIncludePaymentQrOverride(e.target.checked)}
+                            className="rounded border-slate-700 bg-slate-900 text-indigo-600"
+                          />
+                        </label>
+                      )}
                   </div>
                 )}
               </div>

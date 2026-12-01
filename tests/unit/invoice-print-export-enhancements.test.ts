@@ -102,19 +102,47 @@ function makeValidPngBuffer(width: number, height: number, fillByte = 0x24): Buf
 }
 
 function makeMinimalJpegBuffer(width: number, height: number): Buffer {
-  const buf = Buffer.alloc(24);
-  buf[0] = 0xff;
-  buf[1] = 0xd8;
-  buf[2] = 0xff;
-  buf[3] = 0xc0;
-  buf.writeUInt16BE(11, 4);
-  buf[6] = 8;
-  buf.writeUInt16BE(height, 7);
-  buf.writeUInt16BE(width, 9);
-  buf[11] = 3;
-  buf[22] = 0xff;
-  buf[23] = 0xd9;
-  return buf;
+  const soi = Buffer.from([0xff, 0xd8]);
+  const app0 = Buffer.from([
+    0xff, 0xe0, 0x00, 0x10,
+    0x4a, 0x46, 0x49, 0x46, 0x00,
+    0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+  ]);
+  const dqt = Buffer.concat([
+    Buffer.from([0xff, 0xdb, 0x00, 0x43, 0x00]),
+    Buffer.alloc(64, 0x10),
+  ]);
+  const sof0 = Buffer.alloc(19);
+  sof0[0] = 0xff;
+  sof0[1] = 0xc0;
+  sof0.writeUInt16BE(17, 2);
+  sof0[4] = 8;
+  sof0.writeUInt16BE(height, 5);
+  sof0.writeUInt16BE(width, 7);
+  sof0[9] = 3;
+  sof0[10] = 1; sof0[11] = 0x11; sof0[12] = 0;
+  sof0[13] = 2; sof0[14] = 0x11; sof0[15] = 0;
+  sof0[16] = 3; sof0[17] = 0x11; sof0[18] = 0;
+  const dhtDc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+  ]);
+  const dhtAc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x10,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+  ]);
+  const sos = Buffer.from([
+    0xff, 0xda, 0x00, 0x0c, 0x03,
+    0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+    0x00, 0x3f, 0x00,
+  ]);
+  const scanData = Buffer.from([0x00, 0x3f]);
+  const eoi = Buffer.from([0xff, 0xd9]);
+  return Buffer.concat([soi, app0, dqt, sof0, dhtDc, dhtAc, sos, scanData, eoi]);
 }
 
 function makeMinimalWebpBuffer(width: number, height: number): Buffer {
@@ -763,7 +791,7 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
       expect(profileRes.changeRequest?.id).toBe('chg-2');
     });
 
-    it('9. QR is disabled by default, legacy layouts stay unchanged, and paid invoices hide QR by default unless explicitly overridden', () => {
+    it('9. QR is disabled by default, legacy layouts stay unchanged, and paid invoices always hide QR even if overridden', () => {
       const defaults = createDefaultPrintSettings();
       expect(defaults.layouts.INVOICE.showPaymentQr).toBe(false);
       expect(defaults.layouts.QUOTATION.showPaymentQr).toBe(false);
@@ -823,7 +851,7 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
         })
       ).toBe(false);
 
-      // Explicit override shows QR even on paid invoice if user consciously ticks it
+      // Paid-invoice auto-hide cannot be overridden even when includePaymentQrOverride is true
       expect(
         shouldDisplayPaymentQr({
           layout: qrEnabledLayout,
@@ -831,7 +859,7 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
           qrSource: '/api/company/branding/assets/qr-1/file',
           includePaymentQrOverride: true,
         })
-      ).toBe(true);
+      ).toBe(false);
     });
   });
 
@@ -1250,7 +1278,27 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
       expect(printSettings.layouts.INVOICE.paymentQrUrl).toBe(pendingAssetUrl);
       expect(printSettings.layouts.INVOICE.showPaymentQr).toBe(false);
 
-      // 6. After approval, file retrieval and PDF/DOCX export succeed for Company A
+      // Enable approved Payment QR in authoritative Print Settings (Finding 5: non-designer layoutOverride cannot bypass OFF setting)
+      await CompanyService.updatePrintSettings(superAdminA, {
+        ...printSettings,
+        layouts: {
+          ...printSettings.layouts,
+          INVOICE: {
+            ...printSettings.layouts.INVOICE,
+            showPaymentQr: true,
+            paymentQrLabel: 'Approved UPI QR',
+            elements: {
+              ...printSettings.layouts.INVOICE.elements,
+              paymentQr: {
+                ...printSettings.layouts.INVOICE.elements.paymentQr,
+                visible: true,
+              },
+            },
+          },
+        },
+      });
+
+      // 6. After approval & enabling in Print Settings, file retrieval and PDF/DOCX export succeed for Company A
       const fetchedApproved = await BrandingAssetService.getCompanyAssetFile(
         COMPANY_A_ID,
         pendingAssetId
@@ -1282,7 +1330,7 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
       );
       const docxXml = readZipEntryText(new Uint8Array(docxExport.buffer), 'word/document.xml');
       expect(docxXml).toContain('a:blip');
-      expect(docxXml).toContain('Approved UPI QR');
+      expect(docxXml.replace(/<[^>]+>/g, '')).toContain('Approved UPI QR');
 
       // 7. Cross-tenant isolation: Company B cannot retrieve or export Company A's approved QR
       await expect(
@@ -1774,8 +1822,8 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
         layoutOverride: { ...baseLayout, showPaymentQr: true },
         includePaymentQr: true,
       });
-      expect(paidOverridePlan.effectiveShowQr).toBe(true);
-      expect(paidOverridePlan.qrReservedPt).toBeGreaterThan(0);
+      expect(paidOverridePlan.effectiveShowQr).toBe(false);
+      expect(paidOverridePlan.qrReservedPt).toBe(0);
 
       const explicitlyHiddenPlan = planImageExportPages({
         document: { type: 'INVOICE', data: unpaidInvoice },

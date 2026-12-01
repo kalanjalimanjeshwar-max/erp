@@ -91,12 +91,27 @@ export class CompanyController {
         docType = rawDocType;
       }
 
-      const docId =
-        typeof req.query.docId === 'string' && req.query.docId.trim()
-          ? req.query.docId.trim()
-          : undefined;
-      const isDraftPreview = req.query.isDraftPreview === 'true';
-      const previewEnabled = req.query.previewEnabled === 'true';
+      let docId: string | undefined;
+      if (req.query.docId !== undefined) {
+        if (typeof req.query.docId !== 'string' || !req.query.docId.trim()) {
+          const err = new Error('Invalid docId: must be a non-empty string.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        docId = req.query.docId.trim();
+      }
+
+      const parseStrictQueryBool = (raw: unknown, fieldName: string): boolean => {
+        if (raw === undefined) return false;
+        if (raw === 'true') return true;
+        if (raw === 'false') return false;
+        const err = new Error(`Invalid ${fieldName}: must be "true" or "false".`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      };
+
+      const isDraftPreview = parseStrictQueryBool(req.query.isDraftPreview, 'isDraftPreview');
+      const previewEnabled = parseStrictQueryBool(req.query.previewEnabled, 'previewEnabled');
       const result = await CompanyService.getCompanyBankDetails(actor, {
         mode,
         docType,

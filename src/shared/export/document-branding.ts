@@ -18,6 +18,15 @@ import {
   PaymentQrSize,
 } from '../print-settings.ts';
 import { getDocumentLabel } from '../print-translations.ts';
+import {
+  createDefaultVisualElements,
+  getEffectivePaperDimensionsMm,
+  getVisualElementTypography,
+  normalizeDocumentVisualElements,
+  VisualElementConfig,
+  VisualTextFontFamily,
+  VisualTextFontWeight,
+} from '../branding.ts';
 
 export type ExportableDocumentPayload =
   | { type: 'QUOTATION'; data: QuotationItem }
@@ -210,39 +219,557 @@ export function formatCopyLabelText(copyLabel?: DocumentCopyLabel | null): strin
   return null;
 }
 
+export interface ResolvedPaymentQrGeometry {
+  visible: boolean;
+  useCustomVisualGeometry: boolean;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  align: 'left' | 'center' | 'right';
+  lockAspectRatio: boolean;
+  aspectRatio: number;
+  offsetXFromContentLeftMm: number;
+  derivedHorizontalPosition: 'left' | 'center' | 'right';
+  placementZone: 'above-terms' | 'beside-signature' | 'above-signature' | 'below-signature';
+}
+
+export interface ResolvedBankDetailsGeometry {
+  visible: boolean;
+  useCustomVisualGeometry: boolean;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  align: 'left' | 'center' | 'right';
+  offsetXFromContentLeftMm: number;
+  placementZone: 'beside-totals' | 'below-totals' | 'above-terms' | 'below-terms' | 'below-signature';
+  typography: {
+    fontSizePt: number;
+    fontWeight: VisualTextFontWeight;
+    fontFamily: VisualTextFontFamily;
+    lineHeight: number;
+    letterSpacing: number;
+    align: 'left' | 'center' | 'right';
+  };
+}
+
+function approxMmEqual(a: number, b: number): boolean {
+  return Math.abs(a - b) < 0.15;
+}
+
+function isElementUnmodifiedFromDefault(
+  el: VisualElementConfig,
+  def: VisualElementConfig
+): boolean {
+  return (
+    approxMmEqual(el.xMm, def.xMm) &&
+    approxMmEqual(el.yMm, def.yMm) &&
+    approxMmEqual(el.widthMm, def.widthMm) &&
+    approxMmEqual(el.heightMm, def.heightMm) &&
+    el.align === def.align &&
+    el.lockAspectRatio === def.lockAspectRatio
+  );
+}
+
+/**
+ * Single Source of Truth for Payment QR layout geometry across Print Preview, Browser Print,
+ * PDF, JPG, PNG, and DOCX. Preserves legacy `paymentQrSize` / `paymentQrPosition` behavior
+ * when `elements.paymentQr` has not been customized, and honors exact millimetre coordinates,
+ * width/height, aspect-ratio lock, alignment, and visibility when configured in the Designer.
+ */
+export function resolvePaymentQrLayoutGeometry(
+  layout: DocumentPrintLayoutConfig
+): ResolvedPaymentQrGeometry {
+  const { widthMm: pageW, heightMm: pageH } = getEffectivePaperDimensionsMm(
+    layout.paperSize,
+    layout.orientation
+  );
+  const contentLeftMm = layout.margins.leftMm;
+  const contentRightMm = pageW - layout.margins.rightMm;
+  const contentTopMm = layout.margins.topMm;
+  const contentBottomMm = pageH - layout.margins.bottomMm;
+  const contentWidthMm = Math.max(40, contentRightMm - contentLeftMm);
+  const contentHeightMm = Math.max(40, contentBottomMm - contentTopMm);
+
+  const defaults = createDefaultVisualElements(
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const visual = normalizeDocumentVisualElements(
+    layout.elements,
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const qrEl = visual.paymentQr;
+  const useVisual = Boolean(layout.visualLayoutEnabled);
+
+  const hasExplicitQr = Boolean(layout.elements?.paymentQr);
+  const unmodifiedDefault = isElementUnmodifiedFromDefault(qrEl, defaults.paymentQr);
+  const legacySizeOrPosChanged =
+    layout.paymentQrSize !== 'md' || layout.paymentQrPosition === 'bottom-left';
+  const useCustomVisualGeometry =
+    useVisual && hasExplicitQr && !(unmodifiedDefault && legacySizeOrPosChanged);
+
+  const legacySizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
+  const legacyPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
+  const legacyXMm =
+    legacyPos === 'bottom-left'
+      ? contentLeftMm
+      : Math.max(contentLeftMm, contentRightMm - legacySizeMm);
+
+  const widthMm = useCustomVisualGeometry
+    ? Math.min(contentWidthMm, Math.max(8, qrEl.widthMm))
+    : legacySizeMm;
+  const rawHeightMm = useCustomVisualGeometry
+    ? qrEl.lockAspectRatio && qrEl.aspectRatio > 0
+      ? Math.max(8, Math.round((widthMm / qrEl.aspectRatio) * 10) / 10)
+      : Math.max(8, qrEl.heightMm)
+    : legacySizeMm;
+  const heightMm = Math.min(contentHeightMm, rawHeightMm);
+  const xMm = useCustomVisualGeometry
+    ? Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), qrEl.xMm))
+    : legacyXMm;
+  const yMm = useCustomVisualGeometry
+    ? Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), qrEl.yMm))
+    : defaults.paymentQr.yMm;
+  const align: 'left' | 'center' | 'right' = useCustomVisualGeometry
+    ? qrEl.align
+    : legacyPos === 'bottom-left'
+    ? 'left'
+    : 'center';
+
+  const offsetXFromContentLeftMm = Math.max(
+    0,
+    Math.min(Math.max(0, contentWidthMm - widthMm), Math.round((xMm - contentLeftMm) * 10) / 10)
+  );
+  const centerRatio = (xMm + widthMm / 2 - contentLeftMm) / Math.max(1, contentWidthMm);
+  const derivedHorizontalPosition: 'left' | 'center' | 'right' = !useCustomVisualGeometry
+    ? legacyPos === 'bottom-left'
+      ? 'left'
+      : 'right'
+    : centerRatio < 0.36
+    ? 'left'
+    : centerRatio > 0.64
+    ? 'right'
+    : 'center';
+
+  let placementZone: ResolvedPaymentQrGeometry['placementZone'] =
+    legacyPos === 'bottom-left' ? 'beside-signature' : 'above-signature';
+  if (useCustomVisualGeometry) {
+    const termsY = visual.termsAndConditions.yMm;
+    const sigY = visual.signature.yMm;
+    const sigBottomY = sigY + visual.signature.heightMm + visual.signatoryLabels.heightMm;
+    const sigLeftX = Math.min(
+      visual.seal.visible ? visual.seal.xMm : visual.signature.xMm,
+      visual.signature.xMm
+    );
+    if (yMm < termsY) {
+      placementZone = 'above-terms';
+    } else if (
+      yMm >= sigBottomY - 2 ||
+      (yMm >= sigY + visual.signature.heightMm && yMm + heightMm >= sigBottomY - 2)
+    ) {
+      placementZone = 'below-signature';
+    } else if (xMm + widthMm + 4 <= sigLeftX) {
+      placementZone = 'beside-signature';
+    } else {
+      placementZone = 'above-signature';
+    }
+  }
+
+  return {
+    visible: Boolean(layout.showPaymentQr) && (!useVisual || qrEl.visible),
+    useCustomVisualGeometry,
+    xMm,
+    yMm,
+    widthMm,
+    heightMm,
+    align,
+    lockAspectRatio: useCustomVisualGeometry ? qrEl.lockAspectRatio : true,
+    aspectRatio:
+      useCustomVisualGeometry && Number.isFinite(qrEl.aspectRatio) && qrEl.aspectRatio > 0
+        ? Math.round(qrEl.aspectRatio * 10000) / 10000
+        : 1,
+    offsetXFromContentLeftMm,
+    derivedHorizontalPosition,
+    placementZone,
+  };
+}
+
+/**
+ * Authoritative bank visibility gate combining the master `showBankDetails` toggle
+ * with the visual element `elements.bankDetails.visible` flag when visual layout is active.
+ */
+export function isAuthoritativeBankDetailsVisible(
+  layout?: DocumentPrintLayoutConfig | null
+): boolean {
+  if (!layout || !layout.showBankDetails) {
+    return false;
+  }
+  if (layout.visualLayoutEnabled && layout.elements?.bankDetails?.visible === false) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Single Source of Truth for Bank Details layout geometry across Print Preview, Browser Print,
+ * PDF, JPG, PNG, and DOCX. Preserves legacy `bankDetailsPosition` behavior when unmodified,
+ * and honors exact millimetre coordinates, width/height, alignment, typography, and visibility
+ * within printable page margins when customized in the Visual Layout Designer.
+ */
+export function resolveBankDetailsLayoutGeometry(
+  layout: DocumentPrintLayoutConfig
+): ResolvedBankDetailsGeometry {
+  const { widthMm: pageW, heightMm: pageH } = getEffectivePaperDimensionsMm(
+    layout.paperSize,
+    layout.orientation
+  );
+  const contentLeftMm = layout.margins.leftMm;
+  const contentRightMm = pageW - layout.margins.rightMm;
+  const contentTopMm = layout.margins.topMm;
+  const contentBottomMm = pageH - layout.margins.bottomMm;
+  const contentWidthMm = Math.max(40, contentRightMm - contentLeftMm);
+  const contentHeightMm = Math.max(40, contentBottomMm - contentTopMm);
+
+  const defaults = createDefaultVisualElements(
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const visual = normalizeDocumentVisualElements(
+    layout.elements,
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const bankEl = visual.bankDetails;
+  const useVisual = Boolean(layout.visualLayoutEnabled);
+  const legacyPos = resolveBankDetailsPosition(layout.bankDetailsPosition);
+
+  const hasExplicitBank = Boolean(layout.elements?.bankDetails);
+  const unmodifiedDefault = isElementUnmodifiedFromDefault(bankEl, defaults.bankDetails);
+  const useCustomVisualGeometry =
+    useVisual && hasExplicitBank && !(unmodifiedDefault && legacyPos !== 'bottom-left');
+
+  const typography = getVisualElementTypography(bankEl, defaults.bankDetails);
+
+  const legacyWidthMm =
+    legacyPos === 'above-terms' || legacyPos === 'below-terms'
+      ? contentWidthMm
+      : Math.round(contentWidthMm * 0.5 * 10) / 10;
+  const legacyXMm =
+    legacyPos === 'bottom-right'
+      ? Math.max(contentLeftMm, contentRightMm - legacyWidthMm)
+      : contentLeftMm;
+
+  const widthMm = useCustomVisualGeometry
+    ? Math.min(contentWidthMm, Math.max(24, bankEl.widthMm))
+    : legacyWidthMm;
+  const heightMm = useCustomVisualGeometry
+    ? Math.min(contentHeightMm, Math.max(12, bankEl.heightMm))
+    : defaults.bankDetails.heightMm;
+  const xMm = useCustomVisualGeometry
+    ? Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), bankEl.xMm))
+    : legacyXMm;
+  const yMm = useCustomVisualGeometry
+    ? Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), bankEl.yMm))
+    : defaults.bankDetails.yMm;
+  const align: 'left' | 'center' | 'right' = useCustomVisualGeometry ? bankEl.align : 'left';
+
+  const offsetXFromContentLeftMm = Math.max(
+    0,
+    Math.min(Math.max(0, contentWidthMm - widthMm), Math.round((xMm - contentLeftMm) * 10) / 10)
+  );
+
+  let placementZone: ResolvedBankDetailsGeometry['placementZone'] =
+    legacyPos === 'bottom-right'
+      ? 'below-totals'
+      : legacyPos === 'above-terms'
+      ? 'above-terms'
+      : legacyPos === 'below-terms'
+      ? 'below-terms'
+      : 'beside-totals';
+
+  if (useCustomVisualGeometry) {
+    const totalsEl = visual.financialTotals;
+    const totalsBottomY = totalsEl.yMm + totalsEl.heightMm;
+    const termsY = visual.termsAndConditions.yMm;
+    const sigBottomY =
+      visual.signature.yMm + visual.signature.heightMm + visual.signatoryLabels.heightMm;
+    const overlapsTotalsX =
+      xMm < totalsEl.xMm + totalsEl.widthMm + 2 && xMm + widthMm > totalsEl.xMm - 2;
+    const isRightAlignedUnderTotals =
+      widthMm <= contentWidthMm * 0.72 &&
+      (xMm + widthMm >= contentRightMm - 6 || xMm >= contentLeftMm + contentWidthMm * 0.35);
+
+    if (yMm < termsY) {
+      if (!overlapsTotalsX && yMm < totalsBottomY) {
+        placementZone = 'beside-totals';
+      } else if (yMm >= totalsBottomY - 4 && isRightAlignedUnderTotals) {
+        placementZone = 'below-totals';
+      } else {
+        placementZone = 'above-terms';
+      }
+    } else if (
+      yMm >= sigBottomY - 2 ||
+      (yMm >= visual.signature.yMm && yMm + heightMm >= sigBottomY - 2)
+    ) {
+      placementZone = 'below-signature';
+    } else {
+      placementZone = 'below-terms';
+    }
+  }
+
+  return {
+    visible: isAuthoritativeBankDetailsVisible(layout),
+    useCustomVisualGeometry,
+    xMm,
+    yMm,
+    widthMm,
+    heightMm,
+    align,
+    offsetXFromContentLeftMm,
+    placementZone,
+    typography,
+  };
+}
+
+/**
+ * Determines whether Payment QR is authoritatively enabled on a print layout.
+ * Both the legacy master toggle (`showPaymentQr`) and the visual element visibility flag
+ * (when `visualLayoutEnabled` is true) must permit display.
+ */
+export function isAuthoritativePaymentQrVisible(
+  layout?: DocumentPrintLayoutConfig | null
+): boolean {
+  if (!layout || !layout.showPaymentQr) {
+    return false;
+  }
+  if (layout.visualLayoutEnabled && layout.elements?.paymentQr?.visible === false) {
+    return false;
+  }
+  return true;
+}
+
+const STRICT_DECIMAL_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+/**
+ * Converts a finite JavaScript number into an exact base-10 decimal string without
+ * scientific notation or fixed-decimal truncation (e.g., `0.00004` -> `"0.00004"`,
+ * `1e-5` -> `"0.00001"`). Never rounds positive values down to `"0.0000"`.
+ */
+function finiteNumberToExactDecimalString(num: number): string {
+  if (Object.is(num, -0) || num === 0) return '0';
+  const raw = num.toString();
+  if (!/[eE]/.test(raw)) return raw;
+  const match = raw.match(/^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/);
+  if (!match) return raw;
+  const sign = match[1] === '-' ? '-' : '';
+  const intPart = match[2];
+  const fracPart = match[3] || '';
+  const exp = Number.parseInt(match[4], 10);
+  const digits = intPart + fracPart;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `${sign}0.${'0'.repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${sign}${digits}${'0'.repeat(decimalPos - digits.length)}`;
+  }
+  return `${sign}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+/**
+ * Extracts a canonical, exact base-10 decimal string from an explicitly supplied
+ * finite numeric value (string, finite number, or Prisma Decimal / Decimal-like object).
+ * - Rejects `undefined`, `null`, empty/whitespace strings, booleans, arrays, plain objects,
+ *   non-decimal radix strings (`"0x0"`, `"0b0"`, `"0o0"`), `NaN`, `Infinity`, `-Infinity`,
+ *   and malformed strings by returning `null`.
+ * - Preserves full Prisma `Decimal(18, 4)` precision by preferring custom `.toString()`
+ *   over lossy `.toNumber()` and never rounding via `.toFixed(4)`.
+ */
+export function normalizeExactDecimalBalanceString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? finiteNumberToExactDecimalString(value) : null;
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(STRICT_DECIMAL_PATTERN);
+    if (!match) return null;
+    // Reject absurd exponents that would represent non-finite magnitudes
+    if (match[5] !== undefined) {
+      const exp = Number.parseInt(match[5], 10);
+      if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+    }
+    return trimmed;
+  }
+
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as { toString?: unknown; toNumber?: unknown };
+    // Prefer custom toString() (e.g., Prisma Decimal) to preserve exact 18-digit decimal precision
+    if (typeof obj.toString === 'function' && obj.toString !== Object.prototype.toString) {
+      try {
+        const strVal = (obj.toString as () => unknown)();
+        if (typeof strVal === 'string') {
+          const normalized = normalizeExactDecimalBalanceString(strVal);
+          if (normalized !== null) return normalized;
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (typeof obj.toNumber === 'function') {
+      try {
+        const parsed = (obj.toNumber as () => unknown)();
+        if (typeof parsed === 'number' && Number.isFinite(parsed)) {
+          return finiteNumberToExactDecimalString(parsed);
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Determines the exact mathematical sign (`-1`, `0`, or `1`) of an explicitly supplied
+ * finite decimal balance without IEEE-754 precision loss or rounding to zero.
+ * Returns `null` when the value is missing, blank, non-finite, or malformed.
+ */
+export function parseExactDecimalBalanceSign(value: unknown): -1 | 0 | 1 | null {
+  const normalized = normalizeExactDecimalBalanceString(value);
+  if (normalized === null) return null;
+  const match = normalized.match(STRICT_DECIMAL_PATTERN);
+  if (!match) return null;
+
+  const signChar = match[1];
+  const digits = `${match[2] || ''}${match[3] || ''}${match[4] || ''}`;
+  const hasNonZeroDigit = /[1-9]/.test(digits);
+  if (!hasNonZeroDigit) return 0;
+  return signChar === '-' ? -1 : 1;
+}
+
+/**
+ * Parses an explicitly supplied finite numeric balance amount.
+ * Returns `null` for `undefined`, `null`, empty/whitespace strings, booleans,
+ * arrays/plain objects, non-decimal literals (`"0x0"`), `NaN`, `Infinity`, `-Infinity`,
+ * or malformed strings so missing or malformed values are never coerced to `0`.
+ */
+export function parseExplicitFiniteBalance(value: unknown): number | null {
+  const normalized = normalizeExactDecimalBalanceString(value);
+  if (normalized === null) return null;
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Returns true when the document is a fully paid Invoice (`status === 'PAID'` or an
+ * explicitly supplied finite Decimal `balanceDue <= 0`).
+ * Uses exact base-10 Decimal sign comparison so tiny positive balances (e.g. `0.00004`)
+ * and large `Decimal(18, 4)` values are never rounded to zero or distorted by IEEE-754 floats.
+ * Never treats `null`, `undefined`, empty/whitespace strings, or malformed/non-finite
+ * values as zero, and never classifies non-INVOICE documents as paid.
+ * Fully paid invoices must always hide Payment QR regardless of client overrides or request parameters.
+ */
+export function isFullyPaidInvoice(document: ExportableDocumentPayload): boolean {
+  if (document.type !== 'INVOICE') return false;
+  if (document.data.status === 'PAID') return true;
+  const exactSign = parseExactDecimalBalanceSign(
+    (document.data as { balanceDue?: unknown }).balanceDue
+  );
+  return exactSign !== null && exactSign <= 0;
+}
+
+/**
+ * Normalizes `isDraftPreview` against persisted document identity and status.
+ * Requires strict literal boolean `true` so truthy non-boolean values (e.g., `"false"`)
+ * never activate draft preview privileges.
+ * A persisted non-DRAFT document (non-empty `id` with status other than `'DRAFT'`,
+ * e.g. ISSUED, PAID, SENT, POSTED) MUST NOT gain draft/designer preview privileges
+ * merely by passing `isDraftPreview: true`.
+ * Legitimate preview mode applies only to unsaved/designer-sample payloads without a
+ * persisted `id`, or documents whose authoritative status is `'DRAFT'`.
+ */
+export function isEffectiveDraftPreview(
+  document: ExportableDocumentPayload,
+  isDraftPreview?: boolean
+): boolean {
+  if (isDraftPreview !== true) return false;
+  const rawId = (document.data as { id?: string | null }).id;
+  const hasPersistedId = typeof rawId === 'string' && rawId.trim().length > 0;
+  if (hasPersistedId && document.data.status !== 'DRAFT') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Identifies genuine persisted historical snapshot-backed issued documents whose
+ * branding and Payment QR visibility are immutable:
+ * - Must not be a legitimate draft/designer preview (`!isEffectiveDraftPreview(document, isDraftPreview)`).
+ * - Must have a non-empty persisted document `id`.
+ * - Must not have `status === 'DRAFT'`.
+ * - Must carry a non-null historical `brandingSnapshot` object.
+ */
+export function hasFrozenHistoricalSnapshot(
+  document: ExportableDocumentPayload,
+  isDraftPreview?: boolean
+): boolean {
+  if (isEffectiveDraftPreview(document, isDraftPreview)) return false;
+  const rawId = (document.data as { id?: string | null }).id;
+  if (typeof rawId !== 'string' || !rawId.trim()) return false;
+  if (document.data.status === 'DRAFT') return false;
+  const snapshot = document.data.brandingSnapshot;
+  return Boolean(snapshot && typeof snapshot === 'object');
+}
+
 /**
  * Determines whether the uploaded UPI Payment QR image should be displayed on a document.
  * - Always false if no QR image source is available.
- * - Honors explicit `includePaymentQrOverride` (true/false) when provided by export options.
- * - Disabled by default (`layout.showPaymentQr` defaults to `false`).
- * - Hidden by default for fully paid invoices (`status === 'PAID'` or `balanceDue <= 0`).
+ * - Never allows `includePaymentQrOverride: true` to bypass an authoritative OFF layout
+ *   (`showPaymentQr === false` or hidden `elements.paymentQr.visible === false`).
+ * - Always false for fully paid invoices (`status === 'PAID'` or `balanceDue <= 0`),
+ *   including historical snapshot-backed invoices and legacy non-snapshot invoices;
+ *   cannot be overridden by client flags or request parameters.
+ * - For genuine persisted historical snapshot-backed issued documents, ignores
+ *   `includePaymentQrOverride` (both `false` and `true`) and forged `isDraftPreview: true`
+ *   so frozen snapshot QR visibility remains immutable across Browser Print, JPG/PNG, PDF, and DOCX.
+ * - For non-snapshot unpaid documents, drafts, and authorized designer previews, honors
+ *   `includePaymentQrOverride` only where authoritative layout and paid-invoice rules permit it.
  */
 export function shouldDisplayPaymentQr(options: {
   document: ExportableDocumentPayload;
   layout: DocumentPrintLayoutConfig;
   qrSource?: unknown;
   includePaymentQrOverride?: boolean;
+  isDraftPreview?: boolean;
 }): boolean {
-  const { document, layout, qrSource, includePaymentQrOverride } = options;
+  const { document, layout, qrSource, includePaymentQrOverride, isDraftPreview } = options;
   if (!qrSource) return false;
   if (typeof qrSource === 'string' && !qrSource.trim()) return false;
 
-  if (includePaymentQrOverride !== undefined) {
-    return Boolean(includePaymentQrOverride);
-  }
-
-  if (!layout.showPaymentQr) {
+  if (!isAuthoritativePaymentQrVisible(layout)) {
     return false;
   }
 
-  if (document.type === 'INVOICE') {
-    const balanceDue = Number(document.data.balanceDue);
-    if (
-      document.data.status === 'PAID' ||
-      (Number.isFinite(balanceDue) && balanceDue <= 0)
-    ) {
-      return false;
-    }
+  // Fully paid invoices must always hide Payment QR and cannot be overridden.
+  if (isFullyPaidInvoice(document)) {
+    return false;
+  }
+
+  const isFrozenSnapshot = hasFrozenHistoricalSnapshot(document, isDraftPreview);
+  if (!isFrozenSnapshot && includePaymentQrOverride !== undefined) {
+    return Boolean(includePaymentQrOverride);
   }
 
   return true;
@@ -357,12 +884,15 @@ export function resolvePrintableBankDetails(options: {
   isDraftPreview?: boolean;
 }): PrintableBankDetailsData | null {
   const { document, layout, companyBankDetails, bankAccount, isDraftPreview } = options;
-  if (!layout.showBankDetails) {
+  if (
+    !layout.showBankDetails ||
+    (layout.visualLayoutEnabled && layout.elements?.bankDetails?.visible === false)
+  ) {
     return null;
   }
 
   const snapshot =
-    !isDraftPreview && document.data.status !== 'DRAFT'
+    !isEffectiveDraftPreview(document, isDraftPreview) && document.data.status !== 'DRAFT'
       ? document.data.brandingSnapshot || null
       : null;
 
@@ -411,7 +941,11 @@ export function formatBankDetailsBlock(
   layout: DocumentPrintLayoutConfig,
   language?: DocumentLanguage
 ): FormattedBankDetailsBlock | null {
-  if (!layout.showBankDetails || !bankDetails) {
+  if (
+    !layout.showBankDetails ||
+    (layout.visualLayoutEnabled && layout.elements?.bankDetails?.visible === false) ||
+    !bankDetails
+  ) {
     return null;
   }
 
@@ -623,7 +1157,7 @@ export function resolveDocumentEffectiveBranding(
   layout: DocumentPrintLayoutConfig;
 } {
   const snapshot =
-    !isDraftPreview && docPayload.data.status !== 'DRAFT'
+    !isEffectiveDraftPreview(docPayload, isDraftPreview) && docPayload.data.status !== 'DRAFT'
       ? docPayload.data.brandingSnapshot || null
       : null;
 
@@ -642,10 +1176,14 @@ export function resolveDocumentEffectiveBranding(
         ...(layoutOverride?.paperSize ? { paperSize: layoutOverride.paperSize } : {}),
         ...(layoutOverride?.orientation ? { orientation: layoutOverride.orientation } : {}),
         ...(layoutOverride?.language ? { language: layoutOverride.language } : {}),
-        // Preserve immutable historical bank details settings from the frozen snapshot
+        // Preserve immutable historical bank details & Payment QR settings from the frozen snapshot
         showBankDetails: snapshot.layout.showBankDetails,
         bankDetailsLabel: snapshot.layout.bankDetailsLabel,
         bankDetailsPosition: snapshot.layout.bankDetailsPosition,
+        showPaymentQr: snapshot.layout.showPaymentQr,
+        paymentQrLabel: snapshot.layout.paymentQrLabel,
+        paymentQrSize: snapshot.layout.paymentQrSize,
+        paymentQrPosition: snapshot.layout.paymentQrPosition,
       }
     : layoutOverride ||
       resolveEffectivePrintLayout(docPayload.type, effectiveProfile, undefined);
@@ -672,6 +1210,7 @@ export function buildExportFileName(
   const safeBase = (rawNumber || fallback)
     .replace(/[^a-zA-Z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  const suffix = isDraftPreview ? '-DRAFT-PREVIEW' : '';
+  const effectiveDraft = isEffectiveDraftPreview(doc, isDraftPreview);
+  const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : '';
   return `${safeBase || fallback}${suffix}.${extension}`;
 }

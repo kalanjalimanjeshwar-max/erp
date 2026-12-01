@@ -26,7 +26,11 @@ import {
   DOCUMENT_PRINT_SETTING_KEY,
   mergeDocumentPrintSettings,
 } from '../../shared/print-settings.js';
-import { mergeSnapshotIntoCompanyProfile } from '../../shared/export/document-branding.js';
+import {
+  isAuthoritativeBankDetailsVisible,
+  isAuthoritativePaymentQrVisible,
+  mergeSnapshotIntoCompanyProfile,
+} from '../../shared/export/document-branding.js';
 import { EncryptionService } from '../security/encryption.service.js';
 import { AuditService } from './audit.service.js';
 
@@ -98,54 +102,295 @@ function parsePngDimensions(buffer: Buffer): { widthPx: number; heightPx: number
   return { widthPx, heightPx };
 }
 
+/**
+ * Performs strict zero-dependency ITU-T T.81 structural JPEG stream validation and
+ * extracts verified frame dimensions (`widthPx`, `heightPx`).
+ *
+ * Validated structural invariants:
+ * - Starts with `SOI` (`0xFFD8`) and contains only bounds-checked marker segments
+ *   (`segmentLength >= 2`, `offset + segmentLength <= buffer.length`).
+ * - Exactly one supported DCT Huffman frame header (`SOF0` baseline, `SOF1` extended
+ *   sequential, or `SOF2` progressive) with valid precision, dimensions (`> 0`),
+ *   component count (`1 | 3 | 4`), exact length (`8 + 3 * numComponents`), and valid
+ *   component sampling factors / quantization selectors.
+ * - At least one structurally valid `DQT` (`0xFFDB`) and `DHT` (`0xFFC4`) table segment.
+ * - At least one valid `SOS` (`0xFFDA`) header followed by non-empty entropy-coded scan
+ *   data, properly traversing byte-stuffing (`0xFF 0x00`), fill bytes (`0xFF 0xFF...`),
+ *   restart markers (`0xFFD0`–`0xFFD7`), and multi-scan progressive streams.
+ * - Reaches a genuine `EOI` (`0xFFD9`) marker in valid post-scan marker context
+ *   (never a naive raw `indexOf(0xFF, 0xD9)` check).
+ *
+ * Scope boundary: This is a structural JPEG marker and entropy-framing validator, NOT a
+ * full Huffman/IDCT pixel decoder (zero new dependencies).
+ */
 function parseJpegDimensions(buffer: Buffer): { widthPx: number; heightPx: number } | null {
-  if (buffer.length < 12) return null;
+  if (buffer.length < 16) return null;
   if (buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) return null;
 
+  let sofInfo: {
+    marker: number;
+    widthPx: number;
+    heightPx: number;
+    numComponents: number;
+    componentIds: Set<number>;
+  } | null = null;
+  let hasDqt = false;
+  let hasDht = false;
+  let scanCount = 0;
+  let foundEoi = false;
+
   let offset = 2;
-  while (offset + 4 < buffer.length) {
+  while (offset < buffer.length) {
+    // Outside entropy-coded scans, every marker must begin with 0xFF
     if (buffer[offset] !== 0xff) {
-      offset += 1;
-      continue;
+      return null;
     }
     while (offset < buffer.length && buffer[offset] === 0xff) {
       offset += 1;
     }
-    if (offset >= buffer.length) break;
+    if (offset >= buffer.length) {
+      return null;
+    }
 
     const marker = buffer[offset];
     offset += 1;
 
-    // Standalone markers (TEM, RST0..RST7, SOI, EOI)
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+    // 0x00 is only legal as byte-stuffing inside an entropy scan
+    if (marker === 0x00) {
+      return null;
+    }
+
+    // End of Image (EOI) reached in valid marker context
+    if (marker === 0xd9) {
+      foundEoi = true;
+      break;
+    }
+
+    // Nested top-level SOI or out-of-scan RST0..RST7 are structurally invalid
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      return null;
+    }
+
+    // TEM standalone marker has no length payload
+    if (marker === 0x01) {
       continue;
     }
 
-    if (offset + 2 > buffer.length) break;
+    // All remaining markers carry a 2-byte big-endian segment length (including the 2 length bytes)
+    if (offset + 2 > buffer.length) {
+      return null;
+    }
     const segmentLength = buffer.readUInt16BE(offset);
-    if (segmentLength < 2 || offset + segmentLength > buffer.length) break;
+    if (segmentLength < 2 || offset + segmentLength > buffer.length) {
+      return null;
+    }
+    const segmentEnd = offset + segmentLength;
 
-    // SOF markers with frame dimensions (exclude DHT 0xC4, JPG 0xC8, DAC 0xCC)
-    const isSof =
+    if (marker === 0xdb) {
+      // DQT: validate one or more 8-bit (64B) or 16-bit (128B) quantization tables
+      let pos = offset + 2;
+      if (pos >= segmentEnd) return null;
+      while (pos < segmentEnd) {
+        const pqTq = buffer[pos++];
+        const pq = (pqTq >> 4) & 0x0f;
+        const tq = pqTq & 0x0f;
+        if ((pq !== 0 && pq !== 1) || tq > 3) return null;
+        const tableBytes = pq === 0 ? 64 : 128;
+        if (pos + tableBytes > segmentEnd) return null;
+        pos += tableBytes;
+      }
+      hasDqt = true;
+      offset = segmentEnd;
+      continue;
+    }
+
+    if (marker === 0xc4) {
+      // DHT: validate one or more Huffman code-length + symbol tables
+      let pos = offset + 2;
+      if (pos >= segmentEnd) return null;
+      while (pos < segmentEnd) {
+        if (pos + 17 > segmentEnd) return null;
+        const tcTh = buffer[pos++];
+        const tc = (tcTh >> 4) & 0x0f;
+        const th = tcTh & 0x0f;
+        if ((tc !== 0 && tc !== 1) || th > 3) return null;
+        let symbolCount = 0;
+        for (let i = 0; i < 16; i += 1) {
+          symbolCount += buffer[pos + i];
+        }
+        pos += 16;
+        if (symbolCount > 256 || pos + symbolCount > segmentEnd) return null;
+        pos += symbolCount;
+      }
+      hasDht = true;
+      offset = segmentEnd;
+      continue;
+    }
+
+    if (marker === 0xdd) {
+      // DRI: Define Restart Interval must be exactly 4 bytes (2 length + 2 interval)
+      if (segmentLength !== 4) return null;
+      offset = segmentEnd;
+      continue;
+    }
+
+    // SOF markers (exclude DHT 0xC4, JPG 0xC8, DAC 0xCC)
+    const isAnySof =
       marker >= 0xc0 &&
       marker <= 0xcf &&
       marker !== 0xc4 &&
       marker !== 0xc8 &&
       marker !== 0xcc;
 
-    if (isSof && segmentLength >= 7) {
+    if (isAnySof) {
+      // Permit standard DCT Huffman frames: SOF0 (baseline), SOF1 (extended), SOF2 (progressive)
+      if (marker !== 0xc0 && marker !== 0xc1 && marker !== 0xc2) {
+        return null;
+      }
+      if (sofInfo) {
+        return null;
+      }
+      if (segmentLength < 11) {
+        return null;
+      }
+      const precision = buffer[offset + 2];
+      if (marker === 0xc0 ? precision !== 8 : precision !== 8 && precision !== 12) {
+        return null;
+      }
       const heightPx = buffer.readUInt16BE(offset + 3);
       const widthPx = buffer.readUInt16BE(offset + 5);
-      if (widthPx > 0 && heightPx > 0) {
-        return { widthPx, heightPx };
+      const numComponents = buffer[offset + 7];
+      if (widthPx <= 0 || heightPx <= 0) {
+        return null;
       }
-      return null;
+      if (numComponents !== 1 && numComponents !== 3 && numComponents !== 4) {
+        return null;
+      }
+      if (segmentLength !== 8 + numComponents * 3) {
+        return null;
+      }
+      const componentIds = new Set<number>();
+      for (let i = 0; i < numComponents; i += 1) {
+        const cPos = offset + 8 + i * 3;
+        const compId = buffer[cPos];
+        const sampling = buffer[cPos + 1];
+        const h = (sampling >> 4) & 0x0f;
+        const v = sampling & 0x0f;
+        const qtSelector = buffer[cPos + 2];
+        if (h < 1 || h > 4 || v < 1 || v > 4 || qtSelector > 3 || componentIds.has(compId)) {
+          return null;
+        }
+        componentIds.add(compId);
+      }
+      sofInfo = { marker, widthPx, heightPx, numComponents, componentIds };
+      offset = segmentEnd;
+      continue;
     }
 
-    offset += segmentLength;
+    if (marker === 0xda) {
+      // SOS: Start of Scan requires prior SOF and DQT
+      if (!sofInfo || !hasDqt) {
+        return null;
+      }
+      if (segmentLength < 8) {
+        return null;
+      }
+      const numScanComponents = buffer[offset + 2];
+      if (
+        numScanComponents < 1 ||
+        numScanComponents > Math.min(4, sofInfo.numComponents) ||
+        segmentLength !== 6 + 2 * numScanComponents
+      ) {
+        return null;
+      }
+      const seenScanComponents = new Set<number>();
+      for (let i = 0; i < numScanComponents; i += 1) {
+        const cs = buffer[offset + 3 + i * 2];
+        const tdTa = buffer[offset + 4 + i * 2];
+        const td = (tdTa >> 4) & 0x0f;
+        const ta = tdTa & 0x0f;
+        if (!sofInfo.componentIds.has(cs) || seenScanComponents.has(cs) || td > 3 || ta > 3) {
+          return null;
+        }
+        seenScanComponents.add(cs);
+      }
+      const ss = buffer[segmentEnd - 3];
+      const se = buffer[segmentEnd - 2];
+      const ahAl = buffer[segmentEnd - 1];
+      const ah = (ahAl >> 4) & 0x0f;
+      const al = ahAl & 0x0f;
+      if (ss > 63 || se > 63 || ss > se || ah > 13 || al > 13) {
+        return null;
+      }
+      if (sofInfo.marker === 0xc0 && (ss !== 0 || se !== 63 || ahAl !== 0)) {
+        return null;
+      }
+
+      // Traverse entropy-coded scan data until next non-RST marker
+      let scanPos = segmentEnd;
+      let scanDataBytes = 0;
+      let foundTerminatingMarker = false;
+
+      while (scanPos < buffer.length) {
+        if (buffer[scanPos] !== 0xff) {
+          scanPos += 1;
+          scanDataBytes += 1;
+          continue;
+        }
+
+        // Handle 0xFF inside entropy stream: stuffed 0xFF 0x00, fill bytes, RST0..RST7, or next marker
+        let nextIdx = scanPos + 1;
+        while (nextIdx < buffer.length && buffer[nextIdx] === 0xff) {
+          nextIdx += 1;
+        }
+        if (nextIdx >= buffer.length) {
+          // Truncated inside entropy scan (dangling 0xFF at EOF)
+          return null;
+        }
+
+        const nextByte = buffer[nextIdx];
+        if (nextByte === 0x00) {
+          // Literal 0xFF byte stuffing must be exact 0xFF 0x00 (not preceded by extra fill bytes)
+          if (nextIdx !== scanPos + 1) {
+            return null;
+          }
+          scanDataBytes += 2;
+          scanPos = nextIdx + 1;
+          continue;
+        }
+
+        if (nextByte >= 0xd0 && nextByte <= 0xd7) {
+          // Valid restart marker RST0..RST7 inside entropy-coded scan
+          scanPos = nextIdx + 1;
+          continue;
+        }
+
+        // Any other marker ends this entropy scan; require non-empty scan payload
+        if (scanDataBytes <= 0) {
+          return null;
+        }
+        scanCount += 1;
+        offset = nextIdx - 1;
+        foundTerminatingMarker = true;
+        break;
+      }
+
+      if (!foundTerminatingMarker) {
+        // Reached EOF inside entropy scan without EOI or next marker
+        return null;
+      }
+      continue;
+    }
+
+    // Non-critical marker segments (APP0..APP15, COM, DNL, etc.) are bounds-checked above
+    offset = segmentEnd;
   }
 
-  return null;
+  if (!foundEoi || !sofInfo || !hasDqt || !hasDht || scanCount < 1) {
+    return null;
+  }
+
+  return { widthPx: sofInfo.widthPx, heightPx: sofInfo.heightPx };
 }
 
 function parseWebpDimensions(buffer: Buffer): { widthPx: number; heightPx: number } | null {
@@ -1126,6 +1371,14 @@ export class BrandingAssetService {
           }
         } else if (payload.assetType === 'PAYMENT_QR') {
           layout.paymentQrUrl = nextAsset ? nextAsset.url : '';
+          if (nextAsset?.aspectRatio && nextAsset.aspectRatio > 0) {
+            layout.elements.paymentQr.aspectRatio = Number(nextAsset.aspectRatio.toFixed(4));
+            if (layout.elements.paymentQr.lockAspectRatio) {
+              layout.elements.paymentQr.heightMm = Number(
+                (layout.elements.paymentQr.widthMm / nextAsset.aspectRatio).toFixed(1)
+              );
+            }
+          }
         }
       }
 
@@ -1358,7 +1611,7 @@ export class BrandingAssetService {
       // - layout.showBankDetails === true & COMPANY_BANK_DETAILS_V1 present -> frozen encrypted object
       // - layout.showBankDetails === true & unconfigured -> snapshot.bankDetails = null
       let bankDetailsSnapshot: DocumentBrandingSnapshot['bankDetails'] = null;
-      if (layout.showBankDetails) {
+      if (isAuthoritativeBankDetailsVisible(layout)) {
         try {
           const bankRow = await db.companySetting?.findUnique?.({
             where: { companyId_key: { companyId, key: COMPANY_BANK_DETAILS_SETTING_KEY } },
@@ -1398,6 +1651,7 @@ export class BrandingAssetService {
         }
       }
 
+      const qrVisibleAtIssuance = isAuthoritativePaymentQrVisible(layout);
       const snapshot: DocumentBrandingSnapshot = {
         capturedAt: new Date().toISOString(),
         companyName: company.name,
@@ -1417,11 +1671,11 @@ export class BrandingAssetService {
         logoUrl: assets.logo?.url || company.logoUrl || null,
         sealUrl: assets.seal?.url || layout.sealUrl || null,
         signatureUrl: assets.signature?.url || layout.signatureUrl || null,
-        paymentQrUrl: assets.paymentQr?.url || layout.paymentQrUrl || null,
+        paymentQrUrl: qrVisibleAtIssuance ? assets.paymentQr?.url || layout.paymentQrUrl || null : null,
         logoAssetId: assets.logo?.id || null,
         sealAssetId: assets.seal?.id || null,
         signatureAssetId: assets.signature?.id || null,
-        paymentQrAssetId: assets.paymentQr?.id || null,
+        paymentQrAssetId: qrVisibleAtIssuance ? assets.paymentQr?.id || null : null,
         signatoryName: layout.signatoryName || null,
         signatoryTitle: layout.signatoryTitle || null,
         bankDetails: bankDetailsSnapshot,

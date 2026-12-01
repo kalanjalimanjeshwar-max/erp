@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Lock, Unlock, Move } from 'lucide-react';
 import {
+  CompanyBankDetailsConfig,
   CompanyProfile,
   DocumentPrintLayoutConfig,
   DocumentPrintType,
@@ -41,6 +42,7 @@ interface VisualLayoutCanvasProps {
   docType: DocumentPrintType;
   layout: DocumentPrintLayoutConfig;
   companyProfile: CompanyProfile | null;
+  companyBankDetails?: CompanyBankDetailsConfig | null;
   selectedKey: VisualElementKey;
   disabled?: boolean;
   onSelectElement: (key: VisualElementKey) => void;
@@ -96,10 +98,20 @@ const ELEMENT_META: Record<
     accentBorder: 'border-emerald-600',
     accentBg: 'bg-emerald-50/70',
   },
+  bankDetails: {
+    label: 'Bank Details',
+    accentBorder: 'border-sky-600',
+    accentBg: 'bg-sky-50/80',
+  },
   termsAndConditions: {
     label: 'Terms & Conditions',
     accentBorder: 'border-orange-500',
     accentBg: 'bg-orange-50/70',
+  },
+  paymentQr: {
+    label: 'UPI Payment QR',
+    accentBorder: 'border-fuchsia-500',
+    accentBg: 'bg-fuchsia-50/80',
   },
   seal: {
     label: 'Company Seal',
@@ -155,6 +167,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
   docType,
   layout,
   companyProfile,
+  companyBankDetails,
   selectedKey,
   disabled = false,
   onSelectElement,
@@ -212,6 +225,22 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     companyProfile?.signatureUrl ||
     companyProfile?.brandingAssets?.signature?.url ||
     '';
+  const resolvedPaymentQrUrl =
+    layout.paymentQrUrl ||
+    companyProfile?.brandingAssets?.paymentQr?.url ||
+    companyProfile?.paymentQrUrl ||
+    companyProfile?.documentBranding?.paymentQrUrl ||
+    '';
+
+  const isElementVisibleOnOutput = (key: VisualElementKey): boolean => {
+    if (key === 'paymentQr') {
+      return Boolean(layout.showPaymentQr) && elements.paymentQr.visible;
+    }
+    if (key === 'bankDetails') {
+      return Boolean(layout.showBankDetails) && elements.bankDetails.visible;
+    }
+    return elements[key].visible;
+  };
 
   useEffect(() => {
     if (!dragSession) return;
@@ -225,10 +254,22 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       const deltaXMm = ((ev.clientX - dragSession.startClientX) / rect.width) * paperW;
       const deltaYMm = ((ev.clientY - dragSession.startClientY) / rect.height) * paperH;
       const isText = !isImageVisualElement(dragSession.key);
+      const elementMargins =
+        dragSession.key === 'paymentQr' || dragSession.key === 'bankDetails'
+          ? layout.margins
+          : undefined;
+      const scaleFontWithResize = isText && dragSession.key !== 'bankDetails';
 
       const next =
         dragSession.mode === 'move'
-          ? moveVisualElement(dragSession.initialEl, deltaXMm, deltaYMm, paperW, paperH)
+          ? moveVisualElement(
+              dragSession.initialEl,
+              deltaXMm,
+              deltaYMm,
+              paperW,
+              paperH,
+              elementMargins
+            )
           : resizeVisualElementFromHandle(
               dragSession.initialEl,
               dragSession.mode,
@@ -238,7 +279,8 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               paperH,
               isText ? 12 : 10,
               6,
-              isText
+              scaleFontWithResize,
+              elementMargins
             );
 
       latestElRef.current = next;
@@ -259,7 +301,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [dragSession, paperW, paperH, onUpdateElement]);
+  }, [dragSession, paperW, paperH, layout.margins, onUpdateElement]);
 
   const startDrag = (
     e: React.PointerEvent,
@@ -456,11 +498,69 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       );
     }
 
+    if (key === 'bankDetails') {
+      const heading = (layout.bankDetailsLabel || '').trim() || 'BANK DETAILS';
+      return (
+        <div className="pointer-events-none w-full text-slate-800 space-y-0.5" style={textStyle}>
+          <div className="font-bold uppercase tracking-wider text-slate-600 text-[0.88em]">
+            {heading}
+          </div>
+          {companyBankDetails ? (
+            <>
+              <div className="font-semibold truncate">{companyBankDetails.bankName}</div>
+              <div className="truncate">{companyBankDetails.accountHolderName}</div>
+              <div className="font-mono truncate">
+                A/C: {companyBankDetails.accountNumberMasked}
+                {companyBankDetails.ifscCode ? ` · ${companyBankDetails.ifscCode}` : ''}
+              </div>
+              {companyBankDetails.upiIdMasked && (
+                <div className="font-mono truncate">UPI: {companyBankDetails.upiIdMasked}</div>
+              )}
+            </>
+          ) : (
+            <div className="text-slate-500">
+              Bank Name · Account Holder · A/C &amp; IFSC (Configure in Bank Details)
+            </div>
+          )}
+        </div>
+      );
+    }
+
     if (key === 'termsAndConditions') {
       return (
         <div className="pointer-events-none w-full text-slate-700" style={textStyle}>
           {layout.defaultTermsText || 'Please remit payment by the due date referencing invoice number.'}
         </div>
+      );
+    }
+
+    if (key === 'paymentQr') {
+      const qrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
+      return resolvedPaymentQrUrl ? (
+        <div
+          className={`pointer-events-none w-full h-full flex flex-col justify-center ${
+            el.align === 'left'
+              ? 'items-start text-left'
+              : el.align === 'right'
+              ? 'items-end text-right'
+              : 'items-center text-center'
+          }`}
+        >
+          <img
+            src={resolvedPaymentQrUrl}
+            alt={qrLabel}
+            className={`max-w-full flex-1 min-h-0 ${
+              el.lockAspectRatio ? 'object-contain' : 'w-full h-full object-fill'
+            }`}
+          />
+          <span className="text-[7px] font-semibold text-slate-700 leading-tight truncate max-w-full mt-0.5">
+            {qrLabel}
+          </span>
+        </div>
+      ) : (
+        <span className="text-[8px] font-bold tracking-wider uppercase text-fuchsia-700 pointer-events-none text-center leading-tight">
+          UPI QR
+        </span>
       );
     }
 
@@ -522,6 +622,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
             const isSelected = selectedKey === key;
             const meta = ELEMENT_META[key];
             const isText = !isImageVisualElement(key);
+            const visiblyActive = isElementVisibleOnOutput(key);
 
             const leftPct = (el.xMm / paperW) * 100;
             const topPct = (el.yMm / paperH) * 100;
@@ -542,7 +643,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 } ${
                   isSelected
                     ? `border-2 ${meta.accentBorder} ${meta.accentBg} ring-2 ring-indigo-500/30 z-20`
-                    : el.visible
+                    : visiblyActive
                     ? 'border border-dashed border-slate-400/75 bg-white/75 hover:border-indigo-400 z-10'
                     : 'border border-dashed border-slate-300 bg-slate-100/55 opacity-45 z-10'
                 }`}
@@ -592,7 +693,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 pb-2.5">
           {ALL_VISUAL_ELEMENT_KEYS.map((key) => {
             const active = selectedKey === key;
-            const hidden = !elements[key].visible;
+            const hidden = !isElementVisibleOnOutput(key);
             return (
               <button
                 key={key}
@@ -621,10 +722,17 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.xMm}
               onChange={(e) => {
+                const selectedMargins =
+                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                    ? layout.margins
+                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, xMm: Number(e.target.value) },
                   paperW,
-                  paperH
+                  paperH,
+                  8,
+                  6,
+                  selectedMargins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -641,10 +749,17 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.yMm}
               onChange={(e) => {
+                const selectedMargins =
+                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                    ? layout.margins
+                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, yMm: Number(e.target.value) },
                   paperW,
-                  paperH
+                  paperH,
+                  8,
+                  6,
+                  selectedMargins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -662,10 +777,21 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.widthMm}
               onChange={(e) => {
+                const selectedMargins =
+                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                    ? layout.margins
+                    : undefined;
+                const rawW = Math.max(8, Number(e.target.value));
+                const nextAspect = selectedEl.lockAspectRatio
+                  ? selectedEl.aspectRatio || 1
+                  : Math.max(0.1, Math.round((rawW / Math.max(1, selectedEl.heightMm)) * 10000) / 10000);
                 const next = clampVisualElementBounds(
-                  { ...selectedEl, widthMm: Number(e.target.value) },
+                  { ...selectedEl, widthMm: rawW, aspectRatio: nextAspect },
                   paperW,
-                  paperH
+                  paperH,
+                  8,
+                  6,
+                  selectedMargins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -683,14 +809,24 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.heightMm}
               onChange={(e) => {
+                const selectedMargins =
+                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                    ? layout.margins
+                    : undefined;
                 const rawH = Math.max(6, Number(e.target.value));
                 const nextWidth = selectedEl.lockAspectRatio
                   ? rawH * (selectedEl.aspectRatio || 1)
                   : selectedEl.widthMm;
+                const nextAspect = selectedEl.lockAspectRatio
+                  ? selectedEl.aspectRatio || 1
+                  : Math.max(0.1, Math.round((nextWidth / Math.max(1, rawH)) * 10000) / 10000);
                 const next = clampVisualElementBounds(
-                  { ...selectedEl, widthMm: nextWidth, heightMm: rawH },
+                  { ...selectedEl, widthMm: nextWidth, heightMm: rawH, aspectRatio: nextAspect },
                   paperW,
-                  paperH
+                  paperH,
+                  8,
+                  6,
+                  selectedMargins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -709,10 +845,17 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               disabled={disabled}
               value={selectedEl.spacingMm}
               onChange={(e) => {
+                const selectedMargins =
+                  selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                    ? layout.margins
+                    : undefined;
                 const next = clampVisualElementBounds(
                   { ...selectedEl, spacingMm: Number(e.target.value) },
                   paperW,
-                  paperH
+                  paperH,
+                  8,
+                  6,
+                  selectedMargins
                 );
                 onUpdateElement(selectedKey, next, true);
               }}
@@ -866,13 +1009,13 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               <input
                 type="checkbox"
                 disabled={disabled}
-                checked={selectedEl.visible}
+                checked={isElementVisibleOnOutput(selectedKey)}
                 onChange={(e) =>
                   onUpdateElement(selectedKey, { ...selectedEl, visible: e.target.checked }, true)
                 }
                 className="rounded border-slate-700 bg-slate-900 text-indigo-600"
               />
-              {selectedEl.visible ? (
+              {isElementVisibleOnOutput(selectedKey) ? (
                 <Eye className="w-3.5 h-3.5 text-emerald-400" />
               ) : (
                 <EyeOff className="w-3.5 h-3.5 text-slate-500" />
@@ -887,14 +1030,35 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 checked={selectedEl.lockAspectRatio}
                 onChange={(e) => {
                   const locked = e.target.checked;
+                  const selectedMargins =
+                    selectedKey === 'paymentQr' || selectedKey === 'bankDetails'
+                      ? layout.margins
+                      : undefined;
+                  const qrAsset = companyProfile?.brandingAssets?.paymentQr;
+                  const naturalQrRatio =
+                    selectedKey === 'paymentQr' &&
+                    qrAsset &&
+                    qrAsset.widthPx > 0 &&
+                    qrAsset.heightPx > 0
+                      ? Math.round((qrAsset.widthPx / qrAsset.heightPx) * 10000) / 10000
+                      : null;
                   const ratio =
-                    selectedEl.aspectRatio ||
-                    Math.max(0.1, selectedEl.widthMm / Math.max(1, selectedEl.heightMm));
-                  onUpdateElement(
-                    selectedKey,
+                    locked
+                      ? naturalQrRatio ||
+                        Math.max(
+                          0.1,
+                          Math.round((selectedEl.widthMm / Math.max(1, selectedEl.heightMm)) * 10000) / 10000
+                        )
+                      : selectedEl.aspectRatio || 1;
+                  const next = clampVisualElementBounds(
                     { ...selectedEl, lockAspectRatio: locked, aspectRatio: ratio },
-                    true
+                    paperW,
+                    paperH,
+                    8,
+                    6,
+                    selectedMargins
                   );
+                  onUpdateElement(selectedKey, next, true);
                 }}
                 className="rounded border-slate-700 bg-slate-900 text-indigo-600"
               />

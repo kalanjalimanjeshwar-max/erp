@@ -600,7 +600,7 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       expect(adminGet.bankDetails?.upiId).toBeUndefined();
       expect(adminGet.bankDetails?.accountNumberMasked).toBe(expectedMaskedAccount);
 
-      // Verify print mode returns full payable values for authorized users when enabled for docType
+      // Verify print mode returns full payable values for authorized designer preview (no-ID requires previewEnabled: true + COMPANY:EDIT)
       const onSettings = createDefaultPrintSettings();
       onSettings.layouts.INVOICE.showBankDetails = true;
       settingsStore.set(`comp-a::${DOCUMENT_PRINT_SETTING_KEY}`, {
@@ -612,6 +612,7 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       const printGet = await CompanyService.getCompanyBankDetails(superAdmin, {
         mode: 'print',
         docType: 'INVOICE',
+        previewEnabled: true,
       });
       expect(printGet.bankDetails?.accountNumber).toBe('50200012345678');
       expect(printGet.bankDetails?.upiId).toBe('coreerp.payments@hdfcbank');
@@ -685,10 +686,25 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
         CompanyService.deleteCompanyBankDetails(viceAdmin)
       ).rejects.toThrow(/Insufficient permissions/i);
 
-      // VICE_ADMIN can read print details for authorized billing documents when ON
+      // Round 7 M2: VICE_ADMIN (VIEW-only, no COMPANY:EDIT) is denied no-ID print calls (403)
+      await expect(
+        CompanyService.getCompanyBankDetails(viceAdmin, {
+          mode: 'print',
+          docType: 'INVOICE',
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // VICE_ADMIN can read print details for an authorized same-tenant persisted billing document when ON
+      vi.spyOn(prisma.invoice, 'findUnique').mockResolvedValueOnce({
+        id: 'inv-vice-print-1',
+        companyId: 'comp-a',
+        status: 'ISSUED',
+        balanceDue: { toString: () => '5000.0000', toNumber: () => 5000 },
+      } as any);
       const viceAdminPrint = await CompanyService.getCompanyBankDetails(viceAdmin, {
         mode: 'print',
         docType: 'INVOICE',
+        docId: 'inv-vice-print-1',
       });
       expect(viceAdminPrint.bankDetails?.accountNumber).toBe('50200012345678');
     });
@@ -710,6 +726,7 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       const companyBView = await CompanyService.getCompanyBankDetails(superAdminB, {
         mode: 'print',
         docType: 'INVOICE',
+        previewEnabled: true,
       });
       expect(companyBView.bankDetails).toBeNull();
       const companyBExport = await CompanyService.getCompanyBankDetailsForExport('comp-b');
@@ -1259,10 +1276,20 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       // Authoritative DB says inv-issued-1 belongs to comp-a and is ISSUED
       vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
         if (args?.where?.id === 'inv-issued-1') {
-          return { id: 'inv-issued-1', companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id: 'inv-issued-1',
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (args?.where?.id === 'inv-other-tenant') {
-          return { id: 'inv-other-tenant', companyId: 'comp-b', status: 'ISSUED' };
+          return {
+            id: 'inv-other-tenant',
+            companyId: 'comp-b',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         return null;
       }) as any);
@@ -1437,18 +1464,45 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       });
 
       vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === 'inv-b2-live') {
+          return {
+            id: 'inv-b2-live',
+            companyId: 'comp-a',
+            status: 'DRAFT',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
+        }
+        if (args?.where?.id === 'inv-snap-on') {
+          return {
+            id: 'inv-snap-on',
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
+        }
+        return null;
+      }) as any);
+      vi.spyOn(prisma.quotation, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === 'qtn-b2-live') {
+          return { id: 'qtn-b2-live', companyId: 'comp-a', status: 'DRAFT' };
+        }
+        return null;
+      }) as any);
 
-      // INVOICE is OFF -> print mode returns null without decrypting live bank details
+      // INVOICE is OFF -> print mode on persisted doc returns null without decrypting live bank details
       const invPrint = await CompanyService.getCompanyBankDetails(admin, {
         mode: 'print',
         docType: 'INVOICE',
+        docId: 'inv-b2-live',
       });
       expect(invPrint.bankDetails).toBeNull();
 
-      // QUOTATION is ON -> print mode returns authorized payable bank details
+      // QUOTATION is ON -> print mode on persisted doc returns authorized payable bank details
       const qtnPrint = await CompanyService.getCompanyBankDetails(admin, {
         mode: 'print',
         docType: 'QUOTATION',
+        docId: 'qtn-b2-live',
       });
       expect(qtnPrint.bankDetails?.accountNumber).toBe('50200012345678');
       expect(qtnPrint.bankDetails?.source).toBe('COMPANY_BANK_DETAILS_V1');
@@ -2133,14 +2187,40 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       const invalidModeCtrl = await runControllerGet(superAdmin, { mode: 'raw' });
       expect(invalidModeCtrl.forwardedErr).toMatchObject({ statusCode: 400 });
 
-      // (d) Valid docType with OFF setting -> returns null (never plaintext)
-      const invOff = await runControllerGet(superAdmin, { mode: 'print', docType: 'INVOICE' });
+      vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === 'inv-fix1-off') {
+          return {
+            id: 'inv-fix1-off',
+            companyId: 'comp-a',
+            status: 'DRAFT',
+            balanceDue: { toString: () => '5000.0000', toNumber: () => 5000 },
+          };
+        }
+        return null;
+      }) as any);
+      vi.spyOn(prisma.quotation, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === 'qtn-fix1-on') {
+          return { id: 'qtn-fix1-on', companyId: 'comp-a', status: 'DRAFT' };
+        }
+        return null;
+      }) as any);
+
+      // (d) Valid docType + persisted docId with OFF setting -> returns null (never plaintext)
+      const invOff = await runControllerGet(superAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+        docId: 'inv-fix1-off',
+      });
       expect(invOff.forwardedErr).toBeNull();
       expect(invOff.statusCode).toBe(200);
       expect(invOff.jsonBody.bankDetails).toBeNull();
 
-      // (e) Valid docType with ON setting -> returns full plaintext for authorized actor
-      const qtnOn = await runControllerGet(superAdmin, { mode: 'print', docType: 'QUOTATION' });
+      // (e) Valid docType + persisted docId with ON setting -> returns full plaintext for authorized actor
+      const qtnOn = await runControllerGet(superAdmin, {
+        mode: 'print',
+        docType: 'QUOTATION',
+        docId: 'qtn-fix1-on',
+      });
       expect(qtnOn.forwardedErr).toBeNull();
       expect(qtnOn.statusCode).toBe(200);
       expect(qtnOn.jsonBody.bankDetails?.accountNumber).toBe('50200012345678');
@@ -2208,16 +2288,36 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
         const id = args?.where?.id;
         if (id === 'inv-issued-snap-on') {
-          return { id, companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-issued-snap-off') {
-          return { id, companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-draft-1') {
-          return { id, companyId: 'comp-a', status: 'DRAFT' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'DRAFT',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-other-tenant') {
-          return { id, companyId: 'comp-b', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-b',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         return null;
       }) as any);
@@ -2312,7 +2412,12 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       // Live DB has NO matching sample document (returns null for any unknown ID)
       vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
         if (args?.where?.id === 'inv-real-issued-1') {
-          return { id: 'inv-real-issued-1', companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id: 'inv-real-issued-1',
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         return null;
       }) as any);
@@ -2627,16 +2732,36 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
         const id = args?.where?.id;
         if (id === 'inv-legacy-issued-1') {
-          return { id, companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-persisted-draft-1') {
-          return { id, companyId: 'comp-a', status: 'DRAFT' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'DRAFT',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-snap-frozen-off') {
-          return { id, companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         if (id === 'inv-snap-frozen-on') {
-          return { id, companyId: 'comp-a', status: 'ISSUED' };
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '59000.0000', toNumber: () => 59000 },
+          };
         }
         return null;
       }) as any);
@@ -3124,6 +3249,322 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       expect(serializedCryptoLog).not.toContain(':k1:');
 
       errSpy.mockRestore();
+    });
+  });
+
+  // =========================================================================
+  // 11. Round 7 Targeted Security Remediation (M2 & M3-B)
+  // =========================================================================
+  describe('11. Round 7 Targeted Security Remediation (M2 & M3-B)', () => {
+    it('M2 + M3-B: enforces strict persisted-vs-designer-sample bank authorization, rejects malformed docId/booleans with 400, and guarantees zero protected fetches on denied paths', async () => {
+      const superAdmin = makeActor('SUPER_ADMIN', 'comp-a');
+      const companyEditOnlyAdmin: AuthUser = {
+        ...makeActor('ADMIN', 'comp-a'),
+        id: 'user-company-edit-only',
+        userId: 'user-company-edit-only',
+        email: 'company-edit@comp-a.example',
+      };
+      const viceAdminViewOnly = makeActor('VICE_ADMIN', 'comp-a');
+      const employee = makeActor('EMPLOYEE', 'comp-a');
+
+      await CompanyService.upsertCompanyBankDetails(superAdmin, SAMPLE_BANK_INPUT);
+
+      // Enable INVOICE bank details so any leak would expose plaintext if auth were bypassed
+      const onSettings = createDefaultPrintSettings();
+      onSettings.layouts.INVOICE.showBankDetails = true;
+      settingsStore.set(`comp-a::${DOCUMENT_PRINT_SETTING_KEY}`, {
+        companyId: 'comp-a',
+        key: DOCUMENT_PRINT_SETTING_KEY,
+        value: JSON.stringify(onSettings),
+        updatedAt: new Date(),
+      });
+      await BrandingAssetService.captureDocumentSnapshot('comp-a', 'INVOICE', 'inv-m2-snap-on');
+
+      vi.spyOn(CompanyBankAccountService, 'canViewBankDetails').mockImplementation(
+        async (actor: AuthUser) => actor.role !== 'EMPLOYEE'
+      );
+      vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+        async (_cid, role, mod, act) => {
+          if (role === 'SUPER_ADMIN') return true;
+          if (role === 'ADMIN') {
+            // COMPANY:EDIT-only actor: has COMPANY:EDIT, does NOT have INVOICE:VIEW
+            return mod === 'COMPANY' && act === 'EDIT';
+          }
+          if (role === 'VICE_ADMIN') {
+            // Read-only billing viewer: has INVOICE:VIEW, does NOT have COMPANY:EDIT
+            return mod === 'INVOICE' && act === 'VIEW';
+          }
+          return false;
+        }
+      );
+
+      const invoiceFindSpy = vi.spyOn(prisma.invoice, 'findUnique').mockImplementation((async (args: any) => {
+        const id = args?.where?.id;
+        if (id === 'inv-m2-snap-on') {
+          return {
+            id,
+            companyId: 'comp-a',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '5000.0000', toNumber: () => 5000 },
+          };
+        }
+        if (id === 'inv-m2-tenant-b') {
+          return {
+            id,
+            companyId: 'comp-b',
+            status: 'ISSUED',
+            balanceDue: { toString: () => '5000.0000', toNumber: () => 5000 },
+          };
+        }
+        return null;
+      }) as any);
+
+      const snapshotSpy = vi.spyOn(BrandingAssetService, 'getDocumentSnapshot');
+      const decryptSpy = vi.spyOn(EncryptionService, 'decrypt');
+      const settingFindSpy = vi.spyOn(prisma.companySetting, 'findUnique');
+
+      const resetProtectedCounters = () => {
+        invoiceFindSpy.mockClear();
+        snapshotSpy.mockClear();
+        decryptSpy.mockClear();
+        settingFindSpy.mockClear();
+      };
+
+      const runController = async (user: AuthUser, query: Record<string, unknown>) => {
+        let statusCode = 0;
+        let jsonBody: any = null;
+        let forwardedErr: any = null;
+        const req = { user, query } as any;
+        const res = {
+          status(code: number) {
+            statusCode = code;
+            return this;
+          },
+          json(body: any) {
+            jsonBody = body;
+            return this;
+          },
+        } as any;
+        await CompanyController.getBankDetails(req, res, (err?: unknown) => {
+          forwardedErr = err ?? null;
+        });
+        return { statusCode, jsonBody, forwardedErr };
+      };
+
+      // 1. VICE_ADMIN (VIEW-only) + no docId -> 403, 0 protected fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(viceAdminViewOnly, { mode: 'print', docType: 'INVOICE' })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      const vaNoIdCtrl = await runController(viceAdminViewOnly, { mode: 'print', docType: 'INVOICE' });
+      expect(vaNoIdCtrl.forwardedErr).toMatchObject({ statusCode: 403 });
+      expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
+
+      // 2. VICE_ADMIN (VIEW-only) + isDraftPreview: true only (no previewEnabled, no docId) -> 403, 0 fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(viceAdminViewOnly, {
+          mode: 'print',
+          docType: 'INVOICE',
+          isDraftPreview: true,
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      const vaDraftOnlyCtrl = await runController(viceAdminViewOnly, {
+        mode: 'print',
+        docType: 'INVOICE',
+        isDraftPreview: 'true',
+      });
+      expect(vaDraftOnlyCtrl.forwardedErr).toMatchObject({ statusCode: 403 });
+      expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
+
+      // 3. VICE_ADMIN (VIEW-only) + previewEnabled: true (no docId, lacks COMPANY:EDIT) -> 403, 0 fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(viceAdminViewOnly, {
+          mode: 'print',
+          docType: 'INVOICE',
+          previewEnabled: true,
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
+
+      // 4. Whitespace / empty / non-string docId -> 400 BEFORE any DB, snapshot, or decryption access
+      for (const badDocId of [' ', '   ', '', 123 as any, ['inv-1'] as any, null as any]) {
+        resetProtectedCounters();
+        await expect(
+          CompanyService.getCompanyBankDetails(viceAdminViewOnly, {
+            mode: 'print',
+            docType: 'INVOICE',
+            docId: badDocId,
+          })
+        ).rejects.toMatchObject({ statusCode: 400 });
+        const ctrlBadId = await runController(viceAdminViewOnly, {
+          mode: 'print',
+          docType: 'INVOICE',
+          docId: badDocId,
+        });
+        expect(ctrlBadId.forwardedErr).toMatchObject({ statusCode: 400 });
+        expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+        expect(snapshotSpy).toHaveBeenCalledTimes(0);
+        expect(decryptSpy).toHaveBeenCalledTimes(0);
+        expect(settingFindSpy).toHaveBeenCalledTimes(0);
+      }
+
+      // 5. Non-boolean previewEnabled / isDraftPreview -> 400 BEFORE any DB, snapshot, or decryption access
+      for (const badBool of ['true', 'false', '1', 1, {}, [], null]) {
+        resetProtectedCounters();
+        await expect(
+          CompanyService.getCompanyBankDetails(superAdmin, {
+            mode: 'print',
+            docType: 'INVOICE',
+            previewEnabled: badBool as any,
+          })
+        ).rejects.toMatchObject({ statusCode: 400 });
+        await expect(
+          CompanyService.getCompanyBankDetails(superAdmin, {
+            mode: 'print',
+            docType: 'INVOICE',
+            isDraftPreview: badBool as any,
+          })
+        ).rejects.toMatchObject({ statusCode: 400 });
+        expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+        expect(snapshotSpy).toHaveBeenCalledTimes(0);
+        expect(decryptSpy).toHaveBeenCalledTimes(0);
+        expect(settingFindSpy).toHaveBeenCalledTimes(0);
+      }
+      for (const badQueryBool of ['1', '0', 'yes', 'TRUE', ['true']]) {
+        resetProtectedCounters();
+        const ctrlBadPrev = await runController(superAdmin, {
+          mode: 'print',
+          docType: 'INVOICE',
+          previewEnabled: badQueryBool,
+        });
+        expect(ctrlBadPrev.forwardedErr).toMatchObject({ statusCode: 400 });
+        const ctrlBadDraft = await runController(superAdmin, {
+          mode: 'print',
+          docType: 'INVOICE',
+          isDraftPreview: badQueryBool,
+        });
+        expect(ctrlBadDraft.forwardedErr).toMatchObject({ statusCode: 400 });
+        expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+        expect(snapshotSpy).toHaveBeenCalledTimes(0);
+        expect(decryptSpy).toHaveBeenCalledTimes(0);
+      }
+
+      // 6. COMPANY:EDIT-only actor + persisted docId (lacks INVOICE:VIEW) -> 403, 0 DB/snapshot/decryption fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(companyEditOnlyAdmin, {
+          mode: 'print',
+          docType: 'INVOICE',
+          docId: 'inv-m2-snap-on',
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      const editOnlyPersistedCtrl = await runController(companyEditOnlyAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+        docId: 'inv-m2-snap-on',
+      });
+      expect(editOnlyPersistedCtrl.forwardedErr).toMatchObject({ statusCode: 403 });
+      expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
+
+      // 7. EMPLOYEE -> 403 across both persisted and sample paths, 0 protected fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(employee, {
+          mode: 'print',
+          docType: 'INVOICE',
+          docId: 'inv-m2-snap-on',
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        CompanyService.getCompanyBankDetails(employee, {
+          mode: 'print',
+          docType: 'INVOICE',
+          previewEnabled: true,
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      expect(invoiceFindSpy).toHaveBeenCalledTimes(0);
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
+
+      // 8. Cross-tenant persisted docId -> 403, 0 snapshot/decryption fetches
+      resetProtectedCounters();
+      await expect(
+        CompanyService.getCompanyBankDetails(viceAdminViewOnly, {
+          mode: 'print',
+          docType: 'INVOICE',
+          docId: 'inv-m2-tenant-b',
+        })
+      ).rejects.toMatchObject({ statusCode: 403 });
+      expect(invoiceFindSpy).toHaveBeenCalledTimes(1);
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+
+      // 9. VICE_ADMIN (VIEW-only) + valid same-tenant persisted docId -> 200 (honors snapshot)
+      resetProtectedCounters();
+      const vaValidCtrl = await runController(viceAdminViewOnly, {
+        mode: 'print',
+        docType: 'INVOICE',
+        docId: 'inv-m2-snap-on',
+      });
+      expect(vaValidCtrl.forwardedErr).toBeNull();
+      expect(vaValidCtrl.statusCode).toBe(200);
+      expect(vaValidCtrl.jsonBody.bankDetails?.source).toBe('SNAPSHOT');
+      expect(vaValidCtrl.jsonBody.bankDetails?.accountNumber).toBe('50200012345678');
+
+      // 10. SUPER_ADMIN + valid persisted docId -> 200
+      const saValidCtrl = await runController(superAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+        docId: 'inv-m2-snap-on',
+      });
+      expect(saValidCtrl.forwardedErr).toBeNull();
+      expect(saValidCtrl.statusCode).toBe(200);
+      expect(saValidCtrl.jsonBody.bankDetails?.accountNumber).toBe('50200012345678');
+
+      // 11. SUPER_ADMIN + explicit no-ID designer sample (previewEnabled=true) -> 200
+      const saSampleCtrl = await runController(superAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+        previewEnabled: 'true',
+      });
+      expect(saSampleCtrl.forwardedErr).toBeNull();
+      expect(saSampleCtrl.statusCode).toBe(200);
+      expect(saSampleCtrl.jsonBody.bankDetails?.accountNumber).toBe('50200012345678');
+
+      // 12. COMPANY:EDIT-only + explicit no-ID designer sample (previewEnabled=true) -> 200
+      const editOnlySampleCtrl = await runController(companyEditOnlyAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+        previewEnabled: 'true',
+      });
+      expect(editOnlySampleCtrl.forwardedErr).toBeNull();
+      expect(editOnlySampleCtrl.statusCode).toBe(200);
+      expect(editOnlySampleCtrl.jsonBody.bankDetails?.accountNumber).toBe('50200012345678');
+
+      // 13. SUPER_ADMIN + no-ID without previewEnabled -> 403, 0 protected fetches
+      resetProtectedCounters();
+      const saNoFlagCtrl = await runController(superAdmin, {
+        mode: 'print',
+        docType: 'INVOICE',
+      });
+      expect(saNoFlagCtrl.forwardedErr).toMatchObject({ statusCode: 403 });
+      expect(snapshotSpy).toHaveBeenCalledTimes(0);
+      expect(decryptSpy).toHaveBeenCalledTimes(0);
+      expect(settingFindSpy).toHaveBeenCalledTimes(0);
     });
   });
 });

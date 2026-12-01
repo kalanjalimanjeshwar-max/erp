@@ -26,10 +26,14 @@ import {
   FormattedBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
+  isEffectiveDraftPreview,
+  resolveBankDetailsLayoutGeometry,
+  ResolvedBankDetailsGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
-  resolvePaymentQrDisplaySizeMm,
+  resolvePaymentQrLayoutGeometry,
+  ResolvedPaymentQrGeometry,
   resolvePrintableBankDetails,
   shouldDisplayPaymentQr,
 } from '../../shared/export/document-branding.ts';
@@ -70,7 +74,13 @@ export interface ImageExportVisibility {
   showFooter: boolean;
 }
 
-export type TextMeasurerPt = (text: string, fontPt: number, bold?: boolean) => number;
+export type BankDetailsFontWeight = '400' | '500' | '600' | '700';
+
+export type TextMeasurerPt = (
+  text: string,
+  fontPt: number,
+  boldOrWeight?: boolean | BankDetailsFontWeight
+) => number;
 
 export interface PlannedImagePage<TLine = unknown> {
   pageNumber: number;
@@ -81,6 +91,8 @@ export interface PlannedImagePage<TLine = unknown> {
   includeBankBottomRight: boolean;
   includeBankAboveTerms: boolean;
   includeBankBelowTerms: boolean;
+  includeBankBelowSignature?: boolean;
+  includeQrAboveTerms?: boolean;
   notesHeading: boolean;
   notesLines: string[];
   termsHeading: boolean;
@@ -97,10 +109,14 @@ export interface ImagePagePlan<TLine = unknown> {
   widthPx: number;
   heightPx: number;
   effectiveShowQr: boolean;
+  effectiveIsDraftPreview: boolean;
   qrReservedPt: number;
+  qrStackedAboveSignature: boolean;
+  qrGeometry: ResolvedPaymentQrGeometry;
   effectiveShowBankDetails: boolean;
   bankDetailsPosition: BankDetailsPosition | null;
   bankReservedPt: number;
+  bankGeometry: ResolvedBankDetailsGeometry;
   visibility: ImageExportVisibility;
   columns: ImageExportColumnSpec[];
   pages: PlannedImagePage<TLine>[];
@@ -117,6 +133,153 @@ function mmToPx(mm: number, dpi: number): number {
   return Math.round((mm / MM_PER_INCH) * dpi);
 }
 
+/**
+ * Resolves a safe canvas Y position in pixels for custom visual `yMm` coordinates:
+ * - Never applies Page-1 Designer absolute `yMm` onto continuation pages of multi-page documents.
+ * - Never jumps downward past `footerTopPx - boxHPx - reservedBelowPx`, preventing Notes/Terms
+ *   truncation and Footer/Signature overlap.
+ */
+export function computeSafeCanvasTargetY(params: {
+  isSinglePage: boolean;
+  currentYPx: number;
+  targetYPx: number;
+  boxHPx: number;
+  footerTopPx: number;
+  reservedBelowPx: number;
+}): number {
+  if (!params.isSinglePage) {
+    return params.currentYPx;
+  }
+  const maxSafeY = params.footerTopPx - params.boxHPx - Math.max(0, params.reservedBelowPx);
+  if (params.targetYPx >= params.currentYPx && maxSafeY >= params.currentYPx) {
+    return Math.min(params.targetYPx, maxSafeY);
+  }
+  return params.currentYPx;
+}
+
+export interface ResolvedCanvasBankBoxGeometry {
+  bankBoxWidth: number;
+  bankBoxX: number;
+  bankStandaloneWidth: number;
+  bankBesideWidth: number;
+  bankMinH: number;
+  totalsWidth: number;
+  totalsX: number;
+}
+
+export interface MeasuredBankDetailsBox {
+  bodyPt: number;
+  headPt: number;
+  bodyWeight: BankDetailsFontWeight;
+  align: 'left' | 'center' | 'right';
+  headingLines: string[];
+  wrappedBankLines: string[];
+  headStep: number;
+  rowStep: number;
+  contentH: number;
+  bankH: number;
+}
+
+/**
+ * Shared Bank Details horizontal box geometry (X, nominal width, standalone width,
+ * and clamped `beside-totals` width) used identically by BOTH `planImageExportPages()`
+ * and `generateDocumentImageExport()` so line wrapping and vertical height cannot diverge.
+ */
+export function resolveCanvasBankBoxGeometry(params: {
+  bankGeo: ResolvedBankDetailsGeometry;
+  left: number;
+  right: number;
+  contentWidth: number;
+  toUnitFromMm: (mmVal: number) => number;
+  toUnitFromPt: (ptVal: number) => number;
+}): ResolvedCanvasBankBoxGeometry {
+  const { bankGeo, left, right, contentWidth, toUnitFromMm, toUnitFromPt } = params;
+  const minW = toUnitFromPt(72);
+  const gap = toUnitFromPt(8);
+  const bankBoxWidth = bankGeo.useCustomVisualGeometry
+    ? Math.min(contentWidth, Math.max(minW, toUnitFromMm(bankGeo.widthMm)))
+    : contentWidth * 0.5;
+  const bankBoxX = bankGeo.useCustomVisualGeometry
+    ? Math.max(left, Math.min(right - bankBoxWidth, toUnitFromMm(bankGeo.xMm)))
+    : left;
+  const totalsWidth = contentWidth * 0.45;
+  const totalsX = right - totalsWidth;
+  const bankBesideWidth = bankGeo.useCustomVisualGeometry
+    ? Math.min(bankBoxWidth, Math.max(minW, totalsX - bankBoxX - gap))
+    : contentWidth * 0.5;
+  const bankStandaloneWidth = bankGeo.useCustomVisualGeometry ? bankBoxWidth : contentWidth;
+  const bankMinH = bankGeo.useCustomVisualGeometry ? toUnitFromMm(bankGeo.heightMm) : 0;
+
+  return {
+    bankBoxWidth,
+    bankBoxX,
+    bankStandaloneWidth,
+    bankBesideWidth,
+    bankMinH,
+    totalsWidth,
+    totalsX,
+  };
+}
+
+/**
+ * Shared Bank Details box measurement helper used by BOTH `planImageExportPages()` (in pt)
+ * and `generateDocumentImageExport()` (in px). Applies the exact configured typography
+ * (font size, font weight `'400' | '500' | '600' | '700'`, line height, alignment, padding,
+ * and minimum box height) so planned reservations match actual rendered canvas output.
+ */
+export function measureBankDetailsBoxLayout(params: {
+  block: FormattedBankDetailsBlock;
+  boxWidth: number;
+  bankGeo: ResolvedBankDetailsGeometry;
+  bankMinH: number;
+  toUnitFromPt: (ptVal: number) => number;
+  wrapText: (
+    text: string,
+    maxWidth: number,
+    fontPt: number,
+    weight: BankDetailsFontWeight
+  ) => string[];
+}): MeasuredBankDetailsBox {
+  const { block, boxWidth, bankGeo, bankMinH, toUnitFromPt, wrapText } = params;
+  const innerW = Math.max(toUnitFromPt(48), boxWidth - toUnitFromPt(14));
+  const bodyPt = bankGeo.useCustomVisualGeometry ? bankGeo.typography.fontSizePt : 8;
+  const headPt = bankGeo.useCustomVisualGeometry ? Math.max(6.5, bodyPt - 0.5) : 7.5;
+  const rawWeight = bankGeo.useCustomVisualGeometry ? bankGeo.typography.fontWeight : '400';
+  const bodyWeight: BankDetailsFontWeight =
+    rawWeight === '700' || rawWeight === '600' || rawWeight === '500' ? rawWeight : '400';
+  const align = bankGeo.useCustomVisualGeometry ? bankGeo.align : 'left';
+
+  const headingLines = wrapText(block.heading.toUpperCase(), innerW, headPt, '700');
+  const wrappedBankLines = block.rows.flatMap((row) =>
+    wrapText(`${row.label}: ${row.value}`, innerW, bodyPt, bodyWeight)
+  );
+  const headStep = toUnitFromPt(headPt + 3);
+  const rowStep = toUnitFromPt(
+    Math.max(
+      10.5,
+      bodyPt * (bankGeo.useCustomVisualGeometry ? bankGeo.typography.lineHeight : 1.35)
+    )
+  );
+  const contentH =
+    toUnitFromPt(12) +
+    Math.max(1, headingLines.length) * headStep +
+    wrappedBankLines.length * rowStep;
+  const bankH = Math.max(bankMinH, contentH);
+
+  return {
+    bodyPt,
+    headPt,
+    bodyWeight,
+    align,
+    headingLines,
+    wrappedBankLines,
+    headStep,
+    rowStep,
+    contentH,
+    bankH,
+  };
+}
+
 function formatLabel(
   key: DocumentPrintLabelKey,
   lang: DocumentLanguage
@@ -130,7 +293,11 @@ function formatLabel(
  * (e.g., deterministic unit tests in Node). Slightly overestimates wide/non-Latin glyphs so
  * planned pagination never clips or overflows into the footer.
  */
-export function defaultMeasureTextPt(text: string, fontPt: number, bold = false): number {
+export function defaultMeasureTextPt(
+  text: string,
+  fontPt: number,
+  boldOrWeight: boolean | BankDetailsFontWeight = false
+): number {
   if (!text) return 0;
   let units = 0;
   for (let i = 0; i < text.length; i++) {
@@ -152,7 +319,15 @@ export function defaultMeasureTextPt(text: string, fontPt: number, bold = false)
       units += 0.56;
     }
   }
-  return units * fontPt * (bold ? 1.07 : 1.0);
+  const weightFactor =
+    boldOrWeight === true || boldOrWeight === '700'
+      ? 1.07
+      : boldOrWeight === '600'
+      ? 1.04
+      : boldOrWeight === '500'
+      ? 1.02
+      : 1.0;
+  return units * fontPt * weightFactor;
 }
 
 /**
@@ -357,11 +532,12 @@ export function planImageExportPages(
     copyLabel,
     includePaymentQr,
   } = context;
+  const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
   const { effectiveProfile, layout } = resolveDocumentEffectiveBranding(
     docPayload,
     context.companyProfile,
     layoutOverride,
-    isDraftPreview
+    effectiveDraftPreview
   );
 
   const measurePt: TextMeasurerPt = options?.measureTextPt || defaultMeasureTextPt;
@@ -426,7 +602,7 @@ export function planImageExportPages(
 
   // Compute exact Page 1 header & party box height in points
   let page1StartY = topPt;
-  if (layout.headerText || isDraftPreview || resolvedCopyLabel) {
+  if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
     page1StartY += 20;
   }
 
@@ -547,42 +723,54 @@ export function planImageExportPages(
     layout,
     companyBankDetails: context.companyBankDetails,
     bankAccount,
-    isDraftPreview,
+    isDraftPreview: effectiveDraftPreview,
   });
   const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
-  const bankW = contentWidthPt * 0.5;
+  const bankGeo = resolveBankDetailsLayoutGeometry(layout);
+  const bankBoxGeoPt = resolveCanvasBankBoxGeometry({
+    bankGeo,
+    left: leftPt,
+    right: rightPt,
+    contentWidth: contentWidthPt,
+    toUnitFromMm: mmToPt,
+    toUnitFromPt: (v) => v,
+  });
 
-  const measureBankBlockPt = (block: FormattedBankDetailsBlock, boxW: number): number => {
-    const innerW = Math.max(48, boxW - 14);
-    const headingLines = wrapTextByWidth(block.heading.toUpperCase(), innerW, (s) =>
-      measurePt(s, 7.5, true)
-    );
-    const wrappedRowsCount = block.rows.reduce(
-      (sum, row) =>
-        sum +
-        Math.max(
-          1,
-          wrapTextByWidth(`${row.label}: ${row.value}`, innerW, (s) => measurePt(s, 8, false)).length
-        ),
-      0
-    );
-    return 12 + Math.max(1, headingLines.length) * 10.5 + wrappedRowsCount * 11.5;
-  };
+  const measureBankBlockPt = (block: FormattedBankDetailsBlock, boxW: number): number =>
+    measureBankDetailsBoxLayout({
+      block,
+      boxWidth: boxW,
+      bankGeo,
+      bankMinH: bankBoxGeoPt.bankMinH,
+      toUnitFromPt: (v) => v,
+      wrapText: (text, maxW, fontPt, weight) =>
+        wrapTextByWidth(text, maxW, (s) => measurePt(s, fontPt, weight)),
+    }).bankH;
 
   const bankPos = bankBlock ? bankBlock.position : null;
+  const bankZone = bankBlock ? bankGeo.placementZone : null;
   const bankLeftH =
-    bankBlock && bankPos === 'bottom-left' ? measureBankBlockPt(bankBlock, bankW) : 0;
+    bankBlock && bankZone === 'beside-totals'
+      ? measureBankBlockPt(bankBlock, bankBoxGeoPt.bankBesideWidth)
+      : 0;
   const bankBottomRightH =
-    bankBlock && bankPos === 'bottom-right' ? measureBankBlockPt(bankBlock, bankW) + 10 : 0;
+    bankBlock && bankZone === 'below-totals'
+      ? measureBankBlockPt(bankBlock, bankBoxGeoPt.bankBoxWidth) + 10
+      : 0;
   const bankAboveTermsH =
-    bankBlock && bankPos === 'above-terms'
-      ? measureBankBlockPt(bankBlock, contentWidthPt) + 10
+    bankBlock && bankZone === 'above-terms'
+      ? measureBankBlockPt(bankBlock, bankBoxGeoPt.bankStandaloneWidth) + 10
       : 0;
   const bankBelowTermsH =
-    bankBlock && bankPos === 'below-terms'
-      ? measureBankBlockPt(bankBlock, contentWidthPt) + 10
+    bankBlock && bankZone === 'below-terms'
+      ? measureBankBlockPt(bankBlock, bankBoxGeoPt.bankStandaloneWidth) + 10
       : 0;
-  const bankReservedPt = bankLeftH + bankBottomRightH + bankAboveTermsH + bankBelowTermsH;
+  const bankBelowSigH =
+    bankBlock && bankZone === 'below-signature'
+      ? measureBankBlockPt(bankBlock, bankBoxGeoPt.bankStandaloneWidth) + 10
+      : 0;
+  const bankReservedPt =
+    bankLeftH + bankBottomRightH + bankAboveTermsH + bankBelowTermsH + bankBelowSigH;
 
   let totalsBoxH = 0;
   if (visibility.showFinancialTotals) {
@@ -608,16 +796,25 @@ export function planImageExportPages(
       : [];
 
   // QR visibility & space reservation strictly honors shouldDisplayPaymentQr(...)
+  const qrGeo = resolvePaymentQrLayoutGeometry(layout);
   const qrSource = resolveQrSourceFromContext(context, layout, effectiveProfile);
   const effectiveShowQr = shouldDisplayPaymentQr({
     document: docPayload,
     layout,
     qrSource,
     includePaymentQrOverride: includePaymentQr,
+    isDraftPreview: effectiveDraftPreview,
   });
-  const qrSizePt = mmToPt(resolvePaymentQrDisplaySizeMm(layout.paymentQrSize));
-  const qrBoxH = effectiveShowQr ? qrSizePt + 12 + 14 : 0;
-  const qrPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
+  const qrWidthPt = mmToPt(qrGeo.widthMm);
+  const qrHeightPt = mmToPt(qrGeo.heightMm);
+  const qrBoxWPt = effectiveShowQr ? Math.min(contentWidthPt, Math.max(qrWidthPt + 12, 76)) : 0;
+  const qrBoxH = effectiveShowQr ? qrHeightPt + 12 + 14 : 0;
+  const qrAboveTermsH = effectiveShowQr && qrGeo.placementZone === 'above-terms' ? qrBoxH + 10 : 0;
+  const qrPreferredXPt = qrGeo.useCustomVisualGeometry
+    ? Math.max(leftPt, Math.min(rightPt - qrBoxWPt, mmToPt(qrGeo.xMm)))
+    : qrGeo.derivedHorizontalPosition === 'left'
+    ? leftPt
+    : rightPt - qrBoxWPt;
 
   const sigTitle =
     layout.signatoryTitle || effectiveProfile?.documentBranding?.signatureTitle || '';
@@ -630,19 +827,30 @@ export function planImageExportPages(
     sigBlockH = Math.max(sy, hasSeal ? 48 : 0);
   }
 
+  const sigBoxWPt = 130;
+  const sealReservePt = hasSeal && visibility.showSeal ? 56 : 0;
+  const leftmostSigOrSealXPt = rightPt - sigBoxWPt - sealReservePt;
+  const qrCollidesWithSigOrSeal =
+    effectiveShowQr &&
+    visibility.showSignatureBlock &&
+    qrGeo.placementZone === 'beside-signature' &&
+    qrPreferredXPt + qrBoxWPt + 8 > leftmostSigOrSealXPt;
+
+  const qrInSigSection = effectiveShowQr && qrGeo.placementZone !== 'above-terms';
   const qrReservedPt = effectiveShowQr
-    ? qrPos === 'bottom-right' && visibility.showSignatureBlock
+    ? (qrGeo.placementZone === 'above-signature' || qrCollidesWithSigOrSeal) &&
+      visibility.showSignatureBlock
       ? qrBoxH + 10
       : qrBoxH
     : 0;
 
   let qrAndSigBlockH = 0;
-  if (effectiveShowQr && visibility.showSignatureBlock) {
+  if (qrInSigSection && visibility.showSignatureBlock) {
     qrAndSigBlockH =
-      qrPos === 'bottom-right'
-        ? qrBoxH + 10 + sigBlockH + 8
-        : Math.max(qrBoxH, sigBlockH) + 8;
-  } else if (effectiveShowQr) {
+      qrGeo.placementZone === 'beside-signature' && !qrCollidesWithSigOrSeal
+        ? Math.max(qrBoxH, sigBlockH) + 8
+        : qrBoxH + 10 + sigBlockH + 8;
+  } else if (qrInSigSection) {
     qrAndSigBlockH = qrBoxH + 8;
   } else if (visibility.showSignatureBlock) {
     qrAndSigBlockH = sigBlockH + 8;
@@ -654,6 +862,8 @@ export function planImageExportPages(
     includeBankBottomRight: boolean;
     includeBankAboveTerms: boolean;
     includeBankBelowTerms: boolean;
+    includeBankBelowSignature: boolean;
+    includeQrAboveTerms: boolean;
     notesHeading: boolean;
     notesLines: string[];
     termsHeading: boolean;
@@ -668,6 +878,8 @@ export function planImageExportPages(
     includeBankBottomRight: false,
     includeBankAboveTerms: false,
     includeBankBelowTerms: false,
+    includeBankBelowSignature: false,
+    includeQrAboveTerms: false,
     notesHeading: false,
     notesLines: [],
     termsHeading: false,
@@ -759,6 +971,13 @@ export function planImageExportPages(
     activePage.cursorPt += bankAboveTermsH;
   }
 
+  // 2d. Place Payment QR (above-terms) if positioned above Terms in Designer
+  if (qrAboveTermsH > 0) {
+    ensureSpaceOrNewPage(qrAboveTermsH);
+    activePage.includeQrAboveTerms = true;
+    activePage.cursorPt += qrAboveTermsH;
+  }
+
   // 3. Place Notes (paginating line-by-line if long)
   if (notesWrappedLines.length > 0) {
     const lineH = 10.5;
@@ -819,6 +1038,13 @@ export function planImageExportPages(
     activePage.cursorPt += qrAndSigBlockH;
   }
 
+  // 6. Place Bank Details (below-signature) if positioned below Signature in Designer
+  if (bankBelowSigH > 0) {
+    ensureSpaceOrNewPage(bankBelowSigH);
+    activePage.includeBankBelowSignature = true;
+    activePage.cursorPt += bankBelowSigH;
+  }
+
   const totalPages = pages.length;
   return {
     widthMm,
@@ -827,10 +1053,17 @@ export function planImageExportPages(
     widthPx,
     heightPx,
     effectiveShowQr,
+    effectiveIsDraftPreview: effectiveDraftPreview,
     qrReservedPt,
+    qrStackedAboveSignature:
+      effectiveShowQr &&
+      visibility.showSignatureBlock &&
+      (qrGeo.placementZone === 'above-signature' || qrCollidesWithSigOrSeal),
+    qrGeometry: qrGeo,
     effectiveShowBankDetails: Boolean(bankBlock),
     bankDetailsPosition: bankPos,
     bankReservedPt,
+    bankGeometry: bankGeo,
     visibility,
     columns,
     pages: pages.map((p, idx) => ({
@@ -842,6 +1075,8 @@ export function planImageExportPages(
         p.includeBankBottomRight ||
         p.includeBankAboveTerms ||
         p.includeBankBelowTerms ||
+        p.includeBankBelowSignature ||
+        p.includeQrAboveTerms ||
         p.notesLines.length > 0 ||
         p.termsLines.length > 0 ||
         p.includeQrAndSignature ||
@@ -850,6 +1085,8 @@ export function planImageExportPages(
       includeBankBottomRight: p.includeBankBottomRight,
       includeBankAboveTerms: p.includeBankAboveTerms,
       includeBankBelowTerms: p.includeBankBelowTerms,
+      includeBankBelowSignature: p.includeBankBelowSignature,
+      includeQrAboveTerms: p.includeQrAboveTerms,
       notesHeading: p.notesHeading,
       notesLines: p.notesLines,
       termsHeading: p.termsHeading,
@@ -878,18 +1115,19 @@ export function packageRenderedImagePages(
 } {
   const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
   const ext = format === 'png' ? 'png' : 'jpg';
+  const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
 
   if (pageBuffers.length <= 1) {
     return {
       bytes: pageBuffers[0] || new Uint8Array(0),
-      fileName: buildExportFileName(docPayload, ext, isDraftPreview),
+      fileName: buildExportFileName(docPayload, ext, effectiveDraftPreview),
       mimeType,
       pageCount: Math.max(1, pageBuffers.length),
       isZip: false,
     };
   }
 
-  const baseFileName = buildExportFileName(docPayload, ext, isDraftPreview).replace(
+  const baseFileName = buildExportFileName(docPayload, ext, effectiveDraftPreview).replace(
     new RegExp(`\\.${ext}$`),
     ''
   );
@@ -989,11 +1227,12 @@ export async function generateDocumentImageExport(
     copyLabel,
     includePaymentQr,
   } = context;
+  const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
   const { effectiveProfile, layout } = resolveDocumentEffectiveBranding(
     docPayload,
     context.companyProfile,
     layoutOverride,
-    isDraftPreview
+    effectiveDraftPreview
   );
 
   const dpi = options.quality === 'high' ? 300 : 150;
@@ -1006,8 +1245,14 @@ export async function generateDocumentImageExport(
   const measureCanvas = document.createElement('canvas');
   const measureCtx = measureCanvas.getContext('2d');
   const canvasMeasurePt: TextMeasurerPt = measureCtx
-    ? (text: string, fontPt: number, bold = false) => {
-        measureCtx.font = `${bold ? 700 : 400} ${pt(fontPt)}px ${sansFont}`;
+    ? (text: string, fontPt: number, boldOrWeight = false) => {
+        const weightStr =
+          typeof boldOrWeight === 'string'
+            ? boldOrWeight
+            : boldOrWeight
+            ? '700'
+            : '400';
+        measureCtx.font = `${weightStr} ${pt(fontPt)}px ${sansFont}`;
         return measureCtx.measureText(text).width / scale;
       }
     : defaultMeasureTextPt;
@@ -1043,6 +1288,7 @@ export async function generateDocumentImageExport(
     layout,
     qrSource: resolvedPaymentQrUrl,
     includePaymentQrOverride: includePaymentQr,
+    isDraftPreview: effectiveDraftPreview,
   });
 
   const [logoImg, sealImg, sigImg, qrImg] = await Promise.all([
@@ -1094,8 +1340,19 @@ export async function generateDocumentImageExport(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Unable to initialize 2D canvas context.');
 
-    const wrapForCtx = (text: string, maxWidthPx: number, fontPt: number, bold = false): string[] => {
-      ctx.font = `${bold ? 700 : 400} ${pt(fontPt)}px ${sansFont}`;
+    const wrapForCtx = (
+      text: string,
+      maxWidthPx: number,
+      fontPt: number,
+      boldOrWeight: boolean | BankDetailsFontWeight = false
+    ): string[] => {
+      const weightStr =
+        typeof boldOrWeight === 'string'
+          ? boldOrWeight
+          : boldOrWeight
+          ? '700'
+          : '400';
+      ctx.font = `${weightStr} ${pt(fontPt)}px ${sansFont}`;
       return wrapTextByWidth(text, maxWidthPx / scale, (s) => ctx.measureText(s).width / scale);
     };
 
@@ -1112,13 +1369,13 @@ export async function generateDocumentImageExport(
     let y = top;
 
     // Optional top banner / copy label
-    if (page.pageNumber === 1 && (layout.headerText || isDraftPreview || resolvedCopyLabel)) {
+    if (page.pageNumber === 1 && (layout.headerText || effectiveDraftPreview || resolvedCopyLabel)) {
       ctx.font = `600 ${pt(8)}px ${sansFont}`;
       ctx.fillStyle = '#475569';
       ctx.textBaseline = 'top';
       const parts = [
         layout.headerText || null,
-        isDraftPreview ? 'DRAFT PREVIEW' : null,
+        effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
         resolvedCopyLabel,
       ].filter(Boolean);
       ctx.fillText(parts.join('  |  '), left, y);
@@ -1530,7 +1787,7 @@ export async function generateDocumentImageExport(
       layout,
       companyBankDetails: context.companyBankDetails,
       bankAccount,
-      isDraftPreview,
+      isDraftPreview: effectiveDraftPreview,
     });
     const bankBlockForDraw = formatBankDetailsBlock(
       resolvedBankDataForDraw,
@@ -1538,53 +1795,206 @@ export async function generateDocumentImageExport(
       layout.language
     );
 
+    const bankGeo = plan.bankGeometry;
+    const qrGeo = plan.qrGeometry;
+    const bankBoxGeoPx = resolveCanvasBankBoxGeometry({
+      bankGeo,
+      left,
+      right,
+      contentWidth: contentW,
+      toUnitFromMm: (mmVal) => pt(mmToPt(mmVal)),
+      toUnitFromPt: pt,
+    });
+    const bankBoxWidthPx = bankBoxGeoPx.bankBoxWidth;
+    const bankBoxXPx = bankBoxGeoPx.bankBoxX;
+    const bankMinHPx = bankBoxGeoPx.bankMinH;
+
+    const isSinglePageCanvas = page.pageNumber === 1 && page.totalPages === 1;
+    const bankStandaloneWidthPx = bankBoxGeoPx.bankStandaloneWidth;
+
+    const measureCanvasBankBox = (block: FormattedBankDetailsBlock, bw: number) =>
+      measureBankDetailsBoxLayout({
+        block,
+        boxWidth: bw,
+        bankGeo,
+        bankMinH: bankMinHPx,
+        toUnitFromPt: pt,
+        wrapText: (text, maxW, fontPt, weight) => wrapForCtx(text, maxW, fontPt, weight),
+      });
+
+    const qrImgWPx = mm(qrGeo.widthMm);
+    const qrImgHPx = mm(qrGeo.heightMm);
+    const qrBoxPad = pt(6);
+    const qrBoxW = Math.min(contentW, Math.max(qrImgWPx + qrBoxPad * 2, pt(76)));
+    const qrBoxH = showQr && qrImg ? qrImgHPx + qrBoxPad * 2 + pt(14) : 0;
+    const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
+    const qrPreferredXPx = qrGeo.useCustomVisualGeometry
+      ? Math.max(left, Math.min(right - qrBoxW, mm(qrGeo.xMm)))
+      : qrGeo.derivedHorizontalPosition === 'left'
+      ? left
+      : right - qrBoxW;
+
+    const sigBoxWPx = pt(130);
+    const sigXPx = right - sigBoxWPx;
+    const leftmostSigOrSealXPx =
+      sealImg && visibility.showSeal ? sigXPx - pt(56) : sigXPx;
+    const qrInSigSectionCanvas = Boolean(showQr && qrImg && qrGeo.placementZone !== 'above-terms');
+    const qrCollidesWithSigOrSealCanvas = Boolean(
+      qrInSigSectionCanvas &&
+        visibility.showSignatureBlock &&
+        qrGeo.placementZone === 'beside-signature' &&
+        (plan.qrStackedAboveSignature || qrPreferredXPx + qrBoxW + pt(8) > leftmostSigOrSealXPx)
+    );
+    const qrStackedWithSigCanvas = Boolean(
+      qrInSigSectionCanvas &&
+        visibility.showSignatureBlock &&
+        (qrGeo.placementZone === 'above-signature' ||
+          qrGeo.placementZone === 'below-signature' ||
+          qrCollidesWithSigOrSealCanvas)
+    );
+
+    const sigTitleForBudget =
+      layout.signatoryTitle || effectiveProfile?.documentBranding?.signatureTitle || '';
+    const sigPlannedPx = (() => {
+      if (!visibility.showSignatureBlock) return 0;
+      let sy = sigImg && visibility.showSignature ? pt(33) : pt(24);
+      if (visibility.showSignatoryLabels) {
+        sy += pt(4 + 11 + (sigTitleForBudget ? 10 : 0));
+      }
+      return Math.max(sy, sealImg && visibility.showSeal ? pt(48) : 0);
+    })();
+
+    const notesPlannedPx =
+      page.notesLines.length > 0
+        ? (page.notesHeading ? pt(10) : 0) + page.notesLines.length * pt(10.5) + pt(5)
+        : 0;
+    const termsPlannedPx =
+      visibility.showTermsAndConditions && page.termsLines.length > 0
+        ? (page.termsHeading ? pt(10) : 0) + page.termsLines.length * pt(10.5) + pt(8)
+        : 0;
+    const bankBelowTermsPlannedPx =
+      page.includeBankBelowTerms && bankBlockForDraw
+        ? measureCanvasBankBox(bankBlockForDraw, bankStandaloneWidthPx).bankH + pt(10)
+        : 0;
+    const bankBelowSigPlannedPx =
+      page.includeBankBelowSignature && bankBlockForDraw
+        ? measureCanvasBankBox(bankBlockForDraw, bankStandaloneWidthPx).bankH + pt(10)
+        : 0;
+    const qrAndSigPlannedPx = !page.includeQrAndSignature
+      ? 0
+      : qrInSigSectionCanvas && visibility.showSignatureBlock
+        ? qrStackedWithSigCanvas
+          ? qrBoxH + pt(10) + sigPlannedPx + pt(8)
+          : Math.max(qrBoxH, sigPlannedPx) + pt(8)
+        : qrInSigSectionCanvas
+          ? qrBoxH + pt(8)
+          : visibility.showSignatureBlock
+            ? sigPlannedPx + pt(8)
+            : 0;
+
+    const resolveSafeCanvasTargetY = (
+      targetMm: number,
+      boxHPx: number,
+      reservedBelowPx = 0
+    ): number =>
+      computeSafeCanvasTargetY({
+        isSinglePage: isSinglePageCanvas,
+        currentYPx: y,
+        targetYPx: mm(targetMm),
+        boxHPx,
+        footerTopPx,
+        reservedBelowPx,
+      });
+
     const drawCanvasBankBox = (
       block: FormattedBankDetailsBlock,
       bx: number,
       byStart: number,
       bw: number
     ): number => {
-      const innerW = Math.max(pt(48), bw - pt(14));
-      const headingLines = wrapForCtx(block.heading.toUpperCase(), innerW, 7.5, true);
-      const wrappedBankLines = block.rows.flatMap((row) =>
-        wrapForCtx(`${row.label}: ${row.value}`, innerW, 8, false)
-      );
-      const bankH =
-        pt(12) +
-        Math.max(1, headingLines.length) * pt(10.5) +
-        wrappedBankLines.length * pt(11.5);
+      const measured = measureCanvasBankBox(block, bw);
+      const {
+        bodyPt,
+        headPt,
+        bodyWeight,
+        align,
+        headingLines,
+        wrappedBankLines,
+        headStep,
+        rowStep,
+        bankH,
+      } = measured;
       ctx.fillStyle = '#f8fafc';
       ctx.strokeStyle = '#cbd5e1';
       ctx.lineWidth = Math.max(1, pt(0.75));
       ctx.fillRect(bx, byStart, bw, bankH);
       ctx.strokeRect(bx, byStart, bw, bankH);
 
+      const textAnchorX =
+        align === 'center' ? bx + bw / 2 : align === 'right' ? bx + bw - pt(7) : bx + pt(7);
+      ctx.textAlign = align;
+
       let by = byStart + pt(6);
-      ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
+      ctx.font = `700 ${pt(headPt)}px ${sansFont}`;
       ctx.fillStyle = '#475569';
       for (const hl of headingLines) {
-        ctx.fillText(hl, bx + pt(7), by);
-        by += pt(10.5);
+        ctx.fillText(hl, textAnchorX, by);
+        by += headStep;
       }
-      ctx.font = `400 ${pt(8)}px ${sansFont}`;
+      ctx.font = `${bodyWeight} ${pt(bodyPt)}px ${sansFont}`;
       ctx.fillStyle = '#0f172a';
       for (const bl of wrappedBankLines) {
-        ctx.fillText(bl, bx + pt(7), by);
-        by += pt(11.5);
+        ctx.fillText(bl, textAnchorX, by);
+        by += rowStep;
       }
+      ctx.textAlign = 'left';
       return byStart + bankH;
     };
 
-    // Bank Details (bottom-left) & Financial Totals (planned page placement)
+    const drawQrBlock = (qx: number, qy: number) => {
+      if (!qrImg || qrBoxH <= 0) return qy;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = Math.max(1, pt(0.75));
+      ctx.fillRect(qx, qy, qrBoxW, qrBoxH);
+      ctx.strokeRect(qx, qy, qrBoxW, qrBoxH);
+      const innerW = Math.max(pt(12), qrBoxW - qrBoxPad * 2);
+      const drawW = Math.min(innerW, qrImgWPx);
+      const imgX =
+        qrGeo.align === 'left'
+          ? qx + qrBoxPad
+          : qrGeo.align === 'right'
+          ? qx + qrBoxW - qrBoxPad - drawW
+          : qx + (qrBoxW - drawW) / 2;
+      if (qrGeo.lockAspectRatio) {
+        drawContainedImage(ctx, qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx, qrGeo.align);
+      } else {
+        ctx.drawImage(qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx);
+      }
+      ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
+      ctx.fillStyle = '#334155';
+      ctx.textAlign = qrGeo.align;
+      const labelAnchorX =
+        qrGeo.align === 'left'
+          ? qx + qrBoxPad
+          : qrGeo.align === 'right'
+          ? qx + qrBoxW - qrBoxPad
+          : qx + qrBoxW / 2;
+      ctx.fillText(qrLabelText, labelAnchorX, qy + qrBoxPad + qrImgHPx + pt(3));
+      ctx.textAlign = 'left';
+      return qy + qrBoxH;
+    };
+
+    // Bank Details (beside-totals) & Financial Totals (planned page placement)
     if (page.includeBankAndTotals) {
       const summaryY = y;
-      const bankW = contentW * 0.5;
-      const totalsW = contentW * 0.45;
-      const totalsX = right - totalsW;
+      const totalsW = bankBoxGeoPx.totalsWidth;
+      const totalsX = bankBoxGeoPx.totalsX;
+      const bankBesideW = bankBoxGeoPx.bankBesideWidth;
 
       let bankEndY = summaryY;
-      if (bankBlockForDraw && bankBlockForDraw.position === 'bottom-left') {
-        bankEndY = drawCanvasBankBox(bankBlockForDraw, left, summaryY, bankW);
+      if (bankBlockForDraw && bankGeo.placementZone === 'beside-totals') {
+        bankEndY = drawCanvasBankBox(bankBlockForDraw, bankBoxXPx, summaryY, bankBesideW);
       }
 
       let totalsEndY = summaryY;
@@ -1661,13 +2071,47 @@ export async function generateDocumentImageExport(
       y = Math.min(footerTopPx, Math.max(bankEndY, totalsEndY) + pt(12));
     }
 
+    const reserveAfterPreTermsBank =
+      (page.includeQrAboveTerms && showQr && qrImg ? qrBoxH + pt(10) : 0) +
+      notesPlannedPx +
+      termsPlannedPx +
+      bankBelowTermsPlannedPx +
+      qrAndSigPlannedPx +
+      bankBelowSigPlannedPx;
+
     if (page.includeBankBottomRight && bankBlockForDraw) {
-      const bankW = contentW * 0.5;
-      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, right - bankW, y, bankW) + pt(10));
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxXPx : right - bankBoxWidthPx;
+      const bankBoxH = measureCanvasBankBox(bankBlockForDraw, bankBoxWidthPx).bankH;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeCanvasTargetY(bankGeo.yMm, bankBoxH, reserveAfterPreTermsBank + pt(10))
+        : y;
+      y = Math.min(
+        footerTopPx,
+        drawCanvasBankBox(bankBlockForDraw, bx, by, bankBoxWidthPx) + pt(10)
+      );
     }
 
     if (page.includeBankAboveTerms && bankBlockForDraw) {
-      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, left, y, contentW) + pt(10));
+      const bw = bankGeo.useCustomVisualGeometry ? bankBoxWidthPx : contentW;
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxXPx : left;
+      const bankBoxH = measureCanvasBankBox(bankBlockForDraw, bw).bankH;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeCanvasTargetY(bankGeo.yMm, bankBoxH, reserveAfterPreTermsBank + pt(10))
+        : y;
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, bx, by, bw) + pt(10));
+    }
+
+    if (page.includeQrAboveTerms && showQr && qrImg) {
+      const reserveAfterQrAboveTerms =
+        notesPlannedPx +
+        termsPlannedPx +
+        bankBelowTermsPlannedPx +
+        qrAndSigPlannedPx +
+        bankBelowSigPlannedPx;
+      const qy = qrGeo.useCustomVisualGeometry
+        ? resolveSafeCanvasTargetY(qrGeo.yMm, qrBoxH, reserveAfterQrAboveTerms + pt(10))
+        : y;
+      y = Math.min(footerTopPx, drawQrBlock(qrPreferredXPx, qy) + pt(10));
     }
 
     // Notes Slice (paginated cleanly above footerTopPx)
@@ -1707,57 +2151,54 @@ export async function generateDocumentImageExport(
     }
 
     if (page.includeBankBelowTerms && bankBlockForDraw) {
-      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, left, y, contentW) + pt(10));
+      const bw = bankGeo.useCustomVisualGeometry ? bankBoxWidthPx : contentW;
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxXPx : left;
+      const bankBoxH = measureCanvasBankBox(bankBlockForDraw, bw).bankH;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeCanvasTargetY(
+            bankGeo.yMm,
+            bankBoxH,
+            qrAndSigPlannedPx + bankBelowSigPlannedPx + pt(10)
+          )
+        : y;
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, bx, by, bw) + pt(10));
     }
 
-    // Payment QR + Signature & Seal Row (strictly non-overlapping)
+    // Payment QR + Signature & Seal Row (strictly non-overlapping against BOTH Seal and Signature)
     if (page.includeQrAndSignature) {
-      const qrSizePx = mm(resolvePaymentQrDisplaySizeMm(layout.paymentQrSize));
-      const qrBoxPad = pt(6);
-      const qrBoxW = Math.max(qrSizePx + qrBoxPad * 2, pt(76));
-      const qrBoxH = qrSizePx + qrBoxPad * 2 + pt(14);
-      const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
-      const qrPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
+      const sigBoxW = sigBoxWPx;
+      const sigX = sigXPx;
+      const qrInSig = qrInSigSectionCanvas;
+      const drawQrAboveSig =
+        qrInSig &&
+        (qrGeo.placementZone === 'above-signature' || qrCollidesWithSigOrSealCanvas);
 
-      const drawQrBlock = (qx: number, qy: number) => {
-        if (!qrImg) return qy;
-        ctx.fillStyle = '#ffffff';
-        ctx.strokeStyle = '#cbd5e1';
-        ctx.lineWidth = Math.max(1, pt(0.75));
-        ctx.fillRect(qx, qy, qrBoxW, qrBoxH);
-        ctx.strokeRect(qx, qy, qrBoxW, qrBoxH);
-        drawContainedImage(
-          ctx,
-          qrImg,
-          qx + (qrBoxW - qrSizePx) / 2,
-          qy + qrBoxPad,
-          qrSizePx,
-          qrSizePx,
-          'center'
-        );
-        ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
-        ctx.fillStyle = '#334155';
-        ctx.textAlign = 'center';
-        ctx.fillText(qrLabelText, qx + qrBoxW / 2, qy + qrBoxPad + qrSizePx + pt(3));
-        ctx.textAlign = 'left';
-        return qy + qrBoxH;
-      };
-
-      if (showQr && qrImg && qrPos === 'bottom-right' && visibility.showSignatureBlock) {
-        y = drawQrBlock(right - qrBoxW, y) + pt(10);
+      if (drawQrAboveSig) {
+        const qy = qrGeo.useCustomVisualGeometry
+          ? resolveSafeCanvasTargetY(
+              qrGeo.yMm,
+              qrBoxH,
+              sigPlannedPx + bankBelowSigPlannedPx + pt(18)
+            )
+          : y;
+        y = Math.min(footerTopPx, drawQrBlock(qrPreferredXPx, qy) + pt(10));
       }
 
       const rowStartY = y;
       let leftBlockEndY = rowStartY;
-      if (showQr && qrImg && (qrPos === 'bottom-left' || !visibility.showSignatureBlock)) {
-        const qx = qrPos === 'bottom-left' ? left : right - qrBoxW;
-        leftBlockEndY = drawQrBlock(qx, rowStartY);
+      if (
+        qrInSig &&
+        !drawQrAboveSig &&
+        (qrGeo.placementZone === 'beside-signature' || !visibility.showSignatureBlock)
+      ) {
+        const qy = qrGeo.useCustomVisualGeometry
+          ? resolveSafeCanvasTargetY(qrGeo.yMm, qrBoxH, bankBelowSigPlannedPx + pt(8))
+          : rowStartY;
+        leftBlockEndY = drawQrBlock(qrPreferredXPx, qy);
       }
 
       let rightBlockEndY = rowStartY;
       if (visibility.showSignatureBlock) {
-        const sigBoxW = pt(130);
-        const sigX = right - sigBoxW;
         let sy = rowStartY;
 
         if (sealImg && visibility.showSeal) {
@@ -1804,6 +2245,23 @@ export async function generateDocumentImageExport(
       }
 
       y = Math.max(leftBlockEndY, rightBlockEndY) + pt(8);
+
+      if (qrInSig && qrGeo.placementZone === 'below-signature' && visibility.showSignatureBlock) {
+        const qy = qrGeo.useCustomVisualGeometry
+          ? resolveSafeCanvasTargetY(qrGeo.yMm, qrBoxH, bankBelowSigPlannedPx + pt(8))
+          : y;
+        y = Math.min(footerTopPx, drawQrBlock(qrPreferredXPx, qy) + pt(8));
+      }
+    }
+
+    if (page.includeBankBelowSignature && bankBlockForDraw) {
+      const bw = bankGeo.useCustomVisualGeometry ? bankBoxWidthPx : contentW;
+      const bx = bankGeo.useCustomVisualGeometry ? bankBoxXPx : left;
+      const bankBoxH = measureCanvasBankBox(bankBlockForDraw, bw).bankH;
+      const by = bankGeo.useCustomVisualGeometry
+        ? resolveSafeCanvasTargetY(bankGeo.yMm, bankBoxH, pt(4))
+        : y;
+      y = Math.min(footerTopPx, drawCanvasBankBox(bankBlockForDraw, bx, by, bw) + pt(8));
     }
 
     // Footer & Page Counter (strictly respects visibility.showFooter)
@@ -1848,7 +2306,7 @@ export async function generateDocumentImageExport(
     docPayload,
     pageBuffers,
     options.format,
-    isDraftPreview
+    effectiveDraftPreview
   );
   return {
     blob: new Blob([packaged.bytes.buffer as ArrayBuffer], { type: packaged.mimeType }),

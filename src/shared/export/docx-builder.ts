@@ -40,6 +40,8 @@ import {
   type DocumentExportContext,
   type PrintableBankDetailsData,
   type FormattedBankDetailsBlock,
+  type ResolvedPaymentQrGeometry,
+  type ResolvedBankDetailsGeometry,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -47,9 +49,12 @@ import {
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   formatCopyLabelText,
+  isEffectiveDraftPreview,
   shouldDisplayPaymentQr,
   resolvePaymentQrDisplaySizeMm,
+  resolvePaymentQrLayoutGeometry,
   resolveBankDetailsPosition,
+  resolveBankDetailsLayoutGeometry,
   resolvePrintableBankDetails,
   formatBankDetailsBlock,
 } from './document-branding.ts';
@@ -60,6 +65,8 @@ export {
   type DocumentExportContext,
   type PrintableBankDetailsData,
   type FormattedBankDetailsBlock,
+  type ResolvedPaymentQrGeometry,
+  type ResolvedBankDetailsGeometry,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -69,7 +76,9 @@ export {
   formatCopyLabelText,
   shouldDisplayPaymentQr,
   resolvePaymentQrDisplaySizeMm,
+  resolvePaymentQrLayoutGeometry,
   resolveBankDetailsPosition,
+  resolveBankDetailsLayoutGeometry,
   resolvePrintableBankDetails,
   formatBankDetailsBlock,
 };
@@ -181,16 +190,96 @@ function detectRasterImageType(data?: Uint8Array | Buffer | null): 'png' | 'jpg'
   return null;
 }
 
+function parseRasterImageDimensions(
+  data?: Uint8Array | Buffer | null
+): { widthPx: number; heightPx: number } | null {
+  if (!data || data.length < 12) return null;
+  // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte big-endian width + 4-byte height
+  if (
+    data.length >= 24 &&
+    data[0] === 0x89 &&
+    data[1] === 0x50 &&
+    data[2] === 0x4e &&
+    data[3] === 0x47 &&
+    data[12] === 0x49 &&
+    data[13] === 0x48 &&
+    data[14] === 0x44 &&
+    data[15] === 0x52
+  ) {
+    const widthPx =
+      ((data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19]) >>> 0;
+    const heightPx =
+      ((data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23]) >>> 0;
+    return widthPx > 0 && heightPx > 0 ? { widthPx, heightPx } : null;
+  }
+
+  // JPEG: SOI (0xFFD8) followed by segments until SOF0..SOF15 (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    let offset = 2;
+    while (offset + 4 < data.length) {
+      if (data[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < data.length && data[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= data.length) break;
+      const marker = data[offset];
+      offset += 1;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        continue;
+      }
+      if (offset + 2 > data.length) break;
+      const segLen = (data[offset] << 8) | data[offset + 1];
+      if (segLen < 2 || offset + segLen > data.length) break;
+      const isSof =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+      if (isSof && segLen >= 7) {
+        const heightPx = (data[offset + 3] << 8) | data[offset + 4];
+        const widthPx = (data[offset + 5] << 8) | data[offset + 6];
+        return widthPx > 0 && heightPx > 0 ? { widthPx, heightPx } : null;
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
 function createRasterImageRun(
   data: Uint8Array | Buffer | null | undefined,
   widthMm: number,
   heightMm: number,
-  altName: string
+  altName: string,
+  options?: { lockAspectRatio?: boolean }
 ): ImageRun | null {
   const type = detectRasterImageType(data);
   if (!type || !data) return null;
-  const width = Math.max(16, Math.round((Math.max(6, widthMm) * 96) / 25.4));
-  const height = Math.max(12, Math.round((Math.max(6, heightMm) * 96) / 25.4));
+  const boxWidth = Math.max(16, Math.round((Math.max(6, widthMm) * 96) / 25.4));
+  const boxHeight = Math.max(12, Math.round((Math.max(6, heightMm) * 96) / 25.4));
+  let width = boxWidth;
+  let height = boxHeight;
+
+  if (options?.lockAspectRatio !== false) {
+    const dims = parseRasterImageDimensions(data);
+    if (dims && dims.widthPx > 0 && dims.heightPx > 0) {
+      const naturalRatio = dims.widthPx / dims.heightPx;
+      const boxRatio = boxWidth / boxHeight;
+      if (naturalRatio > boxRatio) {
+        width = boxWidth;
+        height = Math.max(12, Math.round(boxWidth / naturalRatio));
+      } else {
+        height = boxHeight;
+        width = Math.max(16, Math.round(boxHeight * naturalRatio));
+      }
+    }
+  }
+
   return new ImageRun({
     type,
     data,
@@ -214,11 +303,12 @@ export function createWordDocument(context: DocumentExportContext): Document {
     includePaymentQr,
   } = context;
   const docType = docPayload.type;
+  const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
   const { effectiveProfile: companyProfile, layout } = resolveDocumentEffectiveBranding(
     docPayload,
     context.companyProfile,
     layoutOverride,
-    isDraftPreview
+    effectiveDraftPreview
   );
   const visualElements = normalizeDocumentVisualElements(
     layout.elements,
@@ -316,12 +406,12 @@ export function createWordDocument(context: DocumentExportContext): Document {
   const resolvedCopyLabel = formatCopyLabelText(copyLabel);
 
   // Optional header text or explicit copy label
-  if (layout.headerText || isDraftPreview || resolvedCopyLabel) {
+  if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
     const parts = [
       layout.headerText,
-      isDraftPreview ? 'DRAFT PREVIEW' : null,
+      effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
       resolvedCopyLabel ||
-        (layout.headerText || isDraftPreview
+        (layout.headerText || effectiveDraftPreview
           ? getDocumentLabel('originalForRecipient', layout.language).primary
           : null),
     ].filter(Boolean);
@@ -1059,40 +1149,113 @@ export function createWordDocument(context: DocumentExportContext): Document {
 
   children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));
 
-  // Bank Details & Totals section (supports bottom-left, bottom-right, above-terms, below-terms;
-  // when showBankDetails is OFF, omits bank block completely and reserves zero layout space)
+  // Bank Details & Totals section (supports both legacy positions and Visual Layout Designer
+  // independent xMm/yMm/widthMm/align/typography; when OFF, omits bank block completely)
   const resolvedBankData = resolvePrintableBankDetails({
     document: docPayload,
     layout,
     companyBankDetails: context.companyBankDetails,
     bankAccount,
-    isDraftPreview,
+    isDraftPreview: effectiveDraftPreview,
   });
   const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, layout.language);
+  const bankGeo = resolveBankDetailsLayoutGeometry(layout);
+  const bankTypo = typoFor('bankDetails');
+  const contentWidthMm = Math.max(
+    40,
+    pageWidthMm - layout.margins.leftMm - layout.margins.rightMm
+  );
 
-  const buildBankParagraphs = (block: FormattedBankDetailsBlock): Paragraph[] => [
-    new Paragraph({
-      spacing: { after: 50 },
-      children: makeTextRuns(block.heading.toUpperCase(), {
-        bold: true,
-        size: 16,
-        color: '475569',
+  const buildBankParagraphs = (block: FormattedBankDetailsBlock): Paragraph[] => {
+    const align = bankGeo.useCustomVisualGeometry
+      ? toDocxAlignment(bankGeo.align)
+      : AlignmentType.LEFT;
+    const bodyHalfPt = bankGeo.useCustomVisualGeometry ? bankTypo.halfPt : 18;
+    const headHalfPt = bankGeo.useCustomVisualGeometry
+      ? Math.max(13, bankTypo.halfPt - 2)
+      : 16;
+    const fontFam = bankGeo.useCustomVisualGeometry ? bankTypo.fontFamily : 'sans';
+    const lineTwips = bankGeo.useCustomVisualGeometry ? bankTypo.lineTwips : undefined;
+    const charSp = bankGeo.useCustomVisualGeometry ? bankTypo.letterSpacing : undefined;
+
+    return [
+      new Paragraph({
+        alignment: align,
+        spacing: { after: 50, ...(lineTwips ? { line: lineTwips } : {}) },
+        children: makeTextRuns(block.heading.toUpperCase(), {
+          bold: true,
+          size: headHalfPt,
+          color: '475569',
+          fontFamily: fontFam,
+          letterSpacingPt: charSp,
+        }),
       }),
-    }),
-    ...block.rows.map(
-      (row, idx) =>
-        new Paragraph({
-          spacing: { after: idx === block.rows.length - 1 ? 0 : 30 },
-          children: makeTextRuns(`${row.label}: ${row.value}`, { size: 18 }),
-        })
-    ),
-  ];
+      ...block.rows.map(
+        (row, idx) =>
+          new Paragraph({
+            alignment: align,
+            spacing: {
+              after: idx === block.rows.length - 1 ? 0 : 30,
+              ...(lineTwips ? { line: lineTwips } : {}),
+            },
+            children: makeTextRuns(`${row.label}: ${row.value}`, {
+              bold: bankGeo.useCustomVisualGeometry ? bankTypo.bold : false,
+              size: bodyHalfPt,
+              fontFamily: fontFam,
+              letterSpacingPt: charSp,
+            }),
+          })
+      ),
+    ];
+  };
 
   const buildStandaloneBankTable = (
     block: FormattedBankDetailsBlock,
     alignRight = false
-  ): Table =>
-    new Table({
+  ): Table => {
+    if (bankGeo.useCustomVisualGeometry) {
+      const boxPct = Math.max(24, Math.min(100, Math.round((bankGeo.widthMm / contentWidthMm) * 100)));
+      const leftPct = Math.max(
+        0,
+        Math.min(100 - boxPct, Math.round((bankGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
+      );
+      const rightPct = Math.max(0, 100 - leftPct - boxPct);
+      const cells: TableCell[] = [];
+      if (leftPct > 0) {
+        cells.push(
+          new TableCell({
+            width: { size: leftPct, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            children: [new Paragraph({ children: [] })],
+          })
+        );
+      }
+      cells.push(
+        new TableCell({
+          width: { size: boxPct, type: WidthType.PERCENTAGE },
+          borders: cellBorders('E2E8F0'),
+          shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
+          margins: { top: 100, bottom: 100, left: 120, right: 120 },
+          children: buildBankParagraphs(block),
+        })
+      );
+      if (rightPct > 0) {
+        cells.push(
+          new TableCell({
+            width: { size: rightPct, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            children: [new Paragraph({ children: [] })],
+          })
+        );
+      }
+      return new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: noBorders(),
+        rows: [new TableRow({ cantSplit: true, children: cells })],
+      });
+    }
+
+    return new Table({
       width: { size: 100, type: WidthType.PERCENTAGE },
       borders: noBorders(),
       rows: [
@@ -1125,6 +1288,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
         }),
       ],
     });
+  };
 
   const totalsTypo = typoFor('financialTotals');
   const totalsVisible = layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
@@ -1270,8 +1434,67 @@ export function createWordDocument(context: DocumentExportContext): Document {
     totalParagraphs.push(new Paragraph({ children: [] }));
   }
 
-  const showBankBesideTotals = Boolean(bankBlock && bankBlock.position === 'bottom-left');
+  const showBankBesideTotals = Boolean(bankBlock && bankGeo.placementZone === 'beside-totals');
   if (showBankBesideTotals || totalsVisible) {
+    const totalsPct = totalsVisible ? 42 : 0;
+    const maxBankAreaPct = 100 - totalsPct;
+    const rawOffsetPct =
+      showBankBesideTotals && bankGeo.useCustomVisualGeometry
+        ? Math.max(0, Math.round((bankGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
+        : 0;
+    const leftSpacerPct = Math.min(Math.max(0, maxBankAreaPct - 24), rawOffsetPct);
+    const availableForBankPct = Math.max(24, maxBankAreaPct - leftSpacerPct);
+    const desiredBankPct = bankGeo.useCustomVisualGeometry
+      ? Math.max(24, Math.min(availableForBankPct, Math.round((bankGeo.widthMm / contentWidthMm) * 100)))
+      : availableForBankPct;
+    const middleSpacerPct = Math.max(0, availableForBankPct - desiredBankPct);
+
+    const rowCells: TableCell[] = [];
+    if (showBankBesideTotals && leftSpacerPct > 0) {
+      rowCells.push(
+        new TableCell({
+          width: { size: leftSpacerPct, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          children: [new Paragraph({ children: [] })],
+        })
+      );
+    }
+    rowCells.push(
+      new TableCell({
+        width: { size: desiredBankPct, type: WidthType.PERCENTAGE },
+        borders: showBankBesideTotals ? cellBorders('E2E8F0') : noBorders(),
+        shading: showBankBesideTotals
+          ? { type: ShadingType.CLEAR, fill: 'F8FAFC' }
+          : undefined,
+        margins: showBankBesideTotals
+          ? { top: 100, bottom: 100, left: 120, right: 120 }
+          : { top: 0, bottom: 0, left: 0, right: 0 },
+        children:
+          showBankBesideTotals && bankBlock
+            ? buildBankParagraphs(bankBlock)
+            : [new Paragraph({ children: [] })],
+      })
+    );
+    if (middleSpacerPct > 0) {
+      rowCells.push(
+        new TableCell({
+          width: { size: middleSpacerPct, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          children: [new Paragraph({ children: [] })],
+        })
+      );
+    }
+    if (totalsVisible) {
+      rowCells.push(
+        new TableCell({
+          width: { size: totalsPct, type: WidthType.PERCENTAGE },
+          borders: cellBorders('CBD5E1'),
+          margins: { top: 100, bottom: 100, left: 120, right: 120 },
+          children: totalParagraphs,
+        })
+      );
+    }
+
     children.push(
       new Table({
         width: { size: 100, type: WidthType.PERCENTAGE },
@@ -1279,44 +1502,127 @@ export function createWordDocument(context: DocumentExportContext): Document {
         rows: [
           new TableRow({
             cantSplit: true,
-            children: [
-              new TableCell({
-                width: { size: 54, type: WidthType.PERCENTAGE },
-                borders: showBankBesideTotals ? cellBorders('E2E8F0') : noBorders(),
-                shading: showBankBesideTotals
-                  ? { type: ShadingType.CLEAR, fill: 'F8FAFC' }
-                  : undefined,
-                margins: showBankBesideTotals
-                  ? { top: 100, bottom: 100, left: 120, right: 120 }
-                  : { top: 0, bottom: 0, left: 0, right: 0 },
-                children:
-                  showBankBesideTotals && bankBlock
-                    ? buildBankParagraphs(bankBlock)
-                    : [new Paragraph({ children: [] })],
-              }),
-              new TableCell({
-                width: { size: 46, type: WidthType.PERCENTAGE },
-                borders: totalsVisible ? cellBorders('CBD5E1') : noBorders(),
-                margins: totalsVisible
-                  ? { top: 100, bottom: 100, left: 120, right: 120 }
-                  : { top: 0, bottom: 0, left: 0, right: 0 },
-                children: totalParagraphs,
-              }),
-            ],
+            children: rowCells,
           }),
         ],
       })
     );
   }
 
-  if (bankBlock && bankBlock.position === 'bottom-right') {
+  if (bankBlock && bankGeo.placementZone === 'below-totals') {
     children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
     children.push(buildStandaloneBankTable(bankBlock, true));
   }
 
-  if (bankBlock && bankBlock.position === 'above-terms') {
+  if (bankBlock && bankGeo.placementZone === 'above-terms') {
     children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
     children.push(buildStandaloneBankTable(bankBlock, false));
+  }
+
+  // Optional Uploaded Payment QR Code (resolved once using Single Source of Truth geometry)
+  const qrGeo = resolvePaymentQrLayoutGeometry(layout);
+  const showQr = shouldDisplayPaymentQr({
+    document: docPayload,
+    layout,
+    qrSource: brandingImages?.paymentQr,
+    includePaymentQrOverride: includePaymentQr,
+    isDraftPreview: effectiveDraftPreview,
+  });
+  const qrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
+  const qrDocxAlign = toDocxAlignment(qrGeo.align);
+  const makeQrImageRun = () =>
+    showQr
+      ? createRasterImageRun(
+          brandingImages?.paymentQr,
+          qrGeo.widthMm,
+          qrGeo.heightMm,
+          qrLabel,
+          { lockAspectRatio: qrGeo.lockAspectRatio }
+        )
+      : null;
+
+  const buildQrParagraphs = (
+    imgRun: ImageRun | null,
+    align: (typeof AlignmentType)[keyof typeof AlignmentType]
+  ) =>
+    imgRun
+      ? [
+          new Paragraph({
+            alignment: align,
+            spacing: { before: 40, after: 40 },
+            children: [imgRun],
+          }),
+          new Paragraph({
+            alignment: align,
+            spacing: { after: 40 },
+            children: makeTextRuns(qrLabel, {
+              bold: true,
+              size: 16,
+              color: '334155',
+            }),
+          }),
+        ]
+      : [];
+
+  const buildPositionedQrTable = (imgRun: ImageRun): Table => {
+    const boxPct = Math.max(
+      24,
+      Math.min(100, Math.round(((qrGeo.widthMm + 8) / contentWidthMm) * 100))
+    );
+    const leftPct = qrGeo.useCustomVisualGeometry
+      ? Math.max(
+          0,
+          Math.min(
+            100 - boxPct,
+            Math.round((qrGeo.offsetXFromContentLeftMm / contentWidthMm) * 100)
+          )
+        )
+      : qrGeo.derivedHorizontalPosition === 'left'
+      ? 0
+      : 100 - boxPct;
+    const rightPct = Math.max(0, 100 - leftPct - boxPct);
+    const cells: TableCell[] = [];
+    if (leftPct > 0) {
+      cells.push(
+        new TableCell({
+          width: { size: leftPct, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          children: [new Paragraph({ children: [] })],
+        })
+      );
+    }
+    cells.push(
+      new TableCell({
+        width: { size: boxPct, type: WidthType.PERCENTAGE },
+        borders: cellBorders('CBD5E1'),
+        margins: { top: 80, bottom: 80, left: 100, right: 100 },
+        children: buildQrParagraphs(imgRun, qrDocxAlign),
+      })
+    );
+    if (rightPct > 0) {
+      cells.push(
+        new TableCell({
+          width: { size: rightPct, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          children: [new Paragraph({ children: [] })],
+        })
+      );
+    }
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: noBorders(),
+      rows: [new TableRow({ cantSplit: true, children: cells })],
+    });
+  };
+
+  let qrRenderedInDocx = false;
+  if (showQr && qrGeo.placementZone === 'above-terms') {
+    const qrRunAbove = makeQrImageRun();
+    if (qrRunAbove) {
+      children.push(new Paragraph({ spacing: { before: 60, after: 40 }, children: [] }));
+      children.push(buildPositionedQrTable(qrRunAbove));
+      qrRenderedInDocx = true;
+    }
   }
 
   // Notes & Terms
@@ -1384,7 +1690,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
     );
   }
 
-  if (bankBlock && bankBlock.position === 'below-terms') {
+  if (bankBlock && bankGeo.placementZone === 'below-terms') {
     children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
     children.push(buildStandaloneBankTable(bankBlock, false));
     children.push(new Paragraph({ spacing: { after: 80 }, children: [] }));
@@ -1430,74 +1736,65 @@ export function createWordDocument(context: DocumentExportContext): Document {
     const sigLabelAlign = useVisual ? sigLabelsTypo.docxAlign : sigAlign;
     const sealAlign = toDocxAlignment(sealVisual.align || 'center');
 
-    const showQr = shouldDisplayPaymentQr({
-      document: docPayload,
-      layout,
-      qrSource: brandingImages?.paymentQr,
-      includePaymentQrOverride: includePaymentQr,
-    });
-    const qrSizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
-    const qrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
-    const qrPosition = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
-    const qrImgRun = showQr
-      ? createRasterImageRun(brandingImages?.paymentQr, qrSizeMm, qrSizeMm, qrLabel)
-      : null;
+    const qrImgRun = !qrRenderedInDocx ? makeQrImageRun() : null;
 
-    const buildQrParagraphs = (align: (typeof AlignmentType)[keyof typeof AlignmentType]) =>
-      qrImgRun
-        ? [
-            new Paragraph({
-              alignment: align,
-              spacing: { before: 40, after: 40 },
-              children: [qrImgRun],
-            }),
-            new Paragraph({
-              alignment: align,
-              spacing: { after: 40 },
-              children: makeTextRuns(qrLabel, {
-                bold: true,
-                size: 16,
-                color: '334155',
-              }),
-            }),
-          ]
-        : [];
-
-    if (qrImgRun && qrPosition === 'bottom-right') {
-      children.push(
-        new Table({
-          width: { size: 100, type: WidthType.PERCENTAGE },
-          borders: noBorders(),
-          rows: [
-            new TableRow({
-              cantSplit: true,
-              children: [
-                new TableCell({
-                  width: { size: 62, type: WidthType.PERCENTAGE },
-                  borders: noBorders(),
-                  children: [new Paragraph({ children: [] })],
-                }),
-                new TableCell({
-                  width: { size: 38, type: WidthType.PERCENTAGE },
-                  borders: {
-                    top: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                    bottom: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                    left: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                    right: { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' },
-                  },
-                  margins: { top: 80, bottom: 80, left: 100, right: 100 },
-                  children: buildQrParagraphs(AlignmentType.CENTER),
-                }),
-              ],
-            }),
-          ],
-        })
-      );
+    if (qrImgRun && qrGeo.placementZone === 'above-signature') {
+      children.push(buildPositionedQrTable(qrImgRun));
+      qrRenderedInDocx = true;
     }
 
-    const embedQrOnLeft = Boolean(qrImgRun && qrPosition === 'bottom-left');
+    const embedQrOnLeft = Boolean(
+      !qrRenderedInDocx && qrImgRun && qrGeo.placementZone === 'beside-signature'
+    );
+    if (embedQrOnLeft) {
+      qrRenderedInDocx = true;
+    }
 
     if (sealImgRun || sigImgRun || embedQrOnLeft) {
+      const qrLeftAreaPct = 50;
+      const qrRawOffsetPct =
+        embedQrOnLeft && qrGeo.useCustomVisualGeometry
+          ? Math.max(0, Math.round((qrGeo.offsetXFromContentLeftMm / contentWidthMm) * 100))
+          : 0;
+      const qrLeftSpacerPct = Math.min(Math.max(0, qrLeftAreaPct - 20), qrRawOffsetPct);
+      const qrCellPct = qrLeftAreaPct - qrLeftSpacerPct;
+
+      const sigRowCells: TableCell[] = [];
+      if (embedQrOnLeft && qrLeftSpacerPct > 0) {
+        sigRowCells.push(
+          new TableCell({
+            width: { size: qrLeftSpacerPct, type: WidthType.PERCENTAGE },
+            borders: noBorders(),
+            children: [new Paragraph({ children: [] })],
+          })
+        );
+      }
+      sigRowCells.push(
+        new TableCell({
+          width: { size: qrCellPct, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          margins: embedQrOnLeft ? { top: 80, bottom: 40, right: 120 } : undefined,
+          children: embedQrOnLeft
+            ? buildQrParagraphs(qrImgRun, qrDocxAlign)
+            : [new Paragraph({ children: [] })],
+        })
+      );
+      sigRowCells.push(
+        new TableCell({
+          width: { size: 22, type: WidthType.PERCENTAGE },
+          borders: noBorders(),
+          margins: { top: 100, bottom: 40, right: 80 },
+          children: sealImgRun
+            ? [
+                new Paragraph({
+                  alignment: sealAlign,
+                  children: [sealImgRun],
+                }),
+              ]
+            : [new Paragraph({ children: [] })],
+        })
+      );
+
       children.push(
         new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
@@ -1506,27 +1803,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
             new TableRow({
               cantSplit: true,
               children: [
-                new TableCell({
-                  width: { size: 50, type: WidthType.PERCENTAGE },
-                  borders: noBorders(),
-                  margins: embedQrOnLeft ? { top: 80, bottom: 40, right: 120 } : undefined,
-                  children: embedQrOnLeft
-                    ? buildQrParagraphs(AlignmentType.LEFT)
-                    : [new Paragraph({ children: [] })],
-                }),
-                new TableCell({
-                  width: { size: 22, type: WidthType.PERCENTAGE },
-                  borders: noBorders(),
-                  margins: { top: 100, bottom: 40, right: 80 },
-                  children: sealImgRun
-                    ? [
-                        new Paragraph({
-                          alignment: sealAlign,
-                          children: [sealImgRun],
-                        }),
-                      ]
-                    : [new Paragraph({ children: [] })],
-                }),
+                ...sigRowCells,
                 new TableCell({
                   width: { size: 28, type: WidthType.PERCENTAGE },
                   borders: noBorders(),
@@ -1631,45 +1908,20 @@ export function createWordDocument(context: DocumentExportContext): Document {
         );
       }
     }
-  } else {
-    // Signature section hidden — still render Payment QR if explicitly enabled and available
-    const showQrOnly = shouldDisplayPaymentQr({
-      document: docPayload,
-      layout,
-      qrSource: brandingImages?.paymentQr,
-      includePaymentQrOverride: includePaymentQr,
-    });
-    if (showQrOnly) {
-      const qrSizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
-      const qrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
-      const qrPosition = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
-      const qrImgRun = createRasterImageRun(
-        brandingImages?.paymentQr,
-        qrSizeMm,
-        qrSizeMm,
-        qrLabel
-      );
-      if (qrImgRun) {
-        const align =
-          qrPosition === 'bottom-left' ? AlignmentType.LEFT : AlignmentType.RIGHT;
-        children.push(
-          new Paragraph({
-            alignment: align,
-            spacing: { before: 120, after: 40 },
-            children: [qrImgRun],
-          }),
-          new Paragraph({
-            alignment: align,
-            spacing: { after: 60 },
-            children: makeTextRuns(qrLabel, {
-              bold: true,
-              size: 16,
-              color: '334155',
-            }),
-          })
-        );
-      }
+  }
+
+  if (showQr && !qrRenderedInDocx) {
+    const qrRunAfter = makeQrImageRun();
+    if (qrRunAfter) {
+      children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+      children.push(buildPositionedQrTable(qrRunAfter));
+      qrRenderedInDocx = true;
     }
+  }
+
+  if (bankBlock && bankGeo.placementZone === 'below-signature') {
+    children.push(new Paragraph({ spacing: { before: 80, after: 40 }, children: [] }));
+    children.push(buildStandaloneBankTable(bankBlock, false));
   }
 
   // Footer & Timestamp

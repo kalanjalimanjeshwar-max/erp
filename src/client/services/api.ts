@@ -1321,11 +1321,20 @@ export const api = {
     isDesignerSample?: boolean;
     copyLabel?: 'ORIGINAL' | 'DUPLICATE' | null;
     includePaymentQr?: boolean;
-  }) =>
-    requestBlob('/api/documents/export/pdf', {
+  }) => {
+    const rawId = (data.document?.data as { id?: unknown } | undefined)?.id;
+    const hasPersistedId = typeof rawId === 'string' && rawId.trim().length > 0;
+    const effectiveIsDesignerSample = data.isDesignerSample === true && !hasPersistedId;
+    const payload = {
+      ...data,
+      isDraftPreview: data.isDraftPreview === true,
+      ...(effectiveIsDesignerSample ? { isDesignerSample: true } : { isDesignerSample: undefined }),
+    };
+    return requestBlob('/api/documents/export/pdf', {
       method: 'POST',
-      body: JSON.stringify(data),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
   exportDocumentDocx: (data: {
     document: ExportableDocumentPayload;
     layoutOverride?: DocumentPrintLayoutConfig;
@@ -1333,11 +1342,20 @@ export const api = {
     isDesignerSample?: boolean;
     copyLabel?: 'ORIGINAL' | 'DUPLICATE' | null;
     includePaymentQr?: boolean;
-  }) =>
-    requestBlob('/api/documents/export/docx', {
+  }) => {
+    const rawId = (data.document?.data as { id?: unknown } | undefined)?.id;
+    const hasPersistedId = typeof rawId === 'string' && rawId.trim().length > 0;
+    const effectiveIsDesignerSample = data.isDesignerSample === true && !hasPersistedId;
+    const payload = {
+      ...data,
+      isDraftPreview: data.isDraftPreview === true,
+      ...(effectiveIsDesignerSample ? { isDesignerSample: true } : { isDesignerSample: undefined }),
+    };
+    return requestBlob('/api/documents/export/docx', {
       method: 'POST',
-      body: JSON.stringify(data),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
 
   // ==========================================
   // Company Branding Asset Management

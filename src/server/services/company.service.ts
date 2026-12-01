@@ -22,7 +22,10 @@ import {
   BRANDING_ASSETS_SETTING_KEY,
   CompanyBrandingAssetsState,
 } from '../../shared/branding.js';
-import { PrintableBankDetailsData } from '../../shared/export/document-branding.js';
+import {
+  PrintableBankDetailsData,
+  isAuthoritativeBankDetailsVisible,
+} from '../../shared/export/document-branding.js';
 import { isValidTimeZone } from '../../shared/timezone.js';
 import { getCurrencyMeta } from '../../shared/currency.js';
 import { EncryptionService } from '../security/encryption.service.js';
@@ -975,6 +978,31 @@ export class CompanyService {
       previewEnabled?: boolean;
     }
   ): Promise<CompanyBankDetailsResponse> {
+    const mode = options?.mode === 'print' ? 'print' : 'admin';
+
+    // M2 + M3-B: Validate raw docId and boolean preview flags BEFORE any permission check,
+    // database query, snapshot lookup, or bank-details decryption.
+    let normalizedDocId: string | null = null;
+    if (options?.docId !== undefined) {
+      if (typeof options.docId !== 'string' || !options.docId.trim()) {
+        throw createValidationError('Invalid docId: must be a non-empty string.', 400);
+      }
+      normalizedDocId = options.docId.trim();
+    }
+    if (
+      options?.isDraftPreview !== undefined &&
+      typeof options.isDraftPreview !== 'boolean'
+    ) {
+      throw createValidationError('Invalid isDraftPreview: must be a boolean.', 400);
+    }
+    if (
+      options?.previewEnabled !== undefined &&
+      typeof options.previewEnabled !== 'boolean'
+    ) {
+      throw createValidationError('Invalid previewEnabled: must be a boolean.', 400);
+    }
+    const isPreviewEnabled = options?.previewEnabled === true;
+
     const canView = await CompanyBankAccountService.canViewBankDetails(actor);
     if (!canView) {
       throw createValidationError(
@@ -982,8 +1010,6 @@ export class CompanyService {
         403
       );
     }
-
-    const mode = options?.mode === 'print' ? 'print' : 'admin';
 
     if (mode === 'print') {
       const rawDocType =
@@ -996,42 +1022,47 @@ export class CompanyService {
       }
       const normalizedDocType: DocumentPrintType = rawDocType;
 
-      const canPrintDoc =
-        actor.role === 'SUPER_ADMIN' ||
-        (await PermissionService.hasPermission(actor.companyId, actor.role, normalizedDocType, 'VIEW')) ||
-        (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
-      if (!canPrintDoc) {
-        throw createValidationError(
-          `Access denied: You do not have permission to print ${normalizedDocType} bank details.`,
-          403
-        );
-      }
+      // M2: Split authorization strictly by persisted docId vs explicit no-ID designer sample:
+      // 1) Persisted document (`normalizedDocId !== null`): MUST have SUPER_ADMIN or `[docType]:VIEW`.
+      //    `COMPANY:EDIT` alone MUST NOT authorize persisted document Bank Details.
+      // 2) No-ID designer sample (`normalizedDocId === null`): MUST have explicit `previewEnabled === true`
+      //    AND (`SUPER_ADMIN` or `COMPANY:EDIT`). Read-only `[docType]:VIEW` and `isDraftPreview`-only
+      //    requests are strictly denied (403) BEFORE any settings/snapshot/bank decryption access.
+      if (normalizedDocId !== null) {
+        const canViewPersistedDoc =
+          actor.role === 'SUPER_ADMIN' ||
+          (await PermissionService.hasPermission(
+            actor.companyId,
+            actor.role,
+            normalizedDocType,
+            'VIEW'
+          ));
+        if (!canViewPersistedDoc) {
+          throw createValidationError(
+            `Access denied: You do not have ${normalizedDocType}:VIEW permission to print persisted document bank details.`,
+            403
+          );
+        }
 
-      const trimmedDocId = typeof options?.docId === 'string' ? options.docId.trim() : '';
-      let isAuthoritativePersistedNonDraft = false;
-
-      // Whenever a docId is supplied, ALWAYS resolve the document from the database first.
-      // Never trust client-supplied isDraftPreview=true to bypass DB tenant/existence/status or snapshot rules.
-      if (trimmedDocId) {
+        // Always resolve persisted docId from DB first; never trust client isDraftPreview/previewEnabled.
         const dbDoc = await this.verifyDocumentAccessForPrintBankDetails(
           actor.companyId,
           normalizedDocType,
-          trimmedDocId
+          normalizedDocId
         );
         const authoritativeIsDraft = dbDoc ? dbDoc.status === 'DRAFT' : false;
-        isAuthoritativePersistedNonDraft = Boolean(dbDoc && dbDoc.status !== 'DRAFT');
 
         if (!authoritativeIsDraft) {
           const snapshot = await BrandingAssetService.getDocumentSnapshot(
             actor.companyId,
             normalizedDocType,
-            trimmedDocId,
+            normalizedDocId,
             { includeDecryptedBankDetails: true }
           );
 
           if (snapshot) {
             if (
-              snapshot.layout?.showBankDetails === false ||
+              (snapshot.layout && !isAuthoritativeBankDetailsVisible(snapshot.layout)) ||
               snapshot.bankDetails === null ||
               snapshot.bankDetails === undefined
             ) {
@@ -1072,26 +1103,29 @@ export class CompanyService {
             };
           }
         }
-      }
 
-      // Live / draft / designer-sample / legacy non-snapshot print request:
-      // Require server-side showBankDetails ON (or explicit uncommitted designer preview
-      // by a user authorized with COMPANY:EDIT on a non-issued preview only).
-      const printSettings = await this.getPrintSettings(actor.companyId);
-      const isEnabledForDocType = Boolean(
-        printSettings.layouts?.[normalizedDocType]?.showBankDetails
-      );
-      const canPreviewUncommitted =
-        !isAuthoritativePersistedNonDraft &&
-        Boolean(options?.previewEnabled) &&
-        (actor.role === 'SUPER_ADMIN' ||
-          (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT')));
-
-      if (!isEnabledForDocType && !canPreviewUncommitted) {
-        return {
-          bankDetails: null,
-          pendingApproval: false,
-        };
+        // Persisted draft or legacy non-snapshot persisted document: require authoritative setting ON.
+        const printSettings = await this.getPrintSettings(actor.companyId);
+        const isEnabledForDocType = isAuthoritativeBankDetailsVisible(
+          printSettings.layouts?.[normalizedDocType]
+        );
+        if (!isEnabledForDocType) {
+          return {
+            bankDetails: null,
+            pendingApproval: false,
+          };
+        }
+      } else {
+        // No-ID print request: strictly restricted to Print Settings designer previews.
+        const canDesignPrintTemplates =
+          actor.role === 'SUPER_ADMIN' ||
+          (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
+        if (!isPreviewEnabled || !canDesignPrintTemplates) {
+          throw createValidationError(
+            'Access denied: No-ID print bank details require explicit designer preview context and COMPANY:EDIT permission.',
+            403
+          );
+        }
       }
     }
 

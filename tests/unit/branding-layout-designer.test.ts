@@ -96,22 +96,51 @@ function makeValidPngBuffer(width: number, height: number, fillByte = 0x20): Buf
 }
 
 /**
- * Generates a minimal synthetic JPEG header + SOF0 frame buffer for signature/dimension parsing.
+ * Generates a structurally valid baseline JPEG buffer (SOI + APP0 + DQT + SOF0 + DHT + SOS +
+ * entropy-coded MCU scan data + EOI) for signature/dimension validation tests.
  */
 function makeMinimalJpegHeaderBuffer(width: number, height: number): Buffer {
-  const buf = Buffer.alloc(24);
-  buf[0] = 0xff;
-  buf[1] = 0xd8; // SOI
-  buf[2] = 0xff;
-  buf[3] = 0xc0; // SOF0
-  buf.writeUInt16BE(11, 4); // length
-  buf[6] = 8; // precision
-  buf.writeUInt16BE(height, 7);
-  buf.writeUInt16BE(width, 9);
-  buf[11] = 3; // components
-  buf[22] = 0xff;
-  buf[23] = 0xd9; // EOI
-  return buf;
+  const soi = Buffer.from([0xff, 0xd8]);
+  const app0 = Buffer.from([
+    0xff, 0xe0, 0x00, 0x10,
+    0x4a, 0x46, 0x49, 0x46, 0x00,
+    0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+  ]);
+  const dqt = Buffer.concat([
+    Buffer.from([0xff, 0xdb, 0x00, 0x43, 0x00]),
+    Buffer.alloc(64, 0x10),
+  ]);
+  const sof0 = Buffer.alloc(19);
+  sof0[0] = 0xff;
+  sof0[1] = 0xc0;
+  sof0.writeUInt16BE(17, 2);
+  sof0[4] = 8;
+  sof0.writeUInt16BE(height, 5);
+  sof0.writeUInt16BE(width, 7);
+  sof0[9] = 3;
+  sof0[10] = 1; sof0[11] = 0x11; sof0[12] = 0;
+  sof0[13] = 2; sof0[14] = 0x11; sof0[15] = 0;
+  sof0[16] = 3; sof0[17] = 0x11; sof0[18] = 0;
+  const dhtDc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+  ]);
+  const dhtAc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x10,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+  ]);
+  const sos = Buffer.from([
+    0xff, 0xda, 0x00, 0x0c, 0x03,
+    0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+    0x00, 0x3f, 0x00,
+  ]);
+  const scanData = Buffer.from([0x00, 0x3f]);
+  const eoi = Buffer.from([0xff, 0xd9]);
+  return Buffer.concat([soi, app0, dqt, sof0, dhtDc, dhtAc, sos, scanData, eoi]);
 }
 
 /**
@@ -1085,10 +1114,10 @@ describe('CoreERP Company Branding Asset Manager & Visual Document Layout Design
       expect(Math.abs(lBox[3] - 595.28)).toBeLessThan(2);
     });
 
-    it('9. Text corner resize proportionally scales fontSizePt [6..36] independently of drag movement across all 11 text elements', () => {
+    it('9. Text corner resize proportionally scales fontSizePt [6..36] independently of drag movement across all 12 text elements', () => {
       const elements = createDefaultVisualElements('A4', 'portrait');
       const textKeys = ALL_VISUAL_ELEMENT_KEYS.filter((k) => !isImageVisualElement(k));
-      expect(textKeys).toHaveLength(11);
+      expect(textKeys).toHaveLength(12);
 
       for (const key of textKeys) {
         const initial = elements[key];
