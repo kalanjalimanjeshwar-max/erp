@@ -138,7 +138,11 @@ export function loadBridgeConfig(baseDir = process.cwd()): BridgeConfig {
     throw new Error('Missing COREERP_BASE_URL / coreErpBaseUrl configuration.');
   }
 
-  const syncMode = parseBridgeSyncMode(process.env.BRIDGE_SYNC_MODE ?? fileConfig.syncMode);
+  const envSyncMode =
+    typeof process.env.BRIDGE_SYNC_MODE === 'string' && process.env.BRIDGE_SYNC_MODE.trim() !== ''
+      ? process.env.BRIDGE_SYNC_MODE
+      : undefined;
+  const syncMode = parseBridgeSyncMode(envSyncMode ?? fileConfig.syncMode);
 
   const rawMinPunchTime = process.env.BRIDGE_MIN_PUNCH_TIME_ISO ?? fileConfig.minPunchTimeIso;
   const minPunchTimeIso =

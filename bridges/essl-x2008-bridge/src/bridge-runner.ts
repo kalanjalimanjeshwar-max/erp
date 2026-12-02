@@ -1790,14 +1790,15 @@ export class BiometricBridgeRunner {
 
   private async runTerminalPollCycle(terminalId: string): Promise<void> {
     const ctrl = this.controllers.get(terminalId);
-    if (!ctrl || ctrl.inFlightSync || ctrl.inFlightUserSync) return;
-    if (ctrl.inFlightHealthCheck) {
-      ctrl.deferredPunchSyncPending = true;
-      return;
-    }
+    if (!ctrl || ctrl.inFlightSync) return;
 
     if (this.syncMode === 'USER_SYNC_ONLY') {
       ctrl.runtime.punchSyncBlocked = true;
+      return;
+    }
+
+    if (ctrl.inFlightUserSync || ctrl.inFlightHealthCheck) {
+      ctrl.deferredPunchSyncPending = true;
       return;
     }
 

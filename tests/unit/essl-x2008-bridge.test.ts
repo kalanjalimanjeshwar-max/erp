@@ -3963,4 +3963,333 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
       ).toThrowError(/Invalid deviceHealthCheckIntervalMs/i);
     });
   });
+
+  describe('8. FULL-Mode User Sync Overlap Resumption & Blank Env SyncMode Fallback', () => {
+    const regressionTempCleanups: Array<() => void> = [];
+
+    afterEach(() => {
+      while (regressionTempCleanups.length > 0) {
+        const fn = regressionTempCleanups.pop();
+        fn?.();
+      }
+    });
+
+    function makeRegressionTempDirs() {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'essl-bridge-reg-'));
+      const dataDir = path.join(root, 'data');
+      const logDir = path.join(root, 'logs');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(logDir, { recursive: true });
+      return {
+        root,
+        dataDir,
+        logDir,
+        cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+      };
+    }
+
+    it('REG-1: defers punch poll fired during active User Sync in FULL mode and resumes exactly once after User Sync completes', async () => {
+      const dirs = makeRegressionTempDirs();
+      regressionTempCleanups.push(dirs.cleanup);
+
+      const store = new CheckpointStore(dirs.dataDir);
+      store.initializeSafeTerminalCheckpoint({
+        terminalKey: 'essl-x2008-main',
+        serialNumber: 'NFZ8252800275',
+        watermarkIso: '2026-12-01T18:30:00.000Z',
+      });
+
+      const deviceLogs: DeviceAttendanceRecord[] = [];
+      let activeDeviceSessions = 0;
+      let maxConcurrentDeviceSessions = 0;
+      let userSyncJobClaimed = false;
+      let userSyncGateUsed = false;
+
+      let markUserSyncStarted!: () => void;
+      const userSyncStarted = new Promise<void>((resolve) => {
+        markUserSyncStarted = resolve;
+      });
+      let releaseUserSync!: () => void;
+      const userSyncGate = new Promise<void>((resolve) => {
+        releaseUserSync = resolve;
+      });
+
+      let markDeferredPollSubmitted!: () => void;
+      const deferredPollSubmitted = new Promise<void>((resolve) => {
+        markDeferredPollSubmitted = resolve;
+      });
+
+      const getAttendanceLogs = vi.fn().mockImplementation(async () => [...deviceLogs]);
+      const getUsers = vi.fn().mockImplementation(async () => {
+        if (userSyncJobClaimed && !userSyncGateUsed) {
+          userSyncGateUsed = true;
+          markUserSyncStarted();
+          await userSyncGate;
+        }
+        return [{ uid: 1, enrollmentId: '101', name: 'Asha Rao', cardNo: '1001' }];
+      });
+
+      const adapterFactory = (): IBiometricProtocolAdapter => ({
+        protocolName: 'mock-x2008-overlap',
+        connect: vi.fn().mockImplementation(async () => {
+          activeDeviceSessions += 1;
+          maxConcurrentDeviceSessions = Math.max(maxConcurrentDeviceSessions, activeDeviceSessions);
+        }),
+        getDeviceInfo: vi.fn().mockResolvedValue({
+          serialNumber: 'NFZ8252800275',
+          platform: 'ZLM60_TFT',
+          fingerprintAlgorithm: 'VX10.0',
+          firmwareVersion: 'Ver 6.60',
+          deviceName: 'eSSL X2008',
+          oemVendor: 'eSSL',
+        } satisfies DeviceInfo),
+        getAttendanceLogs,
+        getUsers,
+        disconnect: vi.fn().mockImplementation(async () => {
+          activeDeviceSessions = Math.max(0, activeDeviceSessions - 1);
+        }),
+      });
+
+      const submitPunches = vi.fn().mockImplementation(async (_apiKey, _serial, punches) => {
+        markDeferredPollSubmitted();
+        return {
+          success: true,
+          totalReceived: punches.length,
+          inserted: punches.length,
+          duplicates: 0,
+          unmappedEmployees: 0,
+          terminalId: 'essl-x2008-main',
+          terminalName: 'eSSL X2008 Main',
+        };
+      });
+
+      const syncUsers = vi.fn().mockResolvedValue({
+        success: true,
+        terminalId: 'essl-x2008-main',
+        terminalName: 'eSSL X2008 Main',
+        discoveredCount: 1,
+        syncedCount: 1,
+        syncedAt: '2026-12-02T04:00:00.000Z',
+      });
+
+      const claimUserSyncJob = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          userSyncJobClaimed = true;
+          return {
+            success: true,
+            claimed: true,
+            terminalId: 'essl-x2008-main',
+            job: {
+              jobId: 'job-overlap-resume-1',
+              status: 'RUNNING',
+              requestedAt: '2026-12-02T04:00:00.000Z',
+              timeoutAt: '2026-12-02T04:05:00.000Z',
+              attempts: 1,
+              maxAttempts: 3,
+            },
+          };
+        })
+        .mockResolvedValue({
+          success: true,
+          claimed: false,
+          terminalId: 'essl-x2008-main',
+          job: null,
+        });
+
+      const runner = new BiometricBridgeRunner({
+        config: {
+          coreErpBaseUrl: 'http://127.0.0.1:3000',
+          allowInsecureHttp: true,
+          bridgeHost: 'TEST-OVERLAP-HOST',
+          bridgeVersion: '1.0.0',
+          syncMode: 'FULL',
+          pollIntervalMs: 200,
+          heartbeatIntervalMs: 60000,
+          deviceHealthCheckIntervalMs: 60000,
+          jobPollIntervalMs: 15,
+          connectTimeoutMs: 5000,
+          maxBackoffMs: 120000,
+          batchSize: 50,
+          healthHost: '127.0.0.1',
+          healthPort: 0,
+          dataDir: dirs.dataDir,
+          logDir: dirs.logDir,
+          logLevel: 'info',
+          dpapiStorePath: path.join(dirs.dataDir, 'dpapi.json'),
+          terminals: [
+            {
+              id: 'essl-x2008-main',
+              name: 'eSSL X2008 Main',
+              serialNumber: 'NFZ8252800275',
+              ipAddress: '192.168.1.201',
+              port: 4370,
+              deviceTimezone: 'Asia/Kolkata',
+              apiKey: 'bio_live_overlap_regression_key_123456',
+            },
+          ],
+        },
+        logger: new BridgeLogger({ silentConsole: true }),
+        checkpointStore: store,
+        coreErpClient: {
+          sendHeartbeat: vi.fn().mockResolvedValue({
+            success: true,
+            serverTime: '2026-12-02T04:00:00.000Z',
+            terminalId: 'essl-x2008-main',
+            terminalName: 'eSSL X2008 Main',
+            status: 'ONLINE',
+          }),
+          submitPunches,
+          syncUsers,
+          claimUserSyncJob,
+        },
+        adapterFactory,
+        nowProvider: () => new Date('2026-12-02T04:00:00.000Z'),
+      });
+
+      await runner.start();
+
+      // Wait until the claimed User Sync job is actively executing against the device
+      await userSyncStarted;
+
+      // Record a new eligible current-day punch while User Sync is still in flight
+      deviceLogs.push({
+        uid: 1,
+        userEnrollmentId: '101',
+        localDateTime: { year: 2026, month: 12, day: 2, hour: 9, minute: 30, second: 0 },
+        verifyCode: 1,
+        verifyType: 'FINGERPRINT',
+        inOutCode: 0,
+        inOutMode: 'CHECK_IN',
+        workCode: 0,
+        recordSequence: 1,
+      });
+
+      // Hold User Sync open past pollIntervalMs (200ms) so the periodic poll timer fires during inFlightUserSync
+      await new Promise((r) => setTimeout(r, 270));
+
+      // No concurrent punch poll may run while User Sync is in flight (only startup poll #1 ran)
+      expect(getAttendanceLogs).toHaveBeenCalledTimes(1);
+      expect(submitPunches).not.toHaveBeenCalled();
+
+      // Release User Sync: executeClaimedUserSyncJob() must resume the deferred poll immediately and exactly once
+      releaseUserSync();
+
+      await Promise.race([
+        deferredPollSubmitted,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error('Deferred punch poll did not resume after User Sync completed.')),
+            1000
+          )
+        ),
+      ]);
+
+      // Give microtasks/finally a brief window without crossing another 200ms poll interval, then stop cleanly
+      await new Promise((r) => setTimeout(r, 40));
+      await runner.stop(1000);
+
+      const claimedUserSyncCalls = syncUsers.mock.calls.filter(
+        ([, , payload]) => payload?.jobId === 'job-overlap-resume-1'
+      );
+      expect(claimedUserSyncCalls).toHaveLength(1);
+      // 1 startup poll + exactly 1 deferred poll resumed after User Sync completion
+      expect(getAttendanceLogs).toHaveBeenCalledTimes(2);
+      expect(submitPunches).toHaveBeenCalledTimes(1);
+      expect(maxConcurrentDeviceSessions).toBe(1);
+      expect(runner.getStatusSnapshot().terminals[0].punchSyncBlocked).toBe(false);
+
+      const cpAfter = new CheckpointStore(dirs.dataDir).getTerminal(
+        'essl-x2008-main',
+        'NFZ8252800275'
+      );
+      expect(cpAfter.lastSyncedPunchTimeIso).toBe('2026-12-02T04:00:00.000Z');
+      expect(cpAfter.pendingQueue).toHaveLength(0);
+    });
+
+    it('REG-2: loadBridgeConfig treats blank/whitespace BRIDGE_SYNC_MODE as unset, preserves env precedence, keeps USER_SYNC_ONLY default, and rejects invalid values', () => {
+      const dirs = makeRegressionTempDirs();
+      regressionTempCleanups.push(dirs.cleanup);
+
+      const writeConfigFile = (syncMode?: string) => {
+        const cfg: Record<string, unknown> = {
+          coreErpBaseUrl: 'http://127.0.0.1:3000',
+          allowInsecureHttp: true,
+          terminals: [
+            {
+              id: 'essl-x2008-main',
+              name: 'Main Terminal',
+              serialNumber: 'NFZ8252800275',
+              ipAddress: '192.168.1.201',
+              port: 4370,
+              deviceTimezone: 'Asia/Kolkata',
+            },
+          ],
+        };
+        if (syncMode !== undefined) {
+          cfg.syncMode = syncMode;
+        }
+        fs.writeFileSync(path.join(dirs.root, 'bridge.config.json'), JSON.stringify(cfg), 'utf8');
+      };
+
+      const prevEnvSyncMode = process.env.BRIDGE_SYNC_MODE;
+      try {
+        // 1. Non-empty env BRIDGE_SYNC_MODE=FULL overrides file USER_SYNC_ONLY and FULL
+        writeConfigFile('USER_SYNC_ONLY');
+        process.env.BRIDGE_SYNC_MODE = 'FULL';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('FULL');
+
+        writeConfigFile('FULL');
+        process.env.BRIDGE_SYNC_MODE = 'FULL';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('FULL');
+
+        process.env.BRIDGE_SYNC_MODE = 'USER_SYNC_ONLY';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('USER_SYNC_ONLY');
+
+        // 2. Empty env BRIDGE_SYNC_MODE falls back to fileConfig.syncMode
+        writeConfigFile('FULL');
+        process.env.BRIDGE_SYNC_MODE = '';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('FULL');
+
+        writeConfigFile('USER_SYNC_ONLY');
+        process.env.BRIDGE_SYNC_MODE = '';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('USER_SYNC_ONLY');
+
+        // 3. Whitespace-only env BRIDGE_SYNC_MODE falls back to fileConfig.syncMode
+        writeConfigFile('FULL');
+        process.env.BRIDGE_SYNC_MODE = '   \t  ';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('FULL');
+
+        // 4. Both env and file absent (or env blank + file absent) preserve USER_SYNC_ONLY fail-closed default
+        writeConfigFile(undefined);
+        delete process.env.BRIDGE_SYNC_MODE;
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('USER_SYNC_ONLY');
+
+        process.env.BRIDGE_SYNC_MODE = '';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('USER_SYNC_ONLY');
+
+        process.env.BRIDGE_SYNC_MODE = '   ';
+        expect(loadBridgeConfig(dirs.root).syncMode).toBe('USER_SYNC_ONLY');
+
+        // parseBridgeSyncMode fail-closed default behavior remains intact
+        expect(parseBridgeSyncMode(undefined)).toBe('USER_SYNC_ONLY');
+        expect(parseBridgeSyncMode(null)).toBe('USER_SYNC_ONLY');
+        expect(parseBridgeSyncMode('')).toBe('USER_SYNC_ONLY');
+
+        // 5. Invalid non-empty env values still fail validation even when fileConfig.syncMode is valid
+        writeConfigFile('FULL');
+        process.env.BRIDGE_SYNC_MODE = 'INVALID_MODE';
+        expect(() => loadBridgeConfig(dirs.root)).toThrowError(/Invalid bridge syncMode/i);
+
+        process.env.BRIDGE_SYNC_MODE = '  AUTO  ';
+        expect(() => loadBridgeConfig(dirs.root)).toThrowError(/Invalid bridge syncMode/i);
+      } finally {
+        if (prevEnvSyncMode === undefined) {
+          delete process.env.BRIDGE_SYNC_MODE;
+        } else {
+          process.env.BRIDGE_SYNC_MODE = prevEnvSyncMode;
+        }
+      }
+    });
+  });
 });
