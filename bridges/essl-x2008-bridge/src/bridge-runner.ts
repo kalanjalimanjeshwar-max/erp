@@ -877,6 +877,7 @@ export class BiometricBridgeRunner {
     const batchLimit = Math.min(250, Math.max(1, this.config.batchSize || 100));
     let uploadedCount = 0;
     let duplicateCount = 0;
+    let acknowledgedBatches = 0;
 
     while (true) {
       const cp = this.checkpointStore.getTerminal(term.id, term.serialNumber);
@@ -896,6 +897,7 @@ export class BiometricBridgeRunner {
       }
 
       this.checkpointStore.markBatchAcknowledged(term.id, term.serialNumber, batch);
+      acknowledgedBatches += 1;
       uploadedCount += res.inserted;
       duplicateCount += res.duplicates;
     }
@@ -904,17 +906,24 @@ export class BiometricBridgeRunner {
     ctrl.runtime.pendingQueueSize = updatedCp.pendingQueue.length;
     ctrl.runtime.lastSuccessfulSyncAt = updatedCp.lastSuccessfulSyncAt || attemptIso;
     ctrl.runtime.lastProcessedPunchCount = filterResult.eligible.length;
-    ctrl.runtime.lastError = null;
-    ctrl.runtime.authError = false;
-    ctrl.runtime.bridgeConnected = true;
     ctrl.runtime.consecutiveFailures = 0;
     ctrl.runtime.nextRetryAt = null;
+
+    // Only assert CoreERP reachability/auth clearance when CoreERP actually acknowledged a punch batch.
+    // A 0-punch local hardware poll must never report false bridgeConnected=true during a CoreERP outage.
+    if (acknowledgedBatches > 0) {
+      ctrl.runtime.lastError = null;
+      ctrl.runtime.authError = false;
+      ctrl.runtime.bridgeConnected = true;
+    } else if (!ctrl.runtime.authError && ctrl.runtime.heartbeatConsecutiveFailures === 0) {
+      ctrl.runtime.lastError = null;
+    }
 
     if (filterResult.eligible.length === 0) {
       this.checkpointStore.updateStatus(term.id, term.serialNumber, {
         lastSuccessfulSyncAt: ctrl.runtime.lastSuccessfulSyncAt,
         lastProcessedPunchCount: 0,
-        lastError: null,
+        lastError: ctrl.runtime.lastError,
       });
     }
 
@@ -1143,9 +1152,13 @@ export class BiometricBridgeRunner {
       ctrl.runtime.lastUserSyncError = safeErr;
       ctrl.runtime.discoveredUserCount = users.length;
       ctrl.pendingUserSync = { users, discoveredAt };
-      if (err instanceof CoreErpApiError && err.isAuthError) {
-        ctrl.runtime.authError = true;
-        ctrl.runtime.bridgeConnected = false;
+      if (err instanceof CoreErpApiError) {
+        if (err.isAuthError) {
+          ctrl.runtime.authError = true;
+          ctrl.runtime.bridgeConnected = false;
+        } else if (err.statusCode === 0 || err.statusCode >= 500) {
+          ctrl.runtime.bridgeConnected = false;
+        }
       }
 
       if (shouldPersistCheckpoint) {
@@ -1208,6 +1221,10 @@ export class BiometricBridgeRunner {
       });
 
       const nowIso = this.nowProvider().toISOString();
+      const prevBridgeConnected = ctrl.runtime.bridgeConnected;
+      const prevHeartbeatFailures = ctrl.runtime.heartbeatConsecutiveFailures;
+      const wasCoreErpUnavailable = prevHeartbeatFailures > 0 || !prevBridgeConnected;
+
       ctrl.runtime.bridgeConnected = true;
       ctrl.runtime.authError = false;
       ctrl.runtime.heartbeatConsecutiveFailures = 0;
@@ -1256,6 +1273,24 @@ export class BiometricBridgeRunner {
             } else {
               ctrl.deferredPunchSyncPending = true;
             }
+          }
+        } else if (
+          wasCoreErpUnavailable &&
+          this.syncMode === 'FULL' &&
+          !ctrl.runtime.punchSyncBlocked &&
+          (ctrl.runtime.pendingQueueSize > 0 || ctrl.runtime.consecutiveFailures > 0)
+        ) {
+          // CoreERP recovered after an outage: reset poll backoff and flush queued current-day punches cleanly
+          ctrl.runtime.consecutiveFailures = 0;
+          this.logger.info('bridge_coreerp_recovered_resuming_punch_sync', {
+            terminalId: term.id,
+            serialNumber: term.serialNumber,
+            pendingQueueSize: ctrl.runtime.pendingQueueSize,
+          });
+          if (!ctrl.inFlightSync && !ctrl.inFlightUserSync && !ctrl.inFlightHealthCheck) {
+            void this.trackTask(ctrl, this.runTerminalPollCycle(term.id));
+          } else {
+            ctrl.deferredPunchSyncPending = true;
           }
         }
       }
@@ -1824,9 +1859,13 @@ export class BiometricBridgeRunner {
         ctrl.runtime.punchSyncBlockReason = msg;
         ctrl.runtime.nextRetryAt = null;
       } else {
-        if (err instanceof CoreErpApiError && err.isAuthError) {
-          ctrl.runtime.authError = true;
-          ctrl.runtime.bridgeConnected = false;
+        if (err instanceof CoreErpApiError) {
+          if (err.isAuthError) {
+            ctrl.runtime.authError = true;
+            ctrl.runtime.bridgeConnected = false;
+          } else if (err.statusCode === 0 || err.statusCode >= 500) {
+            ctrl.runtime.bridgeConnected = false;
+          }
         }
 
         this.checkpointStore.updateStatus(ctrl.config.id, ctrl.config.serialNumber, {

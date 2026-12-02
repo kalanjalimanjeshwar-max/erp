@@ -4332,5 +4332,199 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
         }
       }
     });
+
+    it('REG-3: preserves honest disconnected telemetry during CoreERP outage, retains queued current-day punches, rejects historical punches, and flushes cleanly upon CoreERP heartbeat recovery', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-02T04:00:00.000Z'));
+
+      const dirs = makeRegressionTempDirs();
+      regressionTempCleanups.push(dirs.cleanup);
+
+      const store = new CheckpointStore(dirs.dataDir);
+      store.initializeSafeTerminalCheckpoint({
+        terminalKey: 'essl-x2008-main',
+        serialNumber: 'NFZ8252800275',
+        watermarkIso: '2026-11-23T06:00:00.000Z',
+      });
+
+      let coreErpAvailable = false;
+      const deviceLogs: DeviceAttendanceRecord[] = [
+        // Historical punch before 2026-12-02 00:00 IST cutoff — must NEVER be queued or uploaded
+        {
+          uid: 1,
+          userEnrollmentId: '101',
+          localDateTime: { year: 2026, month: 11, day: 25, hour: 9, minute: 15, second: 0 },
+          verifyCode: 1,
+          verifyType: 'FINGERPRINT',
+          inOutCode: 0,
+          inOutMode: 'CHECK_IN',
+          workCode: 0,
+          recordSequence: 1,
+        },
+      ];
+
+      const submitPunches = vi.fn().mockImplementation(async (_apiKey, _serial, punches) => {
+        if (!coreErpAvailable) {
+          throw new CoreErpApiError('Network error calling CoreERP (/api/biometric/punches): ECONNREFUSED', 0, 'NETWORK_ERROR');
+        }
+        return {
+          success: true,
+          totalReceived: punches.length,
+          inserted: punches.length,
+          duplicates: 0,
+          unmappedEmployees: 0,
+          terminalId: 'essl-x2008-main',
+          terminalName: 'eSSL X2008 Main',
+        };
+      });
+
+      const sendHeartbeat = vi.fn().mockImplementation(async () => {
+        if (!coreErpAvailable) {
+          throw new CoreErpApiError('Network error calling CoreERP (/api/biometric/heartbeat): ECONNREFUSED', 0, 'NETWORK_ERROR');
+        }
+        return {
+          success: true,
+          serverTime: '2026-12-02T04:05:00.000Z',
+          terminalId: 'essl-x2008-main',
+          terminalName: 'eSSL X2008 Main',
+          status: 'ONLINE',
+        };
+      });
+
+      const runner = new BiometricBridgeRunner({
+        config: {
+          coreErpBaseUrl: 'http://127.0.0.1:3000',
+          allowInsecureHttp: true,
+          bridgeHost: 'TEST-RECOVERY-HOST',
+          bridgeVersion: '1.0.0',
+          syncMode: 'FULL',
+          pollIntervalMs: 15000,
+          heartbeatIntervalMs: 5000,
+          deviceHealthCheckIntervalMs: 60000,
+          jobPollIntervalMs: 60000,
+          connectTimeoutMs: 5000,
+          maxBackoffMs: 120000,
+          batchSize: 50,
+          healthHost: '127.0.0.1',
+          healthPort: 0,
+          dataDir: dirs.dataDir,
+          logDir: dirs.logDir,
+          logLevel: 'info',
+          dpapiStorePath: path.join(dirs.dataDir, 'dpapi.json'),
+          terminals: [
+            {
+              id: 'essl-x2008-main',
+              name: 'eSSL X2008 Main',
+              serialNumber: 'NFZ8252800275',
+              ipAddress: '192.168.1.201',
+              port: 4370,
+              deviceTimezone: 'Asia/Kolkata',
+              apiKey: 'bio_live_outage_recovery_key_123456',
+            },
+          ],
+        },
+        logger: new BridgeLogger({ silentConsole: true }),
+        checkpointStore: store,
+        coreErpClient: {
+          sendHeartbeat,
+          submitPunches,
+          syncUsers: vi.fn().mockRejectedValue(
+            new CoreErpApiError('Network error calling CoreERP (/api/biometric/users): ECONNREFUSED', 0, 'NETWORK_ERROR')
+          ),
+        },
+        adapterFactory: () => ({
+          protocolName: 'mock-x2008-recovery',
+          connect: vi.fn().mockResolvedValue(undefined),
+          getDeviceInfo: vi.fn().mockResolvedValue({
+            serialNumber: 'NFZ8252800275',
+            platform: 'ZLM60_TFT',
+            fingerprintAlgorithm: 'VX10.0',
+            firmwareVersion: 'Ver 6.60',
+            deviceName: 'eSSL X2008',
+            oemVendor: 'eSSL',
+          } satisfies DeviceInfo),
+          getAttendanceLogs: vi.fn().mockImplementation(async () => [...deviceLogs]),
+          disconnect: vi.fn().mockResolvedValue(undefined),
+        }),
+        nowProvider: () => new Date('2026-12-02T04:00:00.000Z'),
+      });
+
+      try {
+        await runner.start();
+        await vi.advanceTimersByTimeAsync(0);
+
+        // 1. CoreERP is down and 0 eligible punches exist (historical punch rejected):
+        //    bridgeConnected MUST stay false (no false success telemetry!) and watermark untouched.
+        const snapOutageEmpty = runner.getStatusSnapshot().terminals[0];
+        expect(snapOutageEmpty.bridgeConnected).toBe(false);
+        expect(snapOutageEmpty.heartbeatConsecutiveFailures).toBeGreaterThanOrEqual(1);
+        expect(snapOutageEmpty.lastFilteredHistoricalCount).toBe(1);
+        expect(snapOutageEmpty.pendingQueueSize).toBe(0);
+        expect(submitPunches).not.toHaveBeenCalled();
+        expect(
+          new CheckpointStore(dirs.dataDir).getTerminal('essl-x2008-main', 'NFZ8252800275')
+            .lastSyncedPunchTimeIso
+        ).toBe('2026-11-23T06:00:00.000Z');
+
+        // 2. A new eligible current-day punch arrives during the CoreERP outage
+        deviceLogs.push({
+          uid: 1,
+          userEnrollmentId: '101',
+          localDateTime: { year: 2026, month: 12, day: 2, hour: 9, minute: 30, second: 0 },
+          verifyCode: 1,
+          verifyType: 'FINGERPRINT',
+          inOutCode: 0,
+          inOutMode: 'CHECK_IN',
+          workCode: 0,
+          recordSequence: 2,
+        });
+
+        // Advance to next poll (15s): poll enqueues eligible punch, submitPunches fails with ECONNREFUSED,
+        // pendingQueue retains the punch, watermark does NOT advance, bridgeConnected remains false.
+        await vi.advanceTimersByTimeAsync(15000);
+        const snapOutageQueued = runner.getStatusSnapshot().terminals[0];
+        expect(snapOutageQueued.bridgeConnected).toBe(false);
+        expect(snapOutageQueued.pendingQueueSize).toBe(1);
+        expect(snapOutageQueued.consecutiveFailures).toBe(1);
+        expect(submitPunches).toHaveBeenCalledTimes(1);
+        expect(
+          new CheckpointStore(dirs.dataDir).getTerminal('essl-x2008-main', 'NFZ8252800275')
+            .lastSyncedPunchTimeIso
+        ).toBe('2026-11-23T06:00:00.000Z');
+
+        // 3. CoreERP comes back online: next heartbeat recovers immediately and triggers pending punch flush
+        //    without waiting for full poll backoff and without importing the historical punch.
+        coreErpAvailable = true;
+        await vi.advanceTimersByTimeAsync(20000);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const snapRecovered = runner.getStatusSnapshot().terminals[0];
+        expect(snapRecovered.bridgeConnected).toBe(true);
+        expect(snapRecovered.heartbeatConsecutiveFailures).toBe(0);
+        expect(snapRecovered.consecutiveFailures).toBe(0);
+        expect(snapRecovered.pendingQueueSize).toBe(0);
+
+        // Verify ONLY the 1 current-day punch was uploaded on recovery (historical punch still rejected)
+        const lastSubmitBatch = submitPunches.mock.calls[submitPunches.mock.calls.length - 1][2];
+        expect(lastSubmitBatch).toHaveLength(1);
+        expect(lastSubmitBatch[0].punchTime).toBe('2026-12-02T04:00:00.000Z');
+
+        const cpRecovered = new CheckpointStore(dirs.dataDir).getTerminal(
+          'essl-x2008-main',
+          'NFZ8252800275'
+        );
+        expect(cpRecovered.lastSyncedPunchTimeIso).toBe('2026-12-02T04:00:00.000Z');
+        expect(cpRecovered.pendingQueue).toHaveLength(0);
+
+        await runner.stop(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        await runner.stop(0);
+        await vi.advanceTimersByTimeAsync(0);
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
   });
 });
