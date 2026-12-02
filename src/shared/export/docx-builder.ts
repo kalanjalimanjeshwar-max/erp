@@ -49,7 +49,10 @@ import {
   type PostTableVisualBlockInput,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
+  resolveIndependentColumnRowYMm,
+  resolveInvoiceTableColumnValues,
   resolvePostTableVisualPlacement,
+  resolveTableColumnDataText,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
@@ -1357,8 +1360,15 @@ export function createWordDocument(context: DocumentExportContext): Document {
             })
         );
 
-        let estRowsMm = tableHeadingsVisible ? Math.max(7, tableHeadingsGeo.heightMm) : 0;
+        const tableColValues = resolveInvoiceTableColumnValues(layout, docGeo);
+        const documentDateForColumn =
+          docPayload.type === 'INVOICE'
+            ? docPayload.data.invoiceDate
+            : docPayload.data.quotationDate;
+        const headerHeightMm = tableHeadingsVisible ? Math.max(7, tableHeadingsGeo.heightMm) : 0;
+        let estRowsMm = headerHeightMm;
         const descColWidthMm = (colWidthsTwips[1] || 2000) / MM_TO_TWIPS;
+        const rowHeightsMm: number[] = [];
 
         const dataRows = docPayload.data.lines.map((line, idx) => {
           const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
@@ -1367,35 +1377,48 @@ export function createWordDocument(context: DocumentExportContext): Document {
             Math.ceil((line.itemDescription?.length || 1) / Math.max(12, Math.floor(descColWidthMm / 1.9)))
           );
           const taxExtraLines = layout.showTaxColumn && layout.serviceLayout === 'detailed' ? 2 : 1;
-          estRowsMm += Math.max(
+          const baseRowMm = Math.max(
             layout.serviceLayout === 'compact' ? 6.5 : 7.5,
             Math.max(descLines, taxExtraLines) * 4.2 + 3
           );
+          const rowHeightMm = Math.max(baseRowMm, tableColValues.minRowHeightMm);
+          rowHeightsMm.push(rowHeightMm);
+          estRowsMm += rowHeightMm;
 
           const valMap: Record<string, string> = {
             sn: String(line.lineNumber || idx + 1),
             desc: line.itemDescription,
             qty: Number(line.quantity).toFixed(2),
             rate: fmt(line.unitPrice),
-            disc: fmt(line.discountAmount),
-            tax: fmt(line.taxAmount),
-            amt: fmt(line.lineTotal),
+            disc: tableColValues.disc.hasIndependentGeometry ? '' : fmt(line.discountAmount),
+            tax: tableColValues.tax.hasIndependentGeometry ? '' : fmt(line.taxAmount),
+            amt: tableColValues.amt.hasIndependentGeometry ? '' : fmt(line.lineTotal),
           };
 
           return new TableRow({
             cantSplit: true,
+            ...(tableColValues.activeChannels.length > 0
+              ? { height: { value: mmToTwips(rowHeightMm), rule: HeightRule.ATLEAST } }
+              : {}),
             children: colSpecs.map((col, cIdx) => {
-              const cellParas: Paragraph[] = [
-                new Paragraph({
-                  alignment: col.align,
-                  children: makeTextRuns(valMap[col.key] || '', {
-                    size: 18,
-                    bold: col.key === 'amt',
-                    color: col.key === 'sn' ? '64748B' : '0F172A',
-                  }),
-                }),
-              ];
-              if (col.key === 'tax' && layout.serviceLayout === 'detailed') {
+              const inlineText = valMap[col.key] || '';
+              const cellParas: Paragraph[] = inlineText
+                ? [
+                    new Paragraph({
+                      alignment: col.align,
+                      children: makeTextRuns(inlineText, {
+                        size: 18,
+                        bold: col.key === 'amt',
+                        color: col.key === 'sn' ? '64748B' : '0F172A',
+                      }),
+                    }),
+                  ]
+                : [new Paragraph({ children: [] })];
+              if (
+                col.key === 'tax' &&
+                !tableColValues.tax.hasIndependentGeometry &&
+                layout.serviceLayout === 'detailed'
+              ) {
                 cellParas.push(
                   new Paragraph({
                     alignment: col.align,
@@ -1417,6 +1440,70 @@ export function createWordDocument(context: DocumentExportContext): Document {
         });
 
         estTableHeightMm = estRowsMm;
+
+        // Emit page-anchored floating frames BEFORE the flow table so Word anchors Page-1 rows cleanly on Page 1.
+        if (tableColValues.activeChannels.length > 0 && docPayload.data.lines.length > 0) {
+          const page1FirstRowBaseYMm = tableHeadingsGeo.yMm + headerHeightMm;
+          let rowCursorMm = page1FirstRowBaseYMm;
+          docPayload.data.lines.forEach((line, idx) => {
+            const currentRowTopMm = rowCursorMm;
+            for (const channel of tableColValues.activeChannels) {
+              const el = channel.geometry;
+              const colTypo = typoFor(channel.key);
+              const rowYMm = resolveIndependentColumnRowYMm({
+                channelYMm: el.yMm,
+                isFirstPage: true,
+                rowTopMm: currentRowTopMm,
+                pageFirstRowBaseYMm: page1FirstRowBaseYMm,
+                page1FirstRowBaseYMm,
+              });
+              const colVal = resolveTableColumnDataText({
+                columnKey: channel.columnKey,
+                line,
+                documentDateText: documentDateForColumn,
+                formatAmount: fmt,
+                serviceLayout: layout.serviceLayout,
+              });
+              const paras: Paragraph[] = [
+                new Paragraph({
+                  alignment: colTypo.docxAlign,
+                  spacing: { line: colTypo.lineTwips },
+                  children: makeTextRuns(colVal.primary, {
+                    size: colTypo.halfPt,
+                    bold: colTypo.bold,
+                    color: '0F172A',
+                    fontFamily: colTypo.fontFamily,
+                    letterSpacingPt: colTypo.letterSpacing,
+                  }),
+                }),
+              ];
+              if (colVal.secondary) {
+                paras.push(
+                  new Paragraph({
+                    alignment: colTypo.docxAlign,
+                    children: makeTextRuns(colVal.secondary, {
+                      size: Math.max(12, Math.round(colTypo.halfPt * 0.85)),
+                      color: '64748B',
+                      fontFamily: colTypo.fontFamily,
+                    }),
+                  })
+                );
+              }
+              children.push(
+                buildAnchoredVisualTable({
+                  xMm: el.xMm,
+                  yMm: rowYMm,
+                  widthMm: el.widthMm,
+                  heightMm: el.heightMm,
+                  bordered: false,
+                  cellMargins: { top: 20, bottom: 20, left: 20, right: 20 },
+                  paragraphs: paras,
+                })
+              );
+            }
+            rowCursorMm += rowHeightsMm[idx] ?? 7.5;
+          });
+        }
 
         children.push(
           new Table({

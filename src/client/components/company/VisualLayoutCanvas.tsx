@@ -20,6 +20,7 @@ import {
   getEffectivePaperDimensionsMm,
   getVisualElementTypography,
   isImageVisualElement,
+  isTableColumnValueElement,
   isVisualElementGeometryConfigured,
   MAX_TEXT_FONT_SIZE_PT,
   MAX_TEXT_LETTER_SPACING,
@@ -93,6 +94,26 @@ const ELEMENT_META: Record<
     label: 'Table Headings',
     accentBorder: 'border-slate-700',
     accentBg: 'bg-slate-200/80',
+  },
+  tableDateValues: {
+    label: 'Date Values',
+    accentBorder: 'border-cyan-600',
+    accentBg: 'bg-cyan-50/85',
+  },
+  tableDiscountValues: {
+    label: 'Discount Values',
+    accentBorder: 'border-amber-600',
+    accentBg: 'bg-amber-50/85',
+  },
+  tableTaxValues: {
+    label: 'Tax Values',
+    accentBorder: 'border-violet-600',
+    accentBg: 'bg-violet-50/85',
+  },
+  tableAmountValues: {
+    label: 'Amount Values',
+    accentBorder: 'border-emerald-600',
+    accentBg: 'bg-emerald-50/85',
   },
   financialTotals: {
     label: 'Financial Totals',
@@ -222,7 +243,8 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       layout.orientation,
       layout.margins
     );
-    return starter[key];
+    const el = starter[key];
+    return isTableColumnValueElement(key) ? { ...el, visible: true } : el;
   };
 
   const resolvedLogoUrl =
@@ -255,6 +277,12 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     if (key === 'bankDetails') {
       return Boolean(layout.showBankDetails) && el.visible;
     }
+    if (key === 'tableDiscountValues') {
+      return Boolean(layout.showDiscountColumn) && el.visible;
+    }
+    if (key === 'tableTaxValues') {
+      return Boolean(layout.showTaxColumn) && el.visible;
+    }
     return el.visible;
   };
 
@@ -270,7 +298,8 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       const deltaXMm = ((ev.clientX - dragSession.startClientX) / rect.width) * paperW;
       const deltaYMm = ((ev.clientY - dragSession.startClientY) / rect.height) * paperH;
       const isText = !isImageVisualElement(dragSession.key);
-      const scaleFontWithResize = isText && dragSession.key !== 'bankDetails';
+      const isColValue = isTableColumnValueElement(dragSession.key);
+      const scaleFontWithResize = isText && dragSession.key !== 'bankDetails' && !isColValue;
 
       const next =
         dragSession.mode === 'move'
@@ -280,8 +309,8 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
               dragSession.mode,
               deltaXMm,
               deltaYMm,
-              isText ? 12 : 10,
-              6,
+              isColValue ? 8 : isText ? 12 : 10,
+              isColValue ? 4 : 6,
               scaleFontWithResize
             );
 
@@ -479,16 +508,71 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     if (key === 'tableHeadings') {
       const sn = getDocumentLabel('serialNo', layout.language).primary;
       const desc = getDocumentLabel('serviceDescription', layout.language).primary;
+      const disc = getDocumentLabel('discount', layout.language).primary;
+      const tax = getDocumentLabel('tax', layout.language).primary;
       const amt = getDocumentLabel('amount', layout.language).primary;
       return (
         <div
           className="pointer-events-none w-full h-full bg-slate-900 text-white px-1.5 py-0.5 rounded-sm flex items-center justify-between gap-2"
           style={textStyle}
         >
-          <span>
+          <span className="truncate">
             {sn} · {desc}
           </span>
-          <span>{amt}</span>
+          <span className="flex items-center gap-1.5 shrink-0">
+            {layout.showDiscountColumn && <span className="opacity-85">{disc}</span>}
+            {layout.showTaxColumn && <span className="opacity-85">{tax}</span>}
+            <span>{amt}</span>
+            <span className="text-[6px] uppercase tracking-wider px-1 rounded bg-slate-700 text-slate-200 font-sans font-semibold">
+              HDR
+            </span>
+          </span>
+        </div>
+      );
+    }
+
+    if (key === 'tableDateValues') {
+      return (
+        <div className="pointer-events-none w-full text-cyan-950" style={textStyle}>
+          <div className="text-[6px] uppercase tracking-wider font-sans font-bold text-cyan-700 leading-none mb-0.5">
+            DATA · DATE
+          </div>
+          <div className="truncate">2026-11-14</div>
+        </div>
+      );
+    }
+
+    if (key === 'tableDiscountValues') {
+      return (
+        <div className="pointer-events-none w-full text-amber-950" style={textStyle}>
+          <div className="text-[6px] uppercase tracking-wider font-sans font-bold text-amber-700 leading-none mb-0.5">
+            DATA · DISCOUNT
+          </div>
+          <div className="truncate">₹500.00</div>
+        </div>
+      );
+    }
+
+    if (key === 'tableTaxValues') {
+      return (
+        <div className="pointer-events-none w-full text-violet-950" style={textStyle}>
+          <div className="text-[6px] uppercase tracking-wider font-sans font-bold text-violet-700 leading-none mb-0.5">
+            DATA · TAX
+          </div>
+          <div className="truncate">
+            {layout.serviceLayout === 'detailed' ? '₹4,410.00 (18.0%)' : '₹4,410.00'}
+          </div>
+        </div>
+      );
+    }
+
+    if (key === 'tableAmountValues') {
+      return (
+        <div className="pointer-events-none w-full text-emerald-950" style={textStyle}>
+          <div className="text-[6px] uppercase tracking-wider font-sans font-bold text-emerald-700 leading-none mb-0.5">
+            DATA · AMOUNT
+          </div>
+          <div className="truncate">₹28,910.00</div>
         </div>
       );
     }
@@ -644,6 +728,13 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 role="button"
                 tabIndex={0}
                 data-element-key={key}
+                data-element-role={
+                  key === 'tableHeadings'
+                    ? 'table-header'
+                    : isTableColumnValueElement(key)
+                    ? 'table-column-value'
+                    : 'document-block'
+                }
                 data-configured="true"
                 data-out-of-page={hasBoundaryWarning ? 'true' : undefined}
                 data-overlapping={hasOverlapWarning ? 'true' : undefined}
@@ -757,22 +848,32 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
             const unconfigured = !elGeo.configured;
             const hidden = !isElementVisibleOnOutput(key);
             const hasWarning = elGeo.exceedsPageBoundary || elGeo.overlappingWith.length > 0;
+            const isColValBtn = isTableColumnValueElement(key);
             return (
               <button
                 key={key}
                 type="button"
+                data-element-selector={key}
                 onClick={() => onSelectElement(key)}
-                className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
                   active
                     ? 'bg-indigo-600 text-white'
                     : unconfigured
                     ? 'bg-slate-900/70 text-amber-300 border border-dashed border-amber-600/70 hover:text-amber-200'
                     : hasWarning
                     ? 'bg-slate-900 text-rose-300 border border-rose-700/70 hover:text-rose-200'
+                    : isColValBtn
+                    ? 'bg-slate-900 text-emerald-300 border border-emerald-800/70 hover:text-emerald-200'
                     : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
                 } ${!unconfigured && hidden ? 'opacity-60 line-through' : ''}`}
               >
-                {ELEMENT_META[key].label}
+                <span>{ELEMENT_META[key].label}</span>
+                {key === 'tableHeadings' && (
+                  <span className="text-[9px] uppercase opacity-75">HDR</span>
+                )}
+                {isColValBtn && (
+                  <span className="text-[9px] uppercase opacity-80">DATA</span>
+                )}
                 {unconfigured ? ' (Unconfigured)' : ''}
               </button>
             );

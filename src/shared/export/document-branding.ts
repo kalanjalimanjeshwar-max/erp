@@ -25,9 +25,12 @@ import {
   getEffectivePaperDimensionsMm,
   getVisualElementTypography,
   isImageVisualElement,
+  isTableColumnValueElement,
   isVisualElementGeometryConfigured,
   normalizeDocumentVisualElements,
   preserveVisualElementGeometry,
+  TABLE_COLUMN_VALUE_ELEMENT_KEYS,
+  TableColumnValueElementKey,
   VisualElementConfig,
   VisualElementKey,
   VisualTextFontFamily,
@@ -447,6 +450,13 @@ function resolveAuthoritativeVisualElementVisible(
       return Boolean(layout.showBankDetails) && visualAllow;
     case 'termsAndConditions':
       return Boolean(layout.showTermsAndConditions) && visualAllow;
+    case 'tableDiscountValues':
+      return Boolean(layout.showDiscountColumn) && visualAllow;
+    case 'tableTaxValues':
+      return Boolean(layout.showTaxColumn) && visualAllow;
+    case 'tableDateValues':
+    case 'tableAmountValues':
+      return visualAllow;
     default:
       return visualAllow;
   }
@@ -515,7 +525,11 @@ export function resolveDocumentVisualGeometry(
     if (useVisual) {
       const rawEl = rawElementsMap[key];
       if (!isVisualElementGeometryConfigured(rawEl)) {
-        unconfiguredElements.push(key);
+        // Legacy saved layouts omit the optional column-value keys without triggering false warnings;
+        // if a column-value key is explicitly present with invalid/incomplete coordinates, record it.
+        if (!isTableColumnValueElement(key) || rawEl !== undefined) {
+          unconfiguredElements.push(key);
+        }
         const fallbackTypo = getVisualElementTypography(undefined, def);
         elements[key] = {
           key,
@@ -2077,4 +2091,163 @@ export function resolveDocumentTableColumns(
     };
   });
 }
+
+export type IndependentTableColumnKey = 'date' | 'disc' | 'tax' | 'amt';
+
+export interface ResolvedTableColumnValueChannel {
+  key: TableColumnValueElementKey;
+  columnKey: IndependentTableColumnKey;
+  geometry: ResolvedVisualElementGeometry;
+  /** True when the layout is in visual mode and this column-value element has saved coordinates. */
+  hasIndependentGeometry: boolean;
+  /** True when independently configured AND visible (should render at exact X/Y/W/H for every row). */
+  renderIndependently: boolean;
+  /** True when independently configured AND hidden (suppresses both inline and independent value text). */
+  explicitlyHidden: boolean;
+}
+
+export interface ResolvedInvoiceTableColumnValues {
+  date: ResolvedTableColumnValueChannel;
+  disc: ResolvedTableColumnValueChannel;
+  tax: ResolvedTableColumnValueChannel;
+  amt: ResolvedTableColumnValueChannel;
+  byKey: Record<TableColumnValueElementKey, ResolvedTableColumnValueChannel>;
+  activeChannels: ResolvedTableColumnValueChannel[];
+  /** Minimum per-row height (in mm) needed to prevent vertically stacked independent column values from colliding. */
+  minRowHeightMm: number;
+}
+
+const COLUMN_VALUE_KEY_TO_COL: Record<TableColumnValueElementKey, IndependentTableColumnKey> = {
+  tableDateValues: 'date',
+  tableDiscountValues: 'disc',
+  tableTaxValues: 'tax',
+  tableAmountValues: 'amt',
+};
+
+/**
+ * Resolves independent positioning, sizing, typography, and visibility for invoice table
+ * Date, Discount, Tax, and Amount data values from the single authoritative geometry source.
+ *
+ * Legacy saved layouts that omit these keys report `hasIndependentGeometry: false`, preserving
+ * normal inline table cell rendering for Discount, Tax, and Amount with zero regressions.
+ */
+export function resolveInvoiceTableColumnValues(
+  layout: DocumentPrintLayoutConfig,
+  existingGeo?: ResolvedDocumentVisualGeometry
+): ResolvedInvoiceTableColumnValues {
+  const docGeo = existingGeo ?? resolveDocumentVisualGeometry(layout);
+  const useVisual = Boolean(layout.visualLayoutEnabled);
+
+  const buildChannel = (key: TableColumnValueElementKey): ResolvedTableColumnValueChannel => {
+    const geometry = docGeo.elements[key];
+    const hasIndependentGeometry = useVisual && geometry.configured;
+    const renderIndependently = hasIndependentGeometry && geometry.visible;
+    const explicitlyHidden = hasIndependentGeometry && !geometry.visible;
+    return {
+      key,
+      columnKey: COLUMN_VALUE_KEY_TO_COL[key],
+      geometry,
+      hasIndependentGeometry,
+      renderIndependently,
+      explicitlyHidden,
+    };
+  };
+
+  const date = buildChannel('tableDateValues');
+  const disc = buildChannel('tableDiscountValues');
+  const tax = buildChannel('tableTaxValues');
+  const amt = buildChannel('tableAmountValues');
+
+  const byKey: Record<TableColumnValueElementKey, ResolvedTableColumnValueChannel> = {
+    tableDateValues: date,
+    tableDiscountValues: disc,
+    tableTaxValues: tax,
+    tableAmountValues: amt,
+  };
+
+  const activeChannels = TABLE_COLUMN_VALUE_ELEMENT_KEYS.map((k) => byKey[k]).filter(
+    (c) => c.renderIndependently
+  );
+
+  const minRowHeightMm = activeChannels.reduce(
+    (maxH, ch) => Math.max(maxH, Number.isFinite(ch.geometry.heightMm) ? ch.geometry.heightMm : 0),
+    0
+  );
+
+  return {
+    date,
+    disc,
+    tax,
+    amt,
+    byKey,
+    activeChannels,
+    minRowHeightMm: roundMm2(minRowHeightMm),
+  };
+}
+
+/**
+ * Resolves the formatted primary (and optional secondary, e.g. detailed tax rate) text
+ * for an invoice/quotation line item's independent column data value.
+ */
+export function resolveTableColumnDataText(params: {
+  columnKey: IndependentTableColumnKey;
+  line: {
+    discountAmount: string | number;
+    taxAmount: string | number;
+    taxRate: string | number;
+    lineTotal: string | number;
+    date?: string | null;
+  };
+  documentDateText: string;
+  formatAmount: (v: unknown) => string;
+  serviceLayout: DocumentPrintLayoutConfig['serviceLayout'];
+}): { primary: string; secondary: string | null; combined: string } {
+  const { columnKey, line, documentDateText, formatAmount, serviceLayout } = params;
+  if (columnKey === 'date') {
+    const val = (line.date && String(line.date).trim()) || documentDateText || '—';
+    return { primary: val, secondary: null, combined: val };
+  }
+  if (columnKey === 'disc') {
+    const val = formatAmount(line.discountAmount);
+    return { primary: val, secondary: null, combined: val };
+  }
+  if (columnKey === 'tax') {
+    const primary = formatAmount(line.taxAmount);
+    const secondary =
+      serviceLayout === 'detailed' ? `(${Number(line.taxRate ?? 0).toFixed(1)}%)` : null;
+    return {
+      primary,
+      secondary,
+      combined: secondary ? `${primary} ${secondary}` : primary,
+    };
+  }
+  const val = formatAmount(line.lineTotal);
+  return { primary: val, secondary: null, combined: val };
+}
+
+/**
+ * Computes exact Y coordinate (in mm) for row `rowIndexOnPage` of an independent column value element.
+ * - On Page 1 (`isFirstPage === true`): Row 0 is ALWAYS at exact saved `channel.geometry.yMm`,
+ *   and row `i` is at `channel.geometry.yMm + rowDeltaFromFirstRowMm` (zero clamping, zero shifting).
+ * - On Continuation Pages (`isFirstPage === false`): preserves the user's relative vertical offset
+ *   from Page 1's first data row (`yMm - page1FirstRowBaseYMm`) when within table proximity,
+ *   anchored cleanly to the continuation page's row top.
+ */
+export function resolveIndependentColumnRowYMm(params: {
+  channelYMm: number;
+  isFirstPage: boolean;
+  rowTopMm: number;
+  pageFirstRowBaseYMm: number;
+  page1FirstRowBaseYMm: number;
+}): number {
+  const { channelYMm, isFirstPage, rowTopMm, pageFirstRowBaseYMm, page1FirstRowBaseYMm } = params;
+  const rowDeltaMm = rowTopMm - pageFirstRowBaseYMm;
+  if (isFirstPage) {
+    return roundMm2(channelYMm + rowDeltaMm);
+  }
+  const relOffset = channelYMm - page1FirstRowBaseYMm;
+  const appliedOffset = Math.abs(relOffset) <= 25 ? relOffset : 0;
+  return roundMm2(rowTopMm + appliedOffset);
+}
+
 

@@ -4,7 +4,11 @@
  * CoreERP document figures (never recalculating accounting, tax, or payment values).
  */
 
-import { normalizeCurrencyCode } from '../currency.ts';
+import {
+  type CurrencyDisplayMode,
+  getCurrencyMeta,
+  normalizeCurrencyCode,
+} from '../currency.ts';
 import {
   DocumentExportContext,
   formatBankDetailsBlock,
@@ -14,6 +18,7 @@ import {
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
   resolveDocumentVisualGeometry,
+  resolveInvoiceTableColumnValues,
   resolvePrintableBankDetails,
 } from './document-branding.ts';
 import { createZipArchive } from './zip-writer.ts';
@@ -32,6 +37,8 @@ const STYLE_LABEL_BOLD = 4;
 const STYLE_NUMBER = 5;
 const STYLE_NUMBER_BOLD = 6;
 const STYLE_PERCENT = 7;
+const STYLE_CURRENCY = 8;
+const STYLE_CURRENCY_BOLD = 9;
 
 function escapeXml(raw: string): string {
   // Strip characters forbidden in XML 1.0 (control chars except TAB/LF/CR, plus U+FFFE/U+FFFF)
@@ -111,13 +118,36 @@ function buildWorksheetXml(rows: CellValue[][], colWidths: number[]): string {
   );
 }
 
-function buildStylesXml(): string {
+function buildExcelCurrencyFormatCode(
+  currencyCode: string,
+  displayMode: CurrencyDisplayMode,
+  decimals: number
+): string {
+  const code = normalizeCurrencyCode(currencyCode);
+  const meta = getCurrencyMeta(code);
+  const clampedDecimals =
+    Number.isInteger(decimals) && decimals >= 0 && decimals <= 6 ? decimals : meta.defaultDecimals;
+  const numPattern =
+    clampedDecimals > 0 ? `#,##0.${'0'.repeat(clampedDecimals)}` : '#,##0';
+
+  if (displayMode === 'code' || meta.symbol === code) {
+    return `"${code} "${numPattern};-"${code} "${numPattern}`;
+  }
+  if (displayMode === 'both') {
+    return `"${meta.symbol}"${numPattern}" (${code})";-"${meta.symbol}"${numPattern}" (${code})"`;
+  }
+  return `"${meta.symbol}"${numPattern};-"${meta.symbol}"${numPattern}`;
+}
+
+function buildStylesXml(currencyFormatCode: string): string {
+  const escapedCurrencyFmt = escapeXml(currencyFormatCode);
   return (
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-    `<numFmts count="2">` +
+    `<numFmts count="3">` +
     `<numFmt numFmtId="164" formatCode="#,##0.00"/>` +
     `<numFmt numFmtId="165" formatCode="0.00&quot;%&quot;"/>` +
+    `<numFmt numFmtId="166" formatCode="${escapedCurrencyFmt}"/>` +
     `</numFmts>` +
     `<fonts count="4">` +
     `<font><sz val="10"/><name val="Calibri"/></font>` +
@@ -142,7 +172,7 @@ function buildStylesXml(): string {
     `</border>` +
     `</borders>` +
     `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-    `<cellXfs count="8">` +
+    `<cellXfs count="10">` +
     `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
     `<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0"/>` +
     `<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0"/>` +
@@ -151,6 +181,8 @@ function buildStylesXml(): string {
     `<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1"/>` +
     `<xf numFmtId="164" fontId="2" fillId="2" borderId="1" xfId="0" applyNumberFormat="1"/>` +
     `<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1"/>` +
+    `<xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1"/>` +
+    `<xf numFmtId="166" fontId="2" fillId="2" borderId="1" xfId="0" applyNumberFormat="1"/>` +
     `</cellXfs>` +
     `</styleSheet>`
   );
@@ -164,6 +196,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   sheetName: string;
   rows: CellValue[][];
   colWidths: number[];
+  currencyFormatCode: string;
 } {
   const { document: docPayload, layoutOverride, bankAccount, isDraftPreview, copyLabel } = context;
   const { effectiveProfile: companyProfile, layout } = resolveDocumentEffectiveBranding(
@@ -177,6 +210,16 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   const docCurrency = normalizeCurrencyCode(
     docPayload.data.currency || companyProfile?.currency,
     companyProfile?.currency || 'INR'
+  );
+  const currencyMeta = getCurrencyMeta(docCurrency);
+  const currencyDecimals =
+    typeof companyProfile?.roundingPrecision === 'number'
+      ? companyProfile.roundingPrecision
+      : currencyMeta.defaultDecimals;
+  const currencyFormatCode = buildExcelCurrencyFormatCode(
+    docCurrency,
+    layout.currencyDisplayMode ?? 'symbol',
+    currencyDecimals
   );
   const docNumber =
     docPayload.type === 'QUOTATION'
@@ -339,29 +382,99 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   }
 
   // Line Items / Receipt Allocations Table
+  const tableColValues = docGeo ? resolveInvoiceTableColumnValues(layout, docGeo) : null;
+  const includeDateCol = Boolean(tableColValues?.date.renderIndependently);
+  const includeDiscCol = !tableColValues?.disc.explicitlyHidden;
+  const includeTaxCol = !tableColValues?.tax.explicitlyHidden;
+  const includeAmtCol = !tableColValues?.amt.explicitlyHidden;
+  const mmToExcelWidth = (widthMm: number, fallback: number): number =>
+    Number.isFinite(widthMm) && widthMm > 0
+      ? Math.max(12, Math.min(60, Math.round(widthMm * 0.75)))
+      : fallback;
+
+  const computedColWidths: number[] = [10, 42];
+  if (includeDateCol) {
+    computedColWidths.push(mmToExcelWidth(tableColValues?.date.geometry.widthMm ?? 0, 16));
+  }
+  computedColWidths.push(14, 20);
+  if (includeDiscCol) {
+    computedColWidths.push(
+      tableColValues?.disc.hasIndependentGeometry
+        ? Math.max(20, mmToExcelWidth(tableColValues.disc.geometry.widthMm, 20))
+        : 20
+    );
+  }
+  if (includeTaxCol) {
+    computedColWidths.push(
+      16,
+      tableColValues?.tax.hasIndependentGeometry
+        ? Math.max(20, mmToExcelWidth(tableColValues.tax.geometry.widthMm, 22))
+        : 22
+    );
+  }
+  if (includeAmtCol) {
+    computedColWidths.push(
+      tableColValues?.amt.hasIndependentGeometry
+        ? Math.max(20, mmToExcelWidth(tableColValues.amt.geometry.widthMm, 22))
+        : 22
+    );
+  }
+
   if (docPayload.type !== 'RECEIPT') {
-    rows.push([
+    const docDateValue =
+      docPayload.type === 'INVOICE'
+        ? docPayload.data.invoiceDate
+        : docPayload.data.quotationDate;
+    const headerRow: CellValue[] = [
       textCell('#', STYLE_TABLE_HEADER),
       textCell('Description', STYLE_TABLE_HEADER),
+    ];
+    if (includeDateCol) {
+      headerRow.push(textCell('Date', STYLE_TABLE_HEADER));
+    }
+    headerRow.push(
       textCell('Qty / Hrs', STYLE_TABLE_HEADER),
-      textCell(`Unit Rate (${docCurrency})`, STYLE_TABLE_HEADER),
-      textCell(`Discount (${docCurrency})`, STYLE_TABLE_HEADER),
-      textCell('Tax Rate (%)', STYLE_TABLE_HEADER),
-      textCell(`Tax Amount (${docCurrency})`, STYLE_TABLE_HEADER),
-      textCell(`Line Total (${docCurrency})`, STYLE_TABLE_HEADER),
-    ]);
+      textCell(`Unit Rate (${docCurrency})`, STYLE_TABLE_HEADER)
+    );
+    if (includeDiscCol) {
+      headerRow.push(textCell(`Discount (${docCurrency})`, STYLE_TABLE_HEADER));
+    }
+    if (includeTaxCol) {
+      headerRow.push(
+        textCell('Tax Rate (%)', STYLE_TABLE_HEADER),
+        textCell(`Tax Amount (${docCurrency})`, STYLE_TABLE_HEADER)
+      );
+    }
+    if (includeAmtCol) {
+      headerRow.push(textCell(`Line Total (${docCurrency})`, STYLE_TABLE_HEADER));
+    }
+    rows.push(headerRow);
 
     docPayload.data.lines.forEach((line, idx) => {
-      rows.push([
+      const dataRow: CellValue[] = [
         numberCell(line.lineNumber || idx + 1, STYLE_DEFAULT),
         textCell(line.itemDescription),
+      ];
+      if (includeDateCol) {
+        dataRow.push(textCell(docDateValue));
+      }
+      dataRow.push(
         numberCell(line.quantity, STYLE_NUMBER),
-        numberCell(line.unitPrice, STYLE_NUMBER),
-        numberCell(line.discountAmount, STYLE_NUMBER),
-        numberCell(line.taxRate, STYLE_PERCENT),
-        numberCell(line.taxAmount, STYLE_NUMBER),
-        numberCell(line.lineTotal, STYLE_NUMBER),
-      ]);
+        numberCell(line.unitPrice, STYLE_CURRENCY)
+      );
+      if (includeDiscCol) {
+        dataRow.push(numberCell(line.discountAmount, STYLE_CURRENCY));
+      }
+      if (includeTaxCol) {
+        dataRow.push(
+          numberCell(line.taxRate, STYLE_PERCENT),
+          numberCell(line.taxAmount, STYLE_CURRENCY)
+        );
+      }
+      if (includeAmtCol) {
+        dataRow.push(numberCell(line.lineTotal, STYLE_CURRENCY));
+      }
+      rows.push(dataRow);
     });
 
     rows.push([]);
@@ -385,7 +498,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       emptyCell(),
       textCell('Subtotal', STYLE_LABEL_BOLD),
       emptyCell(),
-      numberCell(docPayload.data.subtotal, STYLE_NUMBER),
+      numberCell(docPayload.data.subtotal, STYLE_CURRENCY),
     ]);
     rows.push([
       emptyCell(),
@@ -395,7 +508,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       emptyCell(),
       textCell('Discount Total', STYLE_LABEL_BOLD),
       emptyCell(),
-      numberCell(docPayload.data.discountTotal, STYLE_NUMBER),
+      numberCell(docPayload.data.discountTotal, STYLE_CURRENCY),
     ]);
     rows.push([
       emptyCell(),
@@ -405,7 +518,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       emptyCell(),
       textCell('Tax Total', STYLE_LABEL_BOLD),
       emptyCell(),
-      numberCell(docPayload.data.taxTotal, STYLE_NUMBER),
+      numberCell(docPayload.data.taxTotal, STYLE_CURRENCY),
     ]);
     rows.push([
       emptyCell(),
@@ -415,7 +528,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       emptyCell(),
       textCell(`Grand Total (${docCurrency})`, STYLE_LABEL_BOLD),
       emptyCell(),
-      numberCell(docPayload.data.total, STYLE_NUMBER_BOLD),
+      numberCell(docPayload.data.total, STYLE_CURRENCY_BOLD),
     ]);
 
     if (docPayload.type === 'INVOICE') {
@@ -427,7 +540,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
         emptyCell(),
         textCell('Amount Paid', STYLE_LABEL_BOLD),
         emptyCell(),
-        numberCell(docPayload.data.amountPaid, STYLE_NUMBER),
+        numberCell(docPayload.data.amountPaid, STYLE_CURRENCY),
       ]);
       rows.push([
         emptyCell(),
@@ -437,7 +550,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
         emptyCell(),
         textCell(`Balance Due (${docCurrency})`, STYLE_LABEL_BOLD),
         emptyCell(),
-        numberCell(docPayload.data.balanceDue, STYLE_NUMBER_BOLD),
+        numberCell(docPayload.data.balanceDue, STYLE_CURRENCY_BOLD),
       ]);
     }
   } else {
@@ -451,22 +564,22 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       rows.push([
         numberCell(idx + 1, STYLE_DEFAULT),
         textCell(alloc.invoiceNumber),
-        numberCell(alloc.invoiceTotal, STYLE_NUMBER),
-        numberCell(alloc.allocatedAmount, STYLE_NUMBER),
+        numberCell(alloc.invoiceTotal, STYLE_CURRENCY),
+        numberCell(alloc.allocatedAmount, STYLE_CURRENCY),
       ]);
     });
     rows.push([]);
     rows.push([
       textCell('Amount Received', STYLE_LABEL_BOLD),
-      numberCell(docPayload.data.amount, STYLE_NUMBER_BOLD),
+      numberCell(docPayload.data.amount, STYLE_CURRENCY_BOLD),
     ]);
     rows.push([
       textCell('Allocated Total', STYLE_LABEL_BOLD),
-      numberCell(docPayload.data.allocatedTotal, STYLE_NUMBER),
+      numberCell(docPayload.data.allocatedTotal, STYLE_CURRENCY),
     ]);
     rows.push([
       textCell('Unallocated Credit', STYLE_LABEL_BOLD),
-      numberCell(docPayload.data.unallocatedAmount, STYLE_NUMBER),
+      numberCell(docPayload.data.unallocatedAmount, STYLE_CURRENCY),
     ]);
   }
 
@@ -511,7 +624,8 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   return {
     sheetName,
     rows,
-    colWidths: [10, 42, 14, 20, 20, 16, 22, 22],
+    colWidths: docPayload.type === 'RECEIPT' ? [10, 42, 22, 22] : computedColWidths,
+    currencyFormatCode,
   };
 }
 
@@ -519,7 +633,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
  * Generates a valid binary `.xlsx` file (Uint8Array) using pure OOXML SpreadsheetML.
  */
 export function generateXlsxBytes(context: DocumentExportContext): Uint8Array {
-  const { sheetName, rows, colWidths } = buildDocumentSpreadsheetRows(context);
+  const { sheetName, rows, colWidths, currencyFormatCode } = buildDocumentSpreadsheetRows(context);
   const enc = new TextEncoder();
 
   const contentTypesXml =
@@ -551,7 +665,7 @@ export function generateXlsxBytes(context: DocumentExportContext): Uint8Array {
     `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
     `</Relationships>`;
 
-  const stylesXml = buildStylesXml();
+  const stylesXml = buildStylesXml(currencyFormatCode);
   const sheetXml = buildWorksheetXml(rows, colWidths);
 
   return createZipArchive([

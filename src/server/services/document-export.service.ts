@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import PDFDocument from 'pdfkit';
+import {
+  assertKannadaFontAvailable,
+  loadDocumentFontAssets,
+} from './document-fonts.js';
 import {
   AuthUser,
   CompanyBankAccountItem,
@@ -49,7 +52,10 @@ import {
   PostTableVisualBlockInput,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
+  resolveIndependentColumnRowYMm,
+  resolveInvoiceTableColumnValues,
   resolvePostTableVisualPlacement,
+  resolveTableColumnDataText,
 } from '../../shared/export/document-branding.js';
 import { DocumentBrandingSnapshot } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
@@ -78,157 +84,6 @@ const MM_TO_PT = 72 / 25.4;
 
 function mmToPt(mm: number): number {
   return mm * MM_TO_PT;
-}
-
-/**
- * Converts a WOFF1 font buffer (used by @fontsource/noto-sans-kannada) into a standard SFNT/TTF buffer
- * that PDFKit / fontkit can embed directly into PDF streams.
- */
-function woffToTtf(woff: Buffer): Buffer {
-  const signature = woff.toString('ascii', 0, 4);
-  if (signature !== 'wOFF') {
-    throw new Error('Invalid WOFF font header.');
-  }
-  const flavor = woff.readUInt32BE(4);
-  const numTables = woff.readUInt16BE(12);
-
-  let searchRange = 16;
-  let entrySelector = 0;
-  while (searchRange * 2 <= numTables) {
-    searchRange *= 2;
-    entrySelector += 1;
-  }
-  const rangeShift = numTables * 16 - searchRange;
-
-  const tables: Array<{
-    tag: string;
-    checksum: number;
-    data: Buffer;
-    origLength: number;
-  }> = [];
-
-  for (let i = 0; i < numTables; i++) {
-    const entryOffset = 44 + i * 20;
-    const tag = woff.toString('ascii', entryOffset, entryOffset + 4);
-    const offset = woff.readUInt32BE(entryOffset + 4);
-    const compLength = woff.readUInt32BE(entryOffset + 8);
-    const origLength = woff.readUInt32BE(entryOffset + 12);
-    const checksum = woff.readUInt32BE(entryOffset + 16);
-
-    const compressed = woff.subarray(offset, offset + compLength);
-    const data = compLength < origLength ? zlib.inflateSync(compressed) : Buffer.from(compressed);
-    tables.push({ tag, checksum, data, origLength });
-  }
-
-  let currentOffset = 12 + numTables * 16;
-  const header = Buffer.alloc(12 + numTables * 16);
-  header.writeUInt32BE(flavor, 0);
-  header.writeUInt16BE(numTables, 4);
-  header.writeUInt16BE(searchRange, 6);
-  header.writeUInt16BE(entrySelector, 8);
-  header.writeUInt16BE(rangeShift, 10);
-
-  const chunks: Buffer[] = [header];
-  tables.forEach((t, idx) => {
-    const recOffset = 12 + idx * 16;
-    header.write(t.tag, recOffset, 4, 'ascii');
-    header.writeUInt32BE(t.checksum, recOffset + 4);
-    header.writeUInt32BE(currentOffset, recOffset + 8);
-    header.writeUInt32BE(t.origLength, recOffset + 12);
-
-    const paddedLen = (t.data.length + 3) & ~3;
-    if (paddedLen > t.data.length) {
-      const padded = Buffer.alloc(paddedLen);
-      t.data.copy(padded);
-      chunks.push(padded);
-    } else {
-      chunks.push(t.data);
-    }
-    currentOffset += paddedLen;
-  });
-
-  return Buffer.concat(chunks);
-}
-
-interface FontAssets {
-  latinRegular: Buffer | null;
-  latinBold: Buffer | null;
-  serifRegular: Buffer | null;
-  serifBold: Buffer | null;
-  monoRegular: Buffer | null;
-  monoBold: Buffer | null;
-  kannadaRegular: Buffer | null;
-  kannadaBold: Buffer | null;
-}
-
-let cachedFonts: FontAssets | null = null;
-
-function loadFontAssets(): FontAssets {
-  if (cachedFonts) return cachedFonts;
-
-  const tryRead = (p: string): Buffer | null => {
-    try {
-      if (fs.existsSync(p)) return fs.readFileSync(p);
-    } catch {
-      // ignore
-    }
-    return null;
-  };
-
-  const tryReadWoffAsTtf = (p: string): Buffer | null => {
-    const raw = tryRead(p);
-    if (!raw) return null;
-    try {
-      return woffToTtf(raw);
-    } catch {
-      return null;
-    }
-  };
-
-  const cwd = process.cwd();
-  const latinRegular =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf');
-  const latinBold =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf') ||
-    latinRegular;
-
-  const serifRegular =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf');
-  const serifBold =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf') ||
-    serifRegular;
-
-  const monoRegular =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf');
-  const monoBold =
-    tryRead('/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf') ||
-    tryRead('/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf') ||
-    monoRegular;
-
-  const kannadaRegular = tryReadWoffAsTtf(
-    path.join(cwd, 'node_modules/@fontsource/noto-sans-kannada/files/noto-sans-kannada-kannada-400-normal.woff')
-  );
-  const kannadaBold =
-    tryReadWoffAsTtf(
-      path.join(cwd, 'node_modules/@fontsource/noto-sans-kannada/files/noto-sans-kannada-kannada-700-normal.woff')
-    ) || kannadaRegular;
-
-  cachedFonts = {
-    latinRegular,
-    latinBold,
-    serifRegular,
-    serifBold,
-    monoRegular,
-    monoBold,
-    kannadaRegular,
-    kannadaBold,
-  };
-  return cachedFonts;
 }
 
 function formatLabelText(key: DocumentPrintLabelKey, language: DocumentPrintLayoutConfig['language']): string {
@@ -1036,7 +891,7 @@ export class DocumentExportService {
       includePaymentQr,
     } = params;
     const docType = docPayload.type;
-    const fonts = loadFontAssets();
+    const fonts = loadDocumentFontAssets();
     const visualElements = normalizeDocumentVisualElements(
       layout.elements,
       layout.paperSize,
@@ -1068,23 +923,25 @@ export class DocumentExportService {
       },
     });
 
-    const fontRegularLatin = fonts.latinRegular ? 'LatinRegular' : 'Helvetica';
-    const fontBoldLatin = fonts.latinBold ? 'LatinBold' : 'Helvetica-Bold';
-    const fontRegularSerif = fonts.serifRegular ? 'SerifRegular' : 'Times-Roman';
-    const fontBoldSerif = fonts.serifBold ? 'SerifBold' : 'Times-Bold';
-    const fontRegularMono = fonts.monoRegular ? 'MonoRegular' : 'Courier';
-    const fontBoldMono = fonts.monoBold ? 'MonoBold' : 'Courier-Bold';
-    const fontRegularKn = fonts.kannadaRegular ? 'KannadaRegular' : fontRegularLatin;
-    const fontBoldKn = fonts.kannadaBold ? 'KannadaBold' : fontBoldLatin;
+    // Always bind to project-managed embedded Unicode TTF fonts — never built-in Type-1 Helvetica/Times/Courier
+    const fontRegularLatin = 'LatinRegular';
+    const fontBoldLatin = 'LatinBold';
+    const fontRegularSerif = 'SerifRegular';
+    const fontBoldSerif = 'SerifBold';
+    const fontRegularMono = 'MonoRegular';
+    const fontBoldMono = 'MonoBold';
+    const fontRegularKn = 'KannadaRegular';
+    const fontBoldKn = 'KannadaBold';
 
-    if (fonts.latinRegular) doc.registerFont('LatinRegular', fonts.latinRegular);
-    if (fonts.latinBold) doc.registerFont('LatinBold', fonts.latinBold);
-    if (fonts.serifRegular) doc.registerFont('SerifRegular', fonts.serifRegular);
-    if (fonts.serifBold) doc.registerFont('SerifBold', fonts.serifBold);
-    if (fonts.monoRegular) doc.registerFont('MonoRegular', fonts.monoRegular);
-    if (fonts.monoBold) doc.registerFont('MonoBold', fonts.monoBold);
-    if (fonts.kannadaRegular) doc.registerFont('KannadaRegular', fonts.kannadaRegular);
-    if (fonts.kannadaBold) doc.registerFont('KannadaBold', fonts.kannadaBold);
+    doc.registerFont(fontRegularLatin, fonts.latinRegular);
+    doc.registerFont(fontBoldLatin, fonts.latinBold);
+    doc.registerFont(fontRegularSerif, fonts.serifRegular);
+    doc.registerFont(fontBoldSerif, fonts.serifBold);
+    doc.registerFont(fontRegularMono, fonts.monoRegular);
+    doc.registerFont(fontBoldMono, fonts.monoBold);
+    if (fonts.kannadaRegular) doc.registerFont(fontRegularKn, fonts.kannadaRegular);
+    if (fonts.kannadaBold) doc.registerFont(fontBoldKn, fonts.kannadaBold);
+    doc.font(fontRegularLatin);
 
     const chunks: Buffer[] = [];
     doc.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -1165,6 +1022,7 @@ export class DocumentExportService {
       try {
         if (segments.length === 1) {
           const isKn = /[\u0C80-\u0CFF]/.test(segments[0]);
+          if (isKn) assertKannadaFontAvailable(fonts);
           doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
           doc.text(segments[0], x, y, textOpts);
           return doc.y;
@@ -1172,6 +1030,7 @@ export class DocumentExportService {
 
         segments.forEach((seg, idx) => {
           const isKn = /[\u0C80-\u0CFF]/.test(seg);
+          if (isKn) assertKannadaFontAvailable(fonts);
           doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
           const isFirst = idx === 0;
           const isLast = idx === segments.length - 1;
@@ -1201,6 +1060,7 @@ export class DocumentExportService {
       characterSpacing = 0
     ): number => {
       const isKn = /[\u0C80-\u0CFF]/.test(text);
+      if (isKn) assertKannadaFontAvailable(fonts);
       doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
       doc.fontSize(fontSize);
       return doc.heightOfString(text || '', {
@@ -1949,8 +1809,20 @@ export class DocumentExportService {
         return y + headerH;
       };
 
+      const tableColValues = resolveInvoiceTableColumnValues(layout, docGeo);
+      const documentDateForColumn =
+        docPayload.type === 'INVOICE'
+          ? docPayload.data.invoiceDate
+          : docPayload.data.quotationDate;
+      const minIndepRowHPt =
+        tableColValues.minRowHeightMm > 0 ? tableColValues.minRowHeightMm * MM_TO_PT : 0;
+
       doc.y = cursorY;
       cursorY = drawTableHeader(cursorY);
+
+      let page1FirstRowYPt: number | null = null;
+      let pageFirstRowYPt: number | null = null;
+      let isFirstTablePage = true;
 
       docPayload.data.lines.forEach((line, idx) => {
         const cellValues: Record<string, string> = {
@@ -1958,27 +1830,68 @@ export class DocumentExportService {
           desc: line.itemDescription,
           qty: Number(line.quantity).toFixed(2),
           rate: fmt(line.unitPrice),
-          disc: fmt(line.discountAmount),
-          tax:
-            layout.serviceLayout === 'detailed'
-              ? `${fmt(line.taxAmount)}\n(${Number(line.taxRate).toFixed(1)}%)`
-              : fmt(line.taxAmount),
-          amt: fmt(line.lineTotal),
+          disc: tableColValues.disc.hasIndependentGeometry ? '' : fmt(line.discountAmount),
+          tax: tableColValues.tax.hasIndependentGeometry
+            ? ''
+            : layout.serviceLayout === 'detailed'
+            ? `${fmt(line.taxAmount)}\n(${Number(line.taxRate).toFixed(1)}%)`
+            : fmt(line.taxAmount),
+          amt: tableColValues.amt.hasIndependentGeometry ? '' : fmt(line.lineTotal),
         };
 
         const rowPadY = layout.serviceLayout === 'compact' ? 3.5 : 5;
-        let rowH = layout.serviceLayout === 'compact' ? 16 : 20;
+        let rowH = Math.max(layout.serviceLayout === 'compact' ? 16 : 20, minIndepRowHPt);
         for (const col of cols) {
           const val = cellValues[col.key] || '';
+          if (!val) continue;
           const h =
             measureMixedHeight(val, Math.max(12, col.widthPt - 10), 8.5, col.key === 'amt') +
             rowPadY * 2;
           if (h > rowH) rowH = h;
         }
+        for (const channel of tableColValues.activeChannels) {
+          const colTypo = typoFor(channel.key);
+          const colVal = resolveTableColumnDataText({
+            columnKey: channel.columnKey,
+            line,
+            documentDateText: documentDateForColumn,
+            formatAmount: fmt,
+            serviceLayout: layout.serviceLayout,
+          });
+          const primaryH = measureMixedHeight(
+            colVal.primary,
+            Math.max(10, channel.geometry.widthPt),
+            colTypo.fontSizePt,
+            colTypo.bold,
+            colTypo.fontFamily,
+            colTypo.lineGap,
+            colTypo.letterSpacing
+          );
+          const secondaryH = colVal.secondary
+            ? measureMixedHeight(
+                colVal.secondary,
+                Math.max(10, channel.geometry.widthPt),
+                Math.max(6, colTypo.fontSizePt * 0.85),
+                false,
+                colTypo.fontFamily
+              ) + 1.5
+            : 0;
+          const neededH = Math.max(channel.geometry.heightPt, primaryH + secondaryH + 4);
+          if (neededH > rowH) rowH = neededH;
+        }
 
         if (cursorY + rowH > bottomLimit) {
           cursorY = startContinuationPage();
           cursorY = drawTableHeader(cursorY);
+          isFirstTablePage = false;
+          pageFirstRowYPt = null;
+        }
+
+        if (pageFirstRowYPt === null) {
+          pageFirstRowYPt = cursorY;
+          if (isFirstTablePage && page1FirstRowYPt === null) {
+            page1FirstRowYPt = cursorY;
+          }
         }
 
         if (idx % 2 === 1) {
@@ -1992,14 +1905,63 @@ export class DocumentExportService {
 
         let cx = tableX;
         for (const col of cols) {
-          writeMixedText(cellValues[col.key] || '', cx + 5, cursorY + rowPadY, {
-            width: Math.max(10, col.widthPt - 10),
-            align: col.align,
-            fontSize: 8.5,
-            bold: col.key === 'amt',
-            color: col.key === 'sn' ? '#64748b' : '#0f172a',
-          });
+          const inlineText = cellValues[col.key] || '';
+          if (inlineText) {
+            writeMixedText(inlineText, cx + 5, cursorY + rowPadY, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: 8.5,
+              bold: col.key === 'amt',
+              color: col.key === 'sn' ? '#64748b' : '#0f172a',
+            });
+          }
           cx += col.widthPt;
+        }
+
+        // Render independently positioned table column data values at exact saved X/Y/W/H & typography
+        for (const channel of tableColValues.activeChannels) {
+          const el = channel.geometry;
+          const colTypo = typoFor(channel.key);
+          const rowYMm = resolveIndependentColumnRowYMm({
+            channelYMm: el.yMm,
+            isFirstPage: isFirstTablePage,
+            rowTopMm: cursorY / MM_TO_PT,
+            pageFirstRowBaseYMm: pageFirstRowYPt / MM_TO_PT,
+            page1FirstRowBaseYMm: (page1FirstRowYPt ?? pageFirstRowYPt) / MM_TO_PT,
+          });
+          const drawYPt = rowYMm * MM_TO_PT;
+          const colVal = resolveTableColumnDataText({
+            columnKey: channel.columnKey,
+            line,
+            documentDateText: documentDateForColumn,
+            formatAmount: fmt,
+            serviceLayout: layout.serviceLayout,
+          });
+          const drawWidthPt = Math.max(8, el.widthPt);
+          writeMixedText(colVal.primary, el.xPt, drawYPt, {
+            width: drawWidthPt,
+            align: colTypo.align,
+            fontSize: colTypo.fontSizePt,
+            bold: colTypo.bold,
+            fontFamily: colTypo.fontFamily,
+            lineGap: colTypo.lineGap,
+            characterSpacing: colTypo.letterSpacing,
+            color: '#0f172a',
+          });
+          if (colVal.secondary) {
+            const secondaryFontPt = Math.max(6, colTypo.fontSizePt * 0.85);
+            const secondaryY = drawYPt + Math.max(8, colTypo.fontSizePt * 1.15);
+            writeMixedText(colVal.secondary, el.xPt, secondaryY, {
+              width: drawWidthPt,
+              align: colTypo.align,
+              fontSize: secondaryFontPt,
+              bold: false,
+              fontFamily: colTypo.fontFamily,
+              lineGap: colTypo.lineGap,
+              characterSpacing: colTypo.letterSpacing,
+              color: '#64748b',
+            });
+          }
         }
 
         cursorY += rowH;

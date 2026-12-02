@@ -62,9 +62,12 @@ import {
   resolveDocumentEffectiveBranding,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
+  resolveIndependentColumnRowYMm,
+  resolveInvoiceTableColumnValues,
   resolvePaymentQrLayoutGeometry,
   resolvePostTableVisualPlacement,
   resolvePrintableBankDetails,
+  resolveTableColumnDataText,
   shouldDisplayPaymentQr,
 } from '../../../shared/export/document-branding.ts';
 import { api, ApiError } from '../../services/api.ts';
@@ -856,6 +859,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     const tableConfigured = tableGeo.configured;
     const tableStartOffsetYMm = roundMm(tableGeo.offsetYFromContentTopMm);
     const tableStartYMm = tableGeo.yMm;
+    const tableColValues = resolveInvoiceTableColumnValues(layout, docVisualGeo);
 
     // Compute per-line heights in mm so both single-page fit checks and multi-page slicing use the exact same metrics
     const tableHeaderHeightMm = tableConfigured && tableGeo.visible ? 8 : 0;
@@ -875,7 +879,10 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                   0
                 )
             );
-            return roundMm(tableRowPadMm + descLines * 4.2);
+            const baseRowH = roundMm(tableRowPadMm + descLines * 4.2);
+            return tableColValues.minRowHeightMm > 0
+              ? roundMm(Math.max(baseRowH, tableColValues.minRowHeightMm))
+              : baseRowH;
           })
         : [];
 
@@ -1497,10 +1504,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                 .slice(lineStartIdx, lineEndIdx)
                 .map((line, sliceIdx) => {
                   const idx = lineStartIdx + sliceIdx;
+                  const rowStyle =
+                    tableColValues.activeChannels.length > 0 && lineHeightsMm[idx]
+                      ? { height: `${lineHeightsMm[idx]}mm` }
+                      : undefined;
                   return (
                     <tr
                       key={line.id || idx}
                       className={idx % 2 === 1 ? 'bg-slate-50/60' : 'bg-white'}
+                      style={rowStyle}
                     >
                       <td
                         className={`${
@@ -1539,7 +1551,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                             layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
                           } px-2 text-right font-mono tabular-nums text-slate-700 align-top break-words`}
                         >
-                          {fmt(line.discountAmount)}
+                          {tableColValues.disc.hasIndependentGeometry ? null : fmt(line.discountAmount)}
                         </td>
                       )}
                       {layout.showTaxColumn && (
@@ -1549,11 +1561,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                             layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
                           } px-2 text-right font-mono tabular-nums text-slate-700 align-top break-words`}
                         >
-                          <div>{fmt(line.taxAmount)}</div>
-                          {layout.serviceLayout === 'detailed' && (
-                            <div className="text-[9.5px] text-slate-500 leading-tight">
-                              ({Number(line.taxRate).toFixed(1)}%)
-                            </div>
+                          {tableColValues.tax.hasIndependentGeometry ? null : (
+                            <>
+                              <div>{fmt(line.taxAmount)}</div>
+                              {layout.serviceLayout === 'detailed' && (
+                                <div className="text-[9.5px] text-slate-500 leading-tight">
+                                  ({Number(line.taxRate).toFixed(1)}%)
+                                </div>
+                              )}
+                            </>
                           )}
                         </td>
                       )}
@@ -1563,7 +1579,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                           layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
                         } px-2 text-right font-mono tabular-nums font-semibold text-slate-900 align-top break-words`}
                       >
-                        {fmt(line.lineTotal)}
+                        {tableColValues.amt.hasIndependentGeometry ? null : fmt(line.lineTotal)}
                       </td>
                     </tr>
                   );
@@ -1631,6 +1647,118 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         )}
       </>
     );
+
+    const documentDateForColumn =
+      document.type === 'INVOICE'
+        ? document.data.invoiceDate
+        : document.type === 'QUOTATION'
+        ? document.data.quotationDate
+        : document.data.receiptDate;
+
+    const renderIndependentTableColumnValues = (
+      lineStartIdx = 0,
+      lineEndIdx?: number,
+      pageTableTopYMm = tableStartYMm,
+      isFirstPage = true
+    ) => {
+      if (
+        !tableConfigured ||
+        document.type === 'RECEIPT' ||
+        tableColValues.activeChannels.length === 0
+      ) {
+        return null;
+      }
+      const sliceLines = document.data.lines.slice(lineStartIdx, lineEndIdx);
+      if (sliceLines.length === 0) return null;
+
+      const pageFirstRowBaseYMm = roundMm(pageTableTopYMm + tableHeaderHeightMm);
+      const page1FirstRowBaseYMm = roundMm(tableStartYMm + tableHeaderHeightMm);
+      const rowTopsMm: number[] = [];
+      let cursorRowYMm = pageFirstRowBaseYMm;
+      for (let s = 0; s < sliceLines.length; s++) {
+        rowTopsMm.push(roundMm(cursorRowYMm));
+        cursorRowYMm += lineHeightsMm[lineStartIdx + s] ?? 7;
+      }
+
+      return tableColValues.activeChannels.map((channel) => {
+        const el = channel.geometry;
+        const firstRowYMm = resolveIndependentColumnRowYMm({
+          channelYMm: el.yMm,
+          isFirstPage,
+          rowTopMm: pageFirstRowBaseYMm,
+          pageFirstRowBaseYMm,
+          page1FirstRowBaseYMm,
+        });
+        const totalStackHeightMm = roundMm(
+          Math.max(
+            el.heightMm,
+            (rowTopsMm[rowTopsMm.length - 1] - pageFirstRowBaseYMm) + el.heightMm
+          )
+        );
+        return (
+          <div
+            key={`${channel.key}-p${isFirstPage ? 1 : pageTableTopYMm}`}
+            data-print-block={channel.key}
+            data-table-column-values={channel.columnKey}
+            data-x-mm={String(el.xMm)}
+            data-y-mm={String(firstRowYMm)}
+            data-width-mm={String(el.widthMm)}
+            data-height-mm={String(el.heightMm)}
+            data-saved-x-mm={String(el.xMm)}
+            data-saved-y-mm={String(el.yMm)}
+            data-saved-width-mm={String(el.widthMm)}
+            data-saved-height-mm={String(el.heightMm)}
+            data-offset-x-mm={String(el.offsetXFromContentLeftMm)}
+            data-offset-y-mm={String(roundMm(firstRowYMm - contentTopMm))}
+            data-align={el.align}
+            data-placement-status={isFirstPage ? 'exact' : 'overflow-continuation'}
+            className="pointer-events-none"
+            style={{
+              ...buildAbsPosStyle(el.xMm, firstRowYMm, el.widthMm, totalStackHeightMm),
+              ...elStyle(channel.key),
+              zIndex: 15,
+            }}
+          >
+            {sliceLines.map((line, sliceIdx) => {
+              const globalIdx = lineStartIdx + sliceIdx;
+              const deltaMm = roundMm(rowTopsMm[sliceIdx] - pageFirstRowBaseYMm);
+              const val = resolveTableColumnDataText({
+                columnKey: channel.columnKey,
+                line,
+                documentDateText: documentDateForColumn,
+                formatAmount: fmt,
+                serviceLayout: layout.serviceLayout,
+              });
+              return (
+                <div
+                  key={line.id || globalIdx}
+                  data-column-value-key={channel.key}
+                  data-row-index={String(globalIdx)}
+                  data-row-y-mm={String(roundMm(firstRowYMm + deltaMm))}
+                  className="tabular-nums text-slate-900 overflow-hidden"
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: `${deltaMm}mm`,
+                    width: '100%',
+                    minHeight: `${el.heightMm}mm`,
+                    boxSizing: 'border-box',
+                    textAlign: el.typography.align,
+                  }}
+                >
+                  <div>{val.primary}</div>
+                  {val.secondary && (
+                    <div className="text-[0.85em] text-slate-500 leading-tight">
+                      {val.secondary}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      });
+    };
 
     const renderTotalsInner = () =>
       document.type !== 'RECEIPT' ? (
@@ -2145,6 +2273,8 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             </div>
           )}
 
+          {renderIndependentTableColumnValues(0, undefined, tableStartYMm, true)}
+
           {/* 9-15. Post-table Visual Elements */}
           {orderedPostEntries.map((entry) => entry.node)}
 
@@ -2470,6 +2600,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                   {renderItemsTableContent(pg.lineSlice.start, pg.lineSlice.end)}
                 </div>
               )}
+
+              {pg.lineSlice &&
+                renderIndependentTableColumnValues(
+                  pg.lineSlice.start,
+                  pg.lineSlice.end,
+                  pg.lineSlice.tableTopYMm,
+                  isPage1
+                )}
 
               {pg.includeReceiptTable && (
                 <div

@@ -5,24 +5,31 @@
 
 export type CurrencyDisplayMode = 'symbol' | 'code' | 'both';
 
-interface CurrencyMeta {
+export interface CurrencyMeta {
   symbol: string;
   locale: string;
   defaultDecimals: number;
 }
 
+/**
+ * Canonical currency metadata.
+ * Non-ASCII currency symbols use explicit Unicode code-point escapes so source files
+ * remain strictly UTF-8/ASCII-safe across Windows and Linux checkouts without mojibake.
+ */
 const CURRENCY_META: Record<string, CurrencyMeta> = {
-  INR: { symbol: '₹', locale: 'en-IN', defaultDecimals: 2 },
-  USD: { symbol: '$', locale: 'en-US', defaultDecimals: 2 },
-  EUR: { symbol: '€', locale: 'de-DE', defaultDecimals: 2 },
-  GBP: { symbol: '£', locale: 'en-GB', defaultDecimals: 2 },
+  INR: { symbol: '\u20B9', locale: 'en-IN', defaultDecimals: 2 }, // ₹ (U+20B9)
+  USD: { symbol: '$', locale: 'en-US', defaultDecimals: 2 },      // $ (U+0024)
+  EUR: { symbol: '\u20AC', locale: 'de-DE', defaultDecimals: 2 }, // € (U+20AC)
+  GBP: { symbol: '\u00A3', locale: 'en-GB', defaultDecimals: 2 }, // £ (U+00A3)
   AED: { symbol: 'AED', locale: 'en-AE', defaultDecimals: 2 },
   SAR: { symbol: 'SAR', locale: 'en-SA', defaultDecimals: 2 },
   CAD: { symbol: 'CA$', locale: 'en-CA', defaultDecimals: 2 },
   AUD: { symbol: 'A$', locale: 'en-AU', defaultDecimals: 2 },
   SGD: { symbol: 'S$', locale: 'en-SG', defaultDecimals: 2 },
-  JPY: { symbol: '¥', locale: 'ja-JP', defaultDecimals: 0 },
+  JPY: { symbol: '\u00A5', locale: 'ja-JP', defaultDecimals: 0 }, // ¥ (U+00A5)
 };
+
+export const SUPPORTED_CURRENCY_CODES = Object.freeze(Object.keys(CURRENCY_META));
 
 export function normalizeCurrencyCode(currencyCode?: string | null, fallback = 'USD'): string {
   const code = (currencyCode || fallback || 'USD').trim().toUpperCase();

@@ -158,7 +158,7 @@ function buildInv20260021Layout(
   overrides?: Partial<DocumentPrintLayoutConfig>
 ): DocumentPrintLayoutConfig {
   const base = createDefaultPrintSettings().layouts.INVOICE;
-  const elements: DocumentVisualElements = {
+  const elements: Partial<DocumentVisualElements> = {
     logo: { visible: true, xMm: 14, yMm: 14, widthMm: 30, heightMm: 16, align: 'left', spacingMm: 0, lockAspectRatio: true, aspectRatio: 1.875 },
     companyName: { visible: true, xMm: 48, yMm: 14, widthMm: 82, heightMm: 8, align: 'left', spacingMm: 0, lockAspectRatio: false, aspectRatio: 82 / 8, fontSizePt: 15, fontWeight: '700', fontFamily: 'sans', lineHeight: 1.2, letterSpacing: 0 },
     companyHeader: { visible: true, xMm: 48, yMm: 23, widthMm: 82, heightMm: 14, align: 'left', spacingMm: 0, lockAspectRatio: false, aspectRatio: 82 / 14, fontSizePt: 8.5, fontWeight: '400', fontFamily: 'sans', lineHeight: 1.35, letterSpacing: 0 },
@@ -194,7 +194,7 @@ function buildInv20260021Layout(
     serviceLayout: 'detailed',
     paymentQrLabel: 'Scan UPI',
     footerText: 'Apex Precision Tax Invoice',
-    elements,
+    elements: elements as DocumentVisualElements,
     ...overrides,
   };
 }

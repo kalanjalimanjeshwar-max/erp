@@ -1115,10 +1115,10 @@ describe('CoreERP Company Branding Asset Manager & Visual Document Layout Design
       expect(Math.abs(lBox[3] - 595.28)).toBeLessThan(2);
     });
 
-    it('9. Text corner resize proportionally scales fontSizePt [6..36] independently of drag movement across all 12 text elements', () => {
+    it('9. Text corner resize proportionally scales fontSizePt [6..36] independently of drag movement across all 16 text elements', () => {
       const elements = createDefaultVisualElements('A4', 'portrait');
       const textKeys = ALL_VISUAL_ELEMENT_KEYS.filter((k) => !isImageVisualElement(k));
-      expect(textKeys).toHaveLength(12);
+      expect(textKeys).toHaveLength(16);
 
       for (const key of textKeys) {
         const initial = elements[key];

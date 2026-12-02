@@ -10,6 +10,7 @@
 import {
   getEffectivePaperDimensionsMm,
   normalizeDocumentVisualElements,
+  type TableColumnValueElementKey,
 } from '../../shared/branding.ts';
 import { formatMoney, normalizeCurrencyCode } from '../../shared/currency.ts';
 import { getDocumentLabel, DocumentPrintLabelKey } from '../../shared/print-translations.ts';
@@ -20,6 +21,7 @@ import {
   DocumentPrintLayoutConfig,
   VisualElementKey,
   VisualTextFontFamily,
+  VisualTextFontWeight,
 } from '../../shared/types.ts';
 import {
   buildExportFileName,
@@ -28,6 +30,7 @@ import {
   FormattedBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
+  type IndependentTableColumnKey,
   isEffectiveDraftPreview,
   PostTableVisualBlockInput,
   PostTableVisualPlacementResult,
@@ -39,10 +42,13 @@ import {
   resolveDocumentEffectiveBranding,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
+  resolveIndependentColumnRowYMm,
+  resolveInvoiceTableColumnValues,
   resolvePaymentQrLayoutGeometry,
   ResolvedPaymentQrGeometry,
   resolvePostTableVisualPlacement,
   resolvePrintableBankDetails,
+  resolveTableColumnDataText,
   shouldDisplayPaymentQr,
 } from '../../shared/export/document-branding.ts';
 import { createZipArchive } from '../../shared/export/zip-writer.ts';
@@ -100,6 +106,22 @@ export interface PlannedVisualElementPlacement {
   visible: boolean;
 }
 
+export interface PlannedTableColumnValuePlacement {
+  key: TableColumnValueElementKey;
+  columnKey: IndependentTableColumnKey;
+  rowIndex: number;
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  heightPt: number;
+  align: 'left' | 'center' | 'right';
+  fontSizePt: number;
+  fontWeight: VisualTextFontWeight;
+  fontFamily: VisualTextFontFamily;
+  primaryText: string;
+  secondaryText: string | null;
+}
+
 export interface PlannedImagePage<TLine = unknown> {
   pageNumber: number;
   totalPages: number;
@@ -123,6 +145,7 @@ export interface PlannedImagePage<TLine = unknown> {
   tableStartYPt?: number;
   tableWidthPt?: number;
   plannedElements?: PlannedVisualElementPlacement[];
+  plannedColumnValues?: PlannedTableColumnValuePlacement[];
 }
 
 export interface ImagePagePlan<TLine = unknown> {
@@ -695,8 +718,16 @@ export function planImageExportPages(
       ? docPayload.data.lines
       : [];
 
-  const docCurrencyForPlan = normalizeCurrencyCode(docPayload.data.currency);
-  const fmtPlan = (v: unknown) => formatMoney(Number(v ?? 0), docCurrencyForPlan);
+  const planRoundingPrecision = effectiveProfile?.roundingPrecision ?? 2;
+  const docCurrencyForPlan = normalizeCurrencyCode(
+    docPayload.data.currency || effectiveProfile?.currency,
+    effectiveProfile?.currency || 'INR'
+  );
+  const fmtPlan = (v: unknown) =>
+    formatMoney(Number(v ?? 0), docCurrencyForPlan, {
+      decimals: planRoundingPrecision,
+      displayMode: layout.currencyDisplayMode,
+    });
   const measureInvoiceRowHeightPt = (
     line: {
       itemDescription?: string | null;
@@ -1154,15 +1185,25 @@ export function planImageExportPages(
 
     // ZERO AUTOMATIC REPOSITIONING: Table ALWAYS starts at exact saved tableHeadings.yPt on Page 1.
     const visualPage1TableStartYPt = hasConfiguredTable ? visualTableGeo.yPt : topPt;
+    const tableColValues = resolveInvoiceTableColumnValues(layout, docVisualGeo);
+    const minIndepRowHPt =
+      tableColValues.minRowHeightMm > 0 ? mmToPt(tableColValues.minRowHeightMm) : 0;
+    const documentDateForColumn =
+      docPayload.type === 'INVOICE'
+        ? docPayload.data.invoiceDate
+        : docPayload.type === 'QUOTATION'
+        ? docPayload.data.quotationDate
+        : docPayload.data.receiptDate;
 
     const visualRowHeightsPt = allItems.map((rawItem) => {
       if (docPayload.type === 'RECEIPT') {
         return 20;
       }
-      return measureInvoiceRowHeightPt(
+      const baseH = measureInvoiceRowHeightPt(
         rawItem as (typeof docPayload.data.lines)[number],
         visualColumns
       );
+      return Math.max(baseH, minIndepRowHPt);
     });
 
     interface VisualMutablePage {
@@ -1181,6 +1222,7 @@ export function planImageExportPages(
       includeQrAndSignature: boolean;
       cursorPt: number;
       plannedElements: PlannedVisualElementPlacement[];
+      plannedColumnValues: PlannedTableColumnValuePlacement[];
     }
 
     const makeVisualPage = (isFirst: boolean): VisualMutablePage => ({
@@ -1199,14 +1241,20 @@ export function planImageExportPages(
       includeQrAndSignature: false,
       cursorPt: isFirst ? visualPage1TableStartYPt : continuationStartY,
       plannedElements: isFirst ? [...page1HeaderPlacements] : [],
+      plannedColumnValues: [],
     });
 
     const vPages: VisualMutablePage[] = [makeVisualPage(true)];
     let vActive = vPages[0];
+    const ptToMm = (valPt: number) => (valPt * 25.4) / 72;
 
     // Paginate line items / receipt allocations starting at exact tableHeadings Y (only when configured)
     if (hasConfiguredTable && allItems.length > 0) {
       let tableOpen = false;
+      let page1FirstRowBaseYPt: number | null = null;
+      let pageFirstRowBaseYPt: number | null = null;
+      const registeredColElementOnPage1 = new Set<TableColumnValueElementKey>();
+
       for (let i = 0; i < allItems.length; i++) {
         const rowH = visualRowHeightsPt[i];
         const neededH = (tableOpen ? 0 : tableHeaderH) + rowH;
@@ -1218,6 +1266,7 @@ export function planImageExportPages(
           vActive = makeVisualPage(false);
           vPages.push(vActive);
           tableOpen = false;
+          pageFirstRowBaseYPt = null;
         }
         if (!tableOpen) {
           vActive.tableStartYPt = vActive.cursorPt;
@@ -1232,6 +1281,61 @@ export function planImageExportPages(
           });
           vActive.cursorPt += tableHeaderH;
           tableOpen = true;
+        }
+        const rowTopPt = vActive.cursorPt;
+        const isPage1Now = vPages.length === 1;
+        if (pageFirstRowBaseYPt === null) {
+          pageFirstRowBaseYPt = rowTopPt;
+          if (isPage1Now && page1FirstRowBaseYPt === null) {
+            page1FirstRowBaseYPt = rowTopPt;
+          }
+        }
+        if (docPayload.type !== 'RECEIPT' && tableColValues.activeChannels.length > 0) {
+          const lineItem = allItems[i] as (typeof docPayload.data.lines)[number];
+          for (const channel of tableColValues.activeChannels) {
+            const el = channel.geometry;
+            const rowYMm = resolveIndependentColumnRowYMm({
+              channelYMm: el.yMm,
+              isFirstPage: isPage1Now,
+              rowTopMm: ptToMm(rowTopPt),
+              pageFirstRowBaseYMm: ptToMm(pageFirstRowBaseYPt),
+              page1FirstRowBaseYMm: ptToMm(page1FirstRowBaseYPt ?? pageFirstRowBaseYPt),
+            });
+            const colVal = resolveTableColumnDataText({
+              columnKey: channel.columnKey,
+              line: lineItem,
+              documentDateText: documentDateForColumn,
+              formatAmount: fmtPlan,
+              serviceLayout: layout.serviceLayout,
+            });
+            vActive.plannedColumnValues.push({
+              key: channel.key,
+              columnKey: channel.columnKey,
+              rowIndex: i,
+              xPt: el.xPt,
+              yPt: mmToPt(rowYMm),
+              widthPt: el.widthPt,
+              heightPt: el.heightPt,
+              align: el.typography.align,
+              fontSizePt: el.typography.fontSizePt,
+              fontWeight: el.typography.fontWeight,
+              fontFamily: el.typography.fontFamily,
+              primaryText: colVal.primary,
+              secondaryText: colVal.secondary,
+            });
+            if (isPage1Now && !registeredColElementOnPage1.has(channel.key)) {
+              registeredColElementOnPage1.add(channel.key);
+              vActive.plannedElements.push({
+                key: channel.key,
+                xPt: el.xPt,
+                yPt: el.yPt,
+                widthPt: el.widthPt,
+                heightPt: el.heightPt,
+                align: el.align,
+                visible: true,
+              });
+            }
+          }
         }
         vActive.lines.push(allItems[i]);
         vActive.cursorPt += rowH;
@@ -1771,6 +1875,7 @@ export function planImageExportPages(
         tableStartYPt: p.tableStartYPt,
         tableWidthPt: visualTableWidthPt,
         plannedElements: p.plannedElements,
+        plannedColumnValues: p.plannedColumnValues,
       })),
     };
   }
@@ -2435,6 +2540,9 @@ export async function generateDocumentImageExport(
             tableY += headerH;
           }
 
+          const tableColValues = resolveInvoiceTableColumnValues(layout, plan.visualGeometry);
+          const minIndepRowHPx =
+            tableColValues.minRowHeightMm > 0 ? pt(mmToPt(tableColValues.minRowHeightMm)) : 0;
           const rowPad = layout.serviceLayout === 'compact' ? pt(4) : pt(6);
           const measureCellPx = (text: string, weight: '400' | '600' = '400', sizePt = 8.5) => {
             ctx.font = `${weight} ${pt(sizePt)}px ${sansFont}`;
@@ -2459,32 +2567,40 @@ export async function generateDocumentImageExport(
                 const lines = layoutImageTableCellLines(fmt(line.unitPrice), innerW, (s) => measureCellPx(s, '400'));
                 cellLinesByKey.set('rate', { lines, secondaryStartIdx: 99 });
               } else if (col.key === 'disc') {
-                const lines = layoutImageTableCellLines(fmt(line.discountAmount), innerW, (s) => measureCellPx(s, '400'));
+                const lines = tableColValues.disc.hasIndependentGeometry
+                  ? ['']
+                  : layoutImageTableCellLines(fmt(line.discountAmount), innerW, (s) => measureCellPx(s, '400'));
                 cellLinesByKey.set('disc', { lines, secondaryStartIdx: 99 });
               } else if (col.key === 'tax') {
-                const primaryLines = layoutImageTableCellLines(fmt(line.taxAmount), innerW, (s) => measureCellPx(s, '400'));
-                const secondaryStartIdx = primaryLines.length;
-                const lines =
-                  layout.serviceLayout === 'detailed'
-                    ? [
-                        ...primaryLines,
-                        ...layoutImageTableCellLines(
-                          `(${Number(line.taxRate).toFixed(1)}%)`,
-                          innerW,
-                          (s) => measureCellPx(s, '400', 7.5)
-                        ),
-                      ]
-                    : primaryLines;
-                cellLinesByKey.set('tax', { lines, secondaryStartIdx });
+                if (tableColValues.tax.hasIndependentGeometry) {
+                  cellLinesByKey.set('tax', { lines: [''], secondaryStartIdx: 99 });
+                } else {
+                  const primaryLines = layoutImageTableCellLines(fmt(line.taxAmount), innerW, (s) => measureCellPx(s, '400'));
+                  const secondaryStartIdx = primaryLines.length;
+                  const lines =
+                    layout.serviceLayout === 'detailed'
+                      ? [
+                          ...primaryLines,
+                          ...layoutImageTableCellLines(
+                            `(${Number(line.taxRate).toFixed(1)}%)`,
+                            innerW,
+                            (s) => measureCellPx(s, '400', 7.5)
+                          ),
+                        ]
+                      : primaryLines;
+                  cellLinesByKey.set('tax', { lines, secondaryStartIdx });
+                }
               } else if (col.key === 'amt') {
-                const lines = layoutImageTableCellLines(fmt(line.lineTotal), innerW, (s) => measureCellPx(s, '600'));
+                const lines = tableColValues.amt.hasIndependentGeometry
+                  ? ['']
+                  : layoutImageTableCellLines(fmt(line.lineTotal), innerW, (s) => measureCellPx(s, '600'));
                 cellLinesByKey.set('amt', { lines, secondaryStartIdx: 99 });
               }
               const count = cellLinesByKey.get(col.key)?.lines.length || 1;
               if (count > maxLineCount) maxLineCount = count;
             }
 
-            const rowH = Math.max(pt(18), maxLineCount * pt(11) + rowPad * 2);
+            const rowH = Math.max(pt(18), maxLineCount * pt(11) + rowPad * 2, minIndepRowHPx);
             if (idx % 2 === 1) {
               ctx.fillStyle = '#f8fafc';
               ctx.fillRect(tableX, tableY, tableW, rowH);
@@ -2497,6 +2613,7 @@ export async function generateDocumentImageExport(
               const drawX = col.align === 'right' ? colX + col.width - cellPadX : colX + cellPadX;
               ctx.textAlign = col.align;
               (cell?.lines || []).forEach((lineText, li) => {
+                if (!lineText) return;
                 const isSecondaryTax = col.key === 'tax' && li >= (cell?.secondaryStartIdx ?? 99);
                 ctx.fillStyle = isSecondaryTax ? '#64748b' : '#0f172a';
                 ctx.font =
@@ -2518,6 +2635,38 @@ export async function generateDocumentImageExport(
             ctx.lineTo(tableRight, tableY);
             ctx.stroke();
           });
+
+          // Draw independently positioned Date / Discount / Tax / Amount column data values at exact planned pixel coordinates
+          if (page.plannedColumnValues && page.plannedColumnValues.length > 0) {
+            ctx.textBaseline = 'top';
+            for (const cv of page.plannedColumnValues) {
+              const colX = pt(cv.xPt);
+              const colY = pt(cv.yPt);
+              const colW = Math.max(pt(8), pt(cv.widthPt));
+              const drawX =
+                cv.align === 'right'
+                  ? colX + colW
+                  : cv.align === 'center'
+                  ? colX + colW / 2
+                  : colX;
+              ctx.textAlign = cv.align;
+              ctx.fillStyle = '#0f172a';
+              ctx.font = fontStrFor(cv.key, cv.fontSizePt, cv.fontWeight);
+              ctx.fillText(cv.primaryText, drawX, colY, colW);
+              if (cv.secondaryText) {
+                const secSize = Math.max(6, cv.fontSizePt * 0.85);
+                ctx.fillStyle = '#64748b';
+                ctx.font = fontStrFor(cv.key, secSize, '400');
+                ctx.fillText(
+                  cv.secondaryText,
+                  drawX,
+                  colY + pt(Math.max(8, cv.fontSizePt * 1.15)),
+                  colW
+                );
+              }
+            }
+            ctx.textAlign = 'left';
+          }
         } else {
           const cols = [
             { label: '#', width: tableW * 0.08, align: 'left' as const },

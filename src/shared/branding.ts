@@ -6,6 +6,12 @@
 
 export type BrandingAssetType = 'LOGO' | 'SEAL' | 'SIGNATURE' | 'PAYMENT_QR';
 
+export type TableColumnValueElementKey =
+  | 'tableDateValues'
+  | 'tableDiscountValues'
+  | 'tableTaxValues'
+  | 'tableAmountValues';
+
 export type VisualElementKey =
   | 'logo'
   | 'companyName'
@@ -15,6 +21,10 @@ export type VisualElementKey =
   | 'customerDetails'
   | 'dates'
   | 'tableHeadings'
+  | 'tableDateValues'
+  | 'tableDiscountValues'
+  | 'tableTaxValues'
+  | 'tableAmountValues'
   | 'financialTotals'
   | 'bankDetails'
   | 'termsAndConditions'
@@ -23,6 +33,13 @@ export type VisualElementKey =
   | 'signature'
   | 'signatoryLabels'
   | 'footer';
+
+export const TABLE_COLUMN_VALUE_ELEMENT_KEYS: TableColumnValueElementKey[] = [
+  'tableDateValues',
+  'tableDiscountValues',
+  'tableTaxValues',
+  'tableAmountValues',
+];
 
 export const ALL_VISUAL_ELEMENT_KEYS: VisualElementKey[] = [
   'logo',
@@ -33,6 +50,10 @@ export const ALL_VISUAL_ELEMENT_KEYS: VisualElementKey[] = [
   'customerDetails',
   'dates',
   'tableHeadings',
+  'tableDateValues',
+  'tableDiscountValues',
+  'tableTaxValues',
+  'tableAmountValues',
   'financialTotals',
   'bankDetails',
   'termsAndConditions',
@@ -109,6 +130,10 @@ export interface DocumentVisualElements {
   customerDetails: VisualElementConfig;
   dates: VisualElementConfig;
   tableHeadings: VisualElementConfig;
+  tableDateValues: VisualElementConfig;
+  tableDiscountValues: VisualElementConfig;
+  tableTaxValues: VisualElementConfig;
+  tableAmountValues: VisualElementConfig;
   financialTotals: VisualElementConfig;
   bankDetails: VisualElementConfig;
   termsAndConditions: VisualElementConfig;
@@ -353,6 +378,70 @@ export function createDefaultVisualElements(
       lineHeight: 1.25,
       letterSpacing: 0.2,
     },
+    tableDateValues: {
+      visible: false,
+      xMm: roundMm(margins.leftMm + contentW * 0.05),
+      yMm: roundMm(tableTop + 9.5),
+      widthMm: roundMm(contentW * 0.14),
+      heightMm: 6.5,
+      aspectRatio: roundMm((contentW * 0.14) / 6.5),
+      lockAspectRatio: false,
+      align: 'left',
+      spacingMm: 1,
+      fontSizePt: compactScale ? 7.5 : 8.5,
+      fontWeight: '400',
+      fontFamily: 'sans',
+      lineHeight: 1.25,
+      letterSpacing: 0,
+    },
+    tableDiscountValues: {
+      visible: true,
+      xMm: roundMm(margins.leftMm + contentW * 0.55),
+      yMm: roundMm(tableTop + 9.5),
+      widthMm: roundMm(contentW * 0.13),
+      heightMm: 6.5,
+      aspectRatio: roundMm((contentW * 0.13) / 6.5),
+      lockAspectRatio: false,
+      align: 'right',
+      spacingMm: 1,
+      fontSizePt: compactScale ? 7.5 : 8.5,
+      fontWeight: '400',
+      fontFamily: 'sans',
+      lineHeight: 1.25,
+      letterSpacing: 0,
+    },
+    tableTaxValues: {
+      visible: true,
+      xMm: roundMm(margins.leftMm + contentW * 0.68),
+      yMm: roundMm(tableTop + 9.5),
+      widthMm: roundMm(contentW * 0.16),
+      heightMm: 6.5,
+      aspectRatio: roundMm((contentW * 0.16) / 6.5),
+      lockAspectRatio: false,
+      align: 'right',
+      spacingMm: 1,
+      fontSizePt: compactScale ? 7.5 : 8.5,
+      fontWeight: '400',
+      fontFamily: 'sans',
+      lineHeight: 1.25,
+      letterSpacing: 0,
+    },
+    tableAmountValues: {
+      visible: true,
+      xMm: roundMm(margins.leftMm + contentW * 0.84),
+      yMm: roundMm(tableTop + 9.5),
+      widthMm: roundMm(contentW * 0.16),
+      heightMm: 6.5,
+      aspectRatio: roundMm((contentW * 0.16) / 6.5),
+      lockAspectRatio: false,
+      align: 'right',
+      spacingMm: 1,
+      fontSizePt: compactScale ? 7.5 : 8.5,
+      fontWeight: '600',
+      fontFamily: 'sans',
+      lineHeight: 1.25,
+      letterSpacing: 0,
+    },
     financialTotals: {
       visible: true,
       xMm: roundMm(margins.leftMm + contentW * 0.56),
@@ -471,6 +560,15 @@ export function createDefaultVisualElements(
 
 export function isImageVisualElement(key: VisualElementKey): boolean {
   return key === 'logo' || key === 'seal' || key === 'signature' || key === 'paymentQr';
+}
+
+export function isTableColumnValueElement(key: VisualElementKey): key is TableColumnValueElementKey {
+  return (
+    key === 'tableDateValues' ||
+    key === 'tableDiscountValues' ||
+    key === 'tableTaxValues' ||
+    key === 'tableAmountValues'
+  );
 }
 
 export function getVisualElementTypography(
