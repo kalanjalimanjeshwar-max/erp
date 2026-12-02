@@ -47,6 +47,7 @@ import {
   type ResolvedPaymentQrGeometry,
   type ResolvedBankDetailsGeometry,
   type PostTableVisualBlockInput,
+  resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
   resolvePostTableVisualPlacement,
   resolveEffectivePrintLayout,
@@ -432,16 +433,20 @@ export function createWordDocument(context: DocumentExportContext): Document {
   const sigLabelsTypo = typoFor('signatoryLabels');
   const footerTypo = typoFor('footer');
 
-  const logoVisible = layout.showLogo && (!useVisual || logoVisual.visible);
-  const companyNameVisible = layout.showCompanyName && (!useVisual || companyNameVisual.visible);
-  const companyHeaderVisible = !useVisual || headerVisual.visible;
-  const titleVisible = !useVisual || titleVisual.visible;
-  const docNumVisible = !useVisual || docNumVisual.visible;
-  const customerVisible = !useVisual || visualElements.customerDetails.visible;
-  const datesVisible = !useVisual || visualElements.dates.visible;
-  const tableHeadingsVisible = !useVisual || visualElements.tableHeadings.visible;
-  const totalsVisible = layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
-  const footerVisible = !useVisual || visualElements.footer.visible;
+  const isVisEl = (key: VisualElementKey): boolean =>
+    !useVisual || (docGeo.elements[key].configured && docGeo.elements[key].visible);
+
+  const logoVisible = layout.showLogo && isVisEl('logo');
+  const companyNameVisible = layout.showCompanyName && isVisEl('companyName');
+  const companyHeaderVisible = isVisEl('companyHeader');
+  const titleVisible = isVisEl('documentTitle');
+  const docNumVisible = isVisEl('documentNumber');
+  const customerVisible = isVisEl('customerDetails');
+  const datesVisible = isVisEl('dates');
+  const tableConfigured = !useVisual || docGeo.elements.tableHeadings.configured;
+  const tableHeadingsVisible = isVisEl('tableHeadings');
+  const totalsVisible = layout.showTotalsSummary && isVisEl('financialTotals');
+  const footerVisible = isVisEl('footer');
 
   const resolvedTitleAlign =
     useVisual && titleVisual.align
@@ -662,25 +667,37 @@ export function createWordDocument(context: DocumentExportContext): Document {
   }
 
   const qrGeo = resolvePaymentQrLayoutGeometry(layout);
-  const showQr = shouldDisplayPaymentQr({
-    document: docPayload,
-    layout,
-    qrSource: brandingImages?.paymentQr,
-    includePaymentQrOverride: includePaymentQr,
-    isDraftPreview: effectiveDraftPreview,
-  });
+  const showQr =
+    shouldDisplayPaymentQr({
+      document: docPayload,
+      layout,
+      qrSource: brandingImages?.paymentQr,
+      includePaymentQrOverride: includePaymentQr,
+      isDraftPreview: effectiveDraftPreview,
+    }) && isVisEl('paymentQr');
   const qrLabel = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
   const qrDocxAlign = toDocxAlignment(qrGeo.align);
-  const makeQrImageRun = () =>
-    showQr
-      ? createRasterImageRun(
-          brandingImages?.paymentQr,
-          qrGeo.widthMm,
-          qrGeo.heightMm,
-          qrLabel,
-          { lockAspectRatio: qrGeo.lockAspectRatio }
-        )
-      : null;
+  const makeQrImageRun = () => {
+    if (!showQr) return null;
+    if (useVisual) {
+      const qrBox = docGeo.elements.paymentQr;
+      const availW = Math.max(4, qrBox.widthMm - 2);
+      const availH = Math.max(4, qrBox.heightMm - (qrBox.heightMm >= 14 ? 5 : 2));
+      const fitScale = Math.min(availW / Math.max(1, qrBox.widthMm), availH / Math.max(1, qrBox.heightMm));
+      const innerW = qrGeo.lockAspectRatio ? availW : Math.max(4, qrBox.widthMm * fitScale);
+      const innerH = qrGeo.lockAspectRatio ? availH : Math.max(4, qrBox.heightMm * fitScale);
+      return createRasterImageRun(brandingImages?.paymentQr, innerW, innerH, qrLabel, {
+        lockAspectRatio: qrGeo.lockAspectRatio,
+      });
+    }
+    return createRasterImageRun(
+      brandingImages?.paymentQr,
+      qrGeo.widthMm,
+      qrGeo.heightMm,
+      qrLabel,
+      { lockAspectRatio: qrGeo.lockAspectRatio }
+    );
+  };
 
   const buildQrParagraphs = (
     imgRun: ImageRun | null,
@@ -690,15 +707,15 @@ export function createWordDocument(context: DocumentExportContext): Document {
       ? [
           new Paragraph({
             alignment: align,
-            spacing: { before: 40, after: 40 },
+            spacing: { before: useVisual ? 10 : 40, after: useVisual ? 10 : 40 },
             children: [imgRun],
           }),
           new Paragraph({
             alignment: align,
-            spacing: { after: 40 },
+            spacing: { after: useVisual ? 0 : 40 },
             children: makeTextRuns(qrLabel, {
               bold: true,
-              size: 16,
+              size: useVisual ? 14 : 16,
               color: '334155',
             }),
           }),
@@ -708,10 +725,9 @@ export function createWordDocument(context: DocumentExportContext): Document {
   const notesText = docPayload.data.notes;
   const termsText =
     (docPayload.type !== 'RECEIPT' ? docPayload.data.terms : null) || layout.defaultTermsText;
+  const termsElConfiguredAndVisible = isVisEl('termsAndConditions');
   const termsVisible =
-    layout.showTermsAndConditions &&
-    Boolean(termsText) &&
-    (!useVisual || visualElements.termsAndConditions.visible);
+    layout.showTermsAndConditions && Boolean(termsText) && termsElConfiguredAndVisible;
 
   const signatoryName =
     layout.signatoryName ||
@@ -940,8 +956,8 @@ export function createWordDocument(context: DocumentExportContext): Document {
       fill?: string;
       cellMargins?: { top: number; bottom: number; left: number; right: number };
     }): Table => {
-      const widthTwips = Math.max(240, mmToTwips(opts.widthMm));
-      const heightTwips = Math.max(120, mmToTwips(opts.heightMm));
+      const widthTwips = Math.max(1, mmToTwips(opts.widthMm));
+      const heightTwips = Math.max(1, mmToTwips(opts.heightMm));
       return new Table({
         layout: TableLayoutType.FIXED,
         width: { size: widthTwips, type: WidthType.DXA },
@@ -1282,192 +1298,175 @@ export function createWordDocument(context: DocumentExportContext): Document {
       );
     }
 
-    // 8. Line Items Table (Flowing multi-page table positioned at exact tableHeadings X/Y/Width)
-    const tableTopOffsetMm = Math.max(0, tableHeadingsGeo.yMm - docGeo.margins.topMm);
-    children.push(
-      new Paragraph({
-        spacing: {
-          before: mmToTwips(tableTopOffsetMm),
-          after: 0,
-          line: 20,
-        },
-        children: [],
-      })
-    );
-
-    const tableTotalTwips = Math.max(1200, tableHeadingsGeo.widthTwips);
-    const tableIndentTwips = Math.max(0, tableHeadingsGeo.offsetXFromContentLeftTwips);
-
-    let estTableHeightMm = 14;
-    if (docPayload.type !== 'RECEIPT') {
-      const colSpecs: Array<{ key: string; label: string; weight: number; align: (typeof AlignmentType)[keyof typeof AlignmentType] }> = [
-        { key: 'sn', label: formatLabelText('serialNo', layout.language), weight: 7, align: AlignmentType.LEFT },
-        {
-          key: 'desc',
-          label: formatLabelText('serviceDescription', layout.language),
-          weight:
-            layout.showDiscountColumn && layout.showTaxColumn
-              ? 35
-              : layout.showDiscountColumn || layout.showTaxColumn
-              ? 46
-              : 57,
-          align: AlignmentType.LEFT,
-        },
-        { key: 'qty', label: formatLabelText('qtyHours', layout.language), weight: 11, align: AlignmentType.RIGHT },
-        { key: 'rate', label: formatLabelText('rate', layout.language), weight: 14, align: AlignmentType.RIGHT },
-      ];
-      if (layout.showDiscountColumn) {
-        colSpecs.push({
-          key: 'disc',
-          label: formatLabelText('discount', layout.language),
-          weight: 11,
-          align: AlignmentType.RIGHT,
-        });
-      }
-      if (layout.showTaxColumn) {
-        colSpecs.push({
-          key: 'tax',
-          label: formatLabelText('tax', layout.language),
-          weight: 11,
-          align: AlignmentType.RIGHT,
-        });
-      }
-      colSpecs.push({
-        key: 'amt',
-        label: formatLabelText('amount', layout.language),
-        weight: 15,
-        align: AlignmentType.RIGHT,
-      });
-
-      const weightSum = colSpecs.reduce((s, c) => s + c.weight, 0);
-      const colWidthsTwips = colSpecs.map((c) =>
-        Math.max(360, Math.round((c.weight / weightSum) * tableTotalTwips))
+    // 8. Line Items Table (Rendered ONLY when tableHeadings is configured; uses shared column proportions)
+    let estTableHeightMm = 0;
+    if (tableConfigured) {
+      const tableTopOffsetMm = Math.max(0, tableHeadingsGeo.yMm - docGeo.margins.topMm);
+      children.push(
+        new Paragraph({
+          spacing: {
+            before: mmToTwips(tableTopOffsetMm),
+            after: 0,
+            line: 20,
+          },
+          children: [],
+        })
       );
-      const widthDiff = tableTotalTwips - colWidthsTwips.reduce((s, w) => s + w, 0);
-      if (colWidthsTwips.length > 1) {
-        colWidthsTwips[1] = Math.max(600, colWidthsTwips[1] + widthDiff);
-      }
 
-      const headerCells = colSpecs.map(
-        (col, idx) =>
-          new TableCell({
-            width: { size: colWidthsTwips[idx], type: WidthType.DXA },
-            shading: { type: ShadingType.CLEAR, fill: '0F172A' },
-            margins: { top: 80, bottom: 80, left: 70, right: 70 },
-            children: [
-              new Paragraph({
-                alignment:
-                  thTypo.align === 'center' ? AlignmentType.CENTER : col.align,
-                spacing: { line: thTypo.lineTwips },
-                children: makeTextRuns(col.label, {
-                  bold: thTypo.bold,
-                  size: thTypo.halfPt,
-                  color: 'FFFFFF',
-                  fontFamily: thTypo.fontFamily,
-                  letterSpacingPt: thTypo.letterSpacing,
+      const tableTotalTwips = Math.max(120, tableHeadingsGeo.widthTwips);
+      const tableIndentTwips = Math.max(0, tableHeadingsGeo.offsetXFromContentLeftTwips);
+
+      estTableHeightMm = 14;
+      if (docPayload.type !== 'RECEIPT') {
+        const sharedCols = resolveDocumentTableColumns(layout, tableHeadingsGeo.widthMm);
+        const colSpecs = sharedCols.map((c) => ({
+          key: c.key,
+          label: c.label,
+          percent: c.percent,
+          align: c.align === 'right' ? AlignmentType.RIGHT : AlignmentType.LEFT,
+        }));
+
+        const colWidthsTwips = colSpecs.map((c) =>
+          Math.max(300, Math.round((c.percent / 100) * tableTotalTwips))
+        );
+        const widthDiff = tableTotalTwips - colWidthsTwips.reduce((s, w) => s + w, 0);
+        if (colWidthsTwips.length > 1) {
+          colWidthsTwips[1] = Math.max(480, colWidthsTwips[1] + widthDiff);
+        }
+
+        const headerCells = colSpecs.map(
+          (col, idx) =>
+            new TableCell({
+              width: { size: colWidthsTwips[idx], type: WidthType.DXA },
+              shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+              margins: { top: 80, bottom: 80, left: 95, right: 95 },
+              children: [
+                new Paragraph({
+                  alignment:
+                    thTypo.align === 'center' ? AlignmentType.CENTER : col.align,
+                  spacing: { line: thTypo.lineTwips },
+                  children: makeTextRuns(col.label, {
+                    bold: thTypo.bold,
+                    size: thTypo.halfPt,
+                    color: 'FFFFFF',
+                    fontFamily: thTypo.fontFamily,
+                    letterSpacingPt: thTypo.letterSpacing,
+                  }),
                 }),
+              ],
+            })
+        );
+
+        let estRowsMm = tableHeadingsVisible ? Math.max(7, tableHeadingsGeo.heightMm) : 0;
+        const descColWidthMm = (colWidthsTwips[1] || 2000) / MM_TO_TWIPS;
+
+        const dataRows = docPayload.data.lines.map((line, idx) => {
+          const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+          const descLines = Math.max(
+            1,
+            Math.ceil((line.itemDescription?.length || 1) / Math.max(12, Math.floor(descColWidthMm / 1.9)))
+          );
+          const taxExtraLines = layout.showTaxColumn && layout.serviceLayout === 'detailed' ? 2 : 1;
+          estRowsMm += Math.max(
+            layout.serviceLayout === 'compact' ? 6.5 : 7.5,
+            Math.max(descLines, taxExtraLines) * 4.2 + 3
+          );
+
+          const valMap: Record<string, string> = {
+            sn: String(line.lineNumber || idx + 1),
+            desc: line.itemDescription,
+            qty: Number(line.quantity).toFixed(2),
+            rate: fmt(line.unitPrice),
+            disc: fmt(line.discountAmount),
+            tax: fmt(line.taxAmount),
+            amt: fmt(line.lineTotal),
+          };
+
+          return new TableRow({
+            cantSplit: true,
+            children: colSpecs.map((col, cIdx) => {
+              const cellParas: Paragraph[] = [
+                new Paragraph({
+                  alignment: col.align,
+                  children: makeTextRuns(valMap[col.key] || '', {
+                    size: 18,
+                    bold: col.key === 'amt',
+                    color: col.key === 'sn' ? '64748B' : '0F172A',
+                  }),
+                }),
+              ];
+              if (col.key === 'tax' && layout.serviceLayout === 'detailed') {
+                cellParas.push(
+                  new Paragraph({
+                    alignment: col.align,
+                    children: makeTextRuns(`(${Number(line.taxRate).toFixed(1)}%)`, {
+                      size: 15,
+                      color: '64748B',
+                    }),
+                  })
+                );
+              }
+              return new TableCell({
+                width: { size: colWidthsTwips[cIdx], type: WidthType.DXA },
+                shading: { type: ShadingType.CLEAR, fill },
+                margins: { top: 75, bottom: 75, left: 95, right: 95 },
+                children: cellParas,
+              });
+            }),
+          });
+        });
+
+        estTableHeightMm = estRowsMm;
+
+        children.push(
+          new Table({
+            layout: TableLayoutType.FIXED,
+            width: { size: tableTotalTwips, type: WidthType.DXA },
+            columnWidths: colWidthsTwips,
+            indent: { size: tableIndentTwips, type: WidthType.DXA },
+            borders: cellBorders('CBD5E1'),
+            rows: [
+              ...(tableHeadingsVisible
+                ? [
+                    new TableRow({
+                      tableHeader: true,
+                      cantSplit: true,
+                      height: { value: tableHeadingsGeo.heightTwips, rule: HeightRule.ATLEAST },
+                      children: headerCells,
+                    }),
+                  ]
+                : []),
+              ...dataRows,
+            ],
+          })
+        );
+      } else {
+        estTableHeightMm = 14;
+        children.push(
+          buildFlowIndentedVisualTable({
+            offsetXMm: tableHeadingsGeo.offsetXFromContentLeftMm,
+            widthMm: tableHeadingsGeo.widthMm,
+            heightMm: 12,
+            bordered: true,
+            borderColor: 'CBD5E1',
+            fill: 'F8FAFC',
+            cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
+            paragraphs: [
+              new Paragraph({
+                children: makeTextRuns(
+                  `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
+                  { bold: true, size: 24, color: '0F172A' }
+                ),
               }),
             ],
           })
-      );
-
-      let estRowsMm = tableHeadingsVisible ? Math.max(7, tableHeadingsGeo.heightMm) : 0;
-      const descColWidthMm = (colWidthsTwips[1] || 2000) / MM_TO_TWIPS;
-
-      const dataRows = docPayload.data.lines.map((line, idx) => {
-        const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
-        const descLines = Math.max(
-          1,
-          Math.ceil((line.itemDescription?.length || 1) / Math.max(12, Math.floor(descColWidthMm / 1.9)))
         );
-        estRowsMm += Math.max(layout.serviceLayout === 'compact' ? 6.5 : 7.5, descLines * 4.2 + 3);
-
-        const valMap: Record<string, string> = {
-          sn: String(line.lineNumber || idx + 1),
-          desc: line.itemDescription,
-          qty: Number(line.quantity).toFixed(2),
-          rate: fmt(line.unitPrice),
-          disc: fmt(line.discountAmount),
-          tax:
-            layout.serviceLayout === 'detailed'
-              ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
-              : fmt(line.taxAmount),
-          amt: fmt(line.lineTotal),
-        };
-
-        return new TableRow({
-          cantSplit: true,
-          children: colSpecs.map(
-            (col, cIdx) =>
-              new TableCell({
-                width: { size: colWidthsTwips[cIdx], type: WidthType.DXA },
-                shading: { type: ShadingType.CLEAR, fill },
-                margins: { top: 75, bottom: 75, left: 70, right: 70 },
-                children: [
-                  new Paragraph({
-                    alignment: col.align,
-                    children: makeTextRuns(valMap[col.key] || '', {
-                      size: 18,
-                      bold: col.key === 'amt',
-                      color: col.key === 'sn' ? '64748B' : '0F172A',
-                    }),
-                  }),
-                ],
-              })
-          ),
-        });
-      });
-
-      estTableHeightMm = estRowsMm;
-
-      children.push(
-        new Table({
-          layout: TableLayoutType.FIXED,
-          width: { size: tableTotalTwips, type: WidthType.DXA },
-          columnWidths: colWidthsTwips,
-          indent: { size: tableIndentTwips, type: WidthType.DXA },
-          borders: cellBorders('CBD5E1'),
-          rows: [
-            ...(tableHeadingsVisible
-              ? [
-                  new TableRow({
-                    tableHeader: true,
-                    cantSplit: true,
-                    height: { value: tableHeadingsGeo.heightTwips, rule: HeightRule.ATLEAST },
-                    children: headerCells,
-                  }),
-                ]
-              : []),
-            ...dataRows,
-          ],
-        })
-      );
-    } else {
-      estTableHeightMm = 14;
-      children.push(
-        buildFlowIndentedVisualTable({
-          offsetXMm: tableHeadingsGeo.offsetXFromContentLeftMm,
-          widthMm: tableHeadingsGeo.widthMm,
-          heightMm: 12,
-          bordered: true,
-          borderColor: 'CBD5E1',
-          fill: 'F8FAFC',
-          cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
-          paragraphs: [
-            new Paragraph({
-              children: makeTextRuns(
-                `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
-                { bold: true, size: 24, color: '0F172A' }
-              ),
-            }),
-          ],
-        })
-      );
+      }
     }
 
-    // 9. Post-Table 7 Elements + Footer (single-page exact anchoring vs multi-page safe continuation)
+    // 9. Post-Table 7 Elements + Footer (ZERO defaults, ZERO clamping, ZERO automatic repositioning on Page 1)
     const sealImgRun =
-      layout.showSignatureSection && sealGeo.visible
+      layout.showSignatureSection && sealGeo.configured && sealGeo.visible
         ? createRasterImageRun(
             brandingImages?.seal,
             sealGeo.widthMm,
@@ -1477,7 +1476,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
           )
         : null;
     const sigImgRun =
-      layout.showSignatureSection && sigGeo.visible
+      layout.showSignatureSection && sigGeo.configured && sigGeo.visible
         ? createRasterImageRun(
             brandingImages?.signature,
             sigGeo.widthMm,
@@ -1492,53 +1491,42 @@ export function createWordDocument(context: DocumentExportContext): Document {
     const qrVisualGeo = docGeo.elements.paymentQr;
     const postBlocks: PostTableVisualBlockInput[] = [];
     if (totalsVisible && totalParagraphs.length > 0) {
-      const estTotalsH = Math.max(totalsGeo.heightMm, totalParagraphs.length * 5.2 + 5);
       postBlocks.push({
         key: 'financialTotals',
         xMm: totalsGeo.xMm,
         yMm: totalsGeo.yMm,
         widthMm: totalsGeo.widthMm,
-        heightMm: estTotalsH,
+        heightMm: totalsGeo.heightMm,
       });
     }
-    if (bankBlock) {
-      const estBankH = Math.max(bankVisualGeo.heightMm, (bankBlock.rows.length + 1) * 4.8 + 6);
+    if (bankBlock && bankVisualGeo.configured && bankVisualGeo.visible) {
       postBlocks.push({
         key: 'bankDetails',
         xMm: bankVisualGeo.xMm,
         yMm: bankVisualGeo.yMm,
         widthMm: bankVisualGeo.widthMm,
-        heightMm: estBankH,
+        heightMm: bankVisualGeo.heightMm,
       });
     }
-    const hasNotesOrTerms = Boolean(notesText || (termsVisible && termsText));
+    const hasNotesOrTerms = Boolean(
+      termsElConfiguredAndVisible && (notesText || (termsVisible && termsText))
+    );
     if (hasNotesOrTerms) {
-      const textLen = (notesText?.length || 0) + (termsVisible && termsText ? termsText.length : 0);
-      const newlineCount =
-        ((notesText || '').match(/\r?\n/g)?.length || 0) +
-        (termsVisible && termsText ? termsText.match(/\r?\n/g)?.length || 0 : 0);
-      const charsPerLine = Math.max(18, Math.floor(termsGeo.widthMm / 1.8));
-      const estTermsH = Math.max(
-        termsGeo.heightMm,
-        (Math.ceil(textLen / charsPerLine) + newlineCount) * 4.2 +
-          (notesText ? 7 : 0) +
-          (termsVisible && termsText ? 7 : 0)
-      );
       postBlocks.push({
         key: 'termsAndConditions',
         xMm: termsGeo.xMm,
         yMm: termsGeo.yMm,
         widthMm: termsGeo.widthMm,
-        heightMm: estTermsH,
+        heightMm: termsGeo.heightMm,
       });
     }
-    if (qrImgRun) {
+    if (qrImgRun && qrVisualGeo.configured && qrVisualGeo.visible) {
       postBlocks.push({
         key: 'paymentQr',
         xMm: qrVisualGeo.xMm,
         yMm: qrVisualGeo.yMm,
         widthMm: qrVisualGeo.widthMm,
-        heightMm: qrVisualGeo.heightMm + 7,
+        heightMm: qrVisualGeo.heightMm,
       });
     }
     if (sealImgRun) {
@@ -1559,26 +1547,32 @@ export function createWordDocument(context: DocumentExportContext): Document {
         heightMm: sigGeo.heightMm,
       });
     }
-    if (layout.showSignatureSection && sigLabelGeo.visible) {
+    if (layout.showSignatureSection && sigLabelGeo.configured && sigLabelGeo.visible) {
       postBlocks.push({
         key: 'signatoryLabels',
         xMm: sigLabelGeo.xMm,
         yMm: sigLabelGeo.yMm,
         widthMm: sigLabelGeo.widthMm,
-        heightMm: Math.max(sigLabelGeo.heightMm, signatoryTitle ? 12 : 9),
+        heightMm: sigLabelGeo.heightMm,
       });
     }
 
-    const footerTopLimitMm =
-      footerVisible && footerParts.length > 0
-        ? Math.min(docGeo.contentBottomMm - 6, footerGeo.yMm - 2)
-        : docGeo.contentBottomMm;
+    const footerIsBelowTable =
+      footerVisible && footerParts.length > 0 && footerGeo.yMm > tableHeadingsGeo.yMm + 15;
+    const footerTopLimitMm = footerIsBelowTable
+      ? Math.min(docGeo.contentBottomMm - 6, footerGeo.yMm - 2)
+      : docGeo.contentBottomMm;
+
+    const tableBottomMm = tableConfigured ? tableHeadingsGeo.yMm + estTableHeightMm : docGeo.margins.topMm;
+    const tableSpilledToContinuationPage =
+      tableConfigured && tableBottomMm > footerTopLimitMm + 0.5;
 
     const placement = resolvePostTableVisualPlacement({
       blocks: postBlocks,
-      tableBottomMm: tableHeadingsGeo.yMm + estTableHeightMm,
+      tableBottomMm,
       footerTopLimitMm,
       continuationStartYMm: docGeo.margins.topMm + 8,
+      tableSpilledToContinuationPage,
     });
 
     const buildPostBlockContent = (key: VisualElementKey) => {

@@ -60,6 +60,7 @@ import {
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
   resolvePaymentQrLayoutGeometry,
   resolvePostTableVisualPlacement,
@@ -815,36 +816,53 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     const contentRightMm = docVisualGeo.contentRightMm;
     const contentBottomMm = docVisualGeo.contentBottomMm;
 
-    const showTotalsBox = layout.showTotalsSummary && els.financialTotals.visible;
-    const showBankBox = Boolean(canDisplayBankDetails && bankDetailsBlock && els.bankDetails.visible);
-    const showNotesBlock = Boolean(notesText);
+    const showTotalsBox =
+      layout.showTotalsSummary && els.financialTotals.configured && els.financialTotals.visible;
+    const showBankBox = Boolean(
+      canDisplayBankDetails &&
+        bankDetailsBlock &&
+        els.bankDetails.configured &&
+        els.bankDetails.visible
+    );
+    const showNotesBlock = Boolean(
+      notesText && els.termsAndConditions.configured && els.termsAndConditions.visible
+    );
     const showTermsBlock = Boolean(
-      layout.showTermsAndConditions && termsText && els.termsAndConditions.visible
+      layout.showTermsAndConditions &&
+        termsText &&
+        els.termsAndConditions.configured &&
+        els.termsAndConditions.visible
     );
     const showTermsOrNotes = showNotesBlock || showTermsBlock;
     const showSealBox = Boolean(
-      layout.showSignatureSection && els.seal.visible && resolvedSealUrl
+      layout.showSignatureSection && els.seal.configured && els.seal.visible && resolvedSealUrl
     );
     const showSignatureBox = Boolean(
-      layout.showSignatureSection && els.signature.visible && resolvedSignatureUrl
+      layout.showSignatureSection &&
+        els.signature.configured &&
+        els.signature.visible &&
+        resolvedSignatureUrl
     );
     const showSignatoryLabelsBox = Boolean(
-      layout.showSignatureSection && els.signatoryLabels.visible
+      layout.showSignatureSection && els.signatoryLabels.configured && els.signatoryLabels.visible
     );
     const showFooterBox = Boolean(
-      els.footer.visible && (layout.footerText || layout.showPrintedTimestamp)
+      els.footer.configured &&
+        els.footer.visible &&
+        (layout.footerText || layout.showPrintedTimestamp)
     );
 
     const tableGeo = els.tableHeadings;
+    const tableConfigured = tableGeo.configured;
     const tableStartOffsetYMm = roundMm(tableGeo.offsetYFromContentTopMm);
     const tableStartYMm = tableGeo.yMm;
 
     // Compute per-line heights in mm so both single-page fit checks and multi-page slicing use the exact same metrics
-    const tableHeaderHeightMm = tableGeo.visible ? 8 : 0;
-    const tableDescCharsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.42) / 1.7));
+    const tableHeaderHeightMm = tableConfigured && tableGeo.visible ? 8 : 0;
+    const tableDescCharsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.34) / 1.7));
     const tableRowPadMm = layout.serviceLayout === 'compact' ? 2.6 : 4.4;
     const lineHeightsMm: number[] =
-      document.type !== 'RECEIPT'
+      tableConfigured && document.type !== 'RECEIPT'
         ? document.data.lines.map((line) => {
             const desc = String(line.itemDescription || '');
             const descLines = Math.max(
@@ -861,22 +879,25 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           })
         : [];
 
-    const estTableHeightMm =
-      document.type === 'RECEIPT'
-        ? (document.data.allocations?.length ?? 0) > 0
-          ? 18 + 10 + (document.data.allocations?.length ?? 0) * 7.5
-          : 18
-        : Math.max(
-            12,
-            roundMm(tableHeaderHeightMm + lineHeightsMm.reduce((sum, h) => sum + h, 0))
-          );
+    const estTableHeightMm = !tableConfigured
+      ? 0
+      : document.type === 'RECEIPT'
+      ? (document.data.allocations?.length ?? 0) > 0
+        ? 18 + 10 + (document.data.allocations?.length ?? 0) * 7.5
+        : 18
+      : Math.max(
+          12,
+          roundMm(tableHeaderHeightMm + lineHeightsMm.reduce((sum, h) => sum + h, 0))
+        );
     const estTableEndYMm = roundMm(tableStartYMm + estTableHeightMm);
 
+    // ZERO DEFAULT POSITION / ZERO AUTOMATIC REPOSITIONING:
+    // Footer always stays at exact saved Y coordinate (never clamped).
+    // Only tighten Page-1 table pagination limit using footer.yMm when footer is actually placed below the table start.
     const footerHeightMm = showFooterBox ? Math.max(els.footer.heightMm, 9) : 0;
-    const footerPlacedYMm = showFooterBox
-      ? roundMm(Math.min(contentBottomMm - footerHeightMm, Math.max(contentTopMm, els.footer.yMm)))
-      : contentBottomMm;
-    const page1BottomLimitMm = showFooterBox
+    const footerPlacedYMm = showFooterBox ? els.footer.yMm : contentBottomMm;
+    const footerIsBelowTable = showFooterBox && els.footer.yMm > tableStartYMm + 15;
+    const page1BottomLimitMm = footerIsBelowTable
       ? roundMm(Math.min(contentBottomMm - footerHeightMm - 3, footerPlacedYMm - 2))
       : contentBottomMm;
     const continuationTopYMm = roundMm(contentTopMm + 10);
@@ -892,40 +913,6 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       ? Math.max(els.bankDetails.heightMm, 10 + bankDetailsBlock.rows.length * 4.6)
       : els.bankDetails.heightMm;
 
-    // Beside-totals collision detection: ONLY use the anti-overlap flex row when Bank Details
-    // genuinely collides horizontally with Financial Totals (never override non-colliding Designer geometry)
-    const totalsRowGapMm = 4;
-    const minReadableTotalsMm = Math.round(Math.min(84, contentWidthMm * 0.44) * 10) / 10;
-    const totalsIsFlushRight = totalsGeo.xMm + totalsGeo.widthMm >= contentRightMm - 1.5;
-    const candidateTotalsWidthMm =
-      totalsIsFlushRight && totalsGeo.widthMm < minReadableTotalsMm
-        ? minReadableTotalsMm
-        : totalsGeo.widthMm;
-    const candidateTotalsLeftMm = totalsIsFlushRight
-      ? roundMm(contentRightMm - candidateTotalsWidthMm)
-      : totalsGeo.xMm;
-    const isBankBesideTotalsCollision = Boolean(
-      showBankBox &&
-        showTotalsBox &&
-        els.bankDetails.xMm < totalsGeo.xMm &&
-        Math.abs(els.bankDetails.yMm - totalsGeo.yMm) <= Math.max(estBankHeightMm, estTotalsHeightMm) &&
-        els.bankDetails.xMm + els.bankDetails.widthMm > candidateTotalsLeftMm - totalsRowGapMm
-    );
-    const effectiveTotalsWidthMm = isBankBesideTotalsCollision
-      ? candidateTotalsWidthMm
-      : totalsGeo.widthMm;
-    const maxBankBesideRowMm = isBankBesideTotalsCollision
-      ? Math.max(24, Math.round((contentWidthMm - effectiveTotalsWidthMm - totalsRowGapMm) * 10) / 10)
-      : contentWidthMm;
-    const bankBesideOffsetMm = Math.min(
-      els.bankDetails.offsetXFromContentLeftMm,
-      Math.max(0, Math.round((maxBankBesideRowMm - 24) * 10) / 10)
-    );
-    const bankBesideWidthMm = Math.min(
-      els.bankDetails.widthMm,
-      Math.max(24, Math.round((maxBankBesideRowMm - bankBesideOffsetMm) * 10) / 10)
-    );
-
     const termsCharsPerLine = Math.max(24, Math.floor(els.termsAndConditions.widthMm / 1.7));
     const estTermsHeightMm = (() => {
       const combined = [notesText || '', showTermsBlock ? termsText || '' : ''].filter(Boolean).join('\n');
@@ -940,17 +927,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       );
       return Math.max(els.termsAndConditions.heightMm, 7 + linesCount * 4.2);
     })();
-    const qrOuterPadMm = 4;
-    const qrOuterWidthMm = Math.min(contentWidthMm, roundMm(qrGeo.widthMm + qrOuterPadMm));
-    const estQrHeightMm = roundMm(qrGeo.heightMm + (paymentQrLabel ? 8 : 4));
 
+    // Exact saved dimensions for all configured post-table blocks (no inflation, no clamping, no collision overrides)
     const postTableInputs: PostTableVisualBlockInput[] = [];
     if (showTotalsBox) {
       postTableInputs.push({
         key: 'financialTotals',
         xMm: totalsGeo.xMm,
         yMm: totalsGeo.yMm,
-        widthMm: effectiveTotalsWidthMm,
+        widthMm: totalsGeo.widthMm,
         heightMm: estTotalsHeightMm,
       });
     }
@@ -959,7 +944,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         key: 'bankDetails',
         xMm: els.bankDetails.xMm,
         yMm: els.bankDetails.yMm,
-        widthMm: isBankBesideTotalsCollision ? bankBesideWidthMm : els.bankDetails.widthMm,
+        widthMm: els.bankDetails.widthMm,
         heightMm: estBankHeightMm,
       });
     }
@@ -977,8 +962,8 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         key: 'paymentQr',
         xMm: qrGeo.xMm,
         yMm: qrGeo.yMm,
-        widthMm: qrOuterWidthMm,
-        heightMm: estQrHeightMm,
+        widthMm: qrGeo.widthMm,
+        heightMm: qrGeo.heightMm,
       });
     }
     if (showSealBox) {
@@ -1009,15 +994,20 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       });
     }
 
+    // Only enter multi-page continuation when the line-items table itself genuinely overflows Page 1
+    const hasTablePaginationOverflow = Boolean(
+      tableConfigured && estTableEndYMm > page1BottomLimitMm + 0.05
+    );
+
     const postPlacement = resolvePostTableVisualPlacement({
       blocks: postTableInputs,
       tableBottomMm: estTableEndYMm,
       footerTopLimitMm: page1BottomLimitMm,
       continuationStartYMm: continuationTopYMm,
+      tableSpilledToContinuationPage: hasTablePaginationOverflow,
     });
 
-    const isMultiPage =
-      !postPlacement.fitsOnCurrentPage || estTableEndYMm > page1BottomLimitMm;
+    const isMultiPage = hasTablePaginationOverflow;
 
     const placedByKey = new Map(postPlacement.blocks.map((b) => [b.key, b]));
 
@@ -1425,45 +1415,84 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       </>
     );
 
+    const tableColumns = resolveDocumentTableColumns(layout, tableGeo.widthMm);
+    const tableColByKey = new Map(tableColumns.map((col) => [col.key, col]));
+
     const renderItemsTableContent = (lineStartIdx = 0, lineEndIdx?: number) => (
       <>
         {document.type !== 'RECEIPT' ? (
-          <table className="w-full border-collapse text-left">
+          <table
+            data-table-layout="shared-columns"
+            className="w-full table-fixed border-collapse text-left"
+          >
+            <colgroup>
+              {tableColumns.map((col) => (
+                <col key={col.key} style={{ width: `${col.percent}%` }} />
+              ))}
+            </colgroup>
             {tableGeo.visible && (
               <thead>
                 <tr
                   className="bg-slate-900 text-white uppercase tracking-wider"
                   style={elStyle('tableHeadings')}
                 >
-                  <th className="py-1.5 px-2 w-9 text-left">
+                  <th
+                    data-table-col="sn"
+                    data-col-percent={String(tableColByKey.get('sn')?.percent ?? 5)}
+                    className="py-1.5 px-2 text-left overflow-hidden"
+                  >
                     <BilingualText labelKey="serialNo" language={layout.language} />
                   </th>
-                  <th className="py-1.5 px-2 text-left">
+                  <th
+                    data-table-col="desc"
+                    data-col-percent={String(tableColByKey.get('desc')?.percent ?? 28)}
+                    className="py-1.5 px-2 text-left overflow-hidden"
+                  >
                     <BilingualText labelKey="serviceDescription" language={layout.language} />
                   </th>
-                  <th className="py-1.5 px-2 text-right w-18">
+                  <th
+                    data-table-col="qty"
+                    data-col-percent={String(tableColByKey.get('qty')?.percent ?? 8.5)}
+                    className="py-1.5 px-2 text-right overflow-hidden"
+                  >
                     <BilingualText labelKey="qtyHours" language={layout.language} />
                   </th>
-                  <th className="py-1.5 px-2 text-right w-22">
+                  <th
+                    data-table-col="rate"
+                    data-col-percent={String(tableColByKey.get('rate')?.percent ?? 13.5)}
+                    className="py-1.5 px-2 text-right overflow-hidden"
+                  >
                     <BilingualText labelKey="rate" language={layout.language} />
                   </th>
                   {layout.showDiscountColumn && (
-                    <th className="py-1.5 px-2 text-right w-22">
+                    <th
+                      data-table-col="disc"
+                      data-col-percent={String(tableColByKey.get('disc')?.percent ?? 13)}
+                      className="py-1.5 px-2 text-right overflow-hidden"
+                    >
                       <BilingualText labelKey="discount" language={layout.language} />
                     </th>
                   )}
                   {layout.showTaxColumn && (
-                    <th className="py-1.5 px-2 text-right w-24">
+                    <th
+                      data-table-col="tax"
+                      data-col-percent={String(tableColByKey.get('tax')?.percent ?? 16.5)}
+                      className="py-1.5 px-2 text-right overflow-hidden"
+                    >
                       <BilingualText labelKey="tax" language={layout.language} />
                     </th>
                   )}
-                  <th className="py-1.5 px-2 text-right w-24">
+                  <th
+                    data-table-col="amt"
+                    data-col-percent={String(tableColByKey.get('amt')?.percent ?? 16)}
+                    className="py-1.5 px-2 text-right overflow-hidden"
+                  >
                     <BilingualText labelKey="amount" language={layout.language} />
                   </th>
                 </tr>
               </thead>
             )}
-            <tbody className="divide-y divide-slate-200 text-[11px]">
+            <tbody className="divide-y divide-slate-200 text-[10.5px]">
               {document.data.lines
                 .slice(lineStartIdx, lineEndIdx)
                 .map((line, sliceIdx) => {
@@ -1480,55 +1509,63 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                       >
                         {line.lineNumber || idx + 1}
                       </td>
-                  <td
-                    className={`${
-                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                    } px-2 text-slate-900 align-top`}
-                  >
-                    <div className="font-medium whitespace-pre-line">{line.itemDescription}</div>
-                  </td>
-                  <td
-                    className={`${
-                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                    } px-2 text-right font-mono tabular-nums text-slate-800 align-top`}
-                  >
-                    {Number(line.quantity).toFixed(2)}
-                  </td>
-                  <td
-                    className={`${
-                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                    } px-2 text-right font-mono tabular-nums text-slate-800 align-top`}
-                  >
-                    {fmt(line.unitPrice)}
-                  </td>
-                  {layout.showDiscountColumn && (
-                    <td
-                      className={`${
-                        layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                      } px-2 text-right font-mono tabular-nums text-slate-700 align-top`}
-                    >
-                      {fmt(line.discountAmount)}
-                    </td>
-                  )}
-                  {layout.showTaxColumn && (
-                    <td
-                      className={`${
-                        layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                      } px-2 text-right font-mono tabular-nums text-slate-700 align-top`}
-                    >
-                      {layout.serviceLayout === 'detailed'
-                        ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
-                        : fmt(line.taxAmount)}
-                    </td>
-                  )}
-                  <td
-                    className={`${
-                      layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
-                    } px-2 text-right font-mono tabular-nums font-semibold text-slate-900 align-top`}
-                  >
-                    {fmt(line.lineTotal)}
-                  </td>
-                </tr>
+                      <td
+                        className={`${
+                          layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                        } px-2 text-slate-900 align-top break-words`}
+                      >
+                        <div className="font-medium whitespace-pre-line break-words">
+                          {line.itemDescription}
+                        </div>
+                      </td>
+                      <td
+                        className={`${
+                          layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                        } px-2 text-right font-mono tabular-nums text-slate-800 align-top break-words`}
+                      >
+                        {Number(line.quantity).toFixed(2)}
+                      </td>
+                      <td
+                        className={`${
+                          layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                        } px-2 text-right font-mono tabular-nums text-slate-800 align-top break-words`}
+                      >
+                        {fmt(line.unitPrice)}
+                      </td>
+                      {layout.showDiscountColumn && (
+                        <td
+                          data-cell-col="disc"
+                          className={`${
+                            layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                          } px-2 text-right font-mono tabular-nums text-slate-700 align-top break-words`}
+                        >
+                          {fmt(line.discountAmount)}
+                        </td>
+                      )}
+                      {layout.showTaxColumn && (
+                        <td
+                          data-cell-col="tax"
+                          className={`${
+                            layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                          } px-2 text-right font-mono tabular-nums text-slate-700 align-top break-words`}
+                        >
+                          <div>{fmt(line.taxAmount)}</div>
+                          {layout.serviceLayout === 'detailed' && (
+                            <div className="text-[9.5px] text-slate-500 leading-tight">
+                              ({Number(line.taxRate).toFixed(1)}%)
+                            </div>
+                          )}
+                        </td>
+                      )}
+                      <td
+                        data-cell-col="amt"
+                        className={`${
+                          layout.serviceLayout === 'compact' ? 'py-1' : 'py-2'
+                        } px-2 text-right font-mono tabular-nums font-semibold text-slate-900 align-top break-words`}
+                      >
+                        {fmt(line.lineTotal)}
+                      </td>
+                    </tr>
                   );
                 })}
             </tbody>
@@ -1819,7 +1856,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             : qrGeo.align === 'right'
             ? 'ml-auto'
             : 'mx-auto';
-        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, qrOuterWidthMm, qrGeo.heightMm);
+        const posStyle = buildAbsPosStyle(activeXMm, activeYMm, qrGeo.widthMm, qrGeo.heightMm);
         return (
           <div
             key={`paymentQr-${activeYMm}`}
@@ -1840,23 +1877,20 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             data-align={qrGeo.align}
             data-lock-aspect-ratio={String(qrGeo.lockAspectRatio)}
             data-placement-status={activeStatus}
-            className="print-avoid-break border border-slate-200 rounded-md p-1.5 bg-white shrink-0 inline-block"
+            className="print-avoid-break border border-slate-200 rounded-md p-1 bg-white shrink-0 flex flex-col overflow-hidden"
             style={{
               ...posStyle,
+              height: `${roundMm(qrGeo.heightMm)}mm`,
               textAlign: qrGeo.align,
             }}
           >
             <img
               src={resolvedPaymentQrUrl}
               alt={paymentQrLabel || 'UPI Payment QR Code'}
-              className={`${qrGeo.lockAspectRatio ? 'object-contain' : 'object-fill'} ${imgAlignClass}`}
-              style={{
-                width: `${qrGeo.widthMm}mm`,
-                height: `${qrGeo.heightMm}mm`,
-              }}
+              className={`${qrGeo.lockAspectRatio ? 'object-contain' : 'object-fill'} ${imgAlignClass} flex-1 min-h-0 max-w-full w-full`}
             />
             {paymentQrLabel && (
-              <div className="text-[9.5px] font-semibold text-slate-700 mt-1">
+              <div className="text-[9px] font-semibold text-slate-700 mt-0.5 leading-tight truncate shrink-0">
                 {paymentQrLabel}
               </div>
             )}
@@ -1984,92 +2018,13 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       return null;
     };
 
-    const renderBesideTotalsCollisionRow = (overrideRowYMm?: number) => {
-      const placedTotals = placedByKey.get('financialTotals');
-      const placedBank = placedByKey.get('bankDetails');
-      if (!placedTotals || !placedBank || !bankDetailsBlock) return null;
-      const rowYMm =
-        overrideRowYMm !== undefined
-          ? overrideRowYMm
-          : Math.min(placedTotals.placedYMm, placedBank.placedYMm);
-      const rowOffsetYMm = roundMm(rowYMm - contentTopMm);
-      const totalsRightGapMm = totalsIsFlushRight
-        ? 0
-        : Math.max(0, roundMm(contentRightMm - (totalsGeo.xMm + effectiveTotalsWidthMm)));
-
-      return (
-        <div
-          key={`totals-row-${rowYMm}`}
-          data-print-row="totals-row"
-          data-content-width-mm={String(roundMm(contentWidthMm))}
-          data-row-gap-mm={String(totalsRowGapMm)}
-          data-placement-status="clamped-horizontal-collision"
-          className="print-avoid-break flex flex-nowrap justify-between items-start"
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: `${rowOffsetYMm}mm`,
-            width: `${contentWidthMm}mm`,
-            columnGap: `${totalsRowGapMm}mm`,
-            boxSizing: 'border-box',
-          }}
-        >
-          <div className="shrink-0 min-w-0 max-w-full">
-            <div
-              data-print-block="bankDetails"
-              data-placement-zone={bankGeo.placementZone}
-              data-width-mm={String(bankBesideWidthMm)}
-              data-height-mm={String(bankGeo.heightMm)}
-              data-saved-x-mm={String(els.bankDetails.xMm)}
-              data-saved-y-mm={String(els.bankDetails.yMm)}
-              data-saved-width-mm={String(els.bankDetails.widthMm)}
-              data-offset-x-mm={String(bankBesideOffsetMm)}
-              data-x-mm={String(roundMm(contentLeftMm + bankBesideOffsetMm))}
-              data-y-mm={String(rowYMm)}
-              data-align={bankGeo.align}
-              data-placement-status="clamped-horizontal-collision"
-              className="print-avoid-break border border-slate-200 rounded-md p-2.5 text-[10.5px] space-y-0.5 bg-slate-50/40 break-words"
-              style={{
-                ...elStyle('bankDetails'),
-                width: `${bankBesideWidthMm}mm`,
-                maxWidth: '100%',
-                minHeight: `${bankGeo.heightMm}mm`,
-                boxSizing: 'border-box',
-                ...(bankBesideOffsetMm > 0 ? { marginLeft: `${bankBesideOffsetMm}mm` } : {}),
-              }}
-            >
-              {renderBankInner()}
-            </div>
-          </div>
-
-          <div
-            data-print-block="financialTotals"
-            data-width-mm={String(effectiveTotalsWidthMm)}
-            data-height-mm={String(totalsGeo.heightMm)}
-            data-saved-x-mm={String(totalsGeo.xMm)}
-            data-saved-y-mm={String(totalsGeo.yMm)}
-            data-saved-width-mm={String(totalsGeo.widthMm)}
-            data-x-mm={String(totalsGeo.xMm)}
-            data-y-mm={String(rowYMm)}
-            data-offset-x-mm={String(totalsGeo.offsetXFromContentLeftMm)}
-            data-offset-y-mm={String(roundMm(rowYMm - contentTopMm))}
-            data-align={totalsGeo.align}
-            data-placement-status="clamped-horizontal-collision"
-            className="ml-auto border border-slate-200 rounded-md p-2.5 space-y-1 shrink-0 box-border"
-            style={{
-              ...elStyle('financialTotals'),
-              width: `${effectiveTotalsWidthMm}mm`,
-              maxWidth: '100%',
-              minHeight: `${totalsGeo.heightMm}mm`,
-              boxSizing: 'border-box',
-              ...(totalsRightGapMm > 0 ? { marginRight: `${totalsRightGapMm}mm` } : {}),
-            }}
-          >
-            {renderTotalsInner()}
-          </div>
-        </div>
-      );
-    };
+    const unconfiguredElementsAttr = docVisualGeo.validation.unconfiguredElements.join(',');
+    const outOfPageElementsAttr = docVisualGeo.validation.outOfPageElements
+      .map((entry) => entry.key)
+      .join(',');
+    const overlappingPairsAttr = docVisualGeo.validation.overlappingPairs
+      .map((pair) => `${pair.a}:${pair.b}`)
+      .join(',');
 
     const renderFooterAtAbsolutePos = (pageNumber?: number, totalPages?: number) => {
       if (!showFooterBox) return null;
@@ -2078,7 +2033,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           key={`footer-p-${pageNumber ?? 1}`}
           data-print-block="footer"
           data-x-mm={String(els.footer.xMm)}
-          data-y-mm={String(footerPlacedYMm)}
+          data-y-mm={String(els.footer.yMm)}
           data-width-mm={String(els.footer.widthMm)}
           data-height-mm={String(els.footer.heightMm)}
           data-saved-x-mm={String(els.footer.xMm)}
@@ -2086,11 +2041,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           data-saved-width-mm={String(els.footer.widthMm)}
           data-saved-height-mm={String(els.footer.heightMm)}
           data-offset-x-mm={String(els.footer.offsetXFromContentLeftMm)}
-          data-offset-y-mm={String(roundMm(footerPlacedYMm - contentTopMm))}
+          data-offset-y-mm={String(els.footer.offsetYFromContentTopMm)}
           data-align={els.footer.align}
-          data-placement-status={
-            Math.abs(footerPlacedYMm - els.footer.yMm) > 0.05 ? 'clamped-footer-fit' : 'exact'
-          }
+          data-placement-status="exact"
           className={`print-avoid-break border-t border-slate-200 pt-1.5 flex flex-wrap items-center gap-2 text-slate-500 ${
             els.footer.align === 'center'
               ? 'justify-center text-center'
@@ -2101,7 +2054,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           style={{
             ...buildAbsPosStyle(
               els.footer.xMm,
-              footerPlacedYMm,
+              els.footer.yMm,
               els.footer.widthMm,
               els.footer.heightMm
             ),
@@ -2129,25 +2082,10 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     if (!isMultiPage) {
       // Order post-table items strictly by ascending placed Y so DOM order mirrors visual top-to-bottom order
       const orderedPostEntries: Array<{ yMm: number; node: React.ReactNode }> = [];
-      if (isBankBesideTotalsCollision) {
-        const placedTotals = placedByKey.get('financialTotals');
-        const placedBank = placedByKey.get('bankDetails');
-        const rowYMm = Math.min(
-          placedTotals?.placedYMm ?? totalsGeo.yMm,
-          placedBank?.placedYMm ?? els.bankDetails.yMm
-        );
-        orderedPostEntries.push({ yMm: rowYMm, node: renderBesideTotalsCollisionRow(rowYMm) });
-      }
       const sortedPostBlocks = [...postPlacement.blocks].sort((a, b) =>
         a.placedYMm !== b.placedYMm ? a.placedYMm - b.placedYMm : a.placedXMm - b.placedXMm
       );
       for (const block of sortedPostBlocks) {
-        if (
-          isBankBesideTotalsCollision &&
-          (block.key === 'financialTotals' || block.key === 'bankDetails')
-        ) {
-          continue;
-        }
         const rendered = renderPostTableBlock(block.key);
         if (rendered) {
           orderedPostEntries.push({ yMm: block.placedYMm, node: rendered });
@@ -2163,6 +2101,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           data-exact-saved-layout={String(postPlacement.isExactSavedLayout)}
           data-page1-overflow="false"
           data-overflow-reason={postPlacement.diagnostics.overflowReason}
+          data-unconfigured-elements={unconfiguredElementsAttr}
+          data-out-of-page-elements={outOfPageElementsAttr}
+          data-overlapping-pairs={overlappingPairsAttr}
           data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
           data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
           data-content-width-mm={String(contentWidthMm)}
@@ -2178,29 +2119,31 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           {renderHeaderElements()}
 
           {/* 8. Service / Line Items Table or Receipt Table */}
-          <div
-            data-print-block="tableHeadings"
-            data-x-mm={String(tableGeo.xMm)}
-            data-y-mm={String(tableGeo.yMm)}
-            data-width-mm={String(tableGeo.widthMm)}
-            data-height-mm={String(tableGeo.heightMm)}
-            data-saved-x-mm={String(tableGeo.xMm)}
-            data-saved-y-mm={String(tableGeo.yMm)}
-            data-saved-width-mm={String(tableGeo.widthMm)}
-            data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
-            data-offset-y-mm={String(tableStartOffsetYMm)}
-            data-align={tableGeo.align}
-            data-placement-status="exact"
-            style={{
-              position: 'absolute',
-              left: `${tableGeo.offsetXFromContentLeftMm}mm`,
-              top: `${tableStartOffsetYMm}mm`,
-              width: `${tableGeo.widthMm}mm`,
-              boxSizing: 'border-box',
-            }}
-          >
-            {renderItemsTableContent()}
-          </div>
+          {tableConfigured && (
+            <div
+              data-print-block="tableHeadings"
+              data-x-mm={String(tableGeo.xMm)}
+              data-y-mm={String(tableGeo.yMm)}
+              data-width-mm={String(tableGeo.widthMm)}
+              data-height-mm={String(tableGeo.heightMm)}
+              data-saved-x-mm={String(tableGeo.xMm)}
+              data-saved-y-mm={String(tableGeo.yMm)}
+              data-saved-width-mm={String(tableGeo.widthMm)}
+              data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+              data-offset-y-mm={String(tableStartOffsetYMm)}
+              data-align={tableGeo.align}
+              data-placement-status="exact"
+              style={{
+                position: 'absolute',
+                left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+                top: `${tableStartOffsetYMm}mm`,
+                width: `${tableGeo.widthMm}mm`,
+                boxSizing: 'border-box',
+              }}
+            >
+              {renderItemsTableContent()}
+            </div>
+          )}
 
           {/* 9-15. Post-table Visual Elements */}
           {orderedPostEntries.map((entry) => entry.node)}
@@ -2415,20 +2358,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       }
       const baseContY = currentPage.cursorYMm;
 
-      const hasCollisionPair =
-        isBankBesideTotalsCollision &&
-        group.blocks.some((b) => b.key === 'bankDetails') &&
-        group.blocks.some((b) => b.key === 'financialTotals');
-
-      if (hasCollisionPair) {
-        const collisionNode = renderBesideTotalsCollisionRow(baseContY);
-        if (collisionNode) currentPage.postNodes.push(collisionNode);
-      }
-
       for (const b of group.blocks) {
-        if (hasCollisionPair && (b.key === 'bankDetails' || b.key === 'financialTotals')) {
-          continue;
-        }
         const relY = Math.max(0, roundMm(b.savedYMm - groupMinY));
         const placedContY = roundMm(
           Math.min(page1BottomLimitMm - b.savedHeightMm, baseContY + relY)
@@ -2460,6 +2390,9 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         data-exact-saved-layout="false"
         data-page1-overflow="true"
         data-overflow-reason={postPlacement.diagnostics.overflowReason}
+        data-unconfigured-elements={unconfiguredElementsAttr}
+        data-out-of-page-elements={outOfPageElementsAttr}
+        data-overlapping-pairs={overlappingPairsAttr}
         data-paper-width-mm={String(docVisualGeo.paperWidthMm)}
         data-paper-height-mm={String(docVisualGeo.paperHeightMm)}
         data-content-width-mm={String(contentWidthMm)}

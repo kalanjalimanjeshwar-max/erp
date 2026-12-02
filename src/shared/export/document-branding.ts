@@ -25,7 +25,9 @@ import {
   getEffectivePaperDimensionsMm,
   getVisualElementTypography,
   isImageVisualElement,
+  isVisualElementGeometryConfigured,
   normalizeDocumentVisualElements,
+  preserveVisualElementGeometry,
   VisualElementConfig,
   VisualElementKey,
   VisualTextFontFamily,
@@ -306,20 +308,60 @@ export interface ResolvedVisualElementTypography {
   align: 'left' | 'center' | 'right';
 }
 
-export interface ResolvedVisualElementGeometry {
+export type BoundaryEdge = 'left' | 'right' | 'top' | 'bottom';
+
+export interface VisualLayoutBoundaryWarning {
   key: VisualElementKey;
-  visible: boolean;
-  isImage: boolean;
-  isCustomFromDefault: boolean;
-  /** Exact page-origin horizontal coordinate in millimetres (clamped within printable margins). */
+  exceededEdges: BoundaryEdge[];
   xMm: number;
-  /** Exact page-origin vertical coordinate in millimetres (clamped within printable margins). */
   yMm: number;
   widthMm: number;
   heightMm: number;
-  /** Offset from left printable margin (`xMm - margins.leftMm`) in mm. */
+}
+
+export interface VisualLayoutOverlapPair {
+  a: VisualElementKey;
+  b: VisualElementKey;
+}
+
+export interface VisualLayoutValidationReport {
+  unconfiguredElements: VisualElementKey[];
+  outOfPageElements: VisualLayoutBoundaryWarning[];
+  overlappingPairs: VisualLayoutOverlapPair[];
+  hasWarnings: boolean;
+}
+
+export interface ResolvedVisualElementGeometry {
+  key: VisualElementKey;
+  /** True ONLY when explicit finite saved geometry exists (never synthesized from defaults in visual mode). */
+  configured: boolean;
+  visible: boolean;
+  isImage: boolean;
+  isCustomFromDefault: boolean;
+  /** Exact page-origin horizontal coordinate in millimetres (NEVER clamped or defaulted in visual mode). */
+  xMm: number;
+  /** Exact page-origin vertical coordinate in millimetres (NEVER clamped or defaulted in visual mode). */
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  /** Immutable saved Designer geometry (strictly equal to xMm/yMm/widthMm/heightMm). */
+  savedXMm: number;
+  savedYMm: number;
+  savedWidthMm: number;
+  savedHeightMm: number;
+  /** Placed geometry (strictly equal to saved geometry — zero automatic repositioning). */
+  placedXMm: number;
+  placedYMm: number;
+  placedWidthMm: number;
+  placedHeightMm: number;
+  placementStatus: 'exact' | 'unconfigured';
+  exceedsPageBoundary: boolean;
+  exceedsPrintableMargins: boolean;
+  boundaryViolations: BoundaryEdge[];
+  overlappingWith: VisualElementKey[];
+  /** Signed offset from left printable margin (`xMm - margins.leftMm`) in mm (unclamped). */
   offsetXFromContentLeftMm: number;
-  /** Offset from top printable margin (`yMm - margins.topMm`) in mm. */
+  /** Signed offset from top printable margin (`yMm - margins.topMm`) in mm (unclamped). */
   offsetYFromContentTopMm: number;
   /** PDF / Canvas logical point coordinates (72 pt/in). */
   xPt: number;
@@ -369,7 +411,12 @@ export interface ResolvedDocumentVisualGeometry {
   contentHeightPt: number;
   contentWidthTwips: number;
   contentHeightTwips: number;
+  validation: VisualLayoutValidationReport;
   elements: Record<VisualElementKey, ResolvedVisualElementGeometry>;
+}
+
+function roundMm2(val: number): number {
+  return Math.round(val * 100) / 100;
 }
 
 function roundMm1(val: number): number {
@@ -407,15 +454,21 @@ function resolveAuthoritativeVisualElementVisible(
 
 /**
  * Unified Single Source of Truth geometry resolver for ALL 16 Visual Layout Designer elements
- * across Designer Canvas, Browser Print, PDF, DOCX, JPG, and PNG.
+ * across Designer Canvas, Browser Print Preview, Browser Print, PDF, DOCX, JPG, PNG, and XLSX.
  *
- * Coordinate Contract:
+ * ZERO DEFAULT POSITION — ZERO AUTOMATIC REPOSITIONING CONTRACT:
  * - Page origin `(0, 0)` is the top-left corner of the physical paper sheet.
- * - All element coordinates `(xMm, yMm)` and dimensions `(widthMm, heightMm)` are normalized and
- *   clamped inside the printable area `[leftMm .. paperW - rightMm, topMm .. paperH - bottomMm]`.
- * - Content-box offsets `(offsetXFromContentLeftMm, offsetYFromContentTopMm)` are derived directly
- *   from `(xMm - leftMm, yMm - topMm)` so renderers whose local origin is the printable margin box
- *   (e.g. Browser Print `@page` content area) map to the exact same physical coordinates.
+ * - When `visualLayoutEnabled` is true:
+ *   1. Missing or incomplete element geometry is NEVER synthesized from defaults; it is marked
+ *      `configured: false`, `visible: false`, `placementStatus: 'unconfigured'`, and recorded in
+ *      `validation.unconfiguredElements`.
+ *   2. Configured coordinates `(xMm, yMm)` and dimensions `(widthMm, heightMm)` are preserved
+ *      VERBATIM with ZERO clamping to page or printable margin bounds. Out-of-page elements are
+ *      reported in `validation.outOfPageElements` without altering coordinates.
+ *   3. Overlapping elements both retain their exact saved coordinates and are reported in
+ *      `validation.overlappingPairs`.
+ * - Only exact unit conversions (`mm -> CSS mm`, `mm -> PDF pt`, `mm -> DOCX twips/EMU`, `mm -> Canvas px`)
+ *   are performed downstream.
  */
 export function resolveDocumentVisualGeometry(
   layout: DocumentPrintLayoutConfig
@@ -434,40 +487,191 @@ export function resolveDocumentVisualGeometry(
   const contentTopMm = margins.topMm;
   const contentRightMm = Math.max(contentLeftMm + 20, paperWidthMm - margins.rightMm);
   const contentBottomMm = Math.max(contentTopMm + 20, paperHeightMm - margins.bottomMm);
-  const contentWidthMm = roundMm1(contentRightMm - contentLeftMm);
-  const contentHeightMm = roundMm1(contentBottomMm - contentTopMm);
+  const contentWidthMm = roundMm2(contentRightMm - contentLeftMm);
+  const contentHeightMm = roundMm2(contentBottomMm - contentTopMm);
 
+  const useVisual = Boolean(layout.visualLayoutEnabled);
   const defaults = createDefaultVisualElements(
     layout.paperSize,
     layout.orientation,
     margins
   );
-  const normalized = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    margins
-  );
+  const legacyNormalized = !useVisual
+    ? normalizeDocumentVisualElements(layout.elements, layout.paperSize, layout.orientation, margins)
+    : null;
+  const rawElementsMap = (layout.elements || {}) as Partial<
+    Record<VisualElementKey, Partial<VisualElementConfig> | null | undefined>
+  >;
+
+  const unconfiguredElements: VisualElementKey[] = [];
+  const outOfPageElements: VisualLayoutBoundaryWarning[] = [];
+  const overlappingPairs: VisualLayoutOverlapPair[] = [];
 
   const elements = {} as Record<VisualElementKey, ResolvedVisualElementGeometry>;
   for (const key of ALL_VISUAL_ELEMENT_KEYS) {
-    const el = normalized[key];
     const def = defaults[key];
     const isImage = isImageVisualElement(key);
-    const widthMm = roundMm1(Math.min(contentWidthMm, Math.max(8, el.widthMm)));
-    const heightMm = roundMm1(Math.min(contentHeightMm, Math.max(6, el.heightMm)));
-    const xMm = roundMm1(
-      Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), el.xMm))
-    );
-    const yMm = roundMm1(
-      Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), el.yMm))
-    );
-    const offsetXFromContentLeftMm = roundMm1(Math.max(0, xMm - contentLeftMm));
-    const offsetYFromContentTopMm = roundMm1(Math.max(0, yMm - contentTopMm));
+
+    if (useVisual) {
+      const rawEl = rawElementsMap[key];
+      if (!isVisualElementGeometryConfigured(rawEl)) {
+        unconfiguredElements.push(key);
+        const fallbackTypo = getVisualElementTypography(undefined, def);
+        elements[key] = {
+          key,
+          configured: false,
+          visible: false,
+          isImage,
+          isCustomFromDefault: false,
+          xMm: Number.NaN,
+          yMm: Number.NaN,
+          widthMm: Number.NaN,
+          heightMm: Number.NaN,
+          savedXMm: Number.NaN,
+          savedYMm: Number.NaN,
+          savedWidthMm: Number.NaN,
+          savedHeightMm: Number.NaN,
+          placedXMm: Number.NaN,
+          placedYMm: Number.NaN,
+          placedWidthMm: Number.NaN,
+          placedHeightMm: Number.NaN,
+          placementStatus: 'unconfigured',
+          exceedsPageBoundary: false,
+          exceedsPrintableMargins: false,
+          boundaryViolations: [],
+          overlappingWith: [],
+          offsetXFromContentLeftMm: Number.NaN,
+          offsetYFromContentTopMm: Number.NaN,
+          xPt: Number.NaN,
+          yPt: Number.NaN,
+          widthPt: Number.NaN,
+          heightPt: Number.NaN,
+          offsetXFromContentLeftPt: Number.NaN,
+          offsetYFromContentTopPt: Number.NaN,
+          xTwips: Number.NaN,
+          yTwips: Number.NaN,
+          widthTwips: Number.NaN,
+          heightTwips: Number.NaN,
+          offsetXFromContentLeftTwips: Number.NaN,
+          offsetYFromContentTopTwips: Number.NaN,
+          widthEmu: Number.NaN,
+          heightEmu: Number.NaN,
+          align: def.align,
+          lockAspectRatio: Boolean(def.lockAspectRatio),
+          aspectRatio: def.aspectRatio,
+          spacingMm: def.spacingMm,
+          typography: fallbackTypo,
+        };
+        continue;
+      }
+
+      const el = preserveVisualElementGeometry({
+        ...def,
+        ...rawEl,
+        visible: rawEl.visible ?? true,
+        align:
+          rawEl.align === 'left' || rawEl.align === 'center' || rawEl.align === 'right'
+            ? rawEl.align
+            : def.align,
+        lockAspectRatio: rawEl.lockAspectRatio ?? def.lockAspectRatio,
+      });
+
+      const xMm = el.xMm;
+      const yMm = el.yMm;
+      const widthMm = el.widthMm;
+      const heightMm = el.heightMm;
+      const offsetXFromContentLeftMm = roundMm2(xMm - contentLeftMm);
+      const offsetYFromContentTopMm = roundMm2(yMm - contentTopMm);
+      const typography = getVisualElementTypography(el, def);
+      const visible = resolveAuthoritativeVisualElementVisible(layout, key, el.visible);
+
+      const boundaryViolations: BoundaryEdge[] = [];
+      if (xMm < -0.05) boundaryViolations.push('left');
+      if (yMm < -0.05) boundaryViolations.push('top');
+      if (xMm + widthMm > paperWidthMm + 0.05) boundaryViolations.push('right');
+      if (yMm + heightMm > paperHeightMm + 0.05) boundaryViolations.push('bottom');
+      const exceedsPageBoundary = boundaryViolations.length > 0;
+      const exceedsPrintableMargins =
+        xMm < contentLeftMm - 0.05 ||
+        yMm < contentTopMm - 0.05 ||
+        xMm + widthMm > contentRightMm + 0.05 ||
+        yMm + heightMm > contentBottomMm + 0.05;
+
+      if (exceedsPageBoundary && visible) {
+        outOfPageElements.push({
+          key,
+          exceededEdges: boundaryViolations,
+          xMm,
+          yMm,
+          widthMm,
+          heightMm,
+        });
+      }
+
+      elements[key] = {
+        key,
+        configured: true,
+        visible,
+        isImage,
+        isCustomFromDefault: !isElementUnmodifiedFromDefault(el, def),
+        xMm,
+        yMm,
+        widthMm,
+        heightMm,
+        savedXMm: xMm,
+        savedYMm: yMm,
+        savedWidthMm: widthMm,
+        savedHeightMm: heightMm,
+        placedXMm: xMm,
+        placedYMm: yMm,
+        placedWidthMm: widthMm,
+        placedHeightMm: heightMm,
+        placementStatus: 'exact',
+        exceedsPageBoundary,
+        exceedsPrintableMargins,
+        boundaryViolations,
+        overlappingWith: [],
+        offsetXFromContentLeftMm,
+        offsetYFromContentTopMm,
+        xPt: mmToPt(xMm),
+        yPt: mmToPt(yMm),
+        widthPt: mmToPt(widthMm),
+        heightPt: mmToPt(heightMm),
+        offsetXFromContentLeftPt: mmToPt(offsetXFromContentLeftMm),
+        offsetYFromContentTopPt: mmToPt(offsetYFromContentTopMm),
+        xTwips: mmToTwips(xMm),
+        yTwips: mmToTwips(yMm),
+        widthTwips: mmToTwips(widthMm),
+        heightTwips: mmToTwips(heightMm),
+        offsetXFromContentLeftTwips: mmToTwips(offsetXFromContentLeftMm),
+        offsetYFromContentTopTwips: mmToTwips(offsetYFromContentTopMm),
+        widthEmu: mmToEmu(widthMm),
+        heightEmu: mmToEmu(heightMm),
+        align: el.align,
+        lockAspectRatio: Boolean(el.lockAspectRatio),
+        aspectRatio:
+          Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
+            ? Math.round(el.aspectRatio * 10000) / 10000
+            : Math.round((widthMm / Math.max(0.1, heightMm)) * 10000) / 10000,
+        spacingMm: el.spacingMm,
+        typography,
+      };
+      continue;
+    }
+
+    // Legacy flow mode (`visualLayoutEnabled === false`): preserve historical defaults
+    const el = legacyNormalized![key];
+    const widthMm = roundMm2(el.widthMm);
+    const heightMm = roundMm2(el.heightMm);
+    const xMm = roundMm2(el.xMm);
+    const yMm = roundMm2(el.yMm);
+    const offsetXFromContentLeftMm = roundMm2(xMm - contentLeftMm);
+    const offsetYFromContentTopMm = roundMm2(yMm - contentTopMm);
     const typography = getVisualElementTypography(el, def);
 
     elements[key] = {
       key,
+      configured: true,
       visible: resolveAuthoritativeVisualElementVisible(layout, key, el.visible),
       isImage,
       isCustomFromDefault: !isElementUnmodifiedFromDefault(el, def),
@@ -475,6 +679,19 @@ export function resolveDocumentVisualGeometry(
       yMm,
       widthMm,
       heightMm,
+      savedXMm: xMm,
+      savedYMm: yMm,
+      savedWidthMm: widthMm,
+      savedHeightMm: heightMm,
+      placedXMm: xMm,
+      placedYMm: yMm,
+      placedWidthMm: widthMm,
+      placedHeightMm: heightMm,
+      placementStatus: 'exact',
+      exceedsPageBoundary: false,
+      exceedsPrintableMargins: false,
+      boundaryViolations: [],
+      overlappingWith: [],
       offsetXFromContentLeftMm,
       offsetYFromContentTopMm,
       xPt: mmToPt(xMm),
@@ -496,14 +713,46 @@ export function resolveDocumentVisualGeometry(
       aspectRatio:
         Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
           ? Math.round(el.aspectRatio * 10000) / 10000
-          : Math.round((widthMm / Math.max(1, heightMm)) * 10000) / 10000,
+          : Math.round((widthMm / Math.max(0.1, heightMm)) * 10000) / 10000,
       spacingMm: el.spacingMm,
       typography,
     };
   }
 
+  // Non-mutating pairwise overlap detection for configured & visible elements in visual mode
+  if (useVisual) {
+    const activeKeys = ALL_VISUAL_ELEMENT_KEYS.filter(
+      (k) => elements[k].configured && elements[k].visible
+    );
+    for (let i = 0; i < activeKeys.length; i++) {
+      const ka = activeKeys[i];
+      const a = elements[ka];
+      for (let j = i + 1; j < activeKeys.length; j++) {
+        const kb = activeKeys[j];
+        const b = elements[kb];
+        const overlapsX = a.xMm < b.xMm + b.widthMm - 0.1 && a.xMm + a.widthMm > b.xMm + 0.1;
+        const overlapsY = a.yMm < b.yMm + b.heightMm - 0.1 && a.yMm + a.heightMm > b.yMm + 0.1;
+        if (overlapsX && overlapsY) {
+          a.overlappingWith.push(kb);
+          b.overlappingWith.push(ka);
+          overlappingPairs.push({ a: ka, b: kb });
+        }
+      }
+    }
+  }
+
+  const validation: VisualLayoutValidationReport = {
+    unconfiguredElements,
+    outOfPageElements,
+    overlappingPairs,
+    hasWarnings:
+      unconfiguredElements.length > 0 ||
+      outOfPageElements.length > 0 ||
+      overlappingPairs.length > 0,
+  };
+
   return {
-    visualLayoutEnabled: Boolean(layout.visualLayoutEnabled),
+    visualLayoutEnabled: useVisual,
     paperSize: layout.paperSize,
     orientation: layout.orientation,
     paperWidthMm,
@@ -527,6 +776,7 @@ export function resolveDocumentVisualGeometry(
     contentHeightPt: mmToPt(contentHeightMm),
     contentWidthTwips: mmToTwips(contentWidthMm),
     contentHeightTwips: mmToTwips(contentHeightMm),
+    validation,
     elements,
   };
 }
@@ -617,13 +867,15 @@ export interface PostTableVisualPlacementResult {
  * Shared post-table placement calculator used by Browser Print Preview, Browser Print,
  * PDF, DOCX, JPG, and PNG.
  *
- * Explicitly separates three concerns:
- * 1. Saved Designer Geometry (`savedXMm`, `savedYMm`, `savedWidthMm`, `savedHeightMm`) — never mutated.
- * 2. Page-1 Collision / Overflow Detection (`diagnostics`: table overlap, footer overflow, horizontal collision).
- * 3. Page-2+ Continuation Placement (`continuationBlocks`) — never applies raw Page-1 `yMm` onto Page 2+.
- *
- * When all blocks fit cleanly on Page 1 with zero table/footer/horizontal collisions, returns
- * `isExactSavedLayout: true`, `placementMode: 'exact-page-1'`, and exact unmodified saved coordinates.
+ * ZERO AUTOMATIC REPOSITIONING CONTRACT:
+ * 1. Saved Designer Geometry (`savedXMm`, `savedYMm`, `savedWidthMm`, `savedHeightMm`) is NEVER
+ *    shifted, clamped, shrunk, or pulled vertically on Page 1.
+ * 2. Table overlap, footer overlap, and horizontal overlap are reported as non-mutating
+ *    `diagnostics` only.
+ * 3. Continuation mode (`fitsOnCurrentPage: false`, `placementMode: 'continuation-page-2-plus'`)
+ *    is entered ONLY when the items table genuinely spilled onto Page 2+ (`tableSpilledToContinuationPage`
+ *    is true or `tableBottomMm > footerTopLimitMm`). On continuation pages, blocks are rebased cleanly
+ *    from `continuationStartYMm` while preserving exact `savedXMm` & `savedWidthMm` (never leaking Page-1 Y).
  */
 export function resolvePostTableVisualPlacement(params: {
   blocks: PostTableVisualBlockInput[];
@@ -633,6 +885,7 @@ export function resolvePostTableVisualPlacement(params: {
   minGapAfterTableMm?: number;
   horizontalGapMm?: number;
   allowPage1FooterRecovery?: boolean;
+  tableSpilledToContinuationPage?: boolean;
 }): PostTableVisualPlacementResult {
   const {
     blocks,
@@ -641,7 +894,7 @@ export function resolvePostTableVisualPlacement(params: {
     continuationStartYMm,
     minGapAfterTableMm = 2.5,
     horizontalGapMm = 4,
-    allowPage1FooterRecovery = true,
+    tableSpilledToContinuationPage = false,
   } = params;
 
   const emptyDiagnostics: PostTableCollisionReport = {
@@ -666,26 +919,20 @@ export function resolvePostTableVisualPlacement(params: {
     };
   }
 
-  // -------------------------------------------------------------------------
-  // Phase 1: Pure collision & overflow detection against saved Designer geometry
-  // -------------------------------------------------------------------------
+  // Phase 1: Pure, non-mutating collision & overflow diagnostics
   const totalsBlock = blocks.find((b) => b.key === 'financialTotals');
   const earliestAllowedTopMm = roundMm1(tableBottomMm + minGapAfterTableMm);
 
   const inspected = blocks.map((b) => {
-    let adjustedWidthMm = b.widthMm;
-    let horizontallyClamped = false;
-
-    // Only clamp bankDetails width when it genuinely collides horizontally with financialTotals
+    let horizontalCollision = false;
     if (b.key === 'bankDetails' && totalsBlock) {
       const sharesYBand =
         b.yMm < totalsBlock.yMm + totalsBlock.heightMm &&
         b.yMm + b.heightMm > totalsBlock.yMm;
       if (sharesYBand && b.xMm < totalsBlock.xMm) {
         const maxWidthBeforeTotals = totalsBlock.xMm - b.xMm - horizontalGapMm;
-        if (maxWidthBeforeTotals >= 24 && b.widthMm > maxWidthBeforeTotals + 0.05) {
-          adjustedWidthMm = roundMm1(maxWidthBeforeTotals);
-          horizontallyClamped = true;
+        if (b.widthMm > maxWidthBeforeTotals + 0.05) {
+          horizontalCollision = true;
         }
       }
     }
@@ -700,27 +947,27 @@ export function resolvePostTableVisualPlacement(params: {
       savedWidthMm: b.widthMm,
       savedHeightMm: b.heightMm,
       placedXMm: b.xMm,
-      placedWidthMm: adjustedWidthMm,
+      placedWidthMm: b.widthMm,
       overlapsTable,
       overflowsFooter,
-      horizontallyClamped,
+      horizontallyClamped: false,
+      horizontalCollision,
     };
   });
 
-  // Sort top-to-bottom, left-to-right for deterministic placement and DOM/XML order
   const sorted = [...inspected].sort((a, b) =>
     a.savedYMm !== b.savedYMm ? a.savedYMm - b.savedYMm : a.savedXMm - b.savedXMm
   );
 
   const overlappingBlockKeys = sorted.filter((b) => b.overlapsTable).map((b) => b.key);
   const footerOverflowBlockKeys = sorted.filter((b) => b.overflowsFooter).map((b) => b.key);
-  const horizontallyClampedBlockKeys = sorted
-    .filter((b) => b.horizontallyClamped)
+  const horizontalCollisionBlockKeys = sorted
+    .filter((b) => b.horizontalCollision)
     .map((b) => b.key);
 
   const tableOverlapDetected = overlappingBlockKeys.length > 0;
   const footerOverflowDetected = footerOverflowBlockKeys.length > 0;
-  const horizontalCollisionDetected = horizontallyClampedBlockKeys.length > 0;
+  const horizontalCollisionDetected = horizontalCollisionBlockKeys.length > 0;
   const overflowReason: PostTableOverflowReason =
     tableOverlapDetected && footerOverflowDetected
       ? 'table-and-footer-overflow'
@@ -736,249 +983,86 @@ export function resolvePostTableVisualPlacement(params: {
     horizontalCollisionDetected,
     overlappingBlockKeys,
     footerOverflowBlockKeys,
-    horizontallyClampedBlockKeys,
+    horizontallyClampedBlockKeys: [],
     overflowReason,
   };
 
-  // -------------------------------------------------------------------------
-  // Phase 2: Build explicit Page-2+ continuation layout (never raw Page-1 yMm)
-  // -------------------------------------------------------------------------
+  // Phase 2: Continuation layout (ONLY used when the items table genuinely spilled past Page 1)
   const minBlockYMm = Math.min(...sorted.map((b) => b.savedYMm));
   const rebaseDelta = roundMm1(continuationStartYMm - minBlockYMm);
   const continuationBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => ({
-    ...b,
+    key: b.key,
+    xMm: b.xMm,
+    yMm: b.yMm,
+    widthMm: b.widthMm,
+    heightMm: b.heightMm,
+    savedXMm: b.savedXMm,
+    savedYMm: b.savedYMm,
+    savedWidthMm: b.savedWidthMm,
+    savedHeightMm: b.savedHeightMm,
+    placedXMm: b.savedXMm,
     placedYMm: roundMm1(b.savedYMm + rebaseDelta),
+    placedWidthMm: b.savedWidthMm,
     placementStatus: 'overflow-continuation',
     isExactSavedPosition: false,
+    overlapsTable: b.overlapsTable,
+    overflowsFooter: b.overflowsFooter,
+    horizontallyClamped: false,
   }));
 
-  // -------------------------------------------------------------------------
-  // Phase 3: Exact Page-1 placement (zero table overlap & zero footer overflow)
-  // -------------------------------------------------------------------------
-  if (!tableOverlapDetected && !footerOverflowDetected) {
-    const exactBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => ({
-      ...b,
-      placedYMm: b.savedYMm,
-      placementStatus: b.horizontallyClamped ? 'clamped-horizontal-collision' : 'exact',
-      isExactSavedPosition: !b.horizontallyClamped,
-    }));
-    return {
-      fitsOnCurrentPage: true,
-      isExactSavedLayout: !horizontalCollisionDetected,
-      placementMode: horizontalCollisionDetected ? 'adjusted-page-1' : 'exact-page-1',
-      verticalShiftMm: 0,
-      diagnostics,
-      blocks: exactBlocks,
-      continuationBlocks,
-    };
-  }
+  const tableExceededPage1 =
+    Boolean(tableSpilledToContinuationPage) || tableBottomMm > footerTopLimitMm + 0.05;
 
-  // -------------------------------------------------------------------------
-  // Phase 4: Minimal table-overlap downward shift (explicitly reported)
-  // -------------------------------------------------------------------------
-  const verticalShiftMm = roundMm1(Math.max(0, earliestAllowedTopMm - minBlockYMm));
-  const maxBottomAfterTableShift = Math.max(
-    ...sorted.map((b) => b.savedYMm + verticalShiftMm + b.savedHeightMm)
-  );
-  if (maxBottomAfterTableShift <= footerTopLimitMm + 0.01) {
-    const shiftedBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => {
-      const shiftedY = Math.min(
-        roundMm1(b.savedYMm + verticalShiftMm),
-        Math.floor((footerTopLimitMm - b.savedHeightMm) * 10) / 10
-      );
-      const changedY = Math.abs(shiftedY - b.savedYMm) > 0.05;
-      return {
-        ...b,
-        placedYMm: shiftedY,
-        placementStatus: changedY
-          ? 'shifted-table-overlap'
-          : b.horizontallyClamped
-          ? 'clamped-horizontal-collision'
-          : 'exact',
-        isExactSavedPosition: !changedY && !b.horizontallyClamped,
-      };
-    });
+  if (tableExceededPage1) {
     return {
-      fitsOnCurrentPage: true,
+      fitsOnCurrentPage: false,
       isExactSavedLayout: false,
-      placementMode: 'adjusted-page-1',
-      verticalShiftMm,
+      placementMode: 'continuation-page-2-plus',
+      verticalShiftMm: rebaseDelta,
       diagnostics,
-      blocks: shiftedBlocks,
+      blocks: continuationBlocks,
       continuationBlocks,
     };
   }
 
-  // -------------------------------------------------------------------------
-  // Phase 5: Explicit Page-1 footer-fit recovery (when free vertical space exists
-  // above the overflowing block on Page 1 — preserves non-overflowing blocks' Y first!)
-  // -------------------------------------------------------------------------
-  if (allowPage1FooterRecovery) {
-    const horizontalOverlap = (
-      a: { placedXMm: number; placedWidthMm: number },
-      b: { placedXMm: number; placedWidthMm: number }
-    ) =>
-      a.placedXMm < b.placedXMm + b.placedWidthMm - 0.25 &&
-      a.placedXMm + a.placedWidthMm > b.placedXMm + 0.25;
+  // Phase 3: Exact Page-1 placement — NEVER move, clamp, or shrink ANY user-configured block
+  const exactBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => ({
+    key: b.key,
+    xMm: b.xMm,
+    yMm: b.yMm,
+    widthMm: b.widthMm,
+    heightMm: b.heightMm,
+    savedXMm: b.savedXMm,
+    savedYMm: b.savedYMm,
+    savedWidthMm: b.savedWidthMm,
+    savedHeightMm: b.savedHeightMm,
+    placedXMm: b.savedXMm,
+    placedYMm: b.savedYMm,
+    placedWidthMm: b.savedWidthMm,
+    placementStatus: 'exact',
+    isExactSavedPosition: true,
+    overlapsTable: b.overlapsTable,
+    overflowsFooter: b.overflowsFooter,
+    horizontallyClamped: false,
+  }));
 
-    // Strategy A: Targeted upward clamp ONLY for blocks overflowing footer (pushing colliding
-    // blocks above them only if needed), preserving untouched blocks at their exact saved Y!
-    const targetedY = sorted.map((b) => roundMm1(b.savedYMm + verticalShiftMm));
-    for (let i = sorted.length - 1; i >= 0; i--) {
-      const maxTopForI = Math.floor((footerTopLimitMm - sorted[i].savedHeightMm) * 10) / 10;
-      if (targetedY[i] > maxTopForI) {
-        targetedY[i] = maxTopForI;
-      }
-      // Push any earlier horizontally-overlapping block upward if block i moved into it
-      for (let j = i - 1; j >= 0; j--) {
-        if (!horizontalOverlap(sorted[i], sorted[j])) continue;
-        const maxTopForJ = Math.floor((targetedY[i] - sorted[j].savedHeightMm - 1.5) * 10) / 10;
-        if (targetedY[j] > maxTopForJ) {
-          targetedY[j] = maxTopForJ;
-        }
-      }
-    }
-    const targetedFitsTop = targetedY.every((y) => y >= earliestAllowedTopMm - 0.1);
-    const targetedFitsBottom = sorted.every(
-      (b, idx) => targetedY[idx] + b.savedHeightMm <= footerTopLimitMm + 0.01
-    );
-    if (targetedFitsTop && targetedFitsBottom) {
-      const targetedBlocks: PlacedPostTableVisualBlock[] = sorted.map((b, idx) => {
-        const y = roundMm1(Math.max(earliestAllowedTopMm, targetedY[idx]));
-        const changedY = Math.abs(y - b.savedYMm) > 0.05;
-        return {
-          ...b,
-          placedYMm: y,
-          placementStatus: changedY
-            ? 'clamped-footer-fit'
-            : b.horizontallyClamped
-            ? 'clamped-horizontal-collision'
-            : 'exact',
-          isExactSavedPosition: !changedY && !b.horizontallyClamped,
-        };
-      });
-      return {
-        fitsOnCurrentPage: true,
-        isExactSavedLayout: false,
-        placementMode: 'adjusted-page-1',
-        verticalShiftMm: roundMm1(targetedBlocks[0].placedYMm - sorted[0].savedYMm),
-        diagnostics,
-        blocks: targetedBlocks,
-        continuationBlocks,
-      };
-    }
-
-    // Strategy B: Uniform upward pull when relative spacing across the post-table group fits on Page 1
-    const overflowMm = maxBottomAfterTableShift - footerTopLimitMm;
-    const pulledShiftMm = Math.floor((verticalShiftMm - overflowMm) * 10) / 10;
-    if (minBlockYMm + pulledShiftMm >= earliestAllowedTopMm - 0.1) {
-      const pulledBlocks: PlacedPostTableVisualBlock[] = sorted.map((b) => {
-        const y = Math.min(
-          Math.floor((footerTopLimitMm - b.savedHeightMm) * 10) / 10,
-          roundMm1(Math.max(earliestAllowedTopMm, b.savedYMm + pulledShiftMm))
-        );
-        const changedY = Math.abs(y - b.savedYMm) > 0.05;
-        return {
-          ...b,
-          placedYMm: y,
-          placementStatus: changedY
-            ? 'clamped-footer-fit'
-            : b.horizontallyClamped
-            ? 'clamped-horizontal-collision'
-            : 'exact',
-          isExactSavedPosition: !changedY && !b.horizontallyClamped,
-        };
-      });
-      return {
-        fitsOnCurrentPage: true,
-        isExactSavedLayout: false,
-        placementMode: 'adjusted-page-1',
-        verticalShiftMm: pulledShiftMm,
-        diagnostics,
-        blocks: pulledBlocks,
-        continuationBlocks,
-      };
-    }
-
-    // Strategy C: Compact non-overlapping vertical pack within [earliestAllowedTopMm, footerTopLimitMm]
-    const packed: PlacedPostTableVisualBlock[] = [];
-    for (const b of sorted) {
-      let minY = earliestAllowedTopMm;
-      for (const prev of packed) {
-        if (horizontalOverlap(b, prev)) {
-          minY = Math.max(minY, prev.placedYMm + prev.savedHeightMm + 1.5);
-        }
-      }
-      const y = roundMm1(minY);
-      const changedY = Math.abs(y - b.savedYMm) > 0.05;
-      packed.push({
-        ...b,
-        placedYMm: y,
-        placementStatus: changedY
-          ? 'clamped-footer-fit'
-          : b.horizontallyClamped
-          ? 'clamped-horizontal-collision'
-          : 'exact',
-        isExactSavedPosition: !changedY && !b.horizontallyClamped,
-      });
-    }
-    const packedMaxBottom = Math.max(...packed.map((b) => b.placedYMm + b.savedHeightMm));
-    if (packedMaxBottom <= footerTopLimitMm + 0.01) {
-      const slackDownMm =
-        Math.floor(
-          Math.min(
-            Math.max(0, minBlockYMm - earliestAllowedTopMm),
-            Math.max(0, footerTopLimitMm - packedMaxBottom)
-          ) * 10
-        ) / 10;
-      const adjustedPacked =
-        slackDownMm > 0.25
-          ? packed.map((b) => {
-              const y = roundMm1(b.placedYMm + slackDownMm);
-              const changedY = Math.abs(y - b.savedYMm) > 0.05;
-              return {
-                ...b,
-                placedYMm: y,
-                placementStatus: changedY
-                  ? ('clamped-footer-fit' as PostTableBlockPlacementStatus)
-                  : b.horizontallyClamped
-                  ? ('clamped-horizontal-collision' as PostTableBlockPlacementStatus)
-                  : ('exact' as PostTableBlockPlacementStatus),
-                isExactSavedPosition: !changedY && !b.horizontallyClamped,
-              };
-            })
-          : packed;
-      return {
-        fitsOnCurrentPage: true,
-        isExactSavedLayout: false,
-        placementMode: 'adjusted-page-1',
-        verticalShiftMm: roundMm1(adjustedPacked[0].placedYMm - sorted[0].savedYMm),
-        diagnostics,
-        blocks: adjustedPacked,
-        continuationBlocks,
-      };
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Phase 6: Genuine Page-1 overflow — paginate cleanly onto Page 2+
-  // -------------------------------------------------------------------------
   return {
-    fitsOnCurrentPage: false,
-    isExactSavedLayout: false,
-    placementMode: 'continuation-page-2-plus',
-    verticalShiftMm: rebaseDelta,
+    fitsOnCurrentPage: true,
+    isExactSavedLayout: true,
+    placementMode: 'exact-page-1',
+    verticalShiftMm: 0,
     diagnostics,
-    blocks: continuationBlocks,
+    blocks: exactBlocks,
     continuationBlocks,
   };
 }
 
 /**
  * Single Source of Truth for Payment QR layout geometry across Print Preview, Browser Print,
- * PDF, JPG, PNG, and DOCX. Preserves legacy `paymentQrSize` / `paymentQrPosition` behavior
- * when `elements.paymentQr` has not been customized, and honors exact millimetre coordinates,
- * width/height, aspect-ratio lock, alignment, and visibility when configured in the Designer.
+ * PDF, JPG, PNG, and DOCX.
+ * In visual mode, honors exact saved coordinates/dimensions with ZERO clamping and ZERO default
+ * coordinate substitution when unconfigured. Preserves legacy `paymentQrSize` / `paymentQrPosition`
+ * behavior when `visualLayoutEnabled === false`.
  */
 export function resolvePaymentQrLayoutGeometry(
   layout: DocumentPrintLayoutConfig
@@ -987,91 +1071,62 @@ export function resolvePaymentQrLayoutGeometry(
   const {
     contentLeftMm,
     contentRightMm,
-    contentTopMm,
-    contentBottomMm,
     contentWidthMm,
-    contentHeightMm,
   } = docGeo;
 
-  const defaults = createDefaultVisualElements(
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
-  const visual = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
-  const qrEl = visual.paymentQr;
   const useVisual = Boolean(layout.visualLayoutEnabled);
+  const qrDocEl = docGeo.elements.paymentQr;
 
-  const hasExplicitQr = Boolean(layout.elements?.paymentQr);
-  const unmodifiedDefault = isElementUnmodifiedFromDefault(qrEl, defaults.paymentQr);
-  const legacySizeOrPosChanged =
-    layout.paymentQrSize !== 'md' || layout.paymentQrPosition === 'bottom-left';
-  const useCustomVisualGeometry =
-    useVisual && hasExplicitQr && !(unmodifiedDefault && legacySizeOrPosChanged);
+  if (useVisual) {
+    if (!qrDocEl.configured) {
+      return {
+        visible: false,
+        useCustomVisualGeometry: false,
+        xMm: Number.NaN,
+        yMm: Number.NaN,
+        widthMm: Number.NaN,
+        heightMm: Number.NaN,
+        align: 'center',
+        lockAspectRatio: true,
+        aspectRatio: 1,
+        offsetXFromContentLeftMm: Number.NaN,
+        derivedHorizontalPosition: 'right',
+        placementZone: 'above-signature',
+      };
+    }
 
-  const legacySizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
-  const legacyPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
-  const legacyXMm =
-    legacyPos === 'bottom-left'
-      ? contentLeftMm
-      : Math.max(contentLeftMm, contentRightMm - legacySizeMm);
+    const widthMm = qrDocEl.widthMm;
+    const heightMm = qrDocEl.heightMm;
+    const xMm = qrDocEl.xMm;
+    const yMm = qrDocEl.yMm;
+    const align = qrDocEl.align;
+    const offsetXFromContentLeftMm = qrDocEl.offsetXFromContentLeftMm;
 
-  const widthMm = useCustomVisualGeometry
-    ? Math.min(contentWidthMm, Math.max(8, qrEl.widthMm))
-    : legacySizeMm;
-  const rawHeightMm = useCustomVisualGeometry
-    ? qrEl.lockAspectRatio && qrEl.aspectRatio > 0
-      ? Math.max(8, Math.round((widthMm / qrEl.aspectRatio) * 10) / 10)
-      : Math.max(8, qrEl.heightMm)
-    : legacySizeMm;
-  const heightMm = Math.min(contentHeightMm, rawHeightMm);
-  const xMm = useCustomVisualGeometry
-    ? Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), qrEl.xMm))
-    : legacyXMm;
-  const yMm = useCustomVisualGeometry
-    ? Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), qrEl.yMm))
-    : defaults.paymentQr.yMm;
-  const align: 'left' | 'center' | 'right' = useCustomVisualGeometry
-    ? qrEl.align
-    : legacyPos === 'bottom-left'
-    ? 'left'
-    : 'center';
+    const centerRatio = (xMm + widthMm / 2 - contentLeftMm) / Math.max(1, contentWidthMm);
+    const derivedHorizontalPosition: 'left' | 'center' | 'right' =
+      centerRatio < 0.36 ? 'left' : centerRatio > 0.64 ? 'right' : 'center';
 
-  const offsetXFromContentLeftMm = Math.max(
-    0,
-    Math.min(Math.max(0, contentWidthMm - widthMm), Math.round((xMm - contentLeftMm) * 10) / 10)
-  );
-  const centerRatio = (xMm + widthMm / 2 - contentLeftMm) / Math.max(1, contentWidthMm);
-  const derivedHorizontalPosition: 'left' | 'center' | 'right' = !useCustomVisualGeometry
-    ? legacyPos === 'bottom-left'
-      ? 'left'
-      : 'right'
-    : centerRatio < 0.36
-    ? 'left'
-    : centerRatio > 0.64
-    ? 'right'
-    : 'center';
+    let placementZone: ResolvedPaymentQrGeometry['placementZone'] = 'above-signature';
+    const termsEl = docGeo.elements.termsAndConditions;
+    const sigEl = docGeo.elements.signature;
+    const sigLabelsEl = docGeo.elements.signatoryLabels;
+    const sealEl = docGeo.elements.seal;
+    const termsY = termsEl.configured ? termsEl.yMm : Number.POSITIVE_INFINITY;
+    const sigY = sigEl.configured ? sigEl.yMm : Number.POSITIVE_INFINITY;
+    const sigBottomY =
+      sigEl.configured
+        ? sigEl.yMm + sigEl.heightMm + (sigLabelsEl.configured ? sigLabelsEl.heightMm : 0)
+        : Number.POSITIVE_INFINITY;
+    const sigLeftX =
+      sigEl.configured
+        ? Math.min(sealEl.configured && sealEl.visible ? sealEl.xMm : sigEl.xMm, sigEl.xMm)
+        : Number.POSITIVE_INFINITY;
 
-  let placementZone: ResolvedPaymentQrGeometry['placementZone'] =
-    legacyPos === 'bottom-left' ? 'beside-signature' : 'above-signature';
-  if (useCustomVisualGeometry) {
-    const termsY = visual.termsAndConditions.yMm;
-    const sigY = visual.signature.yMm;
-    const sigBottomY = sigY + visual.signature.heightMm + visual.signatoryLabels.heightMm;
-    const sigLeftX = Math.min(
-      visual.seal.visible ? visual.seal.xMm : visual.signature.xMm,
-      visual.signature.xMm
-    );
     if (yMm < termsY) {
       placementZone = 'above-terms';
     } else if (
       yMm >= sigBottomY - 2 ||
-      (yMm >= sigY + visual.signature.heightMm && yMm + heightMm >= sigBottomY - 2)
+      (sigEl.configured && yMm >= sigY + sigEl.heightMm && yMm + heightMm >= sigBottomY - 2)
     ) {
       placementZone = 'below-signature';
     } else if (xMm + widthMm + 4 <= sigLeftX) {
@@ -1079,30 +1134,56 @@ export function resolvePaymentQrLayoutGeometry(
     } else {
       placementZone = 'above-signature';
     }
+
+    return {
+      visible: Boolean(layout.showPaymentQr) && qrDocEl.visible,
+      useCustomVisualGeometry: true,
+      xMm,
+      yMm,
+      widthMm,
+      heightMm,
+      align,
+      lockAspectRatio: qrDocEl.lockAspectRatio,
+      aspectRatio: qrDocEl.aspectRatio,
+      offsetXFromContentLeftMm,
+      derivedHorizontalPosition,
+      placementZone,
+    };
   }
 
+  // Legacy flow mode (`visualLayoutEnabled === false`)
+  const defaults = createDefaultVisualElements(
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const legacySizeMm = resolvePaymentQrDisplaySizeMm(layout.paymentQrSize);
+  const legacyPos = layout.paymentQrPosition === 'bottom-left' ? 'bottom-left' : 'bottom-right';
+  const legacyXMm =
+    legacyPos === 'bottom-left'
+      ? contentLeftMm
+      : Math.max(contentLeftMm, contentRightMm - legacySizeMm);
+  const offsetXFromContentLeftMm = roundMm2(legacyXMm - contentLeftMm);
+
   return {
-    visible: Boolean(layout.showPaymentQr) && (!useVisual || qrEl.visible),
-    useCustomVisualGeometry,
-    xMm,
-    yMm,
-    widthMm,
-    heightMm,
-    align,
-    lockAspectRatio: useCustomVisualGeometry ? qrEl.lockAspectRatio : true,
-    aspectRatio:
-      useCustomVisualGeometry && Number.isFinite(qrEl.aspectRatio) && qrEl.aspectRatio > 0
-        ? Math.round(qrEl.aspectRatio * 10000) / 10000
-        : 1,
+    visible: Boolean(layout.showPaymentQr),
+    useCustomVisualGeometry: false,
+    xMm: legacyXMm,
+    yMm: defaults.paymentQr.yMm,
+    widthMm: legacySizeMm,
+    heightMm: legacySizeMm,
+    align: legacyPos === 'bottom-left' ? 'left' : 'center',
+    lockAspectRatio: true,
+    aspectRatio: 1,
     offsetXFromContentLeftMm,
-    derivedHorizontalPosition,
-    placementZone,
+    derivedHorizontalPosition: legacyPos === 'bottom-left' ? 'left' : 'right',
+    placementZone: legacyPos === 'bottom-left' ? 'beside-signature' : 'above-signature',
   };
 }
 
 /**
  * Authoritative bank visibility gate combining the master `showBankDetails` toggle
- * with the visual element `elements.bankDetails.visible` flag when visual layout is active.
+ * with the visual element `elements.bankDetails` configured + visible state when visual layout is active.
  */
 export function isAuthoritativeBankDetailsVisible(
   layout?: DocumentPrintLayoutConfig | null
@@ -1110,17 +1191,20 @@ export function isAuthoritativeBankDetailsVisible(
   if (!layout || !layout.showBankDetails) {
     return false;
   }
-  if (layout.visualLayoutEnabled && layout.elements?.bankDetails?.visible === false) {
-    return false;
+  if (layout.visualLayoutEnabled) {
+    const raw = layout.elements?.bankDetails;
+    if (!isVisualElementGeometryConfigured(raw) || raw.visible === false) {
+      return false;
+    }
   }
   return true;
 }
 
 /**
  * Single Source of Truth for Bank Details layout geometry across Print Preview, Browser Print,
- * PDF, JPG, PNG, and DOCX. Preserves legacy `bankDetailsPosition` behavior when unmodified,
- * and honors exact millimetre coordinates, width/height, alignment, typography, and visibility
- * within printable page margins when customized in the Visual Layout Designer.
+ * PDF, JPG, PNG, and DOCX.
+ * In visual mode, honors exact saved coordinates/dimensions with ZERO clamping and ZERO default
+ * substitution when unconfigured. Preserves legacy `bankDetailsPosition` when `visualLayoutEnabled === false`.
  */
 export function resolveBankDetailsLayoutGeometry(
   layout: DocumentPrintLayoutConfig
@@ -1129,79 +1213,52 @@ export function resolveBankDetailsLayoutGeometry(
   const {
     contentLeftMm,
     contentRightMm,
-    contentTopMm,
-    contentBottomMm,
     contentWidthMm,
-    contentHeightMm,
   } = docGeo;
 
-  const defaults = createDefaultVisualElements(
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
-  const visual = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
-  const bankEl = visual.bankDetails;
   const useVisual = Boolean(layout.visualLayoutEnabled);
+  const bankDocEl = docGeo.elements.bankDetails;
   const legacyPos = resolveBankDetailsPosition(layout.bankDetailsPosition);
 
-  const hasExplicitBank = Boolean(layout.elements?.bankDetails);
-  const unmodifiedDefault = isElementUnmodifiedFromDefault(bankEl, defaults.bankDetails);
-  const useCustomVisualGeometry =
-    useVisual && hasExplicitBank && !(unmodifiedDefault && legacyPos !== 'bottom-left');
+  if (useVisual) {
+    if (!bankDocEl.configured) {
+      return {
+        visible: false,
+        useCustomVisualGeometry: false,
+        xMm: Number.NaN,
+        yMm: Number.NaN,
+        widthMm: Number.NaN,
+        heightMm: Number.NaN,
+        align: 'left',
+        offsetXFromContentLeftMm: Number.NaN,
+        placementZone: 'beside-totals',
+        typography: bankDocEl.typography,
+      };
+    }
 
-  const typography = getVisualElementTypography(bankEl, defaults.bankDetails);
+    const xMm = bankDocEl.xMm;
+    const yMm = bankDocEl.yMm;
+    const widthMm = bankDocEl.widthMm;
+    const heightMm = bankDocEl.heightMm;
+    const align = bankDocEl.align;
+    const offsetXFromContentLeftMm = bankDocEl.offsetXFromContentLeftMm;
 
-  const legacyWidthMm =
-    legacyPos === 'above-terms' || legacyPos === 'below-terms'
-      ? contentWidthMm
-      : Math.round(contentWidthMm * 0.5 * 10) / 10;
-  const legacyXMm =
-    legacyPos === 'bottom-right'
-      ? Math.max(contentLeftMm, contentRightMm - legacyWidthMm)
-      : contentLeftMm;
+    let placementZone: ResolvedBankDetailsGeometry['placementZone'] = 'beside-totals';
+    const totalsEl = docGeo.elements.financialTotals;
+    const termsEl = docGeo.elements.termsAndConditions;
+    const sigEl = docGeo.elements.signature;
+    const sigLabelsEl = docGeo.elements.signatoryLabels;
 
-  const widthMm = useCustomVisualGeometry
-    ? Math.min(contentWidthMm, Math.max(24, bankEl.widthMm))
-    : legacyWidthMm;
-  const heightMm = useCustomVisualGeometry
-    ? Math.min(contentHeightMm, Math.max(12, bankEl.heightMm))
-    : defaults.bankDetails.heightMm;
-  const xMm = useCustomVisualGeometry
-    ? Math.max(contentLeftMm, Math.min(Math.max(contentLeftMm, contentRightMm - widthMm), bankEl.xMm))
-    : legacyXMm;
-  const yMm = useCustomVisualGeometry
-    ? Math.max(contentTopMm, Math.min(Math.max(contentTopMm, contentBottomMm - heightMm), bankEl.yMm))
-    : defaults.bankDetails.yMm;
-  const align: 'left' | 'center' | 'right' = useCustomVisualGeometry ? bankEl.align : 'left';
-
-  const offsetXFromContentLeftMm = Math.max(
-    0,
-    Math.min(Math.max(0, contentWidthMm - widthMm), Math.round((xMm - contentLeftMm) * 10) / 10)
-  );
-
-  let placementZone: ResolvedBankDetailsGeometry['placementZone'] =
-    legacyPos === 'bottom-right'
-      ? 'below-totals'
-      : legacyPos === 'above-terms'
-      ? 'above-terms'
-      : legacyPos === 'below-terms'
-      ? 'below-terms'
-      : 'beside-totals';
-
-  if (useCustomVisualGeometry) {
-    const totalsEl = visual.financialTotals;
-    const totalsBottomY = totalsEl.yMm + totalsEl.heightMm;
-    const termsY = visual.termsAndConditions.yMm;
+    const totalsBottomY = totalsEl.configured ? totalsEl.yMm + totalsEl.heightMm : Number.NEGATIVE_INFINITY;
+    const termsY = termsEl.configured ? termsEl.yMm : Number.POSITIVE_INFINITY;
     const sigBottomY =
-      visual.signature.yMm + visual.signature.heightMm + visual.signatoryLabels.heightMm;
+      sigEl.configured
+        ? sigEl.yMm + sigEl.heightMm + (sigLabelsEl.configured ? sigLabelsEl.heightMm : 0)
+        : Number.POSITIVE_INFINITY;
     const overlapsTotalsX =
-      xMm < totalsEl.xMm + totalsEl.widthMm + 2 && xMm + widthMm > totalsEl.xMm - 2;
+      totalsEl.configured &&
+      xMm < totalsEl.xMm + totalsEl.widthMm + 2 &&
+      xMm + widthMm > totalsEl.xMm - 2;
     const isRightAlignedUnderTotals =
       widthMm <= contentWidthMm * 0.72 &&
       (xMm + widthMm >= contentRightMm - 6 || xMm >= contentLeftMm + contentWidthMm * 0.35);
@@ -1216,32 +1273,68 @@ export function resolveBankDetailsLayoutGeometry(
       }
     } else if (
       yMm >= sigBottomY - 2 ||
-      (yMm >= visual.signature.yMm && yMm + heightMm >= sigBottomY - 2)
+      (sigEl.configured && yMm >= sigEl.yMm && yMm + heightMm >= sigBottomY - 2)
     ) {
       placementZone = 'below-signature';
     } else {
       placementZone = 'below-terms';
     }
+
+    return {
+      visible: isAuthoritativeBankDetailsVisible(layout),
+      useCustomVisualGeometry: true,
+      xMm,
+      yMm,
+      widthMm,
+      heightMm,
+      align,
+      offsetXFromContentLeftMm,
+      placementZone,
+      typography: bankDocEl.typography,
+    };
   }
+
+  // Legacy flow mode (`visualLayoutEnabled === false`)
+  const defaults = createDefaultVisualElements(
+    layout.paperSize,
+    layout.orientation,
+    layout.margins
+  );
+  const legacyWidthMm =
+    legacyPos === 'above-terms' || legacyPos === 'below-terms'
+      ? contentWidthMm
+      : Math.round(contentWidthMm * 0.5 * 10) / 10;
+  const legacyXMm =
+    legacyPos === 'bottom-right'
+      ? Math.max(contentLeftMm, contentRightMm - legacyWidthMm)
+      : contentLeftMm;
+  const placementZone: ResolvedBankDetailsGeometry['placementZone'] =
+    legacyPos === 'bottom-right'
+      ? 'below-totals'
+      : legacyPos === 'above-terms'
+      ? 'above-terms'
+      : legacyPos === 'below-terms'
+      ? 'below-terms'
+      : 'beside-totals';
 
   return {
     visible: isAuthoritativeBankDetailsVisible(layout),
-    useCustomVisualGeometry,
-    xMm,
-    yMm,
-    widthMm,
-    heightMm,
-    align,
-    offsetXFromContentLeftMm,
+    useCustomVisualGeometry: false,
+    xMm: legacyXMm,
+    yMm: defaults.bankDetails.yMm,
+    widthMm: legacyWidthMm,
+    heightMm: defaults.bankDetails.heightMm,
+    align: 'left',
+    offsetXFromContentLeftMm: roundMm2(legacyXMm - contentLeftMm),
     placementZone,
-    typography,
+    typography: bankDocEl.typography,
   };
 }
 
 /**
  * Determines whether Payment QR is authoritatively enabled on a print layout.
- * Both the legacy master toggle (`showPaymentQr`) and the visual element visibility flag
- * (when `visualLayoutEnabled` is true) must permit display.
+ * Both the legacy master toggle (`showPaymentQr`) and the visual element configured + visible
+ * state (when `visualLayoutEnabled` is true) must permit display.
  */
 export function isAuthoritativePaymentQrVisible(
   layout?: DocumentPrintLayoutConfig | null
@@ -1249,8 +1342,11 @@ export function isAuthoritativePaymentQrVisible(
   if (!layout || !layout.showPaymentQr) {
     return false;
   }
-  if (layout.visualLayoutEnabled && layout.elements?.paymentQr?.visible === false) {
-    return false;
+  if (layout.visualLayoutEnabled) {
+    const raw = layout.elements?.paymentQr;
+    if (!isVisualElementGeometryConfigured(raw) || raw.visible === false) {
+      return false;
+    }
   }
   return true;
 }
@@ -1584,10 +1680,7 @@ export function resolvePrintableBankDetails(options: {
   isDraftPreview?: boolean;
 }): PrintableBankDetailsData | null {
   const { document, layout, companyBankDetails, bankAccount, isDraftPreview } = options;
-  if (
-    !layout.showBankDetails ||
-    (layout.visualLayoutEnabled && layout.elements?.bankDetails?.visible === false)
-  ) {
+  if (!isAuthoritativeBankDetailsVisible(layout)) {
     return null;
   }
 
@@ -1914,3 +2007,74 @@ export function buildExportFileName(
   const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : '';
   return `${safeBase || fallback}${suffix}.${extension}`;
 }
+
+export type DocumentTableColumnKey = 'sn' | 'desc' | 'qty' | 'rate' | 'disc' | 'tax' | 'amt';
+
+export interface DocumentTableColumnSpec {
+  key: DocumentTableColumnKey;
+  label: string;
+  align: 'left' | 'right';
+  percent: number;
+  widthMm: number;
+  cellPadXPt: number;
+  cellPadXTwips: number;
+}
+
+/**
+ * Shared line-item table column sizing contract across Preview, Print, PDF, DOCX, JPG, and PNG.
+ * Allocates dedicated, non-overlapping widths for Discount, Tax (including detailed `(rate%)`),
+ * and Amount columns with consistent horizontal cell padding.
+ */
+export function resolveDocumentTableColumns(
+  layout: DocumentPrintLayoutConfig,
+  tableWidthMm = 180
+): DocumentTableColumnSpec[] {
+  const safeTableWidthMm = Number.isFinite(tableWidthMm) && tableWidthMm > 0 ? tableWidthMm : 180;
+  const formatColLabel = (
+    key: 'serialNo' | 'serviceDescription' | 'qtyHours' | 'rate' | 'discount' | 'tax' | 'amount'
+  ): string => {
+    const lbl = getDocumentLabel(key, layout.language);
+    return lbl.secondary ? `${lbl.primary} / ${lbl.secondary}` : lbl.primary;
+  };
+
+  const snPct = 5;
+  const qtyPct = 8.5;
+  const ratePct = 13.5;
+  const discPct = layout.showDiscountColumn ? 13 : 0;
+  const taxPct = layout.showTaxColumn
+    ? layout.serviceLayout === 'detailed'
+      ? 16.5
+      : 13.5
+    : 0;
+  const amtPct = 16;
+  const descPct = Math.max(24, roundMm2(100 - (snPct + qtyPct + ratePct + discPct + taxPct + amtPct)));
+
+  const raw: Array<{ key: DocumentTableColumnKey; label: string; align: 'left' | 'right'; pct: number }> = [
+    { key: 'sn', label: formatColLabel('serialNo'), align: 'left', pct: snPct },
+    { key: 'desc', label: formatColLabel('serviceDescription'), align: 'left', pct: descPct },
+    { key: 'qty', label: formatColLabel('qtyHours'), align: 'right', pct: qtyPct },
+    { key: 'rate', label: formatColLabel('rate'), align: 'right', pct: ratePct },
+  ];
+  if (layout.showDiscountColumn) {
+    raw.push({ key: 'disc', label: formatColLabel('discount'), align: 'right', pct: discPct });
+  }
+  if (layout.showTaxColumn) {
+    raw.push({ key: 'tax', label: formatColLabel('tax'), align: 'right', pct: taxPct });
+  }
+  raw.push({ key: 'amt', label: formatColLabel('amount'), align: 'right', pct: amtPct });
+
+  const sumPct = raw.reduce((acc, c) => acc + c.pct, 0) || 100;
+  return raw.map((c) => {
+    const percent = Math.round((c.pct / sumPct) * 10000) / 100;
+    return {
+      key: c.key,
+      label: c.label,
+      align: c.align,
+      percent,
+      widthMm: roundMm2((percent / 100) * safeTableWidthMm),
+      cellPadXPt: 5,
+      cellPadXTwips: 95,
+    };
+  });
+}
+

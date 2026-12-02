@@ -47,6 +47,7 @@ import {
   isFullyPaidInvoice,
   normalizeExactDecimalBalanceString,
   PostTableVisualBlockInput,
+  resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
   resolvePostTableVisualPlacement,
 } from '../../shared/export/document-branding.js';
@@ -1155,26 +1156,39 @@ export class DocumentExportService {
         ...(characterSpacing !== 0 ? { characterSpacing } : {}),
       };
 
-      if (segments.length === 1) {
-        const isKn = /[\u0C80-\u0CFF]/.test(segments[0]);
-        doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
-        doc.text(segments[0], x, y, textOpts);
-        return doc.y;
+      const prevTopM = doc.page.margins.top;
+      const prevBottomM = doc.page.margins.bottom;
+      if (useVisual) {
+        doc.page.margins.top = -10000;
+        doc.page.margins.bottom = -10000;
       }
-
-      segments.forEach((seg, idx) => {
-        const isKn = /[\u0C80-\u0CFF]/.test(seg);
-        doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
-        const isFirst = idx === 0;
-        const isLast = idx === segments.length - 1;
-        if (isFirst) {
-          doc.text(seg, x, y, { ...textOpts, continued: !isLast });
-        } else {
-          doc.text(seg, { ...textOpts, continued: !isLast });
+      try {
+        if (segments.length === 1) {
+          const isKn = /[\u0C80-\u0CFF]/.test(segments[0]);
+          doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
+          doc.text(segments[0], x, y, textOpts);
+          return doc.y;
         }
-      });
 
-      return doc.y;
+        segments.forEach((seg, idx) => {
+          const isKn = /[\u0C80-\u0CFF]/.test(seg);
+          doc.font(isKn ? (bold ? fontBoldKn : fontRegularKn) : pickLatinFont(fontFamily, bold));
+          const isFirst = idx === 0;
+          const isLast = idx === segments.length - 1;
+          if (isFirst) {
+            doc.text(seg, x, y, { ...textOpts, continued: !isLast });
+          } else {
+            doc.text(seg, { ...textOpts, continued: !isLast });
+          }
+        });
+
+        return doc.y;
+      } finally {
+        if (useVisual) {
+          doc.page.margins.top = prevTopM;
+          doc.page.margins.bottom = prevBottomM;
+        }
+      }
     };
 
     const measureMixedHeight = (
@@ -1269,10 +1283,9 @@ export class DocumentExportService {
     const docGeo = resolveDocumentVisualGeometry(layout);
 
     // Pre-calculate exact footer height so body content reserves clean footer space without auto-pagination
-    const footerEl = visualElements.footer;
     const footerGeo = docGeo.elements.footer;
     const footerTypo = typoFor('footer');
-    const footerVisible = !useVisual || footerEl.visible;
+    const footerVisible = !useVisual || (footerGeo.configured && footerGeo.visible);
     const printedAtLabel = formatDateTimeInTimezone(new Date(), timezone, {
       includeZoneAbbr: true,
     });
@@ -1289,7 +1302,7 @@ export class DocumentExportService {
     const footerTextW =
       footerTypo.align === 'right'
         ? rawFooterW
-        : Math.max(48, Math.min(rawFooterW, contentRight - pageNumReserveW - footerX));
+        : Math.max(48, useVisual ? rawFooterW - pageNumReserveW : Math.min(rawFooterW, contentRight - pageNumReserveW - footerX));
     const measuredFooterH =
       footerVisible && footerJoined
         ? measureMixedHeight(
@@ -1309,16 +1322,13 @@ export class DocumentExportService {
       margins.top + 40,
       Math.min(pageH - measuredFooterH - 6, pageH - margins.bottom - measuredFooterH)
     );
+    // ZERO CLAMPING in visual mode: footer renders at exact saved Y coordinate
     const resolvedFooterY =
-      useVisual && footerVisible
-        ? Math.max(
-            margins.top + 40,
-            Math.min(pageH - margins.bottom - measuredFooterH, footerGeo.yPt)
-          )
-        : defaultFooterY;
+      useVisual && footerVisible ? footerGeo.yPt : defaultFooterY;
+    // Pagination cutoff ONLY governs genuine line-item row overflow onto Page 2
     const bottomLimit =
       useVisual && footerVisible
-        ? Math.min(pageH - margins.bottom - footerReserve, resolvedFooterY - 6)
+        ? Math.max(margins.top + 60, Math.min(pageH - margins.bottom - footerReserve, resolvedFooterY - 6))
         : pageH - margins.bottom - footerReserve;
 
     const startContinuationPage = (): number => {
@@ -1433,7 +1443,8 @@ export class DocumentExportService {
       : 34;
 
     let logoBottomY = useVisual ? logoY : headerStartY;
-    const logoVisible = layout.showLogo && (!useVisual || logoEl.visible);
+    const logoVisible =
+      layout.showLogo && (!useVisual || (logoGeo.configured && logoGeo.visible));
     if (logoVisible) {
       const logoImgSource = isSupportedPdfImageBuffer(brandingImages?.logo as Buffer | null | undefined)
         ? (brandingImages?.logo as Buffer)
@@ -1441,7 +1452,7 @@ export class DocumentExportService {
 
       if (logoImgSource) {
         try {
-          const logoAlign = logoEl.align || layout.logoPosition;
+          const logoAlign = (useVisual ? logoGeo.align : logoEl.align) || layout.logoPosition;
           if (useVisual && !logoGeo.lockAspectRatio) {
             doc.image(logoImgSource, logoX, logoY, {
               width: logoW,
@@ -1460,7 +1471,8 @@ export class DocumentExportService {
       }
     }
 
-    const nameVisible = layout.showCompanyName && (!useVisual || companyNameEl.visible);
+    const nameVisible =
+      layout.showCompanyName && (!useVisual || (companyNameGeo.configured && companyNameGeo.visible));
     const nameX = useVisual ? companyNameGeo.xPt : contentLeft;
     const nameW = useVisual ? companyNameGeo.widthPt : contentWidth * 0.56;
     let nameY = useVisual ? companyNameGeo.yPt : logoBottomY;
@@ -1518,20 +1530,10 @@ export class DocumentExportService {
       if (horizontalOverlapName && leftY < nameBottomY) {
         leftY = nameBottomY;
       }
-    } else if (
-      nameVisible &&
-      headerGeo.yPt >= companyNameGeo.yPt &&
-      headerX < nameX + nameW &&
-      headerX + headerW > nameX &&
-      nameBottomY > companyNameGeo.yPt + companyNameGeo.heightPt &&
-      leftY < nameBottomY + 1
-    ) {
-      // Only push down if wrapped companyName genuinely exceeded its own configured box height
-      leftY = nameBottomY + 1;
     }
 
     const headerAlign = useVisual ? headerTypo.align : 'left';
-    const headerVisible = !useVisual || headerEl.visible;
+    const headerVisible = !useVisual || (headerGeo.configured && headerGeo.visible);
 
     if (headerVisible) {
       if (layout.showCompanyContact) {
@@ -1598,7 +1600,7 @@ export class DocumentExportService {
       ? 'center'
       : 'right';
 
-    const titleVisible = !useVisual || titleEl.visible;
+    const titleVisible = !useVisual || (titleGeo.configured && titleGeo.visible);
     if (titleVisible) {
       rightY = writeMixedText(resolvedTitle.toUpperCase(), titleX, rightY, {
         width: titleW,
@@ -1616,7 +1618,7 @@ export class DocumentExportService {
     }
 
     let docNumBottomY = rightY;
-    const docNumVisible = !useVisual || docNumEl.visible;
+    const docNumVisible = !useVisual || (docNumGeo.configured && docNumGeo.visible);
     const numX = useVisual ? docNumGeo.xPt : titleX;
     const numW = useVisual ? docNumGeo.widthPt : titleW;
     if (docNumVisible && layout.numberPlacement !== 'meta-grid') {
@@ -1628,15 +1630,6 @@ export class DocumentExportService {
         if (titleOverlapsNum && numY < rightY) {
           numY = rightY;
         }
-      } else if (
-        titleVisible &&
-        docNumGeo.yPt >= titleGeo.yPt &&
-        numX < titleX + titleW &&
-        numX + numW > titleX &&
-        rightY > titleGeo.yPt + titleGeo.heightPt &&
-        numY < rightY + 1
-      ) {
-        numY = rightY + 1;
       }
 
       docNumBottomY = writeMixedText(
@@ -1688,12 +1681,10 @@ export class DocumentExportService {
     }
 
     // Party + Metadata Boxes
-    const customerEl = visualElements.customerDetails;
-    const datesEl = visualElements.dates;
     const customerTypo = typoFor('customerDetails');
     const datesTypo = typoFor('dates');
-    const customerVisible = !useVisual || customerEl.visible;
-    const datesVisible = !useVisual || datesEl.visible;
+    const customerVisible = !useVisual || (customerGeo.configured && customerGeo.visible);
+    const datesVisible = !useVisual || (datesGeo.configured && datesGeo.visible);
 
     const boxGap = 10;
     const legacyBoxW = (contentWidth - boxGap) / 2;
@@ -1900,85 +1891,25 @@ export class DocumentExportService {
 
     // Line Items Table (Quotation / Invoice) or Receipt Summary
     const thTypo = typoFor('tableHeadings');
-    const tableHeadingsVisible = !useVisual || visualElements.tableHeadings.visible;
+    const tableConfigured = !useVisual || tableHeadingsGeo.configured;
+    const tableHeadingsVisible = !useVisual || (tableHeadingsGeo.configured && tableHeadingsGeo.visible);
     const tableX = useVisual ? tableHeadingsGeo.xPt : contentLeft;
     const tableW = useVisual ? tableHeadingsGeo.widthPt : contentWidth;
 
     if (useVisual) {
-      // Honor exact tableHeadings.yPt, only shifting downward if an above-table element's
-      // wrapped content actually expanded past tableHeadings.yPt in an overlapping horizontal range
-      const aboveTableCandidates: Array<{ x: number; w: number; top: number; bottom: number }> = [];
-      if (logoVisible) aboveTableCandidates.push({ x: logoX, w: logoW, top: logoY, bottom: logoBottomY });
-      if (nameVisible) aboveTableCandidates.push({ x: nameX, w: nameW, top: nameY, bottom: nameBottomY });
-      if (headerVisible) aboveTableCandidates.push({ x: headerX, w: headerW, top: headerGeo.yPt, bottom: leftY });
-      if (titleVisible) aboveTableCandidates.push({ x: titleX, w: titleW, top: titleGeo.yPt, bottom: rightY });
-      if (docNumVisible && layout.numberPlacement !== 'meta-grid') {
-        aboveTableCandidates.push({ x: numX, w: numW, top: docNumGeo.yPt, bottom: docNumBottomY });
-      }
-      if (customerVisible) aboveTableCandidates.push({ x: custBoxX, w: custBoxW, top: custBoxY, bottom: customerEndY });
-      if (datesVisible) aboveTableCandidates.push({ x: datesBoxX, w: datesBoxW, top: datesBoxY, bottom: datesEndY });
-
-      let safeTableStartY = tableHeadingsGeo.yPt;
-      for (const c of aboveTableCandidates) {
-        const overlapsTableHoriz = c.x < tableX + tableW && c.x + c.w > tableX;
-        if (overlapsTableHoriz && c.top < tableHeadingsGeo.yPt && c.bottom + 3 > safeTableStartY) {
-          safeTableStartY = c.bottom + 3;
-        }
-      }
-      cursorY = safeTableStartY;
+      // ZERO AUTOMATIC REPOSITIONING: Table starts at exact saved tableHeadings.yPt
+      cursorY = tableConfigured ? tableHeadingsGeo.yPt : headerBottomPt + 6;
     } else {
       cursorY = boxStartY + legacyBoxH + (legacyBoxH > 0 ? 10 : 4);
     }
 
-    if (docPayload.type !== 'RECEIPT') {
-      const colDefs: Array<{
-        key: string;
-        label: string;
-        widthWeight: number;
-        align: 'left' | 'right';
-      }> = [
-        { key: 'sn', label: formatLabelText('serialNo', layout.language), widthWeight: 6, align: 'left' },
-        {
-          key: 'desc',
-          label: formatLabelText('serviceDescription', layout.language),
-          widthWeight:
-            layout.showDiscountColumn && layout.showTaxColumn
-              ? 36
-              : layout.showDiscountColumn || layout.showTaxColumn
-              ? 46
-              : 56,
-          align: 'left',
-        },
-        { key: 'qty', label: formatLabelText('qtyHours', layout.language), widthWeight: 10, align: 'right' },
-        { key: 'rate', label: formatLabelText('rate', layout.language), widthWeight: 14, align: 'right' },
-      ];
-      if (layout.showDiscountColumn) {
-        colDefs.push({
-          key: 'disc',
-          label: formatLabelText('discount', layout.language),
-          widthWeight: 10,
-          align: 'right',
-        });
-      }
-      if (layout.showTaxColumn) {
-        colDefs.push({
-          key: 'tax',
-          label: formatLabelText('tax', layout.language),
-          widthWeight: 10,
-          align: 'right',
-        });
-      }
-      colDefs.push({
-        key: 'amt',
-        label: formatLabelText('amount', layout.language),
-        widthWeight: 14,
-        align: 'right',
-      });
-
-      const totalWeight = colDefs.reduce((s, c) => s + c.widthWeight, 0);
-      const cols = colDefs.map((c) => ({
-        ...c,
-        widthPt: (c.widthWeight / totalWeight) * tableW,
+    if (tableConfigured && docPayload.type !== 'RECEIPT') {
+      const sharedCols = resolveDocumentTableColumns(layout, tableW / MM_TO_PT);
+      const cols = sharedCols.map((c) => ({
+        key: c.key,
+        label: c.label,
+        align: c.align,
+        widthPt: (c.percent / 100) * tableW,
       }));
 
       const drawTableHeader = (y: number): number => {
@@ -1989,7 +1920,7 @@ export class DocumentExportService {
             headerH,
             measureMixedHeight(
               col.label,
-              Math.max(12, col.widthPt - 8),
+              Math.max(12, col.widthPt - 10),
               thTypo.fontSizePt,
               thTypo.bold,
               thTypo.fontFamily,
@@ -2003,8 +1934,8 @@ export class DocumentExportService {
         for (const col of cols) {
           const colAlign: 'left' | 'center' | 'right' =
             useVisual && thTypo.align === 'center' ? 'center' : col.align;
-          writeMixedText(col.label, cx + 4, y + 4, {
-            width: Math.max(10, col.widthPt - 8),
+          writeMixedText(col.label, cx + 5, y + 4, {
+            width: Math.max(10, col.widthPt - 10),
             align: colAlign,
             fontSize: thTypo.fontSizePt,
             bold: thTypo.bold,
@@ -2030,7 +1961,7 @@ export class DocumentExportService {
           disc: fmt(line.discountAmount),
           tax:
             layout.serviceLayout === 'detailed'
-              ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
+              ? `${fmt(line.taxAmount)}\n(${Number(line.taxRate).toFixed(1)}%)`
               : fmt(line.taxAmount),
           amt: fmt(line.lineTotal),
         };
@@ -2040,7 +1971,7 @@ export class DocumentExportService {
         for (const col of cols) {
           const val = cellValues[col.key] || '';
           const h =
-            measureMixedHeight(val, Math.max(12, col.widthPt - 8), 8.5, col.key === 'amt') +
+            measureMixedHeight(val, Math.max(12, col.widthPt - 10), 8.5, col.key === 'amt') +
             rowPadY * 2;
           if (h > rowH) rowH = h;
         }
@@ -2061,8 +1992,8 @@ export class DocumentExportService {
 
         let cx = tableX;
         for (const col of cols) {
-          writeMixedText(cellValues[col.key] || '', cx + 4, cursorY + rowPadY, {
-            width: Math.max(10, col.widthPt - 8),
+          writeMixedText(cellValues[col.key] || '', cx + 5, cursorY + rowPadY, {
+            width: Math.max(10, col.widthPt - 10),
             align: col.align,
             fontSize: 8.5,
             bold: col.key === 'amt',
@@ -2073,7 +2004,7 @@ export class DocumentExportService {
 
         cursorY += rowH;
       });
-    } else {
+    } else if (tableConfigured && docPayload.type === 'RECEIPT') {
       // Receipt Amount Banner
       doc.roundedRect(tableX, cursorY, tableW, 32, 4).fillAndStroke('#f8fafc', '#cbd5e1');
       writeMixedText(formatLabelText('amountReceived', layout.language), tableX + 10, cursorY + 10, {
@@ -2096,7 +2027,7 @@ export class DocumentExportService {
     const totalsGeo = docGeo.elements.financialTotals;
     const totalsTypo = typoFor('financialTotals');
     const totalsVisible =
-      layout.showTotalsSummary && (!useVisual || visualElements.financialTotals.visible);
+      layout.showTotalsSummary && (!useVisual || (totalsGeo.configured && totalsGeo.visible));
 
     const resolvedBankData = resolvePrintableBankDetails({
       document: docPayload,
@@ -2280,44 +2211,76 @@ export class DocumentExportService {
       return y + boxH;
     };
 
+    const qrElGeo = docGeo.elements.paymentQr;
     const qrGeo = resolvePaymentQrLayoutGeometry(layout);
     const qrImgSource = isSupportedPdfImageBuffer(
       brandingImages?.paymentQr as Buffer | null | undefined
     )
       ? (brandingImages?.paymentQr as Buffer)
       : null;
-    const showQr = shouldDisplayPaymentQr({
-      document: docPayload,
-      layout,
-      qrSource: qrImgSource,
-      includePaymentQrOverride: includePaymentQr,
-      isDraftPreview: effectiveDraftPreview,
-    });
+    const showQr =
+      shouldDisplayPaymentQr({
+        document: docPayload,
+        layout,
+        qrSource: qrImgSource,
+        includePaymentQrOverride: includePaymentQr,
+        isDraftPreview: effectiveDraftPreview,
+      }) && (!useVisual || (qrElGeo.configured && qrElGeo.visible));
     const qrImgW = mmToPt(qrGeo.widthMm);
     const qrImgH = mmToPt(qrGeo.heightMm);
     const qrBoxPad = 6;
     const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
-    const qrBoxW = Math.min(contentWidth, Math.max(qrImgW + qrBoxPad * 2, 76));
-    const qrBoxH = qrImgH + qrBoxPad * 2 + 14;
+    // ZERO BOX INFLATION / ZERO CLAMPING in visual mode: QR box uses exact saved Designer widthPt x heightPt
+    const qrBoxW = useVisual
+      ? qrElGeo.widthPt
+      : Math.min(contentWidth, Math.max(qrImgW + qrBoxPad * 2, 76));
+    const qrBoxH = useVisual ? qrElGeo.heightPt : qrImgH + qrBoxPad * 2 + 14;
     const qrAlign = qrGeo.align;
-    const qrPreferredX =
-      useVisual || qrGeo.useCustomVisualGeometry
-        ? Math.max(
-            contentLeft,
-            Math.min(
-              contentRight - qrBoxW,
-              mmToPt(useVisual ? docGeo.elements.paymentQr.xMm : qrGeo.xMm)
-            )
-          )
-        : qrGeo.derivedHorizontalPosition === 'left'
-        ? contentLeft
-        : contentRight - qrBoxW;
+    const qrPreferredX = useVisual
+      ? qrElGeo.xPt
+      : qrGeo.useCustomVisualGeometry
+      ? Math.max(contentLeft, Math.min(contentRight - qrBoxW, mmToPt(qrGeo.xMm)))
+      : qrGeo.derivedHorizontalPosition === 'left'
+      ? contentLeft
+      : contentRight - qrBoxW;
 
     const drawQrBoxAt = (x: number, y: number): number => {
       if (!qrImgSource) return y;
       doc
         .roundedRect(x, y, qrBoxW, qrBoxH, 4)
         .fillAndStroke('#ffffff', '#cbd5e1');
+      if (useVisual) {
+        const pad = Math.min(4, qrBoxW * 0.08, qrBoxH * 0.08);
+        const labelReserve = qrBoxH >= 36 ? 11 : 0;
+        const availW = Math.max(8, qrBoxW - pad * 2);
+        const availH = Math.max(8, qrBoxH - pad * 2 - labelReserve);
+        try {
+          if (qrGeo.lockAspectRatio) {
+            doc.image(qrImgSource, x + pad, y + pad, {
+              fit: [availW, availH],
+              ...(qrAlign === 'center' || qrAlign === 'right' ? { align: qrAlign } : {}),
+              valign: 'center',
+            });
+          } else {
+            doc.image(qrImgSource, x + pad, y + pad, {
+              width: availW,
+              height: availH,
+            });
+          }
+        } catch {
+          // ignore unreadable image
+        }
+        if (labelReserve > 0) {
+          writeMixedText(qrLabelText, x + pad, y + qrBoxH - pad - 9, {
+            width: availW,
+            align: qrAlign,
+            fontSize: 7,
+            bold: true,
+            color: '#334155',
+          });
+        }
+        return y + qrBoxH;
+      }
       const innerW = Math.max(12, qrBoxW - qrBoxPad * 2);
       const drawW = Math.min(innerW, qrImgW);
       const drawH = qrGeo.lockAspectRatio
@@ -2360,10 +2323,9 @@ export class DocumentExportService {
       (docPayload.type !== 'RECEIPT' ? docPayload.data.terms : null) || layout.defaultTermsText;
     const termsGeo = docGeo.elements.termsAndConditions;
     const termsTypo = typoFor('termsAndConditions');
+    const termsConfiguredAndVisible = !useVisual || (termsGeo.configured && termsGeo.visible);
     const termsVisible =
-      layout.showTermsAndConditions &&
-      Boolean(termsText) &&
-      (!useVisual || visualElements.termsAndConditions.visible);
+      layout.showTermsAndConditions && Boolean(termsText) && termsConfiguredAndVisible;
 
     const sealGeo = docGeo.elements.seal;
     const sigGeo = docGeo.elements.signature;
@@ -2394,19 +2356,16 @@ export class DocumentExportService {
       layout.signatoryTitle || companyProfile?.documentBranding?.signatureTitle || '';
 
     if (useVisual) {
-      // Unified Visual Layout Post-Table Placement (all 7 post-table elements honor exact saved X/Y/W/H from docGeo)
+      // Unified Visual Layout Post-Table Placement (ZERO defaults, ZERO clamping, ZERO automatic repositioning)
       const visualBlocks: PostTableVisualBlockInput[] = [];
       const bankElGeo = docGeo.elements.bankDetails;
-      const qrElGeo = docGeo.elements.paymentQr;
-      const bankVisualW = mmToPt(bankElGeo.widthMm);
-      const bankVisualX = Math.max(
-        contentLeft,
-        Math.min(contentRight - bankVisualW, mmToPt(bankElGeo.xMm))
-      );
+      const bankVisualW = bankElGeo.configured ? bankElGeo.widthPt : 0;
+      const bankVisualX = bankElGeo.configured ? bankElGeo.xPt : 0;
 
-      // Measure terms + notes at termsGeo.widthPt
-      const termsW = termsGeo.widthPt;
+      // Measure terms + notes at termsGeo.widthPt (only when termsAndConditions is configured & visible)
+      const termsW = termsGeo.configured ? termsGeo.widthPt : 0;
       const measureNotesAndTermsH = (widthPt: number): number => {
+        if (!termsConfiguredAndVisible) return 0;
         let h = 0;
         if (notesText) {
           h +=
@@ -2465,7 +2424,7 @@ export class DocumentExportService {
         return Math.max(sigLabelGeo.heightPt, h + 4);
       };
 
-      if (totalRows.length > 0) {
+      if (totalRows.length > 0 && totalsGeo.configured && totalsGeo.visible) {
         const totalsH = Math.max(totalsGeo.heightPt, measuredTotalsBoxH);
         visualBlocks.push({
           key: 'financialTotals',
@@ -2476,19 +2435,18 @@ export class DocumentExportService {
         });
       }
 
-      if (bankBlock) {
-        const prelimBankW = bankVisualW;
-        const prelimBankH = measureBankBoxHeight(bankBlock, prelimBankW);
+      if (bankBlock && bankElGeo.configured && bankElGeo.visible) {
+        const prelimBankH = measureBankBoxHeight(bankBlock, bankVisualW);
         visualBlocks.push({
           key: 'bankDetails',
-          xMm: bankVisualX / MM_TO_PT,
+          xMm: bankElGeo.xMm,
           yMm: bankElGeo.yMm,
-          widthMm: prelimBankW / MM_TO_PT,
+          widthMm: bankElGeo.widthMm,
           heightMm: prelimBankH / MM_TO_PT,
         });
       }
 
-      if (measuredTermsBlockH > 0) {
+      if (measuredTermsBlockH > 0 && termsGeo.configured && termsGeo.visible) {
         visualBlocks.push({
           key: 'termsAndConditions',
           xMm: termsGeo.xMm,
@@ -2498,17 +2456,17 @@ export class DocumentExportService {
         });
       }
 
-      if (showQr) {
+      if (showQr && qrElGeo.configured && qrElGeo.visible) {
         visualBlocks.push({
           key: 'paymentQr',
-          xMm: qrPreferredX / MM_TO_PT,
+          xMm: qrElGeo.xMm,
           yMm: qrElGeo.yMm,
-          widthMm: qrBoxW / MM_TO_PT,
-          heightMm: qrBoxH / MM_TO_PT,
+          widthMm: qrElGeo.widthMm,
+          heightMm: qrElGeo.heightMm,
         });
       }
 
-      if (layout.showSignatureSection && sealGeo.visible && sealImgSource) {
+      if (layout.showSignatureSection && sealGeo.configured && sealGeo.visible && sealImgSource) {
         visualBlocks.push({
           key: 'seal',
           xMm: sealGeo.xMm,
@@ -2518,7 +2476,7 @@ export class DocumentExportService {
         });
       }
 
-      if (layout.showSignatureSection && sigGeo.visible && sigImgSource) {
+      if (layout.showSignatureSection && sigGeo.configured && sigGeo.visible && sigImgSource) {
         visualBlocks.push({
           key: 'signature',
           xMm: sigGeo.xMm,
@@ -2528,7 +2486,7 @@ export class DocumentExportService {
         });
       }
 
-      if (layout.showSignatureSection && sigLabelGeo.visible) {
+      if (layout.showSignatureSection && sigLabelGeo.configured && sigLabelGeo.visible) {
         visualBlocks.push({
           key: 'signatoryLabels',
           xMm: sigLabelGeo.xMm,
@@ -2538,31 +2496,19 @@ export class DocumentExportService {
         });
       }
 
-      // Re-measure bankDetails height ONLY if genuine horizontal anti-overlap clamping narrowed its width
-      const computeVisualPlacement = (tableBottomPt: number, continuationStartPt?: number) => {
+      const computeVisualPlacement = (
+        tableBottomPt: number,
+        tableSpilledToContinuationPage: boolean,
+        continuationStartPt?: number
+      ) => {
         const contStartMm = (continuationStartPt ?? margins.top + 22) / MM_TO_PT;
-        const firstPass = resolvePostTableVisualPlacement({
+        return resolvePostTableVisualPlacement({
           blocks: visualBlocks,
           tableBottomMm: tableBottomPt / MM_TO_PT,
           footerTopLimitMm: bottomLimit / MM_TO_PT,
           continuationStartYMm: contStartMm,
+          tableSpilledToContinuationPage,
         });
-        const clampedBank = firstPass.blocks.find((b) => b.key === 'bankDetails');
-        if (bankBlock && clampedBank && clampedBank.horizontallyClamped) {
-          const updatedBankH = measureBankBoxHeight(bankBlock, mmToPt(clampedBank.placedWidthMm));
-          const updatedBlocks = visualBlocks.map((b) =>
-            b.key === 'bankDetails'
-              ? { ...b, heightMm: updatedBankH / MM_TO_PT }
-              : b
-          );
-          return resolvePostTableVisualPlacement({
-            blocks: updatedBlocks,
-            tableBottomMm: tableBottomPt / MM_TO_PT,
-            footerTopLimitMm: bottomLimit / MM_TO_PT,
-            continuationStartYMm: contStartMm,
-          });
-        }
-        return firstPass;
       };
 
       const renderVisualPostBlock = (
@@ -2810,29 +2756,19 @@ export class DocumentExportService {
 
       const isStillPageOne = doc.bufferedPageRange().count === 1;
       if (isStillPageOne) {
-        const placement = computeVisualPlacement(cursorY);
-        if (placement.fitsOnCurrentPage) {
-          let maxEndY = cursorY;
-          for (const b of placement.blocks) {
-            const endY = renderVisualPostBlock(
-              b.key,
-              mmToPt(b.placedXMm),
-              mmToPt(b.placedYMm),
-              mmToPt(b.placedWidthMm)
-            );
-            if (endY > maxEndY) maxEndY = endY;
-          }
-          cursorY = maxEndY + 6;
-          doc.y = cursorY;
-        } else {
-          // Page-1 overflow: paginate post-table blocks cleanly onto continuation page(s) using continuationBlocks
-          cursorY = startContinuationPage();
-          renderContinuationBlocks(placement.continuationBlocks, cursorY);
+        const placement = computeVisualPlacement(cursorY, false);
+        let maxEndY = cursorY;
+        for (const b of placement.blocks) {
+          const el = docGeo.elements[b.key];
+          const endY = renderVisualPostBlock(b.key, el.xPt, el.yPt, el.widthPt);
+          if (endY > maxEndY) maxEndY = endY;
         }
+        cursorY = maxEndY + 6;
+        doc.y = cursorY;
       } else {
         // Items table already overflowed to Page 2+: NEVER apply raw Page-1 yMm!
         const startYOnCont = cursorY + 8;
-        const placement = computeVisualPlacement(cursorY, startYOnCont);
+        const placement = computeVisualPlacement(cursorY, true, startYOnCont);
         renderContinuationBlocks(placement.continuationBlocks, startYOnCont);
       }
     } else {
@@ -3116,14 +3052,19 @@ export class DocumentExportService {
               color: '#64748b',
             });
           }
-          writeMixedText(pageCounterText, contentRight - pageNumReserveW, footerY, {
-            width: pageNumReserveW,
-            align: 'right',
-            fontSize: Math.max(7, footerTypo.fontSizePt),
-            bold: false,
-            fontFamily: footerTypo.fontFamily,
-            color: '#64748b',
-          });
+          writeMixedText(
+            pageCounterText,
+            (useVisual ? footerX + rawFooterW : contentRight) - pageNumReserveW,
+            footerY,
+            {
+              width: pageNumReserveW,
+              align: 'right',
+              fontSize: Math.max(7, footerTypo.fontSizePt),
+              bold: false,
+              fontFamily: footerTypo.fontFamily,
+              color: '#64748b',
+            }
+          );
         }
 
         doc.page.margins.bottom = savedBottomMargin;

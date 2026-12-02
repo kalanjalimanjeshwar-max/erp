@@ -4,7 +4,6 @@
  * CoreERP document figures (never recalculating accounting, tax, or payment values).
  */
 
-import { normalizeDocumentVisualElements } from '../branding.ts';
 import { normalizeCurrencyCode } from '../currency.ts';
 import {
   DocumentExportContext,
@@ -14,6 +13,7 @@ import {
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolveDocumentVisualGeometry,
   resolvePrintableBankDetails,
 } from './document-branding.ts';
 import { createZipArchive } from './zip-writer.ts';
@@ -228,15 +228,22 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   ]);
 
   const useVisual = Boolean(layout.visualLayoutEnabled);
-  const visualElements = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
-  const showCompanyName = layout.showCompanyName && (!useVisual || visualElements.companyName.visible);
-  const showCompanyHeader = !useVisual || visualElements.companyHeader.visible;
-  const showTerms = layout.showTermsAndConditions && (!useVisual || visualElements.termsAndConditions.visible);
+  const docGeo = useVisual ? resolveDocumentVisualGeometry(layout) : null;
+  const showCompanyName =
+    layout.showCompanyName &&
+    (!useVisual || Boolean(docGeo?.elements.companyName.configured && docGeo.elements.companyName.visible));
+  const showCompanyHeader =
+    !useVisual || Boolean(docGeo?.elements.companyHeader.configured && docGeo.elements.companyHeader.visible);
+  const showTerms =
+    layout.showTermsAndConditions &&
+    (!useVisual ||
+      Boolean(docGeo?.elements.termsAndConditions.configured && docGeo.elements.termsAndConditions.visible));
+  const showCustomerDetails =
+    !useVisual ||
+    Boolean(docGeo?.elements.customerDetails.configured && docGeo.elements.customerDetails.visible);
+  const showBankDetails =
+    !useVisual ||
+    Boolean(docGeo?.elements.bankDetails.configured && docGeo.elements.bankDetails.visible);
 
   const companyInfoRows: Array<[string, string]> = [];
   if (showCompanyName) {
@@ -297,37 +304,39 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   }
   rows.push([]);
 
-  // Customer Section
-  rows.push([
-    textCell('Customer Details', STYLE_SECTION),
-    emptyCell(STYLE_SECTION),
-    emptyCell(STYLE_SECTION),
-    emptyCell(STYLE_SECTION),
-  ]);
-  rows.push([textCell('Customer Name', STYLE_LABEL_BOLD), textCell(docPayload.data.customerName)]);
-  if (docPayload.type !== 'RECEIPT') {
-    if (layout.showCustomerAddress && docPayload.data.customerAddress) {
-      rows.push([
-        textCell('Customer Address', STYLE_LABEL_BOLD),
-        textCell(docPayload.data.customerAddress),
-      ]);
-    }
-    if (layout.showCustomerContact) {
-      const custContact = [docPayload.data.customerPhone, docPayload.data.customerEmail]
-        .filter(Boolean)
-        .join(' | ');
-      if (custContact) {
-        rows.push([textCell('Customer Contact', STYLE_LABEL_BOLD), textCell(custContact)]);
+  // Customer Section (omitted in visual layout mode when customerDetails is unconfigured or hidden)
+  if (showCustomerDetails) {
+    rows.push([
+      textCell('Customer Details', STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+    ]);
+    rows.push([textCell('Customer Name', STYLE_LABEL_BOLD), textCell(docPayload.data.customerName)]);
+    if (docPayload.type !== 'RECEIPT') {
+      if (layout.showCustomerAddress && docPayload.data.customerAddress) {
+        rows.push([
+          textCell('Customer Address', STYLE_LABEL_BOLD),
+          textCell(docPayload.data.customerAddress),
+        ]);
+      }
+      if (layout.showCustomerContact) {
+        const custContact = [docPayload.data.customerPhone, docPayload.data.customerEmail]
+          .filter(Boolean)
+          .join(' | ');
+        if (custContact) {
+          rows.push([textCell('Customer Contact', STYLE_LABEL_BOLD), textCell(custContact)]);
+        }
+      }
+      if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
+        rows.push([
+          textCell('Customer Tax ID', STYLE_LABEL_BOLD),
+          textCell(docPayload.data.customerTaxId),
+        ]);
       }
     }
-    if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
-      rows.push([
-        textCell('Customer Tax ID', STYLE_LABEL_BOLD),
-        textCell(docPayload.data.customerTaxId),
-      ]);
-    }
+    rows.push([]);
   }
-  rows.push([]);
 
   // Line Items / Receipt Allocations Table
   if (docPayload.type !== 'RECEIPT') {
@@ -461,14 +470,16 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
     ]);
   }
 
-  // Bank Details (if enabled and authorized; omits completely when OFF)
-  const resolvedBankData = resolvePrintableBankDetails({
-    document: docPayload,
-    layout,
-    companyBankDetails: context.companyBankDetails,
-    bankAccount,
-    isDraftPreview: context.isDraftPreview,
-  });
+  // Bank Details (if enabled, configured in visual mode, and authorized; omits completely when OFF/unconfigured)
+  const resolvedBankData = showBankDetails
+    ? resolvePrintableBankDetails({
+        document: docPayload,
+        layout,
+        companyBankDetails: context.companyBankDetails,
+        bankAccount,
+        isDraftPreview: context.isDraftPreview,
+      })
+    : null;
   const bankBlock = formatBankDetailsBlock(resolvedBankData, layout, 'EN');
   if (bankBlock) {
     rows.push([]);
@@ -500,7 +511,7 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
   return {
     sheetName,
     rows,
-    colWidths: [18, 42, 14, 18, 18, 18, 18, 20],
+    colWidths: [10, 42, 14, 20, 20, 16, 22, 22],
   };
 }
 

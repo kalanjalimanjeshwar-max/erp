@@ -1,11 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, Unlock, Move } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Lock, Unlock, Move, PlusCircle } from 'lucide-react';
 import {
   CompanyBankDetailsConfig,
   CompanyProfile,
   DocumentPrintLayoutConfig,
   DocumentPrintType,
-  DocumentVisualElements,
   ResizeCornerHandle,
   VisualElementConfig,
   VisualElementKey,
@@ -17,25 +16,27 @@ import {
   clampFontSizePt,
   clampLetterSpacing,
   clampLineHeight,
-  clampVisualElementBounds,
+  createDefaultVisualElements,
   getEffectivePaperDimensionsMm,
   getVisualElementTypography,
   isImageVisualElement,
+  isVisualElementGeometryConfigured,
   MAX_TEXT_FONT_SIZE_PT,
   MAX_TEXT_LETTER_SPACING,
   MAX_TEXT_LINE_HEIGHT,
   MIN_TEXT_FONT_SIZE_PT,
   MIN_TEXT_LETTER_SPACING,
   MIN_TEXT_LINE_HEIGHT,
-  moveVisualElement,
-  normalizeDocumentVisualElements,
-  resizeVisualElementFromHandle,
+  moveVisualElementExact,
+  preserveVisualElementGeometry,
+  resizeVisualElementFromHandleExact,
 } from '../../../shared/branding.ts';
 import { getDocumentLabel } from '../../../shared/print-translations.ts';
 import {
   formatCompanyAddressLines,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
+  resolveDocumentVisualGeometry,
 } from '../../../shared/export/document-branding.ts';
 
 interface VisualLayoutCanvasProps {
@@ -204,12 +205,25 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     return Math.max(5.5, (ptInMm / paperW) * sheetWidthPx);
   };
 
-  const elements: DocumentVisualElements = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
+  const docGeo = resolveDocumentVisualGeometry(layout);
+  const validation = docGeo.validation;
+  const rawElements = (layout.elements || {}) as Partial<
+    Record<VisualElementKey, VisualElementConfig | undefined>
+  >;
+
+  const getSavedElement = (key: VisualElementKey): VisualElementConfig | null => {
+    const raw = rawElements[key];
+    return isVisualElementGeometryConfigured(raw) ? preserveVisualElementGeometry(raw) : null;
+  };
+
+  const getStarterElementForPlacement = (key: VisualElementKey): VisualElementConfig => {
+    const starter = createDefaultVisualElements(
+      layout.paperSize,
+      layout.orientation,
+      layout.margins
+    );
+    return starter[key];
+  };
 
   const resolvedLogoUrl =
     companyProfile?.brandingAssets?.logo?.url || companyProfile?.logoUrl || '';
@@ -233,13 +247,15 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     '';
 
   const isElementVisibleOnOutput = (key: VisualElementKey): boolean => {
+    const el = getSavedElement(key);
+    if (!el) return false;
     if (key === 'paymentQr') {
-      return Boolean(layout.showPaymentQr) && elements.paymentQr.visible;
+      return Boolean(layout.showPaymentQr) && el.visible;
     }
     if (key === 'bankDetails') {
-      return Boolean(layout.showBankDetails) && elements.bankDetails.visible;
+      return Boolean(layout.showBankDetails) && el.visible;
     }
-    return elements[key].visible;
+    return el.visible;
   };
 
   useEffect(() => {
@@ -254,30 +270,19 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       const deltaXMm = ((ev.clientX - dragSession.startClientX) / rect.width) * paperW;
       const deltaYMm = ((ev.clientY - dragSession.startClientY) / rect.height) * paperH;
       const isText = !isImageVisualElement(dragSession.key);
-      const elementMargins = layout.margins;
       const scaleFontWithResize = isText && dragSession.key !== 'bankDetails';
 
       const next =
         dragSession.mode === 'move'
-          ? moveVisualElement(
-              dragSession.initialEl,
-              deltaXMm,
-              deltaYMm,
-              paperW,
-              paperH,
-              elementMargins
-            )
-          : resizeVisualElementFromHandle(
+          ? moveVisualElementExact(dragSession.initialEl, deltaXMm, deltaYMm)
+          : resizeVisualElementFromHandleExact(
               dragSession.initialEl,
               dragSession.mode,
               deltaXMm,
               deltaYMm,
-              paperW,
-              paperH,
               isText ? 12 : 10,
               6,
-              scaleFontWithResize,
-              elementMargins
+              scaleFontWithResize
             );
 
       latestElRef.current = next;
@@ -298,7 +303,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [dragSession, paperW, paperH, layout.margins, onUpdateElement]);
+  }, [dragSession, paperW, paperH, onUpdateElement]);
 
   const startDrag = (
     e: React.PointerEvent,
@@ -306,22 +311,25 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
     mode: 'move' | ResizeCornerHandle
   ) => {
     if (disabled) return;
+    const saved = getSavedElement(key);
+    if (!saved) return;
     e.preventDefault();
     e.stopPropagation();
     onSelectElement(key);
-    latestElRef.current = elements[key];
+    latestElRef.current = saved;
     setDragSession({
       mode,
       key,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      initialEl: { ...elements[key] },
+      initialEl: { ...saved },
     });
   };
 
-  const selectedEl = elements[selectedKey];
+  const selectedEl = getSavedElement(selectedKey);
+  const selectedElGeo = docGeo.elements[selectedKey];
   const selectedIsText = !isImageVisualElement(selectedKey);
-  const selectedTypo = getVisualElementTypography(selectedEl);
+  const selectedTypo = selectedEl ? getVisualElementTypography(selectedEl) : null;
 
   const marginTopPct = (layout.margins.topMm / paperH) * 100;
   const marginLeftPct = (layout.margins.leftMm / paperW) * 100;
@@ -613,13 +621,17 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
             }}
           />
 
-          {/* Interactive Draggable / 4-Corner Resizable Elements */}
+          {/* Interactive Draggable / 4-Corner Resizable Elements (strictly configured elements only — zero defaults) */}
           {ALL_VISUAL_ELEMENT_KEYS.map((key) => {
-            const el = elements[key];
+            const el = getSavedElement(key);
+            if (!el) return null;
+            const elGeo = docGeo.elements[key];
             const isSelected = selectedKey === key;
             const meta = ELEMENT_META[key];
             const isText = !isImageVisualElement(key);
             const visiblyActive = isElementVisibleOnOutput(key);
+            const hasBoundaryWarning = elGeo.exceedsPageBoundary;
+            const hasOverlapWarning = elGeo.overlappingWith.length > 0;
 
             const leftPct = (el.xMm / paperW) * 100;
             const topPct = (el.yMm / paperH) * 100;
@@ -632,6 +644,9 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 role="button"
                 tabIndex={0}
                 data-element-key={key}
+                data-configured="true"
+                data-out-of-page={hasBoundaryWarning ? 'true' : undefined}
+                data-overlapping={hasOverlapWarning ? 'true' : undefined}
                 aria-label={`Select ${meta.label}`}
                 onPointerDown={(e) => startDrag(e, key, 'move')}
                 onClick={() => onSelectElement(key)}
@@ -640,6 +655,10 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 } ${
                   isSelected
                     ? `border-2 ${meta.accentBorder} ${meta.accentBg} ring-2 ring-indigo-500/30 z-20`
+                    : hasBoundaryWarning
+                    ? 'border-2 border-dashed border-rose-500 bg-rose-50/70 z-10'
+                    : hasOverlapWarning
+                    ? 'border border-dashed border-amber-500 bg-amber-50/65 z-10'
                     : visiblyActive
                     ? 'border border-dashed border-slate-400/75 bg-white/75 hover:border-indigo-400 z-10'
                     : 'border border-dashed border-slate-300 bg-slate-100/55 opacity-45 z-10'
@@ -673,7 +692,7 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                       role="slider"
                       data-resize-handle={corner.id}
                       aria-label={`Resize ${meta.label} (${corner.id})`}
-                      aria-valuenow={Math.round(isText ? selectedTypo.fontSizePt : el.widthMm)}
+                      aria-valuenow={Math.round(isText && selectedTypo ? selectedTypo.fontSizePt : el.widthMm)}
                       onPointerDown={(e) => startDrag(e, key, corner.id)}
                       style={{ cursor: corner.cursor }}
                       className={`absolute w-3 h-3 rounded-sm bg-indigo-600 border border-white shadow ${corner.className}`}
@@ -685,12 +704,59 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
         </div>
       </div>
 
+      {/* Explicit Non-Mutating Layout Validation Warnings */}
+      {validation.hasWarnings && (
+        <div
+          role="status"
+          data-visual-layout-warnings="true"
+          className="bg-amber-950/40 border border-amber-700/60 rounded-xl p-3 space-y-2 text-[11px] text-amber-200"
+        >
+          <div className="flex items-center gap-1.5 font-semibold text-amber-300">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Exact Position Warnings (no elements were moved or clamped automatically)</span>
+          </div>
+
+          {validation.unconfiguredElements.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-amber-200/90">
+                <strong>Unconfigured elements</strong> (skipped in preview &amp; export until placed):{' '}
+                {validation.unconfiguredElements.map((k) => ELEMENT_META[k].label).join(', ')}
+              </div>
+            </div>
+          )}
+
+          {validation.outOfPageElements.length > 0 && (
+            <div className="text-rose-200">
+              <strong>Page boundary overflow:</strong>{' '}
+              {validation.outOfPageElements
+                .map(
+                  (item) =>
+                    `${ELEMENT_META[item.key].label} (${item.exceededEdges.join(', ')})`
+                )
+                .join(' · ')}
+            </div>
+          )}
+
+          {validation.overlappingPairs.length > 0 && (
+            <div className="text-amber-200/90">
+              <strong>Overlapping elements</strong> (both kept at exact saved coordinates):{' '}
+              {validation.overlappingPairs
+                .map((pair) => `${ELEMENT_META[pair.a].label} ↔ ${ELEMENT_META[pair.b].label}`)
+                .join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Selected Element Coordinate & Typography Inspector */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 pb-2.5">
           {ALL_VISUAL_ELEMENT_KEYS.map((key) => {
             const active = selectedKey === key;
+            const elGeo = docGeo.elements[key];
+            const unconfigured = !elGeo.configured;
             const hidden = !isElementVisibleOnOutput(key);
+            const hasWarning = elGeo.exceedsPageBoundary || elGeo.overlappingWith.length > 0;
             return (
               <button
                 key={key}
@@ -699,358 +765,383 @@ export const VisualLayoutCanvas: React.FC<VisualLayoutCanvasProps> = ({
                 className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-indigo-600 text-white'
+                    : unconfigured
+                    ? 'bg-slate-900/70 text-amber-300 border border-dashed border-amber-600/70 hover:text-amber-200'
+                    : hasWarning
+                    ? 'bg-slate-900 text-rose-300 border border-rose-700/70 hover:text-rose-200'
                     : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-                } ${hidden ? 'opacity-60 line-through' : ''}`}
+                } ${!unconfigured && hidden ? 'opacity-60 line-through' : ''}`}
               >
                 {ELEMENT_META[key].label}
+                {unconfigured ? ' (Unconfigured)' : ''}
               </button>
             );
           })}
         </div>
 
-        {/* Geometry & Box Controls */}
-        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">X (mm)</label>
-            <input
-              type="number"
-              step="0.5"
-              aria-label="Element X position (mm)"
+        {!selectedEl ? (
+          <div className="rounded-lg border border-dashed border-amber-700/70 bg-amber-950/30 p-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200">
+            <div>
+              <div className="font-semibold text-amber-300">
+                {ELEMENT_META[selectedKey].label} has no saved coordinates
+              </div>
+              <div className="text-[11px] text-amber-200/80 mt-0.5">
+                Elements without saved Visual Layout geometry are never placed at default coordinates.
+                Place this element explicitly to include it in previews and exports.
+              </div>
+            </div>
+            <button
+              type="button"
               disabled={disabled}
-              value={selectedEl.xMm}
-              onChange={(e) => {
-                const next = clampVisualElementBounds(
-                  { ...selectedEl, xMm: Number(e.target.value) },
-                  paperW,
-                  paperH,
-                  8,
-                  6,
-                  layout.margins
-                );
-                onUpdateElement(selectedKey, next, true);
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">Y (mm)</label>
-            <input
-              type="number"
-              step="0.5"
-              aria-label="Element Y position (mm)"
-              disabled={disabled}
-              value={selectedEl.yMm}
-              onChange={(e) => {
-                const next = clampVisualElementBounds(
-                  { ...selectedEl, yMm: Number(e.target.value) },
-                  paperW,
-                  paperH,
-                  8,
-                  6,
-                  layout.margins
-                );
-                onUpdateElement(selectedKey, next, true);
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">Width (mm)</label>
-            <input
-              type="number"
-              step="0.5"
-              min={8}
-              aria-label="Element Width (mm)"
-              disabled={disabled}
-              value={selectedEl.widthMm}
-              onChange={(e) => {
-                const rawW = Math.max(8, Number(e.target.value));
-                const nextAspect = selectedEl.lockAspectRatio
-                  ? selectedEl.aspectRatio || 1
-                  : Math.max(0.1, Math.round((rawW / Math.max(1, selectedEl.heightMm)) * 10000) / 10000);
-                const next = clampVisualElementBounds(
-                  { ...selectedEl, widthMm: rawW, aspectRatio: nextAspect },
-                  paperW,
-                  paperH,
-                  8,
-                  6,
-                  layout.margins
-                );
-                onUpdateElement(selectedKey, next, true);
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">Height (mm)</label>
-            <input
-              type="number"
-              step="0.5"
-              min={6}
-              aria-label="Element Height (mm)"
-              disabled={disabled}
-              value={selectedEl.heightMm}
-              onChange={(e) => {
-                const rawH = Math.max(6, Number(e.target.value));
-                const nextWidth = selectedEl.lockAspectRatio
-                  ? rawH * (selectedEl.aspectRatio || 1)
-                  : selectedEl.widthMm;
-                const nextAspect = selectedEl.lockAspectRatio
-                  ? selectedEl.aspectRatio || 1
-                  : Math.max(0.1, Math.round((nextWidth / Math.max(1, rawH)) * 10000) / 10000);
-                const next = clampVisualElementBounds(
-                  { ...selectedEl, widthMm: nextWidth, heightMm: rawH, aspectRatio: nextAspect },
-                  paperW,
-                  paperH,
-                  8,
-                  6,
-                  layout.margins
-                );
-                onUpdateElement(selectedKey, next, true);
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">Spacing (mm)</label>
-            <input
-              type="number"
-              step="0.5"
-              min={0}
-              max={30}
-              aria-label="Element Spacing (mm)"
-              disabled={disabled}
-              value={selectedEl.spacingMm}
-              onChange={(e) => {
-                const next = clampVisualElementBounds(
-                  { ...selectedEl, spacingMm: Number(e.target.value) },
-                  paperW,
-                  paperH,
-                  8,
-                  6,
-                  layout.margins
-                );
-                onUpdateElement(selectedKey, next, true);
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">Alignment</label>
-            <select
-              aria-label="Element Text Alignment"
-              disabled={disabled}
-              value={selectedEl.align}
-              onChange={(e) => {
-                onUpdateElement(
-                  selectedKey,
-                  { ...selectedEl, align: e.target.value as 'left' | 'center' | 'right' },
-                  true
-                );
-              }}
-              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
+              onClick={() =>
+                onUpdateElement(selectedKey, getStarterElementForPlacement(selectedKey), true)
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer shrink-0"
             >
-              <option value="left">Left</option>
-              <option value="center">Center</option>
-              <option value="right">Right</option>
-            </select>
+              <PlusCircle className="w-3.5 h-3.5" />
+              <span>Place Element on Sheet</span>
+            </button>
           </div>
-        </div>
+        ) : (
+          <>
+            {/* Geometry & Box Controls (Exact Coordinates — Zero Clamping) */}
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">X (mm)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  aria-label="Element X position (mm)"
+                  disabled={disabled}
+                  value={selectedEl.xMm}
+                  onChange={(e) => {
+                    const rawX = Number(e.target.value);
+                    if (!Number.isFinite(rawX)) return;
+                    const next = preserveVisualElementGeometry({ ...selectedEl, xMm: rawX });
+                    onUpdateElement(selectedKey, next, true);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                />
+              </div>
 
-        {/* Typography Controls (shown for all text elements) */}
-        {selectedIsText && (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-slate-800/80 items-end">
-            <div>
-              <label className="block text-[10px] text-slate-400 mb-1">Font Size (pt)</label>
-              <input
-                type="number"
-                step="0.5"
-                min={MIN_TEXT_FONT_SIZE_PT}
-                max={MAX_TEXT_FONT_SIZE_PT}
-                aria-label="Font Size (pt)"
-                disabled={disabled}
-                value={selectedTypo.fontSizePt}
-                onChange={(e) => {
-                  const next = {
-                    ...selectedEl,
-                    fontSizePt: clampFontSizePt(e.target.value, selectedTypo.fontSizePt),
-                  };
-                  onUpdateElement(selectedKey, next, true);
-                }}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-              />
-            </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Y (mm)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  aria-label="Element Y position (mm)"
+                  disabled={disabled}
+                  value={selectedEl.yMm}
+                  onChange={(e) => {
+                    const rawY = Number(e.target.value);
+                    if (!Number.isFinite(rawY)) return;
+                    const next = preserveVisualElementGeometry({ ...selectedEl, yMm: rawY });
+                    onUpdateElement(selectedKey, next, true);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                />
+              </div>
 
-            <div>
-              <label className="block text-[10px] text-slate-400 mb-1">Font Weight</label>
-              <select
-                aria-label="Font Weight"
-                disabled={disabled}
-                value={selectedTypo.fontWeight}
-                onChange={(e) => {
-                  onUpdateElement(
-                    selectedKey,
-                    { ...selectedEl, fontWeight: e.target.value as VisualTextFontWeight },
-                    true
-                  );
-                }}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
-              >
-                <option value="400">Regular (400)</option>
-                <option value="500">Medium (500)</option>
-                <option value="600">SemiBold (600)</option>
-                <option value="700">Bold (700)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-[10px] text-slate-400 mb-1">Font Family</label>
-              <select
-                aria-label="Font Family"
-                disabled={disabled}
-                value={selectedTypo.fontFamily}
-                onChange={(e) => {
-                  onUpdateElement(
-                    selectedKey,
-                    { ...selectedEl, fontFamily: e.target.value as VisualTextFontFamily },
-                    true
-                  );
-                }}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
-              >
-                <option value="sans">Sans (Noto Sans)</option>
-                <option value="serif">Serif (Georgia)</option>
-                <option value="mono">Monospace</option>
-                <option value="noto-kannada">Noto Sans Kannada</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-[10px] text-slate-400 mb-1">Line Height</label>
-              <input
-                type="number"
-                step="0.05"
-                min={MIN_TEXT_LINE_HEIGHT}
-                max={MAX_TEXT_LINE_HEIGHT}
-                aria-label="Line Height"
-                disabled={disabled}
-                value={selectedTypo.lineHeight}
-                onChange={(e) => {
-                  onUpdateElement(
-                    selectedKey,
-                    {
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Width (mm)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={1}
+                  aria-label="Element Width (mm)"
+                  disabled={disabled}
+                  value={selectedEl.widthMm}
+                  onChange={(e) => {
+                    const parsedW = Number(e.target.value);
+                    if (!Number.isFinite(parsedW) || parsedW <= 0) return;
+                    const rawW = Math.max(1, parsedW);
+                    const nextHeight = selectedEl.lockAspectRatio
+                      ? Math.max(1, Math.round((rawW / Math.max(0.1, selectedEl.aspectRatio || 1)) * 100) / 100)
+                      : selectedEl.heightMm;
+                    const nextAspect = selectedEl.lockAspectRatio
+                      ? selectedEl.aspectRatio || 1
+                      : Math.max(0.1, Math.round((rawW / Math.max(1, nextHeight)) * 10000) / 10000);
+                    const next = preserveVisualElementGeometry({
                       ...selectedEl,
-                      lineHeight: clampLineHeight(e.target.value, selectedTypo.lineHeight),
-                    },
-                    true
-                  );
-                }}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-              />
+                      widthMm: rawW,
+                      heightMm: nextHeight,
+                      aspectRatio: nextAspect,
+                    });
+                    onUpdateElement(selectedKey, next, true);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Height (mm)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={1}
+                  aria-label="Element Height (mm)"
+                  disabled={disabled}
+                  value={selectedEl.heightMm}
+                  onChange={(e) => {
+                    const parsedH = Number(e.target.value);
+                    if (!Number.isFinite(parsedH) || parsedH <= 0) return;
+                    const rawH = Math.max(1, parsedH);
+                    const nextWidth = selectedEl.lockAspectRatio
+                      ? Math.max(1, Math.round(rawH * Math.max(0.1, selectedEl.aspectRatio || 1) * 100) / 100)
+                      : selectedEl.widthMm;
+                    const nextAspect = selectedEl.lockAspectRatio
+                      ? selectedEl.aspectRatio || 1
+                      : Math.max(0.1, Math.round((nextWidth / Math.max(1, rawH)) * 10000) / 10000);
+                    const next = preserveVisualElementGeometry({
+                      ...selectedEl,
+                      widthMm: nextWidth,
+                      heightMm: rawH,
+                      aspectRatio: nextAspect,
+                    });
+                    onUpdateElement(selectedKey, next, true);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Spacing (mm)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  max={30}
+                  aria-label="Element Spacing (mm)"
+                  disabled={disabled}
+                  value={selectedEl.spacingMm}
+                  onChange={(e) => {
+                    const rawSpacing = Number(e.target.value);
+                    if (!Number.isFinite(rawSpacing)) return;
+                    const next = preserveVisualElementGeometry({
+                      ...selectedEl,
+                      spacingMm: rawSpacing,
+                    });
+                    onUpdateElement(selectedKey, next, true);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Alignment</label>
+                <select
+                  aria-label="Element Text Alignment"
+                  disabled={disabled}
+                  value={selectedEl.align}
+                  onChange={(e) => {
+                    onUpdateElement(
+                      selectedKey,
+                      { ...selectedEl, align: e.target.value as 'left' | 'center' | 'right' },
+                      true
+                    );
+                  }}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
+                >
+                  <option value="left">Left</option>
+                  <option value="center">Center</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-[10px] text-slate-400 mb-1">Letter Spacing (pt)</label>
-              <input
-                type="number"
-                step="0.1"
-                min={MIN_TEXT_LETTER_SPACING}
-                max={MAX_TEXT_LETTER_SPACING}
-                aria-label="Letter Spacing (pt)"
-                disabled={disabled}
-                value={selectedTypo.letterSpacing}
-                onChange={(e) => {
-                  onUpdateElement(
-                    selectedKey,
-                    {
-                      ...selectedEl,
-                      letterSpacing: clampLetterSpacing(e.target.value, selectedTypo.letterSpacing),
-                    },
-                    true
-                  );
-                }}
-                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
-              />
+            {/* Typography Controls (shown for all text elements) */}
+            {selectedIsText && selectedTypo && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-slate-800/80 items-end">
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">Font Size (pt)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={MIN_TEXT_FONT_SIZE_PT}
+                    max={MAX_TEXT_FONT_SIZE_PT}
+                    aria-label="Font Size (pt)"
+                    disabled={disabled}
+                    value={selectedTypo.fontSizePt}
+                    onChange={(e) => {
+                      const next = {
+                        ...selectedEl,
+                        fontSizePt: clampFontSizePt(e.target.value, selectedTypo.fontSizePt),
+                      };
+                      onUpdateElement(selectedKey, next, true);
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">Font Weight</label>
+                  <select
+                    aria-label="Font Weight"
+                    disabled={disabled}
+                    value={selectedTypo.fontWeight}
+                    onChange={(e) => {
+                      onUpdateElement(
+                        selectedKey,
+                        { ...selectedEl, fontWeight: e.target.value as VisualTextFontWeight },
+                        true
+                      );
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
+                  >
+                    <option value="400">Regular (400)</option>
+                    <option value="500">Medium (500)</option>
+                    <option value="600">SemiBold (600)</option>
+                    <option value="700">Bold (700)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">Font Family</label>
+                  <select
+                    aria-label="Font Family"
+                    disabled={disabled}
+                    value={selectedTypo.fontFamily}
+                    onChange={(e) => {
+                      onUpdateElement(
+                        selectedKey,
+                        { ...selectedEl, fontFamily: e.target.value as VisualTextFontFamily },
+                        true
+                      );
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-100"
+                  >
+                    <option value="sans">Sans (Noto Sans)</option>
+                    <option value="serif">Serif (Georgia)</option>
+                    <option value="mono">Monospace</option>
+                    <option value="noto-kannada">Noto Sans Kannada</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">Line Height</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min={MIN_TEXT_LINE_HEIGHT}
+                    max={MAX_TEXT_LINE_HEIGHT}
+                    aria-label="Line Height"
+                    disabled={disabled}
+                    value={selectedTypo.lineHeight}
+                    onChange={(e) => {
+                      onUpdateElement(
+                        selectedKey,
+                        {
+                          ...selectedEl,
+                          lineHeight: clampLineHeight(e.target.value, selectedTypo.lineHeight),
+                        },
+                        true
+                      );
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">Letter Spacing (pt)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={MIN_TEXT_LETTER_SPACING}
+                    max={MAX_TEXT_LETTER_SPACING}
+                    aria-label="Letter Spacing (pt)"
+                    disabled={disabled}
+                    value={selectedTypo.letterSpacing}
+                    onChange={(e) => {
+                      onUpdateElement(
+                        selectedKey,
+                        {
+                          ...selectedEl,
+                          letterSpacing: clampLetterSpacing(e.target.value, selectedTypo.letterSpacing),
+                        },
+                        true
+                      );
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-100"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    checked={isElementVisibleOnOutput(selectedKey)}
+                    onChange={(e) =>
+                      onUpdateElement(selectedKey, { ...selectedEl, visible: e.target.checked }, true)
+                    }
+                    className="rounded border-slate-700 bg-slate-900 text-indigo-600"
+                  />
+                  {isElementVisibleOnOutput(selectedKey) ? (
+                    <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span>Visible on Output</span>
+                </label>
+
+                <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={disabled}
+                    checked={selectedEl.lockAspectRatio}
+                    onChange={(e) => {
+                      const locked = e.target.checked;
+                      const qrAsset = companyProfile?.brandingAssets?.paymentQr;
+                      const naturalQrRatio =
+                        selectedKey === 'paymentQr' &&
+                        qrAsset &&
+                        qrAsset.widthPx > 0 &&
+                        qrAsset.heightPx > 0
+                          ? Math.round((qrAsset.widthPx / qrAsset.heightPx) * 10000) / 10000
+                          : null;
+                      const ratio =
+                        locked
+                          ? naturalQrRatio ||
+                            Math.max(
+                              0.1,
+                              Math.round((selectedEl.widthMm / Math.max(1, selectedEl.heightMm)) * 10000) / 10000
+                            )
+                          : selectedEl.aspectRatio || 1;
+                      const next = preserveVisualElementGeometry({
+                        ...selectedEl,
+                        lockAspectRatio: locked,
+                        aspectRatio: ratio,
+                      });
+                      onUpdateElement(selectedKey, next, true);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-indigo-600"
+                  />
+                  {selectedEl.lockAspectRatio ? (
+                    <Lock className="w-3.5 h-3.5 text-indigo-400" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span>Lock Aspect Ratio</span>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-slate-400">
+                <Move className="w-3.5 h-3.5 text-slate-500" />
+                <span>
+                  Selected: <strong className="text-slate-200">{ELEMENT_META[selectedKey].label}</strong>
+                  {selectedElGeo.exceedsPageBoundary ? (
+                    <span className="ml-1.5 text-rose-400">
+                      (Outside page: {selectedElGeo.boundaryViolations.join(', ')})
+                    </span>
+                  ) : null}
+                </span>
+              </div>
             </div>
-          </div>
+          </>
         )}
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px]">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={isElementVisibleOnOutput(selectedKey)}
-                onChange={(e) =>
-                  onUpdateElement(selectedKey, { ...selectedEl, visible: e.target.checked }, true)
-                }
-                className="rounded border-slate-700 bg-slate-900 text-indigo-600"
-              />
-              {isElementVisibleOnOutput(selectedKey) ? (
-                <Eye className="w-3.5 h-3.5 text-emerald-400" />
-              ) : (
-                <EyeOff className="w-3.5 h-3.5 text-slate-500" />
-              )}
-              <span>Visible on Output</span>
-            </label>
-
-            <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={selectedEl.lockAspectRatio}
-                onChange={(e) => {
-                  const locked = e.target.checked;
-                  const qrAsset = companyProfile?.brandingAssets?.paymentQr;
-                  const naturalQrRatio =
-                    selectedKey === 'paymentQr' &&
-                    qrAsset &&
-                    qrAsset.widthPx > 0 &&
-                    qrAsset.heightPx > 0
-                      ? Math.round((qrAsset.widthPx / qrAsset.heightPx) * 10000) / 10000
-                      : null;
-                  const ratio =
-                    locked
-                      ? naturalQrRatio ||
-                        Math.max(
-                          0.1,
-                          Math.round((selectedEl.widthMm / Math.max(1, selectedEl.heightMm)) * 10000) / 10000
-                        )
-                      : selectedEl.aspectRatio || 1;
-                  const next = clampVisualElementBounds(
-                    { ...selectedEl, lockAspectRatio: locked, aspectRatio: ratio },
-                    paperW,
-                    paperH,
-                    8,
-                    6,
-                    layout.margins
-                  );
-                  onUpdateElement(selectedKey, next, true);
-                }}
-                className="rounded border-slate-700 bg-slate-900 text-indigo-600"
-              />
-              {selectedEl.lockAspectRatio ? (
-                <Lock className="w-3.5 h-3.5 text-indigo-400" />
-              ) : (
-                <Unlock className="w-3.5 h-3.5 text-slate-500" />
-              )}
-              <span>Lock Aspect Ratio</span>
-            </label>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-slate-400">
-            <Move className="w-3.5 h-3.5 text-slate-500" />
-            <span>
-              Selected: <strong className="text-slate-200">{ELEMENT_META[selectedKey].label}</strong>
-            </span>
-          </div>
-        </div>
       </div>
     </div>
   );

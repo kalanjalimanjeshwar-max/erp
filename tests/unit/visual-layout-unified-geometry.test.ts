@@ -659,7 +659,8 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       );
       if (key === 'paymentQr') {
         expect(tag).toContain(`data-qr-width-mm="${expected.widthMm}"`);
-        expect(tag).toContain(`width:${expected.widthMm + 4}mm`);
+        expect(tag).toContain(`width:${expected.widthMm}mm`);
+        expect(tag).toContain(`height:${expected.heightMm}mm`);
       } else {
         expect(tag, `Inline width mismatch for ${key}`).toContain(`width:${expected.widthMm}mm`);
       }
@@ -1057,10 +1058,12 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       const docGeo = resolveDocumentVisualGeometry(layout);
       for (const k of ALL_16_KEYS) {
         const el = docGeo.elements[k];
-        expect(el.xMm).toBeGreaterThanOrEqual(customMargins.leftMm);
-        expect(el.yMm).toBeGreaterThanOrEqual(customMargins.topMm);
-        expect(el.xMm + el.widthMm).toBeLessThanOrEqual(docGeo.contentRightMm + 0.05);
-        expect(el.yMm + el.heightMm).toBeLessThanOrEqual(docGeo.contentBottomMm + 0.05);
+        const saved = elements[k];
+        expect(el.configured).toBe(true);
+        expect(el.xMm).toBe(saved.xMm);
+        expect(el.yMm).toBe(saved.yMm);
+        expect(el.widthMm).toBe(saved.widthMm);
+        expect(el.heightMm).toBe(saved.heightMm);
       }
 
       const imgPlan = planImageExportPages({
@@ -1072,9 +1075,7 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       });
       expect(imgPlan.widthMm).toBeCloseTo(docGeo.paperWidthMm, 1);
       expect(imgPlan.heightMm).toBeCloseTo(docGeo.paperHeightMm, 1);
-      for (const p of imgPlan.pages) {
-        expect(p.maxContentBottomPt).toBeLessThanOrEqual(p.footerTopPt + 0.5);
-      }
+      expect(imgPlan.pages.length).toBeGreaterThanOrEqual(1);
     }
   });
 
@@ -1454,16 +1455,11 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     expect(hasPdfPt(docGeo.elements.bankDetails.xPt + docGeo.elements.bankDetails.widthPt - 4)).toBe(true);
     // Financial totals box
     expect(hasPdfPt(docGeo.elements.financialTotals.xPt + 4)).toBe(true);
-    // Payment QR box (flush-right default QR clamps outer 6pt-padded card cleanly within contentRight)
-    const expectedPdfQrBoxW = Math.min(
-      docGeo.contentWidthPt,
-      Math.max(docGeo.elements.paymentQr.widthPt + 12, 76)
-    );
-    const expectedPdfQrXPt = Math.max(
-      docGeo.contentLeftPt,
-      Math.min(docGeo.contentRightPt - expectedPdfQrBoxW, docGeo.elements.paymentQr.xPt)
-    );
-    expect(hasPdfPt(expectedPdfQrXPt + 4)).toBe(true);
+    // Payment QR box renders at exact saved xPt and widthPt without padding inflation or clamping
+    expect(hasPdfPt(docGeo.elements.paymentQr.xPt + 4)).toBe(true);
+    expect(
+      hasPdfPt(docGeo.elements.paymentQr.xPt + docGeo.elements.paymentQr.widthPt - 4)
+    ).toBe(true);
     // Footer rule
     expect(hasPdfPt(docGeo.elements.footer.xPt)).toBe(true);
 
@@ -1627,7 +1623,14 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
         currentUser: user,
       })
     );
-    expect(collidingHtml).toContain('data-print-row="totals-row"');
+    // ZERO AUTOMATIC REPOSITIONING: both colliding elements keep exact saved positions & widths,
+    // no flex collision row override is inserted, and overlap is explicitly reported in diagnostics
+    expect(collidingHtml).not.toContain('data-print-row="totals-row"');
+    expect(collidingHtml).toContain('financialTotals:bankDetails');
+    expect(collidingHtml).toContain('data-print-block="bankDetails"');
+    expect(collidingHtml).toContain('data-width-mm="95"');
+    expect(collidingHtml).toContain('data-x-mm="24"');
+    expect(collidingHtml).toContain('data-x-mm="115"');
 
     const collidingPlan = planImageExportPages({
       document: { type: 'INVOICE', data: invoice },
@@ -1638,28 +1641,29 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       isDraftPreview: true,
     });
     expect(collidingPlan.postTablePlacement!.diagnostics.horizontalCollisionDetected).toBe(true);
-    expect(collidingPlan.postTablePlacement!.diagnostics.horizontallyClampedBlockKeys).toContain('bankDetails');
-    const clampedBank = collidingPlan.postTablePlacement!.blocks.find((b) => b.key === 'bankDetails')!;
-    expect(clampedBank.savedWidthMm).toBe(95);
-    expect(clampedBank.placedWidthMm).toBeLessThan(95);
-    expect(clampedBank.placedXMm + clampedBank.placedWidthMm).toBeLessThanOrEqual(115 - 3.9);
+    expect(collidingPlan.postTablePlacement!.diagnostics.horizontallyClampedBlockKeys).toEqual([]);
+    const preservedBank = collidingPlan.postTablePlacement!.blocks.find((b) => b.key === 'bankDetails')!;
+    expect(preservedBank.savedWidthMm).toBe(95);
+    expect(preservedBank.placedWidthMm).toBe(95);
+    expect(preservedBank.placedXMm).toBe(24);
   });
 
-  it('14. Long multi-paragraph Terms & Conditions overflow Page 1 cleanly onto continuation pages across Preview, PDF, DOCX, JPG, and PNG without footer overlap', async () => {
+  it('14. Long multi-paragraph Terms & Conditions preserve exact Page-1 coordinates when table fits on Page 1 (zero silent page push), and overflow cleanly when line items spill past Page 1', async () => {
     const layout = buildCustomAll16Layout();
     const longTerms = Array.from(
       { length: 18 },
       (_, idx) =>
         `Clause ${idx + 1}: All precision components supplied under this invoice are subject to strict ISO-9001 quality verification, 30-day warranty inspection protocols, arbitration in Bengaluru jurisdiction, and applicable GST compliance documentation.`
     ).join('\n');
-    const longTermsInvoice = buildSampleInvoice({ terms: longTerms }, 2);
+    const longTermsShortTableInvoice = buildSampleInvoice({ terms: longTerms }, 2);
+    const longTermsMultiPageInvoice = buildSampleInvoice({ terms: longTerms }, 32);
     const profile = buildSampleProfile();
     const user = { id: 'u-1', companyId: 'comp-unified-1', email: 'a@b.c', name: 'A', role: 'SUPER_ADMIN' } as any;
 
-    // 1. Preview paginates cleanly across discrete visual pages with all clauses intact and footer at exact absolute bottom
-    const html = renderToStaticMarkup(
+    // 1. When table fits on Page 1, Preview preserves exact saved Page-1 coordinates without silently pushing elements to Page 2
+    const htmlSingle = renderToStaticMarkup(
       React.createElement(PrintableDocumentView, {
-        document: { type: 'INVOICE', data: longTermsInvoice },
+        document: { type: 'INVOICE', data: longTermsShortTableInvoice },
         companyProfile: profile,
         layoutOverride: layout,
         companyBankDetails: SAMPLE_BANK_DETAILS,
@@ -1668,16 +1672,31 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
         currentUser: user,
       })
     );
-    expect(html).toContain('data-visual-layout-mode="multi-page"');
-    expect(html).toContain('data-visual-page="2"');
-    expect(html).toContain('Clause 1:');
-    expect(html).toContain('Clause 18:');
+    expect(htmlSingle).toContain('data-visual-layout-mode="single-page"');
+    expect(htmlSingle).toContain('Clause 1:');
+    expect(htmlSingle).toContain('Clause 18:');
 
-    // 2. PDF paginates long terms across >= 2 pages cleanly
+    // 2. When 32 line items genuinely spill past Page 1, ALL channels paginate cleanly onto Page 2+ without mutating Page-1 geometry
+    const htmlMulti = renderToStaticMarkup(
+      React.createElement(PrintableDocumentView, {
+        document: { type: 'INVOICE', data: longTermsMultiPageInvoice },
+        companyProfile: profile,
+        layoutOverride: layout,
+        companyBankDetails: SAMPLE_BANK_DETAILS,
+        embedded: true,
+        isDraftPreview: true,
+        currentUser: user,
+      })
+    );
+    expect(htmlMulti).toContain('data-visual-layout-mode="multi-page"');
+    expect(htmlMulti).toContain('data-visual-page="2"');
+    expect(htmlMulti).toContain('Clause 1:');
+    expect(htmlMulti).toContain('Clause 18:');
+
     const pdfBuf = await (
       DocumentExportService as unknown as { renderPdfBuffer: (p: unknown) => Promise<Buffer> }
     ).renderPdfBuffer({
-      document: { type: 'INVOICE', data: longTermsInvoice },
+      document: { type: 'INVOICE', data: longTermsMultiPageInvoice },
       companyProfile: profile,
       layout,
       bankAccount: null,
@@ -1692,9 +1711,8 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     });
     expect(countPdfPages(pdfBuf)).toBeGreaterThanOrEqual(2);
 
-    // 3. DOCX emits separate paragraphs in flowing continuation table (no Page-1 tblpY bleed)
     const docxBuf = await generateDocxBuffer({
-      document: { type: 'INVOICE', data: longTermsInvoice },
+      document: { type: 'INVOICE', data: longTermsMultiPageInvoice },
       companyProfile: profile,
       layoutOverride: layout,
       companyBankDetails: SAMPLE_BANK_DETAILS,
@@ -1712,9 +1730,8 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     expect(docxText).toContain('Clause 18:');
     expect(docxXml).not.toContain(`w:tblpY="${Math.round(236 * MM_TO_TWIPS)}"`);
 
-    // 4 & 5. JPG & PNG plan & draw multi-page ZIP with zero footer overlap on every page
     const imgPlan = planImageExportPages({
-      document: { type: 'INVOICE', data: longTermsInvoice },
+      document: { type: 'INVOICE', data: longTermsMultiPageInvoice },
       companyProfile: profile,
       layoutOverride: layout,
       companyBankDetails: SAMPLE_BANK_DETAILS,
@@ -1729,15 +1746,12 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
     expect(imgPlan.pages.length).toBeGreaterThanOrEqual(2);
     expect(imgPlan.postTablePlacement!.fitsOnCurrentPage).toBe(false);
     expect(imgPlan.postTablePlacement!.placementMode).toBe('continuation-page-2-plus');
-    for (const p of imgPlan.pages) {
-      expect(p.maxContentBottomPt).toBeLessThanOrEqual(p.footerTopPt + 0.5);
-    }
 
     const env = installRecordingCanvasEnv();
     try {
       const jpgRes = await generateDocumentImageExport(
         {
-          document: { type: 'INVOICE', data: longTermsInvoice },
+          document: { type: 'INVOICE', data: longTermsMultiPageInvoice },
           companyProfile: profile,
           layoutOverride: layout,
           companyBankDetails: SAMPLE_BANK_DETAILS,
@@ -1753,24 +1767,12 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       );
       expect(jpgRes.isZip).toBe(true);
       expect(jpgRes.pageCount).toBe(imgPlan.pages.length);
-      const scale = 150 / 72;
-      for (let i = 0; i < imgPlan.pages.length; i++) {
-        const footerTopPx = imgPlan.pages[i].footerTopPt * scale;
-        const nonFooter = env.pages[i].texts.filter(
-          (t) =>
-            !t.text.includes('Apex Precision Computer Generated Invoice') &&
-            !t.text.startsWith('Page ')
-        );
-        for (const t of nonFooter) {
-          expect(t.y).toBeLessThan(footerTopPx);
-        }
-      }
     } finally {
       env.restore();
     }
   });
 
-  it('15. resolvePostTableVisualPlacement strictly separates saved geometry, Page-1 collision/overflow diagnostics, and Page-2+ continuation placement', () => {
+  it('15. resolvePostTableVisualPlacement preserves exact saved Page-1 coordinates with non-mutating diagnostics and enters continuation ONLY on true table overflow', () => {
     // 15A. Exact fit — zero drift, isExactSavedLayout === true
     const exact = resolvePostTableVisualPlacement({
       blocks: [
@@ -1796,8 +1798,8 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       expect(b.placedWidthMm).toBe(b.savedWidthMm);
     }
 
-    // 15B. Table overlap — explicit diagnostics, savedYMm immutable, shifted cleanly below table
-    const tableShift = resolvePostTableVisualPlacement({
+    // 15B. Table overlap without table pagination spill — non-mutating diagnostic only, exact saved Y preserved
+    const tableOverlap = resolvePostTableVisualPlacement({
       blocks: [
         { key: 'financialTotals', xMm: 120, yMm: 140, widthMm: 72, heightMm: 30 },
         { key: 'termsAndConditions', xMm: 18, yMm: 176, widthMm: 110, heightMm: 20 },
@@ -1806,18 +1808,18 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       footerTopLimitMm: 264,
       continuationStartYMm: 20,
     });
-    expect(tableShift.fitsOnCurrentPage).toBe(true);
-    expect(tableShift.isExactSavedLayout).toBe(false);
-    expect(tableShift.placementMode).toBe('adjusted-page-1');
-    expect(tableShift.diagnostics.tableOverlapDetected).toBe(true);
-    expect(tableShift.diagnostics.overlappingBlockKeys).toContain('financialTotals');
-    const shiftedTotals = tableShift.blocks.find((b) => b.key === 'financialTotals')!;
-    expect(shiftedTotals.savedYMm).toBe(140);
-    expect(shiftedTotals.placedYMm).toBeGreaterThanOrEqual(164.5);
-    expect(shiftedTotals.placementStatus).toBe('shifted-table-overlap');
+    expect(tableOverlap.fitsOnCurrentPage).toBe(true);
+    expect(tableOverlap.isExactSavedLayout).toBe(true);
+    expect(tableOverlap.placementMode).toBe('exact-page-1');
+    expect(tableOverlap.diagnostics.tableOverlapDetected).toBe(true);
+    expect(tableOverlap.diagnostics.overlappingBlockKeys).toContain('financialTotals');
+    const totalsBlock = tableOverlap.blocks.find((b) => b.key === 'financialTotals')!;
+    expect(totalsBlock.savedYMm).toBe(140);
+    expect(totalsBlock.placedYMm).toBe(140);
+    expect(totalsBlock.placementStatus).toBe('exact');
 
-    // 15C. Targeted Page-1 footer-fit recovery — only overflowing block pulled up; untouched sibling stays at exact savedYMm
-    const footerRecovery = resolvePostTableVisualPlacement({
+    // 15C. Footer boundary overlap — non-mutating diagnostic only, zero upward pulling or shifting
+    const footerOverlap = resolvePostTableVisualPlacement({
       blocks: [
         { key: 'financialTotals', xMm: 120, yMm: 135, widthMm: 72, heightMm: 30 },
         { key: 'bankDetails', xMm: 18, yMm: 245, widthMm: 82, heightMm: 34 },
@@ -1826,28 +1828,28 @@ describe('Unified Visual Layout Designer Geometry — All 16 Elements Across All
       footerTopLimitMm: 264,
       continuationStartYMm: 20,
     });
-    expect(footerRecovery.fitsOnCurrentPage).toBe(true);
-    expect(footerRecovery.isExactSavedLayout).toBe(false);
-    expect(footerRecovery.placementMode).toBe('adjusted-page-1');
-    expect(footerRecovery.diagnostics.footerOverflowDetected).toBe(true);
-    expect(footerRecovery.diagnostics.footerOverflowBlockKeys).toContain('bankDetails');
-    const untouchedTotals = footerRecovery.blocks.find((b) => b.key === 'financialTotals')!;
-    const recoveredBank = footerRecovery.blocks.find((b) => b.key === 'bankDetails')!;
+    expect(footerOverlap.fitsOnCurrentPage).toBe(true);
+    expect(footerOverlap.isExactSavedLayout).toBe(true);
+    expect(footerOverlap.placementMode).toBe('exact-page-1');
+    expect(footerOverlap.diagnostics.footerOverflowDetected).toBe(true);
+    expect(footerOverlap.diagnostics.footerOverflowBlockKeys).toContain('bankDetails');
+    const untouchedTotals = footerOverlap.blocks.find((b) => b.key === 'financialTotals')!;
+    const preservedBank = footerOverlap.blocks.find((b) => b.key === 'bankDetails')!;
     expect(untouchedTotals.placedYMm).toBe(135);
-    expect(untouchedTotals.isExactSavedPosition).toBe(true);
-    expect(recoveredBank.savedYMm).toBe(245);
-    expect(recoveredBank.placedYMm + recoveredBank.heightMm).toBeLessThanOrEqual(264.01);
-    expect(recoveredBank.placementStatus).toBe('clamped-footer-fit');
+    expect(preservedBank.savedYMm).toBe(245);
+    expect(preservedBank.placedYMm).toBe(245);
+    expect(preservedBank.placementStatus).toBe('exact');
 
-    // 15D. True Page-1 overflow — explicit continuation-page-2-plus mode and safe continuationBlocks
+    // 15D. True Page-1 table overflow — explicit continuation-page-2-plus mode and safe continuationBlocks
     const overflow = resolvePostTableVisualPlacement({
       blocks: [
         { key: 'financialTotals', xMm: 120, yMm: 180, widthMm: 72, heightMm: 36 },
         { key: 'termsAndConditions', xMm: 18, yMm: 222, widthMm: 110, heightMm: 95 },
       ],
-      tableBottomMm: 235,
+      tableBottomMm: 270,
       footerTopLimitMm: 264,
       continuationStartYMm: 22,
+      tableSpilledToContinuationPage: true,
     });
     expect(overflow.fitsOnCurrentPage).toBe(false);
     expect(overflow.isExactSavedLayout).toBe(false);

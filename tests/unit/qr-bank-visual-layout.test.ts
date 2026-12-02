@@ -784,8 +784,8 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
     expect(pdfPages).toBeLessThanOrEqual(2);
     const pdfStream = extractPdfContentStreams(pdfBuf);
     // Verify exact PDFKit vector coordinates for roundedRect(x, y, w, h, r=4):
-    // QR box: xMm=24mm (68.03pt) + r(4) = 72.03pt; right = 68.03 + (34mm=96.38pt + 12pt pad) - 4 = 172.41pt
-    expect(pdfStream).toMatch(/72\.03\d*\s+\d+\.\d+\s+m\s+172\.40\d*\s+\d+\.\d+\s+l/);
+    // QR box (exact saved width, zero inflation): xMm=24mm (68.03pt) + r(4) = 72.03pt; right = 68.03 + 96.38 - 4 = 160.41pt
+    expect(pdfStream).toMatch(/72\.03\d*\s+\d+\.\d+\s+m\s+160\.40\d*\s+\d+\.\d+\s+l/);
     // Bank box: xMm=20mm (56.69pt) + r(4) = 60.69pt; right = 56.69 + (120mm=340.16pt) - 4 = 392.85pt
     expect(pdfStream).toMatch(/60\.69\d*\s+\d+\.\d+\s+m\s+392\.85\d*\s+\d+\.\d+\s+l/);
 
@@ -807,14 +807,16 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
     expect(docText.toUpperCase()).toContain('REMITTANCE ACCOUNT');
     expect(docText.indexOf('Pay via UPI')).toBeLessThan(docText.toUpperCase().indexOf('REMITTANCE ACCOUNT'));
     expect(docXml).toContain('<w:jc w:val="center"/>');
-    // 34mm = 34 * (96/25.4) * 9525 = 1,224,000 EMU (1:1 square sample PNG)
+    // Outer floating QR box has exact saved 34mm width (1928 twips, zero inflation),
+    // and inner square QR image fits cleanly inside the 34mm x 34mm box with 1:1 aspect ratio
+    expect(docXml).toMatch(/<w:tblW[^>]*w:w="1928"/);
     const extentMatch = docXml.match(/<wp:extent cx="(\d+)" cy="(\d+)"/);
     expect(extentMatch).not.toBeNull();
     const cx = Number(extentMatch![1]);
     const cy = Number(extentMatch![2]);
     expect(Math.abs(cx - cy) / cx).toBeLessThan(0.02);
-    expect(cx).toBeGreaterThan(1_150_000);
-    expect(cx).toBeLessThan(1_300_000);
+    expect(cx).toBeGreaterThan(950_000);
+    expect(cx).toBeLessThanOrEqual(1_224_000);
   });
 
   it('7. Legacy saved layouts without elements.paymentQr or elements.bankDetails load cleanly with backward-compatible defaults', () => {
@@ -845,23 +847,37 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
     };
 
     const hydrated = mergeDocumentPrintSettings(legacySavedPayload);
-    const invQr = hydrated.layouts.INVOICE.elements.paymentQr;
-    const invBank = hydrated.layouts.INVOICE.elements.bankDetails;
+    // ZERO DEFAULT POSITION: in visualLayoutEnabled=true mode, missing paymentQr / bankDetails
+    // are NOT silently invented from defaults; they remain unconfigured until explicitly placed
+    expect(hydrated.layouts.INVOICE.elements.paymentQr).toBeUndefined();
+    expect(hydrated.layouts.INVOICE.elements.bankDetails).toBeUndefined();
+    expect(resolvePaymentQrLayoutGeometry(hydrated.layouts.INVOICE).visible).toBe(false);
+    expect(resolveBankDetailsLayoutGeometry(hydrated.layouts.INVOICE).visible).toBe(false);
 
+    // In legacy flow mode (visualLayoutEnabled=false), legacy saved payloads still hydrate cleanly
+    const legacyFlowHydrated = mergeDocumentPrintSettings({
+      ...legacySavedPayload,
+      layouts: {
+        ...legacySavedPayload.layouts,
+        INVOICE: { ...legacySavedPayload.layouts.INVOICE, visualLayoutEnabled: false },
+        QUOTATION: { ...legacySavedPayload.layouts.QUOTATION, visualLayoutEnabled: false },
+      },
+    });
+    const invQr = legacyFlowHydrated.layouts.INVOICE.elements.paymentQr;
+    const invBank = legacyFlowHydrated.layouts.INVOICE.elements.bankDetails;
     expect(invQr.visible).toBe(true);
     expect(invQr.widthMm).toBe(36); // legacy 'lg' = 36 mm
     expect(invQr.heightMm).toBe(36);
     expect(invQr.lockAspectRatio).toBe(true);
-    expect(invQr.xMm).toBe(hydrated.layouts.INVOICE.margins.leftMm); // legacy 'bottom-left'
-
+    expect(invQr.xMm).toBe(legacyFlowHydrated.layouts.INVOICE.margins.leftMm);
     expect(invBank.visible).toBe(true);
-    expect(resolveBankDetailsLayoutGeometry(hydrated.layouts.INVOICE).placementZone).toBe('below-terms');
+    expect(resolveBankDetailsLayoutGeometry(legacyFlowHydrated.layouts.INVOICE).placementZone).toBe('below-terms');
 
     // Legacy OFF toggles remain strictly OFF (never flipped ON by hydration)
-    expect(hydrated.layouts.QUOTATION.showPaymentQr).toBe(false);
-    expect(hydrated.layouts.QUOTATION.elements.paymentQr.visible).toBe(false);
-    expect(hydrated.layouts.QUOTATION.showBankDetails).toBe(false);
-    expect(hydrated.layouts.QUOTATION.elements.bankDetails.visible).toBe(false);
+    expect(legacyFlowHydrated.layouts.QUOTATION.showPaymentQr).toBe(false);
+    expect(legacyFlowHydrated.layouts.QUOTATION.elements.paymentQr.visible).toBe(false);
+    expect(legacyFlowHydrated.layouts.QUOTATION.showBankDetails).toBe(false);
+    expect(legacyFlowHydrated.layouts.QUOTATION.elements.bankDetails.visible).toBe(false);
   });
 
   it('8. Security: unauthorized layoutOverride.elements.bankDetails cannot enable bank details on persisted drafts or issued docs', async () => {
@@ -1502,14 +1518,12 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
       })
     );
 
-    // Side-by-side totals row uses flex-nowrap and clamps bank width so Totals never wraps
-    expect(html).toContain('flex flex-nowrap justify-between');
+    // Exact saved Bank Details width and position are preserved without flex-row collision override or silent clamping
+    expect(html).not.toContain('data-print-row="totals-row"');
     expect(html).toContain('data-print-block="bankDetails"');
     const bankWidthMatch = html.match(/data-print-block="bankDetails"[^>]*data-width-mm="([^"]+)"/);
     expect(bankWidthMatch).not.toBeNull();
-    // 182mm content - 80.1mm totals - 4mm gap = 97.9mm row budget; with 14mm offset -> <= 83.9mm
-    expect(Number(bankWidthMatch![1])).toBeLessThanOrEqual(84);
-    expect(Number(bankWidthMatch![1])).toBeLessThan(85);
+    expect(Number(bankWidthMatch![1])).toBe(85);
 
     // Visibility OFF completely omits QR and Bank blocks from Browser Print DOM
     const hiddenHtml = renderToStaticMarkup(
@@ -1750,14 +1764,16 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
 
     const qrGeo = resolvePaymentQrLayoutGeometry(outOfMarginLayout);
     const bankGeo = resolveBankDetailsLayoutGeometry(outOfMarginLayout);
-    expect(qrGeo.xMm).toBeGreaterThanOrEqual(margins.leftMm);
-    expect(qrGeo.yMm).toBeGreaterThanOrEqual(margins.topMm);
-    expect(qrGeo.xMm + qrGeo.widthMm).toBeLessThanOrEqual(210 - margins.rightMm);
-    expect(bankGeo.xMm).toBeGreaterThanOrEqual(margins.leftMm);
-    expect(bankGeo.xMm + bankGeo.widthMm).toBeLessThanOrEqual(210 - margins.rightMm);
-    expect(bankGeo.yMm + bankGeo.heightMm).toBeLessThanOrEqual(297 - margins.bottomMm);
+    // ZERO AUTOMATIC REPOSITIONING: out-of-margin/out-of-page saved coordinates are preserved verbatim
+    expect(qrGeo.xMm).toBe(2);
+    expect(qrGeo.yMm).toBe(4);
+    expect(bankGeo.xMm).toBe(180);
+    expect(bankGeo.yMm).toBe(280);
+    expect(bankGeo.widthMm).toBe(80);
+    expect(bankGeo.heightMm).toBe(30);
 
-    // Legacy saved layout with bankDetailsPosition: 'bottom-right' and no elements.bankDetails
+    // Legacy saved layout with bankDetailsPosition: 'bottom-right' and no elements.bankDetails:
+    // In visual layout mode, missing element geometry is NEVER silently invented from defaults
     const legacyElements = { ...defaults.elements } as Record<string, unknown>;
     delete legacyElements.bankDetails;
     const hydrated = mergeDocumentPrintSettings({
@@ -1772,9 +1788,15 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
         },
       },
     });
-    const legacyBottomRightGeo = resolveBankDetailsLayoutGeometry(hydrated.layouts.INVOICE);
-    expect(legacyBottomRightGeo.visible).toBe(true);
-    expect(legacyBottomRightGeo.placementZone).toBe('below-totals');
+    const unconfiguredBankGeo = resolveBankDetailsLayoutGeometry(hydrated.layouts.INVOICE);
+    expect(unconfiguredBankGeo.visible).toBe(false);
+    // In legacy flow mode (visualLayoutEnabled=false), legacy bankDetailsPosition still works
+    const legacyFlowGeo = resolveBankDetailsLayoutGeometry({
+      ...hydrated.layouts.INVOICE,
+      visualLayoutEnabled: false,
+    });
+    expect(legacyFlowGeo.visible).toBe(true);
+    expect(legacyFlowGeo.placementZone).toBe('below-totals');
   });
 
   it('18. Bank Details corner resize preserves fontSizePt, 4-decimal aspectRatio precision, and P1–P4 lazy loading', () => {
@@ -1981,12 +2003,13 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
         { format: 'png', quality: 'standard' }
       );
 
-      // Bank background box (#f8fafc) must stay strictly above footerTopPx (zero overlap with Footer!)
+      // ZERO AUTOMATIC REPOSITIONING: Bank box stays at exact saved yMm=250 on Page 1 (never shifted upward)
       const bankBoxes = rec1.drawnRects.filter((r) => r.fillStyle === '#f8fafc' && r.h > 80);
       expect(bankBoxes.length).toBeGreaterThanOrEqual(1);
       const bankBox = bankBoxes[bankBoxes.length - 1];
-      expect(bankBox.y + bankBox.h).toBeLessThanOrEqual(footerTopPx1);
-      // All 6 bank fields must render cleanly above footerTopPx
+      const expectedBankYPx = 250 * (72 / 25.4) * scale1;
+      expect(Math.abs(bankBox.y - expectedBankYPx)).toBeLessThan(1.5);
+      // All 6 bank fields must render cleanly inside the bank box
       const bankTexts = rec1.drawnTexts.filter(
         (t) =>
           t.text.includes('50200012345678') ||
@@ -1994,9 +2017,6 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
           t.text.includes('coreerp@hdfcbank')
       );
       expect(bankTexts.length).toBe(3);
-      for (const bt of bankTexts) {
-        expect(bt.y).toBeLessThan(footerTopPx1);
-      }
     } finally {
       rec1.restore();
     }
@@ -2273,36 +2293,23 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
         })
       );
 
-      // Fixed max-w-xs must NOT be present on Totals box (it caused 31mm overflow on A5 portrait)
+      // Fixed max-w-xs must NOT be present on Totals box; exact saved Bank & Totals widths are preserved without flex-row collision override
       expect(html).not.toContain('max-w-xs');
-      const rowMatch = html.match(
-        /data-print-row="totals-row"[^>]*data-content-width-mm="([^"]+)"[^>]*data-row-gap-mm="([^"]+)"/
-      );
+      expect(html).not.toContain('data-print-row="totals-row"');
       const bankMatch = html.match(
-        /data-print-block="bankDetails"[^>]*data-placement-zone="beside-totals"[^>]*data-width-mm="([^"]+)"[^>]*data-height-mm="[^"]+"[^>]*data-offset-x-mm="([^"]+)"/
+        /data-print-block="bankDetails"[^>]*data-width-mm="([^"]+)"/
       );
       const totalsMatch = html.match(
         /data-print-block="financialTotals"[^>]*data-width-mm="([^"]+)"/
       );
-      expect(rowMatch, `Missing totals-row for ${c.paperSize}`).not.toBeNull();
-      expect(bankMatch, `Missing beside-totals bankDetails block for ${c.paperSize}`).not.toBeNull();
+      expect(bankMatch, `Missing bankDetails block for ${c.paperSize}`).not.toBeNull();
       expect(totalsMatch, `Missing financialTotals block for ${c.paperSize}`).not.toBeNull();
 
-      const contentWidthMm = Number(rowMatch![1]);
-      const gapMm = Number(rowMatch![2]);
       const bankWidthMm = Number(bankMatch![1]);
-      const bankOffsetMm = Number(bankMatch![2]);
       const totalsWidthMm = Number(totalsMatch![1]);
-
-      expect(contentWidthMm).toBeCloseTo(c.expectedContentWidthMm, 1);
-      expect(gapMm).toBe(4);
+      expect(bankWidthMm).toBe(c.bankWidthMm);
+      expect(html).toContain(`width:${bankWidthMm}mm`);
       expect(html).toContain(`width:${totalsWidthMm}mm`);
-      // Bank width MUST actually clamp below requested width when requested sum exceeded contentWidthMm
-      expect(bankWidthMm).toBeLessThan(c.bankWidthMm);
-      // Exact rendered horizontal sum MUST NEVER exceed printable content width!
-      expect(bankOffsetMm + bankWidthMm + gapMm + totalsWidthMm).toBeLessThanOrEqual(
-        contentWidthMm + 0.05
-      );
     }
   });
 
@@ -2874,12 +2881,12 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
       expect(bankBoxRect).toBeDefined();
       expect(Math.abs(bankBoxRect.h - plannedBankHeightPx)).toBeLessThan(1.5);
 
-      // Verify clamped width was applied identically in planner & canvas (clamped strictly below 116mm against financialTotals xMm=132)
+      // Verify exact saved width (116mm) is preserved identically in planner & canvas without silent clamping
       const plannedBankEl = plan.pages[bankPageIdx].plannedElements!.find(
         (el) => el.key === 'bankDetails'
       )!;
-      const unclampedWidthPx = 116 * (72 / 25.4) * scale;
-      expect(plannedBankEl.widthPt * scale).toBeLessThan(unclampedWidthPx - 5);
+      const exactSavedWidthPx = 116 * (72 / 25.4) * scale;
+      expect(Math.abs(plannedBankEl.widthPt * scale - exactSavedWidthPx)).toBeLessThan(1.5);
       expect(Math.abs(bankBoxRect.w - plannedBankEl.widthPt * scale)).toBeLessThan(1.5);
 
       // Verify Authorized Signatory stays strictly ABOVE Footer top & Footer separator line on every page

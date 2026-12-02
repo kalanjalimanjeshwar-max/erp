@@ -46,11 +46,11 @@ import {
   mergeDocumentPrintSettings,
 } from '../../../shared/print-settings.ts';
 import {
-  ALL_VISUAL_ELEMENT_KEYS,
-  clampVisualElementBounds,
   getEffectivePaperDimensionsMm,
-  normalizeDocumentVisualElements,
+  isVisualElementGeometryConfigured,
+  preserveVisualElementGeometry,
 } from '../../../shared/branding.ts';
+import { resolveDocumentVisualGeometry } from '../../../shared/export/document-branding.ts';
 import { api, ApiError } from '../../services/api.ts';
 import { previewStore } from '../../services/previewStore.ts';
 import type { PrintableDocumentPayload } from '../print/PrintableDocumentView.tsx';
@@ -174,21 +174,17 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
         if (Math.abs(naturalRatio - 1) > 0.01) {
           (['QUOTATION', 'INVOICE', 'RECEIPT'] as DocumentPrintType[]).forEach((dt) => {
             const l = merged.layouts[dt];
-            const el = l.elements.paymentQr;
-            if (el.lockAspectRatio && Math.abs((el.aspectRatio || 1) - 1) < 0.01) {
-              const dims = getEffectivePaperDimensionsMm(l.paperSize, l.orientation);
-              l.elements.paymentQr = clampVisualElementBounds(
-                {
-                  ...el,
-                  aspectRatio: naturalRatio,
-                  heightMm: Math.round((el.widthMm / naturalRatio) * 10) / 10,
-                },
-                dims.widthMm,
-                dims.heightMm,
-                8,
-                6,
-                l.margins
-              );
+            const el = l.elements?.paymentQr;
+            if (
+              isVisualElementGeometryConfigured(el) &&
+              el.lockAspectRatio &&
+              Math.abs((el.aspectRatio || 1) - 1) < 0.01
+            ) {
+              l.elements.paymentQr = preserveVisualElementGeometry({
+                ...el,
+                aspectRatio: naturalRatio,
+                heightMm: Math.round((el.widthMm / naturalRatio) * 10) / 10,
+              });
             }
           });
         }
@@ -217,6 +213,10 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
   }, []);
 
   const currentLayout = settings.layouts[activeDocType];
+  const visualLayoutValidation = useMemo(
+    () => resolveDocumentVisualGeometry(currentLayout).validation,
+    [currentLayout]
+  );
 
   const updateLayout = (patch: Partial<DocumentPrintLayoutConfig>, recordHistory = true) => {
     commitSettingsChange(
@@ -226,37 +226,29 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           ...current,
           ...patch,
         };
-        const shouldSyncVisualElements =
-          patch.paperSize !== undefined ||
-          patch.orientation !== undefined ||
-          patch.margins !== undefined ||
+        const shouldSyncQrOrBank =
           patch.showPaymentQr !== undefined ||
           patch.paymentQrSize !== undefined ||
           patch.paymentQrPosition !== undefined ||
           patch.showBankDetails !== undefined ||
           patch.bankDetailsPosition !== undefined;
 
-        if (shouldSyncVisualElements) {
+        if (shouldSyncQrOrBank && nextLayout.elements) {
           const dims = getEffectivePaperDimensionsMm(
             nextLayout.paperSize,
             nextLayout.orientation
           );
-          const base = normalizeDocumentVisualElements(
-            nextLayout.elements,
-            nextLayout.paperSize,
-            nextLayout.orientation,
-            nextLayout.margins
-          );
-          const nextElements = { ...base };
+          const nextElements = { ...nextLayout.elements };
           const contentW = Math.max(
             40,
             dims.widthMm - nextLayout.margins.leftMm - nextLayout.margins.rightMm
           );
 
           if (
-            patch.showPaymentQr !== undefined ||
-            patch.paymentQrSize !== undefined ||
-            patch.paymentQrPosition !== undefined
+            (patch.showPaymentQr !== undefined ||
+              patch.paymentQrSize !== undefined ||
+              patch.paymentQrPosition !== undefined) &&
+            isVisualElementGeometryConfigured(nextElements.paymentQr)
           ) {
             const qrCur = { ...nextElements.paymentQr };
             if (patch.showPaymentQr !== undefined) {
@@ -279,85 +271,56 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
               qrCur.xMm =
                 patch.paymentQrPosition === 'bottom-left'
                   ? nextLayout.margins.leftMm
-                  : Math.max(
-                      nextLayout.margins.leftMm,
-                      dims.widthMm - nextLayout.margins.rightMm - qrCur.widthMm
-                    );
+                  : dims.widthMm - nextLayout.margins.rightMm - qrCur.widthMm;
               qrCur.align = patch.paymentQrPosition === 'bottom-left' ? 'left' : 'center';
             }
-            nextElements.paymentQr = clampVisualElementBounds(
-              qrCur,
-              dims.widthMm,
-              dims.heightMm,
-              8,
-              6,
-              nextLayout.margins
-            );
+            nextElements.paymentQr = preserveVisualElementGeometry(qrCur);
           }
 
-          if (patch.showBankDetails !== undefined || patch.bankDetailsPosition !== undefined) {
+          if (
+            (patch.showBankDetails !== undefined || patch.bankDetailsPosition !== undefined) &&
+            isVisualElementGeometryConfigured(nextElements.bankDetails)
+          ) {
             const bankCur = { ...nextElements.bankDetails };
             if (patch.showBankDetails !== undefined) {
               bankCur.visible = Boolean(patch.showBankDetails);
             }
             if (patch.bankDetailsPosition !== undefined) {
+              const totalsY = isVisualElementGeometryConfigured(nextElements.financialTotals)
+                ? nextElements.financialTotals.yMm
+                : bankCur.yMm;
+              const totalsH = isVisualElementGeometryConfigured(nextElements.financialTotals)
+                ? nextElements.financialTotals.heightMm
+                : 20;
+              const termsY = isVisualElementGeometryConfigured(nextElements.termsAndConditions)
+                ? nextElements.termsAndConditions.yMm
+                : totalsY + totalsH + 4;
+              const termsH = isVisualElementGeometryConfigured(nextElements.termsAndConditions)
+                ? nextElements.termsAndConditions.heightMm
+                : 18;
+
               if (patch.bankDetailsPosition === 'bottom-left') {
                 bankCur.xMm = nextLayout.margins.leftMm;
-                bankCur.yMm = nextElements.financialTotals.yMm;
+                bankCur.yMm = totalsY;
                 bankCur.widthMm = Math.round(contentW * 0.5 * 10) / 10;
               } else if (patch.bankDetailsPosition === 'bottom-right') {
                 const bw = Math.round(contentW * 0.5 * 10) / 10;
-                bankCur.xMm = Math.max(
-                  nextLayout.margins.leftMm,
-                  dims.widthMm - nextLayout.margins.rightMm - bw
-                );
-                bankCur.yMm = Math.min(
-                  nextElements.termsAndConditions.yMm - 2,
-                  nextElements.financialTotals.yMm + nextElements.financialTotals.heightMm + 2
-                );
+                bankCur.xMm = dims.widthMm - nextLayout.margins.rightMm - bw;
+                bankCur.yMm = Math.min(termsY - 2, totalsY + totalsH + 2);
                 bankCur.widthMm = bw;
               } else if (patch.bankDetailsPosition === 'above-terms') {
                 bankCur.xMm = nextLayout.margins.leftMm;
-                bankCur.yMm = Math.max(
-                  nextElements.financialTotals.yMm + 4,
-                  nextElements.termsAndConditions.yMm - bankCur.heightMm - 2
-                );
+                bankCur.yMm = Math.max(totalsY + 4, termsY - bankCur.heightMm - 2);
                 bankCur.widthMm = contentW;
               } else if (patch.bankDetailsPosition === 'below-terms') {
                 bankCur.xMm = nextLayout.margins.leftMm;
-                bankCur.yMm =
-                  nextElements.termsAndConditions.yMm +
-                  nextElements.termsAndConditions.heightMm +
-                  3;
+                bankCur.yMm = termsY + termsH + 3;
                 bankCur.widthMm = contentW;
               }
             }
-            nextElements.bankDetails = clampVisualElementBounds(
-              bankCur,
-              dims.widthMm,
-              dims.heightMm,
-              8,
-              6,
-              nextLayout.margins
-            );
+            nextElements.bankDetails = preserveVisualElementGeometry(bankCur);
           }
 
-          if (
-            patch.paperSize !== undefined ||
-            patch.orientation !== undefined ||
-            patch.margins !== undefined
-          ) {
-            for (const k of ALL_VISUAL_ELEMENT_KEYS) {
-              nextElements[k] = clampVisualElementBounds(
-                nextElements[k],
-                dims.widthMm,
-                dims.heightMm,
-                8,
-                6,
-                nextLayout.margins
-              );
-            }
-          }
           nextLayout.elements = nextElements;
         }
         return {
@@ -379,12 +342,6 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
   ) => {
     commitSettingsChange((prev) => {
       const target = prev.layouts[activeDocType];
-      const baseElements = normalizeDocumentVisualElements(
-        target.elements,
-        target.paperSize,
-        target.orientation,
-        target.margins
-      );
       const syncTogglePatch: Partial<DocumentPrintLayoutConfig> =
         key === 'paymentQr'
           ? { showPaymentQr: nextEl.visible }
@@ -400,8 +357,8 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             ...syncTogglePatch,
             visualLayoutEnabled: true,
             elements: {
-              ...baseElements,
-              [key]: nextEl,
+              ...target.elements,
+              [key]: preserveVisualElementGeometry(nextEl),
             },
           },
         },
@@ -1587,6 +1544,37 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
               )}
             </div>
           </div>
+
+          {currentLayout.visualLayoutEnabled && visualLayoutValidation.hasWarnings && (
+            <div
+              role="status"
+              data-print-settings-layout-warnings="true"
+              className="rounded-lg border border-amber-700/60 bg-amber-950/35 px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center gap-x-4 gap-y-1"
+            >
+              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>Layout Warnings:</span>
+              </span>
+              {visualLayoutValidation.unconfiguredElements.length > 0 && (
+                <span>
+                  {visualLayoutValidation.unconfiguredElements.length} unconfigured (
+                  {visualLayoutValidation.unconfiguredElements.join(', ')})
+                </span>
+              )}
+              {visualLayoutValidation.outOfPageElements.length > 0 && (
+                <span className="text-rose-300">
+                  {visualLayoutValidation.outOfPageElements.length} outside page boundary (
+                  {visualLayoutValidation.outOfPageElements.map((e) => e.key).join(', ')})
+                </span>
+              )}
+              {visualLayoutValidation.overlappingPairs.length > 0 && (
+                <span>
+                  {visualLayoutValidation.overlappingPairs.length} overlapping pair(s) preserved as
+                  saved
+                </span>
+              )}
+            </div>
+          )}
 
           <Suspense fallback={<LoadingSpinner message="Loading layout designer..." size="md" />}>
             {designerMode === 'CANVAS' ? (

@@ -8,11 +8,12 @@ import { CurrencyDisplayMode } from './currency.js';
 import { DocumentLanguage } from './print-translations.js';
 import {
   ALL_VISUAL_ELEMENT_KEYS,
-  clampVisualElementBounds,
   createDefaultVisualElements,
   DocumentVisualElements,
   getEffectivePaperDimensionsMm,
+  isImageVisualElement,
   isValidBrandingUrl,
+  isVisualElementGeometryConfigured,
   MAX_TEXT_FONT_SIZE_PT,
   MAX_TEXT_LETTER_SPACING,
   MAX_TEXT_LINE_HEIGHT,
@@ -21,6 +22,7 @@ import {
   MIN_TEXT_LINE_HEIGHT,
   normalizeDocumentVisualElements,
   PAPER_SIZE_DIMENSIONS_MM,
+  preserveVisualElementGeometry,
   sanitizeBrandingUrl,
   VisualElementConfig,
   VisualElementKey,
@@ -253,20 +255,64 @@ function mergeVisualElements(
   incoming: Partial<DocumentVisualElements> | undefined | null,
   paperSize: PaperSize,
   orientation: PageOrientation,
-  margins = DEFAULT_BASE_LAYOUT.margins
+  margins = DEFAULT_BASE_LAYOUT.margins,
+  strictVisualMode = false
 ): DocumentVisualElements {
   const normalizedBase = normalizeDocumentVisualElements(base, paperSize, orientation, margins);
   if (!incoming || typeof incoming !== 'object') {
     return normalizedBase;
   }
-  const combined: Partial<DocumentVisualElements> = {};
+  const merged = {} as DocumentVisualElements;
   for (const key of ALL_VISUAL_ELEMENT_KEYS) {
-    combined[key] = {
-      ...normalizedBase[key],
-      ...(incoming[key] || {}),
+    const baseEl = normalizedBase[key];
+    const incEl = incoming[key] as Partial<VisualElementConfig> | undefined;
+    if (!incEl || typeof incEl !== 'object') {
+      // ZERO DEFAULT POSITION: in visual mode, never invent default coordinates for omitted elements
+      if (!strictVisualMode) {
+        merged[key] = baseEl;
+      }
+      continue;
+    }
+    const hasExactGeometry = isVisualElementGeometryConfigured(incEl);
+    if (strictVisualMode && !hasExactGeometry) {
+      // ZERO DEFAULT POSITION: never substitute missing/invalid geometry with default coordinates
+      continue;
+    }
+    const combined: VisualElementConfig = {
+      ...baseEl,
+      ...incEl,
+      visible: incEl.visible ?? baseEl.visible,
+      xMm: typeof incEl.xMm === 'number' && Number.isFinite(incEl.xMm) ? incEl.xMm : baseEl.xMm,
+      yMm: typeof incEl.yMm === 'number' && Number.isFinite(incEl.yMm) ? incEl.yMm : baseEl.yMm,
+      widthMm:
+        typeof incEl.widthMm === 'number' && Number.isFinite(incEl.widthMm) && incEl.widthMm > 0
+          ? incEl.widthMm
+          : baseEl.widthMm,
+      heightMm:
+        typeof incEl.heightMm === 'number' && Number.isFinite(incEl.heightMm) && incEl.heightMm > 0
+          ? incEl.heightMm
+          : baseEl.heightMm,
+      align:
+        incEl.align === 'left' || incEl.align === 'center' || incEl.align === 'right'
+          ? incEl.align
+          : baseEl.align,
+      lockAspectRatio: incEl.lockAspectRatio ?? baseEl.lockAspectRatio,
+      ...(isImageVisualElement(key)
+        ? {}
+        : {
+            fontSizePt: incEl.fontSizePt ?? baseEl.fontSizePt,
+            fontWeight: incEl.fontWeight ?? baseEl.fontWeight,
+            fontFamily: incEl.fontFamily ?? baseEl.fontFamily,
+            lineHeight: incEl.lineHeight ?? baseEl.lineHeight,
+            letterSpacing: incEl.letterSpacing ?? baseEl.letterSpacing,
+          }),
     };
+    // Preserve exact saved user coordinates without silent page/margin clamping
+    merged[key] = isVisualElementGeometryConfigured(combined)
+      ? preserveVisualElementGeometry(combined)
+      : baseEl;
   }
-  return normalizeDocumentVisualElements(combined, paperSize, orientation, margins);
+  return merged;
 }
 
 function mergeSingleLayout(
@@ -458,28 +504,39 @@ function mergeSingleLayout(
       incoming.elements?.bankDetails?.visible === false
     );
 
-  const incomingElementsPatched: Partial<DocumentVisualElements> | undefined =
+  const hasIncomingElementsObject = Boolean(
     incoming.elements && typeof incoming.elements === 'object'
+  );
+  const incomingElementsPatched: Partial<DocumentVisualElements> | undefined =
+    hasIncomingElementsObject
       ? {
           ...incoming.elements,
-          paymentQr: hasExplicitIncomingQr
+          ...(hasExplicitIncomingQr
             ? {
-                ...incoming.elements.paymentQr,
-                visible:
-                  incoming.showPaymentQr === false
-                    ? false
-                    : incoming.elements.paymentQr?.visible ?? Boolean(resolvedShowPaymentQr),
+                paymentQr: {
+                  ...incoming.elements!.paymentQr,
+                  visible:
+                    incoming.showPaymentQr === false
+                      ? false
+                      : incoming.elements!.paymentQr?.visible ?? Boolean(resolvedShowPaymentQr),
+                },
               }
-            : legacyQrElement,
-          bankDetails: hasExplicitIncomingBank
+            : !effectiveVisualLayoutEnabled
+            ? { paymentQr: legacyQrElement }
+            : {}),
+          ...(hasExplicitIncomingBank
             ? {
-                ...incoming.elements.bankDetails,
-                visible:
-                  !effectiveShowBankDetails
-                    ? false
-                    : incoming.elements.bankDetails?.visible ?? true,
+                bankDetails: {
+                  ...incoming.elements!.bankDetails,
+                  visible:
+                    !effectiveShowBankDetails
+                      ? false
+                      : incoming.elements!.bankDetails?.visible ?? true,
+                },
               }
-            : legacyBankElement,
+            : !effectiveVisualLayoutEnabled
+            ? { bankDetails: legacyBankElement }
+            : {}),
         }
       : {
           paymentQr: legacyQrElement,
@@ -487,11 +544,12 @@ function mergeSingleLayout(
         };
 
   const elements = mergeVisualElements(
-    incoming.elements ? base.elements : defaultElementsForPaper,
+    hasIncomingElementsObject ? base.elements : defaultElementsForPaper,
     incomingElementsPatched,
     paperSize,
     orientation,
-    margins
+    margins,
+    Boolean(effectiveVisualLayoutEnabled && hasIncomingElementsObject)
   );
 
   return {
@@ -677,11 +735,25 @@ export function validatePrintSettingsPayload(payload: unknown): {
       for (const k of ALL_VISUAL_ELEMENT_KEYS) {
         const el = layout.elements[k];
         if (!el) continue;
-        for (const numField of [el.xMm, el.yMm, el.widthMm, el.heightMm]) {
-          if (numField !== undefined && (!Number.isFinite(Number(numField)) || Number(numField) < 0 || Number(numField) > 500)) {
+        for (const coordField of [el.xMm, el.yMm]) {
+          if (
+            coordField !== undefined &&
+            (!Number.isFinite(Number(coordField)) || Number(coordField) < -500 || Number(coordField) > 1000)
+          ) {
             return {
               valid: false,
-              error: `Invalid visual coordinate or dimension on ${k} in ${docType}.`,
+              error: `Invalid visual coordinate on ${k} in ${docType}.`,
+            };
+          }
+        }
+        for (const dimField of [el.widthMm, el.heightMm]) {
+          if (
+            dimField !== undefined &&
+            (!Number.isFinite(Number(dimField)) || Number(dimField) <= 0 || Number(dimField) > 1000)
+          ) {
+            return {
+              valid: false,
+              error: `Invalid visual dimension on ${k} in ${docType}.`,
             };
           }
         }

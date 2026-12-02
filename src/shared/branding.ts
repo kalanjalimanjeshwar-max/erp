@@ -750,6 +750,151 @@ export function resizeVisualElementFromHandle(
   );
 }
 
+function roundMm2(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
+/**
+ * Returns true ONLY when an element has explicit, finite numeric coordinates and
+ * strictly positive dimensions configured by the user. Never treats missing,
+ * null, undefined, NaN, Infinity, or non-positive sizes as configured.
+ */
+export function isVisualElementGeometryConfigured(
+  el?: Partial<VisualElementConfig> | null
+): el is VisualElementConfig {
+  if (!el || typeof el !== 'object') return false;
+  return (
+    typeof el.xMm === 'number' &&
+    Number.isFinite(el.xMm) &&
+    typeof el.yMm === 'number' &&
+    Number.isFinite(el.yMm) &&
+    typeof el.widthMm === 'number' &&
+    Number.isFinite(el.widthMm) &&
+    el.widthMm > 0 &&
+    typeof el.heightMm === 'number' &&
+    Number.isFinite(el.heightMm) &&
+    el.heightMm > 0
+  );
+}
+
+/**
+ * Preserves an element's exact saved coordinates and dimensions with ZERO clamping,
+ * ZERO page-boundary mutation, and ZERO default coordinate substitution.
+ */
+export function preserveVisualElementGeometry(
+  el: VisualElementConfig
+): VisualElementConfig {
+  const widthMm = roundMm2(el.widthMm);
+  const heightMm = roundMm2(el.heightMm);
+  const xMm = roundMm2(el.xMm);
+  const yMm = roundMm2(el.yMm);
+
+  return {
+    ...el,
+    xMm,
+    yMm,
+    widthMm,
+    heightMm,
+    aspectRatio:
+      el.aspectRatio && Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
+        ? roundAspectRatio(el.aspectRatio)
+        : roundAspectRatio(widthMm / Math.max(0.1, heightMm)),
+    spacingMm: Number.isFinite(el.spacingMm) ? Math.min(30, Math.max(0, roundMm2(el.spacingMm))) : 3,
+    ...(el.fontSizePt !== undefined ? { fontSizePt: clampFontSizePt(el.fontSizePt) } : {}),
+    ...(el.fontWeight !== undefined ? { fontWeight: normalizeFontWeight(el.fontWeight) } : {}),
+    ...(el.fontFamily !== undefined ? { fontFamily: normalizeFontFamily(el.fontFamily) } : {}),
+    ...(el.lineHeight !== undefined ? { lineHeight: clampLineHeight(el.lineHeight) } : {}),
+    ...(el.letterSpacing !== undefined ? { letterSpacing: clampLetterSpacing(el.letterSpacing) } : {}),
+  };
+}
+
+/**
+ * Moves a visual element by exact millimetre deltas without clamping to page bounds.
+ */
+export function moveVisualElementExact(
+  el: VisualElementConfig,
+  deltaXMm: number,
+  deltaYMm: number
+): VisualElementConfig {
+  return preserveVisualElementGeometry({
+    ...el,
+    xMm: el.xMm + deltaXMm,
+    yMm: el.yMm + deltaYMm,
+  });
+}
+
+/**
+ * Resizes a visual element from one of its four corners without clamping to page bounds.
+ * Respects `el.lockAspectRatio` when enabled and optionally scales text `fontSizePt`.
+ */
+export function resizeVisualElementFromHandleExact(
+  el: VisualElementConfig,
+  handle: ResizeCornerHandle,
+  deltaXMm: number,
+  deltaYMm: number,
+  minWidthMm = 4,
+  minHeightMm = 4,
+  scaleFontWithResize = false
+): VisualElementConfig {
+  const safeMinW = Math.max(1, minWidthMm);
+  const safeMinH = Math.max(1, minHeightMm);
+  const ratio =
+    el.aspectRatio && Number.isFinite(el.aspectRatio) && el.aspectRatio > 0
+      ? roundAspectRatio(el.aspectRatio)
+      : roundAspectRatio(el.widthMm / Math.max(0.1, el.heightMm));
+
+  const right = el.xMm + el.widthMm;
+  const bottom = el.yMm + el.heightMm;
+
+  const affectsWest = handle === 'nw' || handle === 'sw';
+  const affectsNorth = handle === 'nw' || handle === 'ne';
+
+  const rawWidth = affectsWest ? el.widthMm - deltaXMm : el.widthMm + deltaXMm;
+  const rawHeight = affectsNorth ? el.heightMm - deltaYMm : el.heightMm + deltaYMm;
+
+  let nextWidth: number;
+  let nextHeight: number;
+  if (el.lockAspectRatio) {
+    const widthFromDeltaW = Math.max(safeMinW, rawWidth);
+    const widthFromDeltaH = Math.max(safeMinW, rawHeight * ratio);
+    nextWidth =
+      Math.abs(deltaXMm) >= Math.abs(deltaYMm * ratio) ? widthFromDeltaW : widthFromDeltaH;
+    nextHeight = nextWidth / ratio;
+    if (nextHeight < safeMinH) {
+      nextHeight = safeMinH;
+      nextWidth = nextHeight * ratio;
+    }
+  } else {
+    nextWidth = Math.max(safeMinW, rawWidth);
+    nextHeight = Math.max(safeMinH, rawHeight);
+  }
+
+  const nextX = affectsWest ? right - nextWidth : el.xMm;
+  const nextY = affectsNorth ? bottom - nextHeight : el.yMm;
+
+  let nextFontSizePt = el.fontSizePt;
+  if (scaleFontWithResize && el.fontSizePt !== undefined) {
+    const wScale = nextWidth / Math.max(1, el.widthMm);
+    const hScale = nextHeight / Math.max(1, el.heightMm);
+    const geoScale = Math.sqrt(Math.max(0.1, wScale * hScale));
+    nextFontSizePt = clampFontSizePt(el.fontSizePt * geoScale, el.fontSizePt);
+  }
+
+  const nextAspectRatio = el.lockAspectRatio
+    ? ratio
+    : roundAspectRatio(nextWidth / Math.max(0.1, nextHeight));
+
+  return preserveVisualElementGeometry({
+    ...el,
+    xMm: nextX,
+    yMm: nextY,
+    widthMm: nextWidth,
+    heightMm: nextHeight,
+    aspectRatio: nextAspectRatio,
+    ...(nextFontSizePt !== undefined ? { fontSizePt: nextFontSizePt } : {}),
+  });
+}
+
 /**
  * Validates that a branding URL is either HTTPS/HTTP or a safe server-managed API/static relative path.
  * Blocks javascript:, data:, vbscript:, traversal segments, and backslashes.

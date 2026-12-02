@@ -37,6 +37,7 @@ import {
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
+  resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
   resolvePaymentQrLayoutGeometry,
   ResolvedPaymentQrGeometry,
@@ -375,115 +376,69 @@ export function resolveImageExportVisibility(
   layout: DocumentPrintLayoutConfig
 ): ImageExportVisibility {
   const useVisual = Boolean(layout.visualLayoutEnabled);
-  const visual = normalizeDocumentVisualElements(
-    layout.elements,
-    layout.paperSize,
-    layout.orientation,
-    layout.margins
-  );
+  const docGeo = useVisual ? resolveDocumentVisualGeometry(layout) : null;
+  const visual = docGeo ? docGeo.elements : null;
+  const isVis = (key: VisualElementKey): boolean =>
+    !useVisual || Boolean(visual && visual[key].configured && visual[key].visible);
 
-  const showSeal = Boolean(layout.showSignatureSection && (!useVisual || visual.seal.visible));
-  const showSignature = Boolean(
-    layout.showSignatureSection && (!useVisual || visual.signature.visible)
-  );
-  const showSignatoryLabels = Boolean(
-    layout.showSignatureSection && (!useVisual || visual.signatoryLabels.visible)
-  );
+  const showSeal = Boolean(layout.showSignatureSection && isVis('seal'));
+  const showSignature = Boolean(layout.showSignatureSection && isVis('signature'));
+  const showSignatoryLabels = Boolean(layout.showSignatureSection && isVis('signatoryLabels'));
 
   return {
-    showLogo: Boolean(layout.showLogo && (!useVisual || visual.logo.visible)),
-    showCompanyName: Boolean(layout.showCompanyName && (!useVisual || visual.companyName.visible)),
-    showCompanyHeader: Boolean(!useVisual || visual.companyHeader.visible),
-    showDocumentTitle: Boolean(!useVisual || visual.documentTitle.visible),
-    showDocumentNumber: Boolean(!useVisual || visual.documentNumber.visible),
-    showCustomerDetails: Boolean(!useVisual || visual.customerDetails.visible),
-    showDates: Boolean(!useVisual || visual.dates.visible),
-    showTableHeadings: Boolean(!useVisual || visual.tableHeadings.visible),
-    showFinancialTotals: Boolean(
-      layout.showTotalsSummary && (!useVisual || visual.financialTotals.visible)
-    ),
-    showTermsAndConditions: Boolean(
-      layout.showTermsAndConditions && (!useVisual || visual.termsAndConditions.visible)
-    ),
+    showLogo: Boolean(layout.showLogo && isVis('logo')),
+    showCompanyName: Boolean(layout.showCompanyName && isVis('companyName')),
+    showCompanyHeader: isVis('companyHeader'),
+    showDocumentTitle: isVis('documentTitle'),
+    showDocumentNumber: isVis('documentNumber'),
+    showCustomerDetails: isVis('customerDetails'),
+    showDates: isVis('dates'),
+    showTableHeadings: isVis('tableHeadings'),
+    showFinancialTotals: Boolean(layout.showTotalsSummary && isVis('financialTotals')),
+    showTermsAndConditions: Boolean(layout.showTermsAndConditions && isVis('termsAndConditions')),
     showSeal,
     showSignature,
     showSignatoryLabels,
     showSignatureBlock: showSeal || showSignature || showSignatoryLabels,
-    showFooter: Boolean(!useVisual || visual.footer.visible),
+    showFooter: isVis('footer'),
   };
 }
 
 /**
- * Builds the line-item table column definitions for Quotations/Invoices, dynamically
- * including Discount (`showDiscountColumn`) and Tax (`showTaxColumn`) columns and
- * normalizing widths to `contentWidth`.
+ * Builds the line-item table column definitions for Quotations/Invoices from the single
+ * shared `resolveDocumentTableColumns` specification, normalizing widths to `contentWidth`
+ * so Discount, Tax (including detailed `(rate%)`), and Amount never collide.
  */
 export function resolveImageExportColumns(
   layout: DocumentPrintLayoutConfig,
   contentWidth: number
 ): ImageExportColumnSpec[] {
-  const showDiscount = Boolean(layout.showDiscountColumn);
-  const showTax = Boolean(layout.showTaxColumn);
-
-  const raw: Array<{
-    key: ImageExportColumnKey;
-    label: string;
-    weight: number;
-    align: 'left' | 'right';
-  }> = [
-    { key: 'sn', label: '#', weight: 0.06, align: 'left' },
-    {
-      key: 'desc',
-      label: formatLabel('serviceDescription', layout.language).toUpperCase(),
-      weight: showDiscount && showTax ? 0.34 : showDiscount || showTax ? 0.42 : 0.52,
-      align: 'left',
-    },
-    {
-      key: 'qty',
-      label: formatLabel('qtyHours', layout.language).toUpperCase(),
-      weight: 0.1,
-      align: 'right',
-    },
-    {
-      key: 'rate',
-      label: formatLabel('rate', layout.language).toUpperCase(),
-      weight: 0.13,
-      align: 'right',
-    },
-  ];
-
-  if (showDiscount) {
-    raw.push({
-      key: 'disc',
-      label: formatLabel('discount', layout.language).toUpperCase(),
-      weight: 0.11,
-      align: 'right',
-    });
-  }
-
-  if (showTax) {
-    raw.push({
-      key: 'tax',
-      label: formatLabel('tax', layout.language).toUpperCase(),
-      weight: layout.serviceLayout === 'detailed' ? 0.14 : 0.12,
-      align: 'right',
-    });
-  }
-
-  raw.push({
-    key: 'amt',
-    label: formatLabel('amount', layout.language).toUpperCase(),
-    weight: 0.14,
-    align: 'right',
-  });
-
-  const totalWeight = raw.reduce((sum, c) => sum + c.weight, 0);
-  return raw.map((c) => ({
+  const sharedCols = resolveDocumentTableColumns(layout, contentWidth / PT_PER_MM);
+  return sharedCols.map((c) => ({
     key: c.key,
-    label: c.label,
-    width: (c.weight / totalWeight) * contentWidth,
+    label: c.label.toUpperCase(),
+    width: (c.percent / 100) * contentWidth,
     align: c.align,
   }));
+}
+
+/**
+ * Deterministic multi-line cell text wrapper for Canvas 2D table cells (numeric & text).
+ * Guarantees every rendered line fits strictly within `maxInnerWidth` so adjacent
+ * right-aligned columns (Discount, Tax, Amount) NEVER bleed into one another.
+ */
+export function layoutImageTableCellLines(
+  primaryText: string,
+  maxInnerWidth: number,
+  measureFn: (s: string) => number,
+  secondaryLine?: string
+): string[] {
+  const safeWidth = Math.max(12, maxInnerWidth);
+  const lines = wrapTextByWidth(primaryText, safeWidth, measureFn);
+  if (secondaryLine && secondaryLine.trim()) {
+    lines.push(...wrapTextByWidth(secondaryLine.trim(), safeWidth, measureFn));
+  }
+  return lines.length > 0 ? lines : [''];
 }
 
 /**
@@ -740,17 +695,71 @@ export function planImageExportPages(
       ? docPayload.data.lines
       : [];
 
+  const docCurrencyForPlan = normalizeCurrencyCode(docPayload.data.currency);
+  const fmtPlan = (v: unknown) => formatMoney(Number(v ?? 0), docCurrencyForPlan);
+  const measureInvoiceRowHeightPt = (
+    line: {
+      itemDescription?: string | null;
+      quantity: unknown;
+      unitPrice: unknown;
+      discountAmount: unknown;
+      taxAmount: unknown;
+      taxRate: unknown;
+      lineTotal: unknown;
+    },
+    colsForRow: ImageExportColumnSpec[]
+  ): number => {
+    let maxLines = 1;
+    for (const col of colsForRow) {
+      const innerW = Math.max(12, col.width - 10);
+      let cellLines: string[];
+      if (col.key === 'desc') {
+        cellLines = wrapTextByWidth(line.itemDescription || '', innerW, (s) =>
+          measurePt(s, 8.5, false)
+        );
+      } else if (col.key === 'qty') {
+        cellLines = layoutImageTableCellLines(String(line.quantity), innerW, (s) =>
+          measurePt(s, 8.5, false)
+        );
+      } else if (col.key === 'rate') {
+        cellLines = layoutImageTableCellLines(fmtPlan(line.unitPrice), innerW, (s) =>
+          measurePt(s, 8.5, false)
+        );
+      } else if (col.key === 'disc') {
+        cellLines = layoutImageTableCellLines(fmtPlan(line.discountAmount), innerW, (s) =>
+          measurePt(s, 8.5, false)
+        );
+      } else if (col.key === 'tax') {
+        cellLines = layoutImageTableCellLines(
+          fmtPlan(line.taxAmount),
+          innerW,
+          (s) => measurePt(s, 8.5, false),
+          layout.serviceLayout === 'detailed'
+            ? `(${Number(line.taxRate).toFixed(1)}%)`
+            : undefined
+        );
+      } else if (col.key === 'amt') {
+        cellLines = layoutImageTableCellLines(fmtPlan(line.lineTotal), innerW, (s) =>
+          measurePt(s, 8.5, '600')
+        );
+      } else {
+        cellLines = ['1'];
+      }
+      if (cellLines.length > maxLines) {
+        maxLines = cellLines.length;
+      }
+    }
+    return Math.max(18, maxLines * 11 + rowPadPt * 2);
+  };
+
   const rowHeightsPt = allItems.map((rawItem) => {
     if (docPayload.type === 'RECEIPT') {
       return 20;
     }
-    const line = rawItem as (typeof docPayload.data.lines)[number];
-    const descLines = wrapTextByWidth(
-      line.itemDescription || '',
-      Math.max(40, descColWidthPt - 10),
-      (s) => measurePt(s, 8.5, false)
+    return measureInvoiceRowHeightPt(
+      rawItem as (typeof docPayload.data.lines)[number],
+      columns
     );
-    return Math.max(18, Math.max(1, descLines.length) * 11 + rowPadPt * 2);
   });
 
   // Compute summary sub-blocks (Bank Details, Totals, Notes, Terms, QR + Signature)
@@ -1088,170 +1097,72 @@ export function planImageExportPages(
   if (useVisual && docVisualGeo) {
     const els = docVisualGeo.elements;
     const visualTableGeo = els.tableHeadings;
-    const visualTableXPt = visualTableGeo.xPt;
-    const visualTableWidthPt = Math.max(100, visualTableGeo.widthPt);
+    const hasConfiguredTable = visualTableGeo.configured;
+    const visualTableXPt = hasConfiguredTable ? visualTableGeo.xPt : leftPt;
+    const visualTableWidthPt = hasConfiguredTable ? visualTableGeo.widthPt : contentWidthPt;
     const visualColumns =
-      docPayload.type === 'RECEIPT'
+      docPayload.type === 'RECEIPT' || !hasConfiguredTable
         ? []
         : resolveImageExportColumns(layout, visualTableWidthPt);
-    const visualDescColWidthPt =
-      visualColumns.find((c) => c.key === 'desc')?.width || visualTableWidthPt * 0.42;
 
+    // ZERO CLAMPING: Footer renders at exact saved Y coordinate when configured & visible.
     const visualFooterGeo = els.footer;
-    const resolvedVisualFooterYPt = visibility.showFooter
-      ? Math.min(bottomPt - 12, Math.max(topPt + 60, visualFooterGeo.yPt))
-      : bottomPt;
-    const visualFooterTopPt = visibility.showFooter
-      ? Math.max(topPt + 60, Math.min(bottomPt - 24, resolvedVisualFooterYPt - 6))
+    const hasConfiguredFooter = visualFooterGeo.configured && visibility.showFooter;
+    const resolvedVisualFooterYPt = hasConfiguredFooter ? visualFooterGeo.yPt : bottomPt;
+    // Pagination boundary ONLY governs when overflowing line-item rows break to Page 2.
+    const visualFooterTopPt = hasConfiguredFooter
+      ? Math.max(topPt + 60, Math.min(bottomPt - 4, resolvedVisualFooterYPt - 6))
       : Math.max(topPt + 60, bottomPt - 4);
 
-    // Build exact Page-1 header/metadata visual placements
+    // Build exact Page-1 header/metadata visual placements (ZERO defaults, ZERO clamping, ZERO shifting)
     const page1HeaderPlacements: PlannedVisualElementPlacement[] = [];
-    const headerOverlapBottoms: number[] = [];
-    const registerHeaderPlacement = (
-      key: VisualElementKey,
-      measuredHPt: number
-    ) => {
+    const registerExactPlacement = (key: VisualElementKey) => {
       const el = els[key];
-      const hPt = Math.max(el.heightPt, measuredHPt);
+      if (!el.configured || !el.visible) return;
       page1HeaderPlacements.push({
         key,
         xPt: el.xPt,
         yPt: el.yPt,
         widthPt: el.widthPt,
-        heightPt: hPt,
+        heightPt: el.heightPt,
         align: el.align,
         visible: true,
       });
-      const overlapsTableX =
-        el.xPt < visualTableXPt + visualTableWidthPt && el.xPt + el.widthPt > visualTableXPt;
-      if (overlapsTableX && el.yPt < visualTableGeo.yPt) {
-        headerOverlapBottoms.push(el.yPt + hPt);
-      }
     };
 
-    if (hasLogo) {
-      registerHeaderPlacement('logo', els.logo.heightPt);
+    if (hasLogo && els.logo.configured) {
+      registerExactPlacement('logo');
     }
-    if (visibility.showCompanyName) {
-      const t = els.companyName.typography;
-      const nameLines = wrapTextByWidth(companyName, els.companyName.widthPt, (s) =>
-        measurePt(s, t.fontSizePt, t.fontWeight)
-      );
-      let h = Math.max(1, nameLines.length) * Math.max(12, t.fontSizePt * t.lineHeight);
-      if (effectiveProfile?.legalName && effectiveProfile.legalName !== companyName) {
-        const legalLines = wrapTextByWidth(effectiveProfile.legalName, els.companyName.widthPt, (s) =>
-          measurePt(s, Math.max(7.5, t.fontSizePt - 4), false)
-        );
-        h += Math.max(1, legalLines.length) * 11;
-      }
-      registerHeaderPlacement('companyName', h);
+    if (visibility.showCompanyName && els.companyName.configured) {
+      registerExactPlacement('companyName');
     }
-    if (visibility.showCompanyHeader) {
-      const t = els.companyHeader.typography;
-      const step = Math.max(10, t.fontSizePt * t.lineHeight);
-      let h = 0;
-      if (layout.showCompanyContact) {
-        for (const addrLine of formatCompanyAddressLines(effectiveProfile)) {
-          const wrapped = wrapTextByWidth(addrLine, els.companyHeader.widthPt, (s) =>
-            measurePt(s, t.fontSizePt, t.fontWeight)
-          );
-          h += Math.max(1, wrapped.length) * step;
-        }
-        const contactLine = resolveCompanyContactParts(effectiveProfile).join('  •  ');
-        if (contactLine) {
-          const wrapped = wrapTextByWidth(contactLine, els.companyHeader.widthPt, (s) =>
-            measurePt(s, t.fontSizePt, t.fontWeight)
-          );
-          h += Math.max(1, wrapped.length) * step;
-        }
-      }
-      const resolvedTaxId = resolveCompanyTaxId(effectiveProfile);
-      if (layout.showCompanyTaxId && resolvedTaxId) {
-        h += step;
-      }
-      registerHeaderPlacement('companyHeader', h);
+    if (visibility.showCompanyHeader && els.companyHeader.configured) {
+      registerExactPlacement('companyHeader');
     }
-    if (visibility.showDocumentTitle) {
-      const t = els.documentTitle.typography;
-      const titleLines = wrapTextByWidth(
-        (
-          (docPayload.type !== 'RECEIPT' && docPayload.data.documentTitle?.trim()) ||
-          layout.customDocumentTitle?.trim() ||
-          formatLabel(
-            docPayload.type === 'QUOTATION'
-              ? 'quotation'
-              : docPayload.type === 'INVOICE'
-              ? 'invoice'
-              : 'receipt',
-            layout.language
-          )
-        ).toUpperCase(),
-        els.documentTitle.widthPt,
-        (s) => measurePt(s, t.fontSizePt, t.fontWeight)
-      );
-      registerHeaderPlacement(
-        'documentTitle',
-        Math.max(1, titleLines.length) * Math.max(14, t.fontSizePt * t.lineHeight)
-      );
+    if (visibility.showDocumentTitle && els.documentTitle.configured) {
+      registerExactPlacement('documentTitle');
     }
-    if (visibility.showDocumentNumber) {
-      const t = els.documentNumber.typography;
-      registerHeaderPlacement('documentNumber', Math.max(22, t.fontSizePt * t.lineHeight + 12));
+    if (visibility.showDocumentNumber && els.documentNumber.configured) {
+      registerExactPlacement('documentNumber');
     }
-    if (visibility.showCustomerDetails) {
-      const t = els.customerDetails.typography;
-      const step = Math.max(10.5, t.fontSizePt * t.lineHeight);
-      const partyLines: string[] = [docPayload.data.customerName || ''];
-      if (docPayload.type !== 'RECEIPT') {
-        if (layout.showCustomerAddress && docPayload.data.customerAddress) {
-          partyLines.push(docPayload.data.customerAddress);
-        }
-        if (layout.showCustomerContact) {
-          const cLine = [docPayload.data.customerEmail, docPayload.data.customerPhone]
-            .filter(Boolean)
-            .join(' • ');
-          if (cLine) partyLines.push(cLine);
-        }
-        if (layout.showCustomerTaxId && docPayload.data.customerTaxId) {
-          partyLines.push(`Tax ID: ${docPayload.data.customerTaxId}`);
-        }
-      }
-      const wrappedParty = partyLines.flatMap((l) =>
-        wrapTextByWidth(l, Math.max(40, els.customerDetails.widthPt - 14), (s) =>
-          measurePt(s, t.fontSizePt, t.fontWeight)
-        )
-      );
-      registerHeaderPlacement('customerDetails', 18 + Math.max(1, wrappedParty.length) * step);
+    if (visibility.showCustomerDetails && els.customerDetails.configured) {
+      registerExactPlacement('customerDetails');
     }
-    if (visibility.showDates) {
-      const t = els.dates.typography;
-      const step = Math.max(11.5, t.fontSizePt * t.lineHeight);
-      const metaRowCount =
-        docPayload.type === 'RECEIPT'
-          ? 4 + (docPayload.data.referenceNumber ? 1 : 0)
-          : 4;
-      registerHeaderPlacement('dates', 14 + metaRowCount * step);
+    if (visibility.showDates && els.dates.configured) {
+      registerExactPlacement('dates');
     }
 
-    const lowestOverlapHeaderBottomPt =
-      headerOverlapBottoms.length > 0 ? Math.max(...headerOverlapBottoms) : 0;
-    const visualPage1TableStartYPt =
-      lowestOverlapHeaderBottomPt > visualTableGeo.yPt - 2
-        ? Math.min(visualFooterTopPt - 40, lowestOverlapHeaderBottomPt + 4)
-        : visualTableGeo.yPt;
+    // ZERO AUTOMATIC REPOSITIONING: Table ALWAYS starts at exact saved tableHeadings.yPt on Page 1.
+    const visualPage1TableStartYPt = hasConfiguredTable ? visualTableGeo.yPt : topPt;
 
     const visualRowHeightsPt = allItems.map((rawItem) => {
       if (docPayload.type === 'RECEIPT') {
         return 20;
       }
-      const line = rawItem as (typeof docPayload.data.lines)[number];
-      const descLines = wrapTextByWidth(
-        line.itemDescription || '',
-        Math.max(40, visualDescColWidthPt - 10),
-        (s) => measurePt(s, 8.5, false)
+      return measureInvoiceRowHeightPt(
+        rawItem as (typeof docPayload.data.lines)[number],
+        visualColumns
       );
-      return Math.max(18, Math.max(1, descLines.length) * 11 + rowPadPt * 2);
     });
 
     interface VisualMutablePage {
@@ -1293,28 +1204,17 @@ export function planImageExportPages(
     const vPages: VisualMutablePage[] = [makeVisualPage(true)];
     let vActive = vPages[0];
 
-    // Paginate line items / receipt allocations starting at exact tableHeadings Y
-    if (allItems.length > 0) {
-      if (
-        vActive.cursorPt + tableHeaderH + visualRowHeightsPt[0] > visualFooterTopPt &&
-        vPages.length === 1 &&
-        vActive.cursorPt > topPt + 40
-      ) {
-        vActive = makeVisualPage(false);
-        vPages.push(vActive);
-      }
-
+    // Paginate line items / receipt allocations starting at exact tableHeadings Y (only when configured)
+    if (hasConfiguredTable && allItems.length > 0) {
       let tableOpen = false;
       for (let i = 0; i < allItems.length; i++) {
         const rowH = visualRowHeightsPt[i];
         const neededH = (tableOpen ? 0 : tableHeaderH) + rowH;
         if (
           vActive.cursorPt + neededH > visualFooterTopPt &&
-          (vActive.lines.length > 0 || vPages.length > 1 || vActive.cursorPt > continuationStartY)
+          vActive.lines.length > 0
         ) {
-          if (vActive.lines.length > 0) {
-            vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 8);
-          }
+          vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 8);
           vActive = makeVisualPage(false);
           vPages.push(vActive);
           tableOpen = false;
@@ -1326,7 +1226,7 @@ export function planImageExportPages(
             xPt: visualTableXPt,
             yPt: vActive.cursorPt,
             widthPt: visualTableWidthPt,
-            heightPt: Math.max(visualTableGeo.heightPt, tableHeaderH),
+            heightPt: visualTableGeo.heightPt,
             align: visualTableGeo.align,
             visible: visibility.showTableHeadings,
           });
@@ -1339,8 +1239,8 @@ export function planImageExportPages(
       if (vActive.lines.length > 0) {
         vActive.cursorPt = Math.min(visualFooterTopPt, vActive.cursorPt + 10);
       }
-    } else {
-      // Even with 0 lines, record tableHeadings position on Page 1
+    } else if (hasConfiguredTable) {
+      // Even with 0 lines, record exact configured tableHeadings position on Page 1
       vActive.plannedElements.push({
         key: 'tableHeadings',
         xPt: visualTableXPt,
@@ -1352,33 +1252,35 @@ export function planImageExportPages(
       });
     }
 
-    // Measure post-table blocks at their exact saved Designer widths (zero silent pre-clamping)
+    // Measure post-table blocks strictly from exact saved Designer geometry (ZERO defaults, ZERO clamping, ZERO inflation)
     const totalsGeo = els.financialTotals;
-    const visualTotalsHPt = visibility.showFinancialTotals
-      ? Math.max(totalsGeo.heightPt, totalsBoxH)
-      : 0;
+    const hasConfiguredTotals = totalsGeo.configured && visibility.showFinancialTotals;
+    const visualTotalsHPt = hasConfiguredTotals ? Math.max(totalsGeo.heightPt, totalsBoxH) : 0;
 
-    const visualBankSavedWPt = bankBlock ? els.bankDetails.widthPt : 0;
-    const visualBankHPt = bankBlock
-      ? measureBankBlockPt(bankBlock, visualBankSavedWPt)
-      : 0;
+    const hasConfiguredBank = Boolean(bankBlock && els.bankDetails.configured && els.bankDetails.visible);
+    const visualBankSavedWPt = hasConfiguredBank ? els.bankDetails.widthPt : 0;
+    const visualBankHPt =
+      hasConfiguredBank && bankBlock ? measureBankBlockPt(bankBlock, visualBankSavedWPt) : 0;
 
     const termsGeo = els.termsAndConditions;
+    const hasConfiguredTermsEl = termsGeo.configured && termsGeo.visible;
     const termsBodyPt = termsGeo.typography.fontSizePt;
     const termsWeight = termsGeo.typography.fontWeight;
     const termsLineStepPt = Math.max(10.5, termsBodyPt * termsGeo.typography.lineHeight);
-    const vNotesWrapped = notesText
-      ? wrapTextByWidth(notesText, Math.max(60, termsGeo.widthPt), (s) =>
-          measurePt(s, termsBodyPt, termsWeight)
-        )
-      : [];
-    const vTermsWrapped =
-      visibility.showTermsAndConditions && termsText
-        ? wrapTextByWidth(termsText, Math.max(60, termsGeo.widthPt), (s) =>
+    const vNotesWrapped =
+      hasConfiguredTermsEl && notesText
+        ? wrapTextByWidth(notesText, Math.max(40, termsGeo.widthPt), (s) =>
             measurePt(s, termsBodyPt, termsWeight)
           )
         : [];
-    const hasVisualTermsOrNotes = vNotesWrapped.length > 0 || vTermsWrapped.length > 0;
+    const vTermsWrapped =
+      hasConfiguredTermsEl && visibility.showTermsAndConditions && termsText
+        ? wrapTextByWidth(termsText, Math.max(40, termsGeo.widthPt), (s) =>
+            measurePt(s, termsBodyPt, termsWeight)
+          )
+        : [];
+    const hasVisualTermsOrNotes =
+      hasConfiguredTermsEl && (vNotesWrapped.length > 0 || vTermsWrapped.length > 0);
     const visualTermsHPt = hasVisualTermsOrNotes
       ? Math.max(
           termsGeo.heightPt,
@@ -1387,24 +1289,38 @@ export function planImageExportPages(
         )
       : 0;
 
-    const visualQrBoxWPt = effectiveShowQr ? qrBoxWPt : 0;
-    const visualQrBoxHPt = effectiveShowQr ? qrBoxH : 0;
-    const visualQrClampedXPt = effectiveShowQr
-      ? Math.max(leftPt, Math.min(rightPt - visualQrBoxWPt, els.paymentQr.xPt))
-      : 0;
-    const visualSealHPt = hasSeal ? els.seal.heightPt : 0;
-    const visualSigImgHPt = hasSigImage ? els.signature.heightPt : 0;
-    const visualSigLabelHPt = visibility.showSignatoryLabels
+    // ZERO QR BOX INFLATION / ZERO X-CLAMPING: Payment QR renders strictly inside saved els.paymentQr bounds
+    const hasConfiguredQr = Boolean(
+      effectiveShowQr && els.paymentQr.configured && els.paymentQr.visible
+    );
+    const visualQrBoxWPt = hasConfiguredQr ? els.paymentQr.widthPt : 0;
+    const visualQrBoxHPt = hasConfiguredQr ? els.paymentQr.heightPt : 0;
+    const hasConfiguredSeal = Boolean(hasSeal && els.seal.configured && els.seal.visible);
+    const hasConfiguredSigImage = Boolean(
+      hasSigImage && els.signature.configured && els.signature.visible
+    );
+    const hasConfiguredSigLabel = Boolean(
+      visibility.showSignatoryLabels &&
+        els.signatoryLabels.configured &&
+        els.signatoryLabels.visible
+    );
+    const visualSealHPt = hasConfiguredSeal ? els.seal.heightPt : 0;
+    const visualSigImgHPt = hasConfiguredSigImage ? els.signature.heightPt : 0;
+    const visualSigLabelHPt = hasConfiguredSigLabel
       ? Math.max(
           els.signatoryLabels.heightPt,
           10 +
-            Math.max(11, els.signatoryLabels.typography.fontSizePt * els.signatoryLabels.typography.lineHeight) +
+            Math.max(
+              11,
+              els.signatoryLabels.typography.fontSizePt *
+                els.signatoryLabels.typography.lineHeight
+            ) +
             (sigTitle ? 10 : 0)
         )
       : 0;
 
     const postInputs: PostTableVisualBlockInput[] = [];
-    if (visibility.showFinancialTotals) {
+    if (hasConfiguredTotals) {
       postInputs.push({
         key: 'financialTotals',
         xMm: totalsGeo.xMm,
@@ -1413,7 +1329,7 @@ export function planImageExportPages(
         heightMm: visualTotalsHPt / PT_PER_MM,
       });
     }
-    if (bankBlock) {
+    if (hasConfiguredBank) {
       postInputs.push({
         key: 'bankDetails',
         xMm: els.bankDetails.xMm,
@@ -1431,103 +1347,76 @@ export function planImageExportPages(
         heightMm: visualTermsHPt / PT_PER_MM,
       });
     }
-    if (effectiveShowQr) {
+    if (hasConfiguredQr) {
       postInputs.push({
         key: 'paymentQr',
-        xMm: visualQrClampedXPt / PT_PER_MM,
+        xMm: els.paymentQr.xMm,
         yMm: els.paymentQr.yMm,
-        widthMm: visualQrBoxWPt / PT_PER_MM,
-        heightMm: visualQrBoxHPt / PT_PER_MM,
+        widthMm: els.paymentQr.widthMm,
+        heightMm: els.paymentQr.heightMm,
       });
     }
-    if (hasSeal) {
+    if (hasConfiguredSeal) {
       postInputs.push({
         key: 'seal',
         xMm: els.seal.xMm,
         yMm: els.seal.yMm,
         widthMm: els.seal.widthMm,
-        heightMm: visualSealHPt / PT_PER_MM,
+        heightMm: els.seal.heightMm,
       });
     }
-    if (hasSigImage) {
+    if (hasConfiguredSigImage) {
       postInputs.push({
         key: 'signature',
         xMm: els.signature.xMm,
         yMm: els.signature.yMm,
         widthMm: els.signature.widthMm,
-        heightMm: visualSigImgHPt / PT_PER_MM,
+        heightMm: els.signature.heightMm,
       });
     }
-    if (visibility.showSignatoryLabels) {
+    if (hasConfiguredSigLabel) {
       postInputs.push({
         key: 'signatoryLabels',
         xMm: els.signatoryLabels.xMm,
         yMm: els.signatoryLabels.yMm,
         widthMm: els.signatoryLabels.widthMm,
-        heightMm: visualSigLabelHPt / PT_PER_MM,
+        heightMm: els.signatoryLabels.heightMm,
       });
     }
 
-    // Single authoritative post-table placement contract shared with Preview, PDF, and DOCX.
-    // Re-measure bankDetails height ONLY when genuine horizontal collision narrows its width.
-    const computeVisualPostPlacement = (tableBottomPt: number): PostTableVisualPlacementResult => {
-      const tableEndYMm = tableBottomPt / PT_PER_MM;
-      const firstPass = resolvePostTableVisualPlacement({
-        blocks: postInputs,
-        tableBottomMm: tableEndYMm,
-        footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
-        continuationStartYMm: continuationStartY / PT_PER_MM,
-      });
-      const clampedBank = firstPass.blocks.find((b) => b.key === 'bankDetails');
-      if (bankBlock && clampedBank && clampedBank.horizontallyClamped) {
-        const updatedBankHPt = measureBankBlockPt(bankBlock, mmToPt(clampedBank.placedWidthMm));
-        const updatedInputs = postInputs.map((b) =>
-          b.key === 'bankDetails'
-            ? { ...b, heightMm: updatedBankHPt / PT_PER_MM }
-            : b
-        );
-        return resolvePostTableVisualPlacement({
-          blocks: updatedInputs,
-          tableBottomMm: tableEndYMm,
-          footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
-          continuationStartYMm: continuationStartY / PT_PER_MM,
-        });
-      }
-      return firstPass;
-    };
-
+    const tableSpilledToContinuationPage = vPages.length > 1;
     const visualPostPlacement: PostTableVisualPlacementResult | undefined =
-      postInputs.length > 0 ? computeVisualPostPlacement(vActive.cursorPt) : undefined;
+      postInputs.length > 0
+        ? resolvePostTableVisualPlacement({
+            blocks: postInputs,
+            tableBottomMm: vActive.cursorPt / PT_PER_MM,
+            footerTopLimitMm: visualFooterTopPt / PT_PER_MM,
+            continuationStartYMm: continuationStartY / PT_PER_MM,
+            tableSpilledToContinuationPage,
+          })
+        : undefined;
     const placedBankBlock = visualPostPlacement?.blocks.find((b) => b.key === 'bankDetails');
-    const resolvedBankPlacedWPt = placedBankBlock
-      ? mmToPt(placedBankBlock.placedWidthMm)
-      : visualBankSavedWPt;
-    const resolvedBankPlacedHPt = bankBlock
-      ? measureBankBlockPt(bankBlock, resolvedBankPlacedWPt)
-      : 0;
+    const resolvedBankPlacedWPt = hasConfiguredBank ? els.bankDetails.widthPt : 0;
+    const resolvedBankPlacedHPt = hasConfiguredBank ? visualBankHPt : 0;
 
     let placedOnPage1Exactly = false;
-    if (vPages.length === 1 && visualPostPlacement && visualPostPlacement.fitsOnCurrentPage) {
+    if (!tableSpilledToContinuationPage && visualPostPlacement && visualPostPlacement.fitsOnCurrentPage) {
       placedOnPage1Exactly = true;
       let maxBottom = vActive.cursorPt;
       for (const b of visualPostPlacement.blocks) {
-        const wPt = b.key === 'paymentQr' ? visualQrBoxWPt : mmToPt(b.placedWidthMm);
-        const hPt =
-          b.key === 'bankDetails' && bankBlock
-            ? resolvedBankPlacedHPt
-            : mmToPt(b.heightMm);
-        const xPt =
-          b.key === 'paymentQr'
-            ? Math.max(leftPt, Math.min(rightPt - wPt, mmToPt(b.placedXMm)))
-            : mmToPt(b.placedXMm);
-        const yPt = mmToPt(b.placedYMm);
+        const el = els[b.key];
+        // EXACT SAVED COORDINATES & DIMENSIONS — ZERO CLAMPING, ZERO SHIFTING, ZERO INFLATION
+        const xPt = el.xPt;
+        const yPt = el.yPt;
+        const wPt = el.widthPt;
+        const hPt = el.heightPt;
         vActive.plannedElements.push({
           key: b.key,
           xPt,
           yPt,
           widthPt: wPt,
           heightPt: hPt,
-          align: els[b.key].align,
+          align: el.align,
           visible: true,
         });
         maxBottom = Math.max(maxBottom, yPt + hPt);
@@ -1778,7 +1667,7 @@ export function planImageExportPages(
           } else if (k === 'paymentQr') {
             wPt = visualQrBoxWPt;
             hPt = visualQrBoxHPt;
-            xPt = Math.max(leftPt, Math.min(rightPt - wPt, contBlock ? mmToPt(contBlock.placedXMm) : els.paymentQr.xPt));
+            xPt = contBlock ? mmToPt(contBlock.placedXMm) : els.paymentQr.xPt;
           } else if (k === 'signatoryLabels') {
             hPt = visualSigLabelHPt;
           }
@@ -1811,16 +1700,16 @@ export function planImageExportPages(
       }
     }
 
-    // Add footer placement on every page when visible
+    // Add footer placement at exact saved coordinates on every page when configured & visible
     const vTotalPages = vPages.length;
     for (const vp of vPages) {
-      if (visibility.showFooter) {
+      if (hasConfiguredFooter) {
         vp.plannedElements.push({
           key: 'footer',
           xPt: visualFooterGeo.xPt,
-          yPt: resolvedVisualFooterYPt,
+          yPt: visualFooterGeo.yPt,
           widthPt: visualFooterGeo.widthPt,
-          heightPt: Math.max(visualFooterGeo.heightPt, 14),
+          heightPt: visualFooterGeo.heightPt,
           align: visualFooterGeo.align,
           visible: true,
         });
@@ -2515,16 +2404,18 @@ export async function generateDocumentImageExport(
         ctx.textAlign = 'left';
       }
 
-      // 8. Items Table at exact tableHeadings X/Y/W
-      const tableX = pt(page.tableXPt ?? vEls.tableHeadings.xPt);
-      const tableW = pt(page.tableWidthPt ?? vEls.tableHeadings.widthPt);
+      // 8. Items Table at exact configured tableHeadings X/Y/W
+      const pTable = placedMap.get('tableHeadings');
+      const tableX = pt(pTable ? pTable.xPt : vEls.tableHeadings.xPt);
+      const tableW = pt(pTable ? pTable.widthPt : vEls.tableHeadings.widthPt);
       const tableRight = tableX + tableW;
-      let tableY = pt(page.tableStartYPt ?? vEls.tableHeadings.yPt);
-      if (page.lines.length > 0) {
+      let tableY = pt(pTable ? pTable.yPt : vEls.tableHeadings.yPt);
+      if (pTable && page.lines.length > 0) {
         const headerH = pt(20);
         const thTypo = vEls.tableHeadings.typography;
         if (docPayload.type !== 'RECEIPT') {
           const cols = resolveImageExportColumns(layout, tableW);
+          const cellPadX = pt(5);
           if (visibility.showTableHeadings) {
             ctx.fillStyle = '#0f172a';
             ctx.fillRect(tableX, tableY, tableW, headerH);
@@ -2534,8 +2425,9 @@ export async function generateDocumentImageExport(
             let cx = tableX;
             for (const col of cols) {
               ctx.textAlign = col.align;
-              const tx = col.align === 'right' ? cx + col.width - pt(5) : cx + pt(5);
-              ctx.fillText(col.label, tx, tableY + headerH / 2);
+              const maxHeaderW = Math.max(pt(10), col.width - cellPadX * 2);
+              const tx = col.align === 'right' ? cx + col.width - cellPadX : cx + cellPadX;
+              ctx.fillText(col.label, tx, tableY + headerH / 2, maxHeaderW);
               cx += col.width;
             }
             ctx.textAlign = 'left';
@@ -2543,60 +2435,78 @@ export async function generateDocumentImageExport(
             tableY += headerH;
           }
 
-          const descCol = cols.find((c) => c.key === 'desc') || cols[1];
           const rowPad = layout.serviceLayout === 'compact' ? pt(4) : pt(6);
+          const measureCellPx = (text: string, weight: '400' | '600' = '400', sizePt = 8.5) => {
+            ctx.font = `${weight} ${pt(sizePt)}px ${sansFont}`;
+            return ctx.measureText(text).width;
+          };
           page.lines.forEach((rawLine, idx) => {
             const line = rawLine as (typeof docPayload.data.lines)[number];
-            const descLines = wrapForCtx(
-              line.itemDescription || '',
-              Math.max(pt(40), descCol.width - pt(10)),
-              8.5,
-              false
-            );
-            const rowH = Math.max(pt(18), Math.max(1, descLines.length) * pt(11) + rowPad * 2);
+            const cellLinesByKey = new Map<ImageExportColumnKey, { lines: string[]; secondaryStartIdx: number }>();
+            let maxLineCount = 1;
+
+            for (const col of cols) {
+              const innerW = Math.max(pt(12), col.width - cellPadX * 2);
+              if (col.key === 'sn') {
+                cellLinesByKey.set('sn', { lines: [String(line.lineNumber || idx + 1)], secondaryStartIdx: 99 });
+              } else if (col.key === 'desc') {
+                const lines = wrapForCtx(line.itemDescription || '', innerW, 8.5, false);
+                cellLinesByKey.set('desc', { lines: lines.length ? lines : [''], secondaryStartIdx: 99 });
+              } else if (col.key === 'qty') {
+                const lines = layoutImageTableCellLines(String(line.quantity), innerW, (s) => measureCellPx(s, '400'));
+                cellLinesByKey.set('qty', { lines, secondaryStartIdx: 99 });
+              } else if (col.key === 'rate') {
+                const lines = layoutImageTableCellLines(fmt(line.unitPrice), innerW, (s) => measureCellPx(s, '400'));
+                cellLinesByKey.set('rate', { lines, secondaryStartIdx: 99 });
+              } else if (col.key === 'disc') {
+                const lines = layoutImageTableCellLines(fmt(line.discountAmount), innerW, (s) => measureCellPx(s, '400'));
+                cellLinesByKey.set('disc', { lines, secondaryStartIdx: 99 });
+              } else if (col.key === 'tax') {
+                const primaryLines = layoutImageTableCellLines(fmt(line.taxAmount), innerW, (s) => measureCellPx(s, '400'));
+                const secondaryStartIdx = primaryLines.length;
+                const lines =
+                  layout.serviceLayout === 'detailed'
+                    ? [
+                        ...primaryLines,
+                        ...layoutImageTableCellLines(
+                          `(${Number(line.taxRate).toFixed(1)}%)`,
+                          innerW,
+                          (s) => measureCellPx(s, '400', 7.5)
+                        ),
+                      ]
+                    : primaryLines;
+                cellLinesByKey.set('tax', { lines, secondaryStartIdx });
+              } else if (col.key === 'amt') {
+                const lines = layoutImageTableCellLines(fmt(line.lineTotal), innerW, (s) => measureCellPx(s, '600'));
+                cellLinesByKey.set('amt', { lines, secondaryStartIdx: 99 });
+              }
+              const count = cellLinesByKey.get(col.key)?.lines.length || 1;
+              if (count > maxLineCount) maxLineCount = count;
+            }
+
+            const rowH = Math.max(pt(18), maxLineCount * pt(11) + rowPad * 2);
             if (idx % 2 === 1) {
               ctx.fillStyle = '#f8fafc';
               ctx.fillRect(tableX, tableY, tableW, rowH);
             }
-            ctx.fillStyle = '#0f172a';
             ctx.textBaseline = 'top';
             let colX = tableX;
             for (const col of cols) {
-              if (col.key === 'sn') {
-                ctx.textAlign = 'left';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                ctx.fillText(String(line.lineNumber || idx + 1), colX + pt(5), tableY + rowPad);
-              } else if (col.key === 'desc') {
-                ctx.textAlign = 'left';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                descLines.forEach((dl, di) => {
-                  ctx.fillText(dl, colX + pt(5), tableY + rowPad + di * pt(11));
-                });
-              } else if (col.key === 'qty') {
-                ctx.textAlign = 'right';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                ctx.fillText(String(line.quantity), colX + col.width - pt(5), tableY + rowPad);
-              } else if (col.key === 'rate') {
-                ctx.textAlign = 'right';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                ctx.fillText(fmt(line.unitPrice), colX + col.width - pt(5), tableY + rowPad);
-              } else if (col.key === 'disc') {
-                ctx.textAlign = 'right';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                ctx.fillText(fmt(line.discountAmount), colX + col.width - pt(5), tableY + rowPad);
-              } else if (col.key === 'tax') {
-                ctx.textAlign = 'right';
-                ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-                const taxText =
-                  layout.serviceLayout === 'detailed'
-                    ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
-                    : fmt(line.taxAmount);
-                ctx.fillText(taxText, colX + col.width - pt(5), tableY + rowPad);
-              } else if (col.key === 'amt') {
-                ctx.textAlign = 'right';
-                ctx.font = `600 ${pt(8.5)}px ${sansFont}`;
-                ctx.fillText(fmt(line.lineTotal), colX + col.width - pt(5), tableY + rowPad);
-              }
+              const innerW = Math.max(pt(12), col.width - cellPadX * 2);
+              const cell = cellLinesByKey.get(col.key);
+              const drawX = col.align === 'right' ? colX + col.width - cellPadX : colX + cellPadX;
+              ctx.textAlign = col.align;
+              (cell?.lines || []).forEach((lineText, li) => {
+                const isSecondaryTax = col.key === 'tax' && li >= (cell?.secondaryStartIdx ?? 99);
+                ctx.fillStyle = isSecondaryTax ? '#64748b' : '#0f172a';
+                ctx.font =
+                  col.key === 'amt'
+                    ? `600 ${pt(8.5)}px ${sansFont}`
+                    : isSecondaryTax
+                    ? `400 ${pt(7.5)}px ${sansFont}`
+                    : `400 ${pt(8.5)}px ${sansFont}`;
+                ctx.fillText(lineText, drawX, tableY + rowPad + li * pt(11), innerW);
+              });
               colX += col.width;
             }
             ctx.textAlign = 'left';
@@ -2794,7 +2704,7 @@ export async function generateDocumentImageExport(
           ctx.font = fontStrFor('termsAndConditions');
           ctx.fillStyle = '#334155';
           for (const nl of page.notesLines) {
-            if (ty + step > footerTopPx) break;
+            if (plan.pages.length > 1 && ty + step > footerTopPx) break;
             ctx.fillText(nl, ax, ty);
             ty += step;
           }
@@ -2810,7 +2720,7 @@ export async function generateDocumentImageExport(
           ctx.font = fontStrFor('termsAndConditions');
           ctx.fillStyle = '#334155';
           for (const tl of page.termsLines) {
-            if (ty + step > footerTopPx) break;
+            if (plan.pages.length > 1 && ty + step > footerTopPx) break;
             ctx.fillText(tl, ax, ty);
             ty += step;
           }
@@ -2818,42 +2728,42 @@ export async function generateDocumentImageExport(
         ctx.textAlign = 'left';
       }
 
-      // 12. Payment QR
+      // 12. Payment QR — rendered strictly inside exact saved bounding box (ZERO box inflation)
       const pQr = placedMap.get('paymentQr');
       if (pQr && showQr && qrImg) {
         const qrGeo = plan.qrGeometry;
         const qx = pt(pQr.xPt);
         const qy = pt(pQr.yPt);
-        const qrImgWPx = mm(qrGeo.widthMm);
-        const qrImgHPx = mm(qrGeo.heightMm);
-        const qrBoxPad = pt(6);
         const qrBoxW = pt(pQr.widthPt);
-        const qrBoxH = qrImgHPx + qrBoxPad * 2 + pt(14);
+        const qrBoxH = pt(pQr.heightPt);
+        const qrBoxPad = Math.min(pt(4), qrBoxW * 0.08, qrBoxH * 0.08);
+        const labelReserve = qrBoxH >= pt(36) ? pt(11) : 0;
+        const availW = Math.max(pt(8), qrBoxW - qrBoxPad * 2);
+        const availH = Math.max(pt(8), qrBoxH - qrBoxPad * 2 - labelReserve);
         const qrLabelText = (layout.paymentQrLabel || 'Scan to Pay').trim() || 'Scan to Pay';
         ctx.fillStyle = '#ffffff';
         ctx.strokeStyle = '#cbd5e1';
         ctx.lineWidth = Math.max(1, pt(0.75));
         ctx.fillRect(qx, qy, qrBoxW, qrBoxH);
         ctx.strokeRect(qx, qy, qrBoxW, qrBoxH);
-        const innerW = Math.max(pt(12), qrBoxW - qrBoxPad * 2);
-        const drawW = Math.min(innerW, qrImgWPx);
-        const imgX =
-          qrGeo.align === 'left'
-            ? qx + qrBoxPad
-            : qrGeo.align === 'right'
-            ? qx + qrBoxW - qrBoxPad - drawW
-            : qx + (qrBoxW - drawW) / 2;
         if (qrGeo.lockAspectRatio) {
-          drawContainedImage(ctx, qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx, qrGeo.align);
+          drawContainedImage(ctx, qrImg, qx + qrBoxPad, qy + qrBoxPad, availW, availH, qrGeo.align);
         } else {
-          ctx.drawImage(qrImg, imgX, qy + qrBoxPad, drawW, qrImgHPx);
+          ctx.drawImage(qrImg, qx + qrBoxPad, qy + qrBoxPad, availW, availH);
         }
-        ctx.font = `700 ${pt(7.5)}px ${sansFont}`;
-        ctx.fillStyle = '#334155';
-        ctx.textBaseline = 'top';
-        ctx.textAlign = qrGeo.align;
-        ctx.fillText(qrLabelText, anchorXFor(qx, qrBoxW, qrGeo.align, qrBoxPad), qy + qrBoxPad + qrImgHPx + pt(3));
-        ctx.textAlign = 'left';
+        if (labelReserve > 0) {
+          ctx.font = `700 ${pt(7)}px ${sansFont}`;
+          ctx.fillStyle = '#334155';
+          ctx.textBaseline = 'top';
+          ctx.textAlign = qrGeo.align;
+          ctx.fillText(
+            qrLabelText,
+            anchorXFor(qx, qrBoxW, qrGeo.align, qrBoxPad),
+            qy + qrBoxH - qrBoxPad - pt(9),
+            availW
+          );
+          ctx.textAlign = 'left';
+        }
       }
 
       // 13. Seal
@@ -3228,6 +3138,7 @@ export async function generateDocumentImageExport(
 
       if (docPayload.type !== 'RECEIPT') {
         const cols = resolveImageExportColumns(layout, contentW);
+        const cellPadX = pt(5);
 
         if (visibility.showTableHeadings) {
           ctx.fillStyle = '#0f172a';
@@ -3239,8 +3150,9 @@ export async function generateDocumentImageExport(
           let cx = left;
           for (const col of cols) {
             ctx.textAlign = col.align;
-            const tx = col.align === 'right' ? cx + col.width - pt(5) : cx + pt(5);
-            ctx.fillText(col.label, tx, y + headerH / 2);
+            const maxHeaderW = Math.max(pt(10), col.width - cellPadX * 2);
+            const tx = col.align === 'right' ? cx + col.width - cellPadX : cx + cellPadX;
+            ctx.fillText(col.label, tx, y + headerH / 2, maxHeaderW);
             cx += col.width;
           }
           ctx.textAlign = 'left';
@@ -3248,63 +3160,81 @@ export async function generateDocumentImageExport(
           y += headerH;
         }
 
-        const descCol = cols.find((c) => c.key === 'desc') || cols[1];
         const rowPad = layout.serviceLayout === 'compact' ? pt(4) : pt(6);
+        const measureFlowCellPx = (text: string, weight: '400' | '600' = '400', sizePt = 8.5) => {
+          ctx.font = `${weight} ${pt(sizePt)}px ${sansFont}`;
+          return ctx.measureText(text).width;
+        };
 
         page.lines.forEach((rawLine, idx) => {
           const line = rawLine as (typeof docPayload.data.lines)[number];
-          const descLines = wrapForCtx(
-            line.itemDescription || '',
-            Math.max(pt(40), descCol.width - pt(10)),
-            8.5,
-            false
-          );
-          const rowH = Math.max(pt(18), Math.max(1, descLines.length) * pt(11) + rowPad * 2);
+          const cellLinesByKey = new Map<ImageExportColumnKey, { lines: string[]; secondaryStartIdx: number }>();
+          let maxLineCount = 1;
+
+          for (const col of cols) {
+            const innerW = Math.max(pt(12), col.width - cellPadX * 2);
+            if (col.key === 'sn') {
+              cellLinesByKey.set('sn', { lines: [String(line.lineNumber || idx + 1)], secondaryStartIdx: 99 });
+            } else if (col.key === 'desc') {
+              const lines = wrapForCtx(line.itemDescription || '', innerW, 8.5, false);
+              cellLinesByKey.set('desc', { lines: lines.length ? lines : [''], secondaryStartIdx: 99 });
+            } else if (col.key === 'qty') {
+              const lines = layoutImageTableCellLines(String(line.quantity), innerW, (s) => measureFlowCellPx(s, '400'));
+              cellLinesByKey.set('qty', { lines, secondaryStartIdx: 99 });
+            } else if (col.key === 'rate') {
+              const lines = layoutImageTableCellLines(fmt(line.unitPrice), innerW, (s) => measureFlowCellPx(s, '400'));
+              cellLinesByKey.set('rate', { lines, secondaryStartIdx: 99 });
+            } else if (col.key === 'disc') {
+              const lines = layoutImageTableCellLines(fmt(line.discountAmount), innerW, (s) => measureFlowCellPx(s, '400'));
+              cellLinesByKey.set('disc', { lines, secondaryStartIdx: 99 });
+            } else if (col.key === 'tax') {
+              const primaryLines = layoutImageTableCellLines(fmt(line.taxAmount), innerW, (s) => measureFlowCellPx(s, '400'));
+              const secondaryStartIdx = primaryLines.length;
+              const lines =
+                layout.serviceLayout === 'detailed'
+                  ? [
+                      ...primaryLines,
+                      ...layoutImageTableCellLines(
+                        `(${Number(line.taxRate).toFixed(1)}%)`,
+                        innerW,
+                        (s) => measureFlowCellPx(s, '400', 7.5)
+                      ),
+                    ]
+                  : primaryLines;
+              cellLinesByKey.set('tax', { lines, secondaryStartIdx });
+            } else if (col.key === 'amt') {
+              const lines = layoutImageTableCellLines(fmt(line.lineTotal), innerW, (s) => measureFlowCellPx(s, '600'));
+              cellLinesByKey.set('amt', { lines, secondaryStartIdx: 99 });
+            }
+            const count = cellLinesByKey.get(col.key)?.lines.length || 1;
+            if (count > maxLineCount) maxLineCount = count;
+          }
+
+          const rowH = Math.max(pt(18), maxLineCount * pt(11) + rowPad * 2);
 
           if (idx % 2 === 1) {
             ctx.fillStyle = '#f8fafc';
             ctx.fillRect(left, y, contentW, rowH);
           }
 
-          ctx.fillStyle = '#0f172a';
           ctx.textBaseline = 'top';
           let colX = left;
           for (const col of cols) {
-            if (col.key === 'sn') {
-              ctx.textAlign = 'left';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              ctx.fillText(String(line.lineNumber || idx + 1), colX + pt(5), y + rowPad);
-            } else if (col.key === 'desc') {
-              ctx.textAlign = 'left';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              descLines.forEach((dl, di) => {
-                ctx.fillText(dl, colX + pt(5), y + rowPad + di * pt(11));
-              });
-            } else if (col.key === 'qty') {
-              ctx.textAlign = 'right';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              ctx.fillText(String(line.quantity), colX + col.width - pt(5), y + rowPad);
-            } else if (col.key === 'rate') {
-              ctx.textAlign = 'right';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              ctx.fillText(fmt(line.unitPrice), colX + col.width - pt(5), y + rowPad);
-            } else if (col.key === 'disc') {
-              ctx.textAlign = 'right';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              ctx.fillText(fmt(line.discountAmount), colX + col.width - pt(5), y + rowPad);
-            } else if (col.key === 'tax') {
-              ctx.textAlign = 'right';
-              ctx.font = `400 ${pt(8.5)}px ${sansFont}`;
-              const taxText =
-                layout.serviceLayout === 'detailed'
-                  ? `${fmt(line.taxAmount)} (${Number(line.taxRate).toFixed(1)}%)`
-                  : fmt(line.taxAmount);
-              ctx.fillText(taxText, colX + col.width - pt(5), y + rowPad);
-            } else if (col.key === 'amt') {
-              ctx.textAlign = 'right';
-              ctx.font = `600 ${pt(8.5)}px ${sansFont}`;
-              ctx.fillText(fmt(line.lineTotal), colX + col.width - pt(5), y + rowPad);
-            }
+            const innerW = Math.max(pt(12), col.width - cellPadX * 2);
+            const cell = cellLinesByKey.get(col.key);
+            const drawX = col.align === 'right' ? colX + col.width - cellPadX : colX + cellPadX;
+            ctx.textAlign = col.align;
+            (cell?.lines || []).forEach((lineText, li) => {
+              const isSecondaryTax = col.key === 'tax' && li >= (cell?.secondaryStartIdx ?? 99);
+              ctx.fillStyle = isSecondaryTax ? '#64748b' : '#0f172a';
+              ctx.font =
+                col.key === 'amt'
+                  ? `600 ${pt(8.5)}px ${sansFont}`
+                  : isSecondaryTax
+                  ? `400 ${pt(7.5)}px ${sansFont}`
+                  : `400 ${pt(8.5)}px ${sansFont}`;
+              ctx.fillText(lineText, drawX, y + rowPad + li * pt(11), innerW);
+            });
             colX += col.width;
           }
           ctx.textAlign = 'left';
