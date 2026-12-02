@@ -219,6 +219,34 @@ export function installUnitPrismaGuard(options?: {
       } as any;
     }) as any);
 
+    vi.spyOn(prisma.companySetting, 'findMany').mockImplementation((async (args: any) => {
+      const cid = args?.where?.companyId;
+      const keyFilter = args?.where?.key;
+      const allowedKeys: Set<string> | null =
+        typeof keyFilter === 'string'
+          ? new Set([keyFilter])
+          : Array.isArray(keyFilter?.in)
+          ? new Set(keyFilter.in)
+          : null;
+
+      const results: Array<{ id: string; companyId: string; key: string; value: string }> = [];
+      for (const [composite, val] of companySettingStore.entries()) {
+        const sepIdx = composite.indexOf('::');
+        if (sepIdx < 0) continue;
+        const entryCid = composite.slice(0, sepIdx);
+        const entryKey = composite.slice(sepIdx + 2);
+        if (cid !== undefined && entryCid !== cid) continue;
+        if (allowedKeys && !allowedKeys.has(entryKey)) continue;
+        results.push({
+          id: composite,
+          companyId: entryCid,
+          key: entryKey,
+          value: val,
+        });
+      }
+      return results as any;
+    }) as any);
+
     vi.spyOn(prisma.companySetting, 'upsert').mockImplementation((async (args: any) => {
       const cid = args?.where?.companyId_key?.companyId ?? args?.create?.companyId ?? '';
       const key = args?.where?.companyId_key?.key ?? args?.create?.key ?? '';
@@ -231,6 +259,30 @@ export function installUnitPrismaGuard(options?: {
         key,
         value: val,
       } as any;
+    }) as any);
+
+    vi.spyOn(prisma.companySetting, 'deleteMany').mockImplementation((async (args: any) => {
+      const cid = args?.where?.companyId;
+      const keyFilter = args?.where?.key;
+      const allowedKeys: Set<string> | null =
+        typeof keyFilter === 'string'
+          ? new Set([keyFilter])
+          : Array.isArray(keyFilter?.in)
+          ? new Set(keyFilter.in)
+          : null;
+
+      let count = 0;
+      for (const composite of Array.from(companySettingStore.keys())) {
+        const sepIdx = composite.indexOf('::');
+        if (sepIdx < 0) continue;
+        const entryCid = composite.slice(0, sepIdx);
+        const entryKey = composite.slice(sepIdx + 2);
+        if (cid !== undefined && entryCid !== cid) continue;
+        if (allowedKeys && !allowedKeys.has(entryKey)) continue;
+        companySettingStore.delete(composite);
+        count += 1;
+      }
+      return { count } as any;
     }) as any);
   }
 

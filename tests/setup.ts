@@ -31,6 +31,19 @@ const cjsFs = cjsRequire('node:fs') as typeof fs;
 
 const DOTENV_GUARD_SYMBOL = Symbol.for('coreerp.test.dotenvGuardInstalled');
 const PRISMA_CTOR_GUARD_SYMBOL = Symbol.for('coreerp.test.prismaCtorGuarded');
+const PRISMA_INSTANCE_GUARD_SYMBOL = Symbol.for('coreerp.test.prismaInstanceGuarded');
+
+const unexpectedUnitDbCalls: string[] = [];
+
+function getUnexpectedUnitDbCalls(): string[] {
+  return [...unexpectedUnitDbCalls];
+}
+
+function consumeUnexpectedUnitDbCalls(): string[] {
+  const copy = [...unexpectedUnitDbCalls];
+  unexpectedUnitDbCalls.length = 0;
+  return copy;
+}
 
 interface FsExistsGuardState {
   originalExistsSync: typeof fs.existsSync;
@@ -56,6 +69,8 @@ export {
   withBlockedRepoDotenv,
   initializePrismaWithoutRepoDotenv,
   configureTestEnvironment,
+  getUnexpectedUnitDbCalls,
+  consumeUnexpectedUnitDbCalls,
 };
 
 /**
@@ -201,9 +216,91 @@ function withBlockedRepoDotenv<T>(
 }
 
 /**
+ * Installs a non-restorable, zero-network execution barrier on a constructed
+ * PrismaClient instance when running in DB-free isolated unit-test mode
+ * (`NODE_ENV === 'test'` and `COREERP_INTEGRATION_TEST_MODE !== 'true'`).
+ *
+ * Why this sits on `_executeRequest` / `$connect` / `$transaction` instead of
+ * `vi.spyOn(prisma.<model>, <method>)`:
+ * 1. Survives `vi.restoreAllMocks()` in test `beforeEach`/`afterEach` hooks.
+ * 2. Never interferes with `vi.spyOn(prisma.<model>, <method>)` mocks, which
+ *    intercept before `_executeRequest` is reached.
+ * 3. Never flips `.mock` checks on unmocked model delegate methods.
+ * 4. Checks `env.COREERP_INTEGRATION_TEST_MODE` at call time so integration
+ *    suites retain direct, unmodified PostgreSQL 16 access.
+ */
+function installUnitTestPrismaExecutionBarrier(
+  instance: any,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!instance || typeof instance !== 'object' || instance[PRISMA_INSTANCE_GUARD_SYMBOL]) {
+    return;
+  }
+  instance[PRISMA_INSTANCE_GUARD_SYMBOL] = true;
+
+  const isIsolatedUnitMode = () =>
+    env.NODE_ENV === 'test' && env.COREERP_INTEGRATION_TEST_MODE !== 'true';
+
+  const makeIsolationError = (operation: string) => {
+    unexpectedUnitDbCalls.push(operation);
+    return new Error(
+      `[UNIT TEST DB ISOLATION ERROR] Unexpected unmocked Prisma database operation: ${operation}. ` +
+        'Isolated unit tests must mock all database operations and must never connect to PostgreSQL.'
+    );
+  };
+
+  if (typeof instance._executeRequest === 'function') {
+    const originalExecuteRequest = instance._executeRequest.bind(instance);
+    instance._executeRequest = async (params: {
+      clientMethod?: string;
+      model?: string;
+      action?: string;
+    }) => {
+      if (!isIsolatedUnitMode()) {
+        return originalExecuteRequest(params);
+      }
+      const clientMethod =
+        params?.clientMethod ||
+        (params?.model && params?.action ? `${params.model}.${params.action}` : params?.action || 'unknown');
+
+      // Preserve the intentional baseline offline stub for rolePermission even after vi.restoreAllMocks()
+      if (clientMethod === 'rolePermission.findUnique') {
+        return null;
+      }
+      if (clientMethod === 'rolePermission.findMany') {
+        return [];
+      }
+
+      throw makeIsolationError(`prisma.${clientMethod}()`);
+    };
+  }
+
+  if (typeof instance.$connect === 'function') {
+    const originalConnect = instance.$connect.bind(instance);
+    instance.$connect = async () => {
+      if (!isIsolatedUnitMode()) {
+        return originalConnect();
+      }
+      throw makeIsolationError('prisma.$connect()');
+    };
+  }
+
+  if (typeof instance.$transaction === 'function') {
+    const originalTransaction = instance.$transaction.bind(instance);
+    instance.$transaction = async (...txArgs: any[]) => {
+      if (!isIsolatedUnitMode()) {
+        return originalTransaction(...txArgs);
+      }
+      throw makeIsolationError('prisma.$transaction()');
+    };
+  }
+}
+
+/**
  * Wraps a PrismaClient constructor idempotently via Proxy `construct` trap so
  * each `new PrismaClient(...)` call runs under a scoped, immediately restored
- * repo `.env` guard while preserving Prisma's exact prototype chain.
+ * repo `.env` guard while preserving Prisma's exact prototype chain and
+ * installing the DB-free unit-test execution barrier.
  */
 function wrapPrismaClientConstructor<T extends new (...args: any[]) => any>(
   OriginalPrismaClient: T,
@@ -220,7 +317,9 @@ function wrapPrismaClientConstructor<T extends new (...args: any[]) => any>(
       const release = installRepoDotenvFsGuard(repoRoot, fsModule, env);
       try {
         const effectiveNewTarget = newTarget === GuardedPrismaClient ? target : newTarget;
-        return Reflect.construct(target, args, effectiveNewTarget);
+        const instance = Reflect.construct(target, args, effectiveNewTarget);
+        installUnitTestPrismaExecutionBarrier(instance, env);
+        return instance;
       } finally {
         release();
       }
@@ -561,8 +660,25 @@ async function ensureRolePermissionStub(): Promise<void> {
 }
 
 beforeAll(ensureRolePermissionStub);
-beforeEach(ensureRolePermissionStub);
-afterEach(ensureRolePermissionStub);
+beforeEach(async () => {
+  unexpectedUnitDbCalls.length = 0;
+  await ensureRolePermissionStub();
+});
+afterEach(async () => {
+  const leakedCalls = consumeUnexpectedUnitDbCalls();
+  await ensureRolePermissionStub();
+  if (
+    process.env.NODE_ENV === 'test' &&
+    process.env.COREERP_INTEGRATION_TEST_MODE !== 'true' &&
+    leakedCalls.length > 0
+  ) {
+    const uniqueOps = Array.from(new Set(leakedCalls)).join(', ');
+    throw new Error(
+      `[UNIT TEST DB ISOLATION ERROR] Test attempted ${leakedCalls.length} unmocked Prisma database operation(s): ${uniqueOps}. ` +
+        'Mock all Prisma delegates or service boundaries explicitly so unit tests never reach PostgreSQL.'
+    );
+  }
+});
 
 
 

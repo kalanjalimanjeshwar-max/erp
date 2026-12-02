@@ -494,7 +494,9 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
         return Promise.resolve({ ...companyRecord, ...args.data });
       }) as never);
       vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null as never);
+      vi.spyOn(prisma.companySetting, 'findMany').mockResolvedValue([] as never);
       vi.spyOn(prisma.companySetting, 'upsert').mockResolvedValue({} as never);
+      vi.spyOn(prisma.currencyConfig, 'findUnique').mockResolvedValue(null as never);
       vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as never);
 
       // Existing legacy client call without structured address fields: must NOT overwrite structured columns
@@ -737,6 +739,8 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
         return Promise.resolve(rec);
       }) as never);
       vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null as never);
+      vi.spyOn(prisma.companySetting, 'findMany').mockResolvedValue([] as never);
+      vi.spyOn(prisma.currencyConfig, 'findUnique').mockResolvedValue(null as never);
       vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as never);
 
       // ADMIN uploading PAYMENT_QR stages file and creates PENDING request (does not activate immediately)
@@ -895,7 +899,9 @@ describe('CoreERP Safe Invoice Print & Export Enhancements', () => {
       // Server DocumentExportService backward-compatible call (without new optional fields)
       vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
       vi.spyOn(CompanyService, 'getProfile').mockResolvedValue(profile);
+      vi.spyOn(CompanyService, 'getCompanyBankDetailsForExport').mockResolvedValue(null);
       vi.spyOn(CompanyBankAccountService, 'listBankAccounts').mockResolvedValue([]);
+      vi.spyOn(BrandingAssetService, 'getDocumentSnapshot').mockResolvedValue(null);
       vi.spyOn(BrandingAssetService, 'resolveExportImageBuffer').mockResolvedValue(null);
       vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as never);
 

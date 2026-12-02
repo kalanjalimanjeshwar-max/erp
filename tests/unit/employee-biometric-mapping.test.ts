@@ -127,6 +127,11 @@ describe('Employee Biometric Enrollment Mapping, Activation & Targeted Reconcili
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(AuditService, 'log').mockResolvedValue(undefined);
+    vi.spyOn(prisma.company, 'findUnique').mockImplementation((async (args: any) => ({
+      id: args?.where?.id ?? companyAlphaId,
+      timezone: 'Asia/Kolkata',
+      currency: 'INR',
+    })) as any);
     vi.spyOn(prisma, '$queryRaw').mockResolvedValue([] as any);
     vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => {
       if (typeof cb === 'function') {

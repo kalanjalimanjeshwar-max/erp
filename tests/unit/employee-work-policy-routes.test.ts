@@ -498,6 +498,8 @@ describe('Employee APIs, Work Policy Endpoints, RBAC, Tenant Isolation & Company
         return upserts.map((u) => ({ key: u.key, value: u.value }));
       }) as any);
 
+      vi.spyOn(prisma.currencyConfig, 'findUnique').mockResolvedValue(null as any);
+
       vi.spyOn(prisma, '$transaction').mockImplementation((async (cb: any) => cb(prisma)) as any);
 
       vi.spyOn(prisma.company, 'update').mockResolvedValue({

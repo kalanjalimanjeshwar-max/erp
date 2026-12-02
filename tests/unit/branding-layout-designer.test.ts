@@ -907,6 +907,7 @@ describe('CoreERP Company Branding Asset Manager & Visual Document Layout Design
       const sealBuf = makeValidPngBuffer(120, 120, 0x44);
       const sigBuf = makeValidPngBuffer(200, 64, 0x66);
       vi.spyOn(CompanyService, 'getProfile').mockResolvedValue(profile);
+      vi.spyOn(CompanyService, 'getCompanyBankDetailsForExport').mockResolvedValue(null);
       vi.spyOn(BrandingAssetService, 'getDocumentSnapshot').mockResolvedValue(null);
       vi.spyOn(BrandingAssetService, 'resolveExportImageBuffer').mockImplementation(
         async (_cid, url) => {

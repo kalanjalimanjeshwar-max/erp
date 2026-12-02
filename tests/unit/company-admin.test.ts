@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { prisma } from '../../src/server/db/client.js';
 import { CompanyService } from '../../src/server/services/company.service.js';
 import { AuthUser } from '../../src/shared/types.ts';
 
@@ -13,6 +14,10 @@ describe('Company Administration & Logo Security Tests', () => {
     isActive: true,
     tokenVersion: 1,
   };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it('should reject dangerous javascript: or data: URIs in logoUrl', async () => {
     // Malicious XSS vector in logo URL
@@ -36,30 +41,27 @@ describe('Company Administration & Logo Security Tests', () => {
   });
 
   it('should accept valid HTTPS URLs or clean relative asset paths for logo', async () => {
-    // We test that validation passes before hitting the database
-    // (In offline unit test without live DB, Prisma error indicates validation succeeded)
-    try {
-      await CompanyService.updateProfile(actor, {
+    // Mock company lookup so we prove URL validation succeeds and reaches DB lookup cleanly without real DB I/O
+    const findCompanySpy = vi.spyOn(prisma.company, 'findUnique').mockResolvedValue(null as any);
+
+    await expect(
+      CompanyService.updateProfile(actor, {
         name: 'Safe Corp',
         timezone: 'UTC',
         currency: 'USD',
         logoUrl: 'https://images.example.com/branding/logo.png',
-      });
-    } catch (err: unknown) {
-      // Must not fail with URL validation error
-      expect((err as Error).message).not.toMatch(/Invalid logo URL|Dangerous URL scheme/);
-    }
+      })
+    ).rejects.toThrowError(/Company not found/i);
 
-    try {
-      await CompanyService.updateProfile(actor, {
+    await expect(
+      CompanyService.updateProfile(actor, {
         name: 'Safe Corp',
         timezone: 'UTC',
         currency: 'USD',
         logoUrl: '/assets/logos/corporate-header.png',
-      });
-    } catch (err: unknown) {
-      // Must not fail with URL validation error
-      expect((err as Error).message).not.toMatch(/Invalid logo URL|Dangerous URL scheme/);
-    }
+      })
+    ).rejects.toThrowError(/Company not found/i);
+
+    expect(findCompanySpy).toHaveBeenCalledTimes(2);
   });
 });

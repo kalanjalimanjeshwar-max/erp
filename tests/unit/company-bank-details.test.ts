@@ -439,6 +439,22 @@ describe('Single Company Bank Details — End-to-End Unit Verification', () => {
       return settingsStore.get(makeKey(k.companyId, k.key)) || null;
     }) as any);
 
+    vi.spyOn(prisma.companySetting, 'findMany').mockImplementation((async (args: any) => {
+      const where = args?.where ?? {};
+      const cid = where.companyId as string | undefined;
+      const keyFilter = where.key as string | { in?: string[] } | undefined;
+      const results: Array<{ companyId: string; key: string; value: string; updatedAt: Date }> = [];
+      for (const rec of settingsStore.values()) {
+        if (cid && rec.companyId !== cid) continue;
+        if (typeof keyFilter === 'string' && rec.key !== keyFilter) continue;
+        if (keyFilter && typeof keyFilter === 'object' && Array.isArray(keyFilter.in) && !keyFilter.in.includes(rec.key)) {
+          continue;
+        }
+        results.push(rec);
+      }
+      return results;
+    }) as any);
+
     vi.spyOn(prisma.companySetting, 'upsert').mockImplementation((async (args: any) => {
       const k = args?.where?.companyId_key;
       const rec = {

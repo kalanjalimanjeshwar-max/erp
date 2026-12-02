@@ -461,6 +461,10 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
   describe('Requirement 2: Unauthorized mutation rejection', () => {
     it('should reject requests when actor does not belong to authorized context', async () => {
       const invalidActor = { ...mockActor, companyId: '' };
+      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue(null as any);
+      vi.spyOn(prisma, '$transaction').mockRejectedValue(
+        new Error('Foreign key constraint failed on field: companyId')
+      );
 
       await expect(
         CompanyBankAccountService.createBankAccount(invalidActor, {
@@ -776,7 +780,9 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
 
       vi.spyOn(prisma.companyBankAccount, 'count').mockResolvedValue(2);
       vi.spyOn(prisma.companyBankAccount, 'findMany').mockResolvedValue(mockRecords as any);
-      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({ companyBankAccount: prisma.companyBankAccount })
+      );
 
       const updateSpy = vi.spyOn(prisma.companyBankAccount, 'update').mockResolvedValue({} as any);
 
@@ -880,7 +886,9 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
           upiId: null,
         },
       ] as any);
-      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({ companyBankAccount: prisma.companyBankAccount })
+      );
 
       vi.spyOn(prisma.companyBankAccount, 'update').mockRejectedValue(new Error('DB Connection Dropped'));
 
@@ -898,6 +906,10 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
   // --------------------------------------------------------------------------
   describe('Requirement 22: Transaction rollback', () => {
     it('should roll back all operations if an error occurs during default account creation', async () => {
+      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({
+        id: mockActor.companyId,
+        currency: 'USD',
+      } as any);
       vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => {
         const txMock = {
           companyBankAccount: {

@@ -20,9 +20,15 @@ import {
   restoreRepoDotenvFsGuard,
   withBlockedRepoDotenv,
   initializePrismaWithoutRepoDotenv,
+  getUnexpectedUnitDbCalls,
+  consumeUnexpectedUnitDbCalls,
 } from '../setup.js';
-import { validateIsolatedUnitDbEnv } from '../helpers/unit-prisma-guard.js';
 import {
+  validateIsolatedUnitDbEnv,
+  installUnitPrismaGuard,
+} from '../helpers/unit-prisma-guard.js';
+import {
+  prisma,
   createPrismaClient,
   resetPrismaClientForTesting,
 } from '../../src/server/db/client.js';
@@ -691,5 +697,95 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
         expect(source).toContain('expect(process.env.DATABASE_URL).toBeUndefined();');
       }
     );
+  });
+
+  describe('7. Unit-Test Prisma Execution Barrier & In-Memory CompanySetting Guard', () => {
+    it('immediately blocks unmocked Prisma operations even after vi.restoreAllMocks() and records them for afterEach enforcement', async () => {
+      vi.restoreAllMocks();
+      delete process.env.COREERP_INTEGRATION_TEST_MODE;
+      process.env.NODE_ENV = 'test';
+
+      const startedAt = Date.now();
+      await expect(
+        prisma.companySetting.findUnique({
+          where: { companyId_key: { companyId: 'comp-barrier-test', key: 'BANK_DETAILS_V1' } },
+        })
+      ).rejects.toThrow(/\[UNIT TEST DB ISOLATION ERROR\].*prisma\.companySetting\.findUnique/);
+      const elapsedMs = Date.now() - startedAt;
+
+      // Must fail immediately in-process without attempting TCP socket connect to PostgreSQL
+      expect(elapsedMs).toBeLessThan(250);
+      expect(getUnexpectedUnitDbCalls()).toContain('prisma.companySetting.findUnique()');
+
+      // Drain recorded unexpected calls so this test's intentional probe does not trip afterEach
+      const drained = consumeUnexpectedUnitDbCalls();
+      expect(drained).toContain('prisma.companySetting.findUnique()');
+      expect(getUnexpectedUnitDbCalls()).toEqual([]);
+
+      // Baseline rolePermission offline stubs survive vi.restoreAllMocks() without triggering unexpected DB calls
+      vi.restoreAllMocks();
+      const rolePerm = await prisma.rolePermission.findUnique({
+        where: {
+          companyId_role_module_action: {
+            companyId: 'comp-barrier-test',
+            role: 'ADMIN',
+            module: 'INVOICES',
+            action: 'VIEW',
+          },
+        },
+      });
+      const rolePerms = await prisma.rolePermission.findMany({
+        where: { companyId: 'comp-barrier-test' },
+      });
+      expect(rolePerm).toBeNull();
+      expect(rolePerms).toEqual([]);
+      expect(getUnexpectedUnitDbCalls()).toEqual([]);
+    });
+
+    it('supports in-memory companySetting findUnique, findMany, upsert, and deleteMany in installUnitPrismaGuard', async () => {
+      const guard = installUnitPrismaGuard();
+      try {
+        await prisma.companySetting.upsert({
+          where: { companyId_key: { companyId: 'comp-g1', key: 'KEY_A' } },
+          create: { companyId: 'comp-g1', key: 'KEY_A', value: 'val-a' },
+          update: { value: 'val-a' },
+        });
+        await prisma.companySetting.upsert({
+          where: { companyId_key: { companyId: 'comp-g1', key: 'KEY_B' } },
+          create: { companyId: 'comp-g1', key: 'KEY_B', value: 'val-b' },
+          update: { value: 'val-b' },
+        });
+        await prisma.companySetting.upsert({
+          where: { companyId_key: { companyId: 'comp-g2', key: 'KEY_A' } },
+          create: { companyId: 'comp-g2', key: 'KEY_A', value: 'other-tenant' },
+          update: { value: 'other-tenant' },
+        });
+
+        const single = await prisma.companySetting.findUnique({
+          where: { companyId_key: { companyId: 'comp-g1', key: 'KEY_A' } },
+        });
+        expect(single?.value).toBe('val-a');
+
+        const filtered = await prisma.companySetting.findMany({
+          where: { companyId: 'comp-g1', key: { in: ['KEY_A', 'KEY_C'] } },
+        });
+        expect(filtered).toHaveLength(1);
+        expect(filtered[0].key).toBe('KEY_A');
+
+        const deleted = await prisma.companySetting.deleteMany({
+          where: { companyId: 'comp-g1', key: 'KEY_A' },
+        });
+        expect(deleted.count).toBe(1);
+
+        const remaining = await prisma.companySetting.findMany({
+          where: { companyId: 'comp-g1' },
+        });
+        expect(remaining.map((r) => r.key)).toEqual(['KEY_B']);
+        expect(guard.companySettingStore.size).toBe(2);
+        expect(getUnexpectedUnitDbCalls()).toEqual([]);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
   });
 });
