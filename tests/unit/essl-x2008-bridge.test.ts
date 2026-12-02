@@ -3968,6 +3968,8 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
     const regressionTempCleanups: Array<() => void> = [];
 
     afterEach(() => {
+      vi.clearAllTimers();
+      vi.useRealTimers();
       while (regressionTempCleanups.length > 0) {
         const fn = regressionTempCleanups.pop();
         fn?.();
@@ -3989,6 +3991,9 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
     }
 
     it('REG-1: defers punch poll fired during active User Sync in FULL mode and resumes exactly once after User Sync completes', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-02T04:00:00.000Z'));
+
       const dirs = makeRegressionTempDirs();
       regressionTempCleanups.push(dirs.cleanup);
 
@@ -4004,27 +4009,24 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
       let maxConcurrentDeviceSessions = 0;
       let userSyncJobClaimed = false;
       let userSyncGateUsed = false;
+      let userSyncActive = false;
+      let checkpointDuringSubmit: {
+        lastSyncedPunchTimeIso: string | null;
+        pendingQueueLength: number;
+      } | null = null;
 
-      let markUserSyncStarted!: () => void;
-      const userSyncStarted = new Promise<void>((resolve) => {
-        markUserSyncStarted = resolve;
-      });
-      let releaseUserSync!: () => void;
+      let releaseUserSync = () => {};
       const userSyncGate = new Promise<void>((resolve) => {
         releaseUserSync = resolve;
-      });
-
-      let markDeferredPollSubmitted!: () => void;
-      const deferredPollSubmitted = new Promise<void>((resolve) => {
-        markDeferredPollSubmitted = resolve;
       });
 
       const getAttendanceLogs = vi.fn().mockImplementation(async () => [...deviceLogs]);
       const getUsers = vi.fn().mockImplementation(async () => {
         if (userSyncJobClaimed && !userSyncGateUsed) {
           userSyncGateUsed = true;
-          markUserSyncStarted();
+          userSyncActive = true;
           await userSyncGate;
+          userSyncActive = false;
         }
         return [{ uid: 1, enrollmentId: '101', name: 'Asha Rao', cardNo: '1001' }];
       });
@@ -4051,7 +4053,15 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
       });
 
       const submitPunches = vi.fn().mockImplementation(async (_apiKey, _serial, punches) => {
-        markDeferredPollSubmitted();
+        // Capture persisted checkpoint state BEFORE CoreERP acknowledges the batch
+        const cpBeforeAck = new CheckpointStore(dirs.dataDir).getTerminal(
+          'essl-x2008-main',
+          'NFZ8252800275'
+        );
+        checkpointDuringSubmit = {
+          lastSyncedPunchTimeIso: cpBeforeAck.lastSyncedPunchTimeIso,
+          pendingQueueLength: cpBeforeAck.pendingQueue.length,
+        };
         return {
           success: true,
           totalReceived: punches.length,
@@ -4104,10 +4114,10 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
           bridgeHost: 'TEST-OVERLAP-HOST',
           bridgeVersion: '1.0.0',
           syncMode: 'FULL',
-          pollIntervalMs: 200,
+          pollIntervalMs: 1000,
           heartbeatIntervalMs: 60000,
           deviceHealthCheckIntervalMs: 60000,
-          jobPollIntervalMs: 15,
+          jobPollIntervalMs: 100,
           connectTimeoutMs: 5000,
           maxBackoffMs: 120000,
           batchSize: 50,
@@ -4147,64 +4157,85 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
         nowProvider: () => new Date('2026-12-02T04:00:00.000Z'),
       });
 
-      await runner.start();
+      try {
+        await runner.start();
 
-      // Wait until the claimed User Sync job is actively executing against the device
-      await userSyncStarted;
+        // Flush startup poll microtasks without advancing fake clock
+        await vi.advanceTimersByTimeAsync(0);
+        expect(getAttendanceLogs).toHaveBeenCalledTimes(1);
+        expect(submitPunches).not.toHaveBeenCalled();
 
-      // Record a new eligible current-day punch while User Sync is still in flight
-      deviceLogs.push({
-        uid: 1,
-        userEnrollmentId: '101',
-        localDateTime: { year: 2026, month: 12, day: 2, hour: 9, minute: 30, second: 0 },
-        verifyCode: 1,
-        verifyType: 'FINGERPRINT',
-        inOutCode: 0,
-        inOutMode: 'CHECK_IN',
-        workCode: 0,
-        recordSequence: 1,
-      });
+        // Advance to jobPollIntervalMs (100ms) so the claimed User Sync job begins executing
+        await vi.advanceTimersByTimeAsync(100);
+        expect(userSyncActive).toBe(true);
+        expect(runner.getStatusSnapshot().terminals[0].userSyncJobStatus).toBe('RUNNING');
 
-      // Hold User Sync open past pollIntervalMs (200ms) so the periodic poll timer fires during inFlightUserSync
-      await new Promise((r) => setTimeout(r, 270));
+        // Record a new eligible current-day punch while User Sync is active
+        deviceLogs.push({
+          uid: 1,
+          userEnrollmentId: '101',
+          localDateTime: { year: 2026, month: 12, day: 2, hour: 9, minute: 30, second: 0 },
+          verifyCode: 1,
+          verifyType: 'FINGERPRINT',
+          inOutCode: 0,
+          inOutMode: 'CHECK_IN',
+          workCode: 0,
+          recordSequence: 1,
+        });
 
-      // No concurrent punch poll may run while User Sync is in flight (only startup poll #1 ran)
-      expect(getAttendanceLogs).toHaveBeenCalledTimes(1);
-      expect(submitPunches).not.toHaveBeenCalled();
+        // Advance past pollIntervalMs (1000ms) while User Sync is still active
+        await vi.advanceTimersByTimeAsync(1000);
 
-      // Release User Sync: executeClaimedUserSyncJob() must resume the deferred poll immediately and exactly once
-      releaseUserSync();
+        // No concurrent punch poll or device session may run while User Sync is active
+        expect(userSyncActive).toBe(true);
+        expect(getAttendanceLogs).toHaveBeenCalledTimes(1);
+        expect(submitPunches).not.toHaveBeenCalled();
+        expect(maxConcurrentDeviceSessions).toBe(1);
 
-      await Promise.race([
-        deferredPollSubmitted,
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error('Deferred punch poll did not resume after User Sync completed.')),
-            1000
-          )
-        ),
-      ]);
+        // Release User Sync and flush immediate microtasks (0ms elapsed): deferred poll must resume immediately and once
+        releaseUserSync();
+        await vi.advanceTimersByTimeAsync(0);
 
-      // Give microtasks/finally a brief window without crossing another 200ms poll interval, then stop cleanly
-      await new Promise((r) => setTimeout(r, 40));
-      await runner.stop(1000);
+        expect(userSyncActive).toBe(false);
+        expect(getAttendanceLogs).toHaveBeenCalledTimes(2);
+        expect(submitPunches).toHaveBeenCalledTimes(1);
 
-      const claimedUserSyncCalls = syncUsers.mock.calls.filter(
-        ([, , payload]) => payload?.jobId === 'job-overlap-resume-1'
-      );
-      expect(claimedUserSyncCalls).toHaveLength(1);
-      // 1 startup poll + exactly 1 deferred poll resumed after User Sync completion
-      expect(getAttendanceLogs).toHaveBeenCalledTimes(2);
-      expect(submitPunches).toHaveBeenCalledTimes(1);
-      expect(maxConcurrentDeviceSessions).toBe(1);
-      expect(runner.getStatusSnapshot().terminals[0].punchSyncBlocked).toBe(false);
+        // Advance partway into the next poll interval (500ms < 1000ms) to confirm no duplicate deferred poll or timer fired
+        await vi.advanceTimersByTimeAsync(500);
+        expect(getAttendanceLogs).toHaveBeenCalledTimes(2);
+        expect(submitPunches).toHaveBeenCalledTimes(1);
 
-      const cpAfter = new CheckpointStore(dirs.dataDir).getTerminal(
-        'essl-x2008-main',
-        'NFZ8252800275'
-      );
-      expect(cpAfter.lastSyncedPunchTimeIso).toBe('2026-12-02T04:00:00.000Z');
-      expect(cpAfter.pendingQueue).toHaveLength(0);
+        await runner.stop(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+
+        const claimedUserSyncCalls = syncUsers.mock.calls.filter(
+          ([, , payload]) => payload?.jobId === 'job-overlap-resume-1'
+        );
+        expect(claimedUserSyncCalls).toHaveLength(1);
+        expect(maxConcurrentDeviceSessions).toBe(1);
+        expect(runner.getStatusSnapshot().terminals[0].punchSyncBlocked).toBe(false);
+
+        // Checkpoint watermark must NOT have advanced before CoreERP acknowledged submitPunches
+        expect(checkpointDuringSubmit).toEqual({
+          lastSyncedPunchTimeIso: '2026-12-01T18:30:00.000Z',
+          pendingQueueLength: 1,
+        });
+
+        // After acknowledgement, checkpoint advances and pending queue is empty
+        const cpAfter = new CheckpointStore(dirs.dataDir).getTerminal(
+          'essl-x2008-main',
+          'NFZ8252800275'
+        );
+        expect(cpAfter.lastSyncedPunchTimeIso).toBe('2026-12-02T04:00:00.000Z');
+        expect(cpAfter.pendingQueue).toHaveLength(0);
+      } finally {
+        releaseUserSync();
+        await runner.stop(0);
+        await vi.advanceTimersByTimeAsync(0);
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
     });
 
     it('REG-2: loadBridgeConfig treats blank/whitespace BRIDGE_SYNC_MODE as unset, preserves env precedence, keeps USER_SYNC_ONLY default, and rejects invalid values', () => {
@@ -4232,8 +4263,13 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
         fs.writeFileSync(path.join(dirs.root, 'bridge.config.json'), JSON.stringify(cfg), 'utf8');
       };
 
+      const prevEnvConfigPath = process.env.BRIDGE_CONFIG_PATH;
       const prevEnvSyncMode = process.env.BRIDGE_SYNC_MODE;
       try {
+        // Ensure test-created temporary bridge.config.json is the sole configuration source
+        delete process.env.BRIDGE_CONFIG_PATH;
+        delete process.env.BRIDGE_SYNC_MODE;
+
         // 1. Non-empty env BRIDGE_SYNC_MODE=FULL overrides file USER_SYNC_ONLY and FULL
         writeConfigFile('USER_SYNC_ONLY');
         process.env.BRIDGE_SYNC_MODE = 'FULL';
@@ -4284,6 +4320,11 @@ describe('eSSL X2008 Biometric LAN Bridge & CoreERP Integration', () => {
         process.env.BRIDGE_SYNC_MODE = '  AUTO  ';
         expect(() => loadBridgeConfig(dirs.root)).toThrowError(/Invalid bridge syncMode/i);
       } finally {
+        if (prevEnvConfigPath === undefined) {
+          delete process.env.BRIDGE_CONFIG_PATH;
+        } else {
+          process.env.BRIDGE_CONFIG_PATH = prevEnvConfigPath;
+        }
         if (prevEnvSyncMode === undefined) {
           delete process.env.BRIDGE_SYNC_MODE;
         } else {
