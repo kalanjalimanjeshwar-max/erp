@@ -315,7 +315,6 @@ export const EssPayslipVoucherContent: React.FC<EssPayslipVoucherContentProps> =
   const { lopDeduction, otherDeductions, totalDeductions } = computeEssPayslipDeductionSummary(payslip);
   const breakdown = payslip.reconciliationBreakdown;
   const currency = breakdown?.currency || baseCurrency;
-  const overtimeVal = Number(payslip.overtimePay) || 0;
 
   return (
     <div className="space-y-5">
@@ -356,17 +355,6 @@ export const EssPayslipVoucherContent: React.FC<EssPayslipVoucherContentProps> =
             <span>Allowances:</span>
             <span className="font-mono text-emerald-400">
               +{formatMoney(payslip.allowances, currency, { decimals: roundingPrecision })}
-            </span>
-          </div>
-          <div className="flex justify-between text-slate-400">
-            <div>
-              <span>Overtime Pay:</span>
-              {overtimeVal === 0 && (
-                <span className="block text-[10px] text-slate-500">0.00 (Extra Time is not paid as OT)</span>
-              )}
-            </div>
-            <span className="font-mono text-emerald-400">
-              +{formatMoney(payslip.overtimePay, currency, { decimals: roundingPrecision })}
             </span>
           </div>
           <div className="pt-2 border-t border-slate-800 flex justify-between font-bold text-slate-200">
@@ -756,11 +744,11 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
             employeeName: currentUser.fullName || 'Preview Employee',
             basicSalary: '3500.00',
             allowances: '500.00',
-            overtimePay: '120.00',
-            grossSalary: '4120.00',
+            overtimePay: '0.00',
+            grossSalary: '4000.00',
             deductions: '0.00',
             lossOfPayDeduction: '0.00',
-            netSalary: '4120.00',
+            netSalary: '4000.00',
             status: 'APPROVED',
             paymentMethod: 'BANK_TRANSFER',
             paymentDate: '2026-01-31',

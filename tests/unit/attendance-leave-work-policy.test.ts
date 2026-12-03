@@ -1498,5 +1498,483 @@ describe('P2-7: AttendanceService.getWorkingHoursSummary Timezone Formatting & E
   });
 });
 
+describe('Short Time Rounding Consistency Regression Suite (RT-1 through RT-4)', () => {
+  const companyId = 'comp-rt-short-1';
+  const employeeId = 'emp-rt-short-1';
+
+  const adminActor: AuthUser = {
+    id: 'user-admin-rt-short',
+    userId: 'user-admin-rt-short',
+    companyId,
+    email: 'admin@rt-short.local',
+    fullName: 'Short Time Regression Admin',
+    role: 'ADMIN',
+    isActive: true,
+    tokenVersion: 1,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ timezone: 'UTC' } as any);
+    vi.spyOn(prisma.leaveType, 'findMany').mockResolvedValue([
+      { id: 'lt-rt-1', code: 'AL', name: 'Annual', isPaid: true, defaultAllowance: 15, isActive: true },
+    ] as any);
+    vi.spyOn(prisma.leaveRequest, 'findMany').mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const mockConstantEmployeeAndPolicy = (fixedSalary: string, dailyWorkingHours: number) => {
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue({
+      id: employeeId,
+      companyId,
+      fullName: 'Short Time Employee',
+      employeeCode: 'EMP-RT-SHORT',
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours,
+      monthlyLeaveAllowance: 2,
+      salaryRevisions: [
+        {
+          fixedSalary,
+          effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+          effectiveTo: null,
+        },
+      ],
+    } as any);
+
+    vi.spyOn((prisma as any).employeeWorkPolicyRevision, 'findMany').mockResolvedValue([
+      {
+        id: 'wpr-rt-const',
+        companyId,
+        employeeId,
+        shiftId: null,
+        shift: null,
+        dailyWorkingHours,
+        monthlyLeaveAllowance: 2,
+        effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+        createdAt: new Date('2025-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2025-01-01T00:00:00.000Z'),
+      },
+    ]);
+  };
+
+  it.each([
+    { shortMinutes: 1, expectedHours: 0.02, expectedDeduction: '2.08' },
+    { shortMinutes: 7, expectedHours: 0.12, expectedDeduction: '14.58' },
+    { shortMinutes: 20, expectedHours: 0.33, expectedDeduction: '41.67' },
+    { shortMinutes: 40, expectedHours: 0.67, expectedDeduction: '83.33' },
+    { shortMinutes: 59, expectedHours: 0.98, expectedDeduction: '122.92' },
+  ])(
+    'RT-1: single-bucket exact-minute deduction for $shortMinutes short minute(s) matches daily breakdown ($expectedDeduction) while keeping 2-decimal display hours ($expectedHours)',
+    async ({ shortMinutes, expectedHours, expectedDeduction }) => {
+      mockConstantEmployeeAndPolicy('30000.00', 8);
+
+      vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+        {
+          id: `att-rt1-${shortMinutes}`,
+          workDate: new Date('2026-11-10T00:00:00.000Z'),
+          checkIn: new Date('2026-11-10T09:00:00.000Z'),
+          checkOut: new Date('2026-11-10T17:00:00.000Z'),
+          actualWorkedMinutes: 480 - shortMinutes,
+          hasIncompletePunch: false,
+          punchPairsCount: 1,
+          status: 'PRESENT',
+          shift: null,
+        },
+      ] as any);
+
+      const summary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+        employeeId,
+        year: 2026,
+        month: 11,
+      });
+
+      expect(summary.shortTimeMinutes).toBe(shortMinutes);
+      expect(summary.shortTimeHours).toBe(expectedHours);
+      expect(summary.deductibleShortHours).toBe(expectedHours);
+      expect(summary.shortHoursDeduction).toBe(expectedDeduction);
+      expect(summary.totalSalaryDeductions).toBe(expectedDeduction);
+      expect(summary.shortTimeDailyBreakdown).toHaveLength(1);
+      expect(summary.shortTimeDailyBreakdown?.[0]).toMatchObject({
+        workDate: '2026-11-10',
+        requiredMinutes: 480,
+        actualWorkedMinutes: 480 - shortMinutes,
+        shortMinutes,
+        hourlyRate: '125.00',
+        deductionAmount: expectedDeduction,
+      });
+    }
+  );
+
+  it('RT-2A: aggregates 3 days x 20m short at 30,000/mo (8h/day) to exact 125.00 monthly total while daily rows display 41.67 each (sum 125.01)', async () => {
+    mockConstantEmployeeAndPolicy('30000.00', 8);
+
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+      {
+        id: 'att-rt2a-1',
+        workDate: new Date('2026-11-05T00:00:00.000Z'),
+        checkIn: new Date('2026-11-05T09:00:00.000Z'),
+        checkOut: new Date('2026-11-05T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt2a-2',
+        workDate: new Date('2026-11-06T00:00:00.000Z'),
+        checkIn: new Date('2026-11-06T09:00:00.000Z'),
+        checkOut: new Date('2026-11-06T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt2a-3',
+        workDate: new Date('2026-11-07T00:00:00.000Z'),
+        checkIn: new Date('2026-11-07T09:00:00.000Z'),
+        checkOut: new Date('2026-11-07T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const summary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId,
+      year: 2026,
+      month: 11,
+    });
+
+    expect(summary.shortTimeMinutes).toBe(60);
+    expect(summary.shortTimeHours).toBe(1);
+    expect(summary.deductibleShortHours).toBe(1);
+    expect(summary.shortHoursDeduction).toBe('125.00');
+    expect(summary.shortTimeDailyBreakdown?.map((d) => d.deductionAmount)).toEqual([
+      '41.67',
+      '41.67',
+      '41.67',
+    ]);
+  });
+
+  it('RT-2B: aggregates 3 days x 10m short at 4,800/mo (8h/day) to exact 10.00 monthly total while daily rows display 3.33 each (sum 9.99)', async () => {
+    mockConstantEmployeeAndPolicy('4800.00', 8);
+
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+      {
+        id: 'att-rt2b-1',
+        workDate: new Date('2026-11-05T00:00:00.000Z'),
+        checkIn: new Date('2026-11-05T09:00:00.000Z'),
+        checkOut: new Date('2026-11-05T16:50:00.000Z'),
+        actualWorkedMinutes: 470,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt2b-2',
+        workDate: new Date('2026-11-06T00:00:00.000Z'),
+        checkIn: new Date('2026-11-06T09:00:00.000Z'),
+        checkOut: new Date('2026-11-06T16:50:00.000Z'),
+        actualWorkedMinutes: 470,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt2b-3',
+        workDate: new Date('2026-11-07T00:00:00.000Z'),
+        checkIn: new Date('2026-11-07T09:00:00.000Z'),
+        checkOut: new Date('2026-11-07T16:50:00.000Z'),
+        actualWorkedMinutes: 470,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const summary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId,
+      year: 2026,
+      month: 11,
+    });
+
+    expect(summary.shortTimeMinutes).toBe(30);
+    expect(summary.shortTimeHours).toBe(0.5);
+    expect(summary.deductibleShortHours).toBe(0.5);
+    expect(summary.shortHoursDeduction).toBe('10.00');
+    expect(summary.shortTimeDailyBreakdown?.map((d) => d.deductionAmount)).toEqual([
+      '3.33',
+      '3.33',
+      '3.33',
+    ]);
+  });
+
+  it('RT-3: produces consistent exact-minute deductions across single-bucket and multi-bucket mid-month WorkPolicy revisions (8h -> 6h at 30,000/mo)', async () => {
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue({
+      id: employeeId,
+      companyId,
+      fullName: 'Policy Change Employee',
+      employeeCode: 'EMP-RT3',
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours: 6,
+      monthlyLeaveAllowance: 2,
+      salaryRevisions: [
+        {
+          fixedSalary: '30000.00',
+          effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+          effectiveTo: null,
+        },
+      ],
+    } as any);
+
+    vi.spyOn((prisma as any).employeeWorkPolicyRevision, 'findMany').mockResolvedValue([
+      {
+        id: 'wpr-rt3-1',
+        companyId,
+        employeeId,
+        shiftId: null,
+        shift: null,
+        dailyWorkingHours: 8,
+        monthlyLeaveAllowance: 2,
+        effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+        effectiveTo: new Date('2026-11-15T00:00:00.000Z'),
+        createdAt: new Date('2025-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2025-01-01T00:00:00.000Z'),
+      },
+      {
+        id: 'wpr-rt3-2',
+        companyId,
+        employeeId,
+        shiftId: null,
+        shift: null,
+        dailyWorkingHours: 6,
+        monthlyLeaveAllowance: 2,
+        effectiveFrom: new Date('2026-11-16T00:00:00.000Z'),
+        effectiveTo: null,
+        createdAt: new Date('2026-11-16T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-16T00:00:00.000Z'),
+      },
+    ]);
+
+    // Subcase A: single active short bucket (20m @ 8h/day) + 0m short day in 6h/day policy
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValueOnce([
+      {
+        id: 'att-rt3a-1',
+        workDate: new Date('2026-11-10T00:00:00.000Z'),
+        checkIn: new Date('2026-11-10T09:00:00.000Z'),
+        checkOut: new Date('2026-11-10T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt3a-2',
+        workDate: new Date('2026-11-20T00:00:00.000Z'),
+        checkIn: new Date('2026-11-20T09:00:00.000Z'),
+        checkOut: new Date('2026-11-20T15:00:00.000Z'),
+        actualWorkedMinutes: 360,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const singleBucketSummary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId,
+      year: 2026,
+      month: 11,
+    });
+
+    expect(singleBucketSummary.shortTimeMinutes).toBe(20);
+    expect(singleBucketSummary.shortTimeHours).toBe(0.33);
+    expect(singleBucketSummary.deductibleShortHours).toBe(0.33);
+    expect(singleBucketSummary.shortHoursDeduction).toBe('41.67');
+    expect(singleBucketSummary.shortTimeDailyBreakdown).toHaveLength(1);
+    expect(singleBucketSummary.shortTimeDailyBreakdown?.[0].deductionAmount).toBe('41.67');
+
+    // Subcase B: multi-bucket (20m @ 8h/day = 41.6666... + 40m @ 6h/day = 111.1111... -> 152.78)
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValueOnce([
+      {
+        id: 'att-rt3b-1',
+        workDate: new Date('2026-11-10T00:00:00.000Z'),
+        checkIn: new Date('2026-11-10T09:00:00.000Z'),
+        checkOut: new Date('2026-11-10T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      {
+        id: 'att-rt3b-2',
+        workDate: new Date('2026-11-20T00:00:00.000Z'),
+        checkIn: new Date('2026-11-20T09:00:00.000Z'),
+        checkOut: new Date('2026-11-20T14:20:00.000Z'),
+        actualWorkedMinutes: 320,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const multiBucketSummary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId,
+      year: 2026,
+      month: 11,
+    });
+
+    expect(multiBucketSummary.shortTimeMinutes).toBe(60);
+    expect(multiBucketSummary.shortTimeHours).toBe(1);
+    expect(multiBucketSummary.deductibleShortHours).toBe(1);
+    expect(multiBucketSummary.shortHoursDeduction).toBe('152.78');
+    expect(multiBucketSummary.shortTimeDailyBreakdown).toHaveLength(2);
+    expect(multiBucketSummary.shortTimeDailyBreakdown?.[0]).toMatchObject({
+      workDate: '2026-11-10',
+      dailyRequiredHours: 8,
+      hourlyRate: '125.00',
+      shortMinutes: 20,
+      deductionAmount: '41.67',
+    });
+    expect(multiBucketSummary.shortTimeDailyBreakdown?.[1]).toMatchObject({
+      workDate: '2026-11-20',
+      dailyRequiredHours: 6,
+      hourlyRate: '166.67',
+      shortMinutes: 40,
+      deductionAmount: '111.11',
+    });
+  });
+
+  it('RT-4: applies effective-dated mid-month salary (30,000 -> 36,000) and WorkPolicy (8h -> 6h) buckets accurately', async () => {
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue({
+      id: employeeId,
+      companyId,
+      fullName: 'Dual Revision Employee',
+      employeeCode: 'EMP-RT4',
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours: 6,
+      monthlyLeaveAllowance: 2,
+      // Ordered by effectiveFrom desc to match Prisma query in LeaveService.getMonthlyLeaveSummary
+      salaryRevisions: [
+        {
+          fixedSalary: '36000.00',
+          effectiveFrom: new Date('2026-11-16T00:00:00.000Z'),
+          effectiveTo: null,
+        },
+        {
+          fixedSalary: '30000.00',
+          effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+          effectiveTo: new Date('2026-11-15T00:00:00.000Z'),
+        },
+      ],
+    } as any);
+
+    // Ordered by effectiveFrom asc to match Prisma query in LeaveService.getMonthlyLeaveSummary
+    vi.spyOn((prisma as any).employeeWorkPolicyRevision, 'findMany').mockResolvedValue([
+      {
+        id: 'wpr-rt4-1',
+        companyId,
+        employeeId,
+        shiftId: null,
+        shift: null,
+        dailyWorkingHours: 8,
+        monthlyLeaveAllowance: 2,
+        effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+        effectiveTo: new Date('2026-11-15T00:00:00.000Z'),
+        createdAt: new Date('2025-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2025-01-01T00:00:00.000Z'),
+      },
+      {
+        id: 'wpr-rt4-2',
+        companyId,
+        employeeId,
+        shiftId: null,
+        shift: null,
+        dailyWorkingHours: 6,
+        monthlyLeaveAllowance: 2,
+        effectiveFrom: new Date('2026-11-16T00:00:00.000Z'),
+        effectiveTo: null,
+        createdAt: new Date('2026-11-16T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-16T00:00:00.000Z'),
+      },
+    ]);
+
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+      // Nov 10: 30,000/mo, 8h/day -> 125/hr, 20m short -> 41.6666... (41.67)
+      {
+        id: 'att-rt4-1',
+        workDate: new Date('2026-11-10T00:00:00.000Z'),
+        checkIn: new Date('2026-11-10T09:00:00.000Z'),
+        checkOut: new Date('2026-11-10T16:40:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      // Nov 20: 36,000/mo, 6h/day -> 200/hr, 40m short -> 133.3333... (133.33)
+      {
+        id: 'att-rt4-2',
+        workDate: new Date('2026-11-20T00:00:00.000Z'),
+        checkIn: new Date('2026-11-20T09:00:00.000Z'),
+        checkOut: new Date('2026-11-20T14:20:00.000Z'),
+        actualWorkedMinutes: 320,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const summary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId,
+      year: 2026,
+      month: 11,
+    });
+
+    expect(summary.shortTimeMinutes).toBe(60);
+    expect(summary.shortTimeHours).toBe(1);
+    expect(summary.deductibleShortHours).toBe(1);
+    expect(summary.shortHoursDeduction).toBe('175.00');
+    expect(summary.totalSalaryDeductions).toBe('175.00');
+    expect(summary.shortTimeDailyBreakdown).toHaveLength(2);
+    expect(summary.shortTimeDailyBreakdown?.[0]).toMatchObject({
+      workDate: '2026-11-10',
+      effectiveSalary: '30000.00',
+      dailyRequiredHours: 8,
+      hourlyRate: '125.00',
+      shortMinutes: 20,
+      deductionAmount: '41.67',
+    });
+    expect(summary.shortTimeDailyBreakdown?.[1]).toMatchObject({
+      workDate: '2026-11-20',
+      effectiveSalary: '36000.00',
+      dailyRequiredHours: 6,
+      hourlyRate: '200.00',
+      shortMinutes: 40,
+      deductionAmount: '133.33',
+    });
+  });
+});
+
+
 
 

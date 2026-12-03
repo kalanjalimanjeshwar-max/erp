@@ -440,4 +440,178 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
       vi.useRealTimers();
     }
   });
+
+  it('RT-5: preserves Leave excess deduction, informational Extra Time, incomplete-punch exclusion, and zero overtimePay with exact 20m Short Time deduction in PayrollService.processPeriod', async () => {
+    const createdPayslips: any[] = [];
+    const rt5PeriodId = 'pp-rt5-dec';
+
+    const draftPeriod = {
+      id: rt5PeriodId,
+      companyId,
+      month: 12,
+      year: 2026,
+      name: '2026-12 Payroll',
+      startDate: new Date('2026-12-01T00:00:00.000Z'),
+      endDate: new Date('2026-12-31T23:59:59.999Z'),
+      status: 'DRAFT',
+      processedAt: null,
+      postedAt: null,
+      createdByUserId: adminActor.id,
+      createdByUser: { fullName: adminActor.fullName },
+      payslips: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const empRow = {
+      id: empId,
+      companyId,
+      employeeCode: 'EMP-RT5',
+      fullName: 'RT5 Payroll Employee',
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      status: 'ACTIVE',
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours: 8,
+      monthlyLeaveAllowance: 2,
+      ledgerId: null,
+      ledger: null,
+    };
+
+    vi.spyOn(prisma.payrollPeriod, 'findUnique').mockImplementation((async () => ({
+      ...draftPeriod,
+      status: 'PROCESSED',
+      payslips: createdPayslips.map((ps) => ({
+        ...ps,
+        employee: { employeeCode: empRow.employeeCode, fullName: empRow.fullName },
+        ledger: null,
+      })),
+    })) as any);
+    vi.spyOn(prisma.payrollPeriod, 'findUnique').mockResolvedValueOnce(draftPeriod as any);
+    vi.spyOn(prisma.payrollPeriod, 'findUnique').mockResolvedValueOnce(draftPeriod as any);
+
+    vi.spyOn(prisma.employee, 'findMany').mockResolvedValue([empRow] as any);
+    vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
+    vi.spyOn(prisma as any, '$queryRaw').mockResolvedValue([{ id: rt5PeriodId }] as any);
+    vi.spyOn(prisma.payslip, 'deleteMany').mockResolvedValue({ count: 0 } as any);
+    vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
+
+    // Monthly salary 30,000 -> daily 1,000.00, 8h/day -> hourly 125.00
+    vi.spyOn(prisma.salaryRevision, 'findMany').mockResolvedValue([
+      {
+        id: 'sal-rt5-1',
+        fixedSalary: '30000.00',
+        effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+      },
+    ] as any);
+
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue({
+      ...empRow,
+      salaryRevisions: [
+        {
+          fixedSalary: '30000.00',
+          effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+          effectiveTo: null,
+        },
+      ],
+    } as any);
+
+    vi.spyOn((prisma as any).employeeWorkPolicyRevision, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.leaveType, 'findMany').mockResolvedValue([
+      { id: 'lt-1', code: 'AL', name: 'Annual', isPaid: true, defaultAllowance: 15, isActive: true },
+    ] as any);
+    // 3 approved days vs 2-day allowance -> 1 excess day = 1000.00 deduction
+    vi.spyOn(prisma.leaveRequest, 'findMany').mockResolvedValue([
+      {
+        id: 'lr-rt5-1',
+        companyId,
+        employeeId: empId,
+        leaveTypeId: 'lt-1',
+        startDate: new Date('2026-12-01T00:00:00.000Z'),
+        endDate: new Date('2026-12-03T00:00:00.000Z'),
+        totalDays: 3,
+        status: 'APPROVED',
+      },
+    ] as any);
+
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+      // Day A: 10h worked vs 8h -> 120m Extra Time (informational only, must NOT offset Day B or pay OT)
+      {
+        id: 'att-rt5-extra',
+        workDate: new Date('2026-12-07T00:00:00.000Z'),
+        actualWorkedMinutes: 600,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      // Day B: 7h 40m worked vs 8h -> 20m Short Time @ 125/hr = 41.67 (NOT old rounded 41.25)
+      {
+        id: 'att-rt5-short',
+        workDate: new Date('2026-12-08T00:00:00.000Z'),
+        actualWorkedMinutes: 460,
+        hasIncompletePunch: false,
+        punchPairsCount: 1,
+        status: 'PRESENT',
+        shift: null,
+      },
+      // Day C: incomplete attendance (missing check-out) -> excluded with warning
+      {
+        id: 'att-rt5-incomplete',
+        workDate: new Date('2026-12-09T00:00:00.000Z'),
+        actualWorkedMinutes: 0,
+        hasIncompletePunch: true,
+        punchPairsCount: 0,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    vi.spyOn(prisma.payslip, 'create').mockImplementation((async (args: any) => {
+      createdPayslips.push(args.data);
+      return args.data;
+    }) as any);
+    vi.spyOn(prisma.payrollPeriod, 'update').mockResolvedValue({ ...draftPeriod, status: 'PROCESSED' } as any);
+
+    await PayrollService.processPeriod(adminActor, rt5PeriodId);
+
+    expect(createdPayslips).toHaveLength(1);
+    const ps = createdPayslips[0];
+    expect(ps.basicSalary.toString()).toBe('30000');
+    expect(ps.overtimePay.toString()).toBe('0');
+    expect(ps.grossSalary.toString()).toBe('30000');
+    // Excess leave 1000.00 + exact 20m Short Time 41.67 = 1041.67
+    expect(ps.lossOfPayDeduction.toString()).toBe('1041.67');
+    expect(ps.netSalary.toString()).toBe('28958.33');
+    expect(ps.notes).toContain('0.33h short, 2h extra informational only');
+    expect(ps.notes).toContain('incomplete attendance record(s)');
+
+    expect(AuditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'PAYROLL_PERIOD_PROCESS',
+        details: expect.objectContaining({
+          shortTimeAuditTrail: [
+            expect.objectContaining({
+              employeeId: empId,
+              shortTimeMinutes: 20,
+              extraTimeMinutes: 120,
+              shortHoursDeduction: '41.67',
+              overtimePay: '0.00',
+              days: [
+                expect.objectContaining({
+                  workDate: '2026-12-08',
+                  requiredMinutes: 480,
+                  actualWorkedMinutes: 460,
+                  shortMinutes: 20,
+                  deductionAmount: '41.67',
+                }),
+              ],
+            }),
+          ],
+        }),
+      })
+    );
+  });
 });
+

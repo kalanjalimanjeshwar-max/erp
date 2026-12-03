@@ -5,6 +5,10 @@ export interface CalculationInput {
   calendarDays?: number;
   unpaidDays?: number;
   allowances?: Decimal | string | number;
+  /**
+   * @deprecated Mandatory company policy prohibits automatic overtime pay.
+   * Retained strictly for backward API/caller compatibility; any supplied value is ignored and forced to 0.
+   */
   overtimePay?: Decimal | string | number;
   otherDeductions?: Decimal | string | number;
   lossOfPayDeduction?: Decimal | string | number;
@@ -15,6 +19,7 @@ export interface CalculationInput {
 export interface CalculationResult {
   basicSalary: Decimal;
   allowances: Decimal;
+  /** Backward-compatible zero-valued field; always Decimal(0) for newly calculated payslips. */
   overtimePay: Decimal;
   grossSalary: Decimal;
   lossOfPayDeduction: Decimal;
@@ -23,6 +28,7 @@ export interface CalculationResult {
   formatted: {
     basicSalary: string;
     allowances: string;
+    /** Backward-compatible zero-valued field; always '0.0000' for newly calculated payslips. */
     overtimePay: string;
     grossSalary: string;
     lossOfPayDeduction: string;
@@ -45,7 +51,7 @@ export class PayrollCalculationService {
    * Computes individual payslip figures strictly adhering to Decimal.js precision
    *
    * Formulas:
-   * 1. grossSalary = basicSalary + allowances + overtimePay
+   * 1. grossSalary = basicSalary + allowances (Mandatory policy: automatic overtimePay is prohibited and always forced to 0)
    * 2. dailySalaryRate = basicSalary / 30 (Approved corporate daily salary formula: monthly salary / 30)
    * 3. lossOfPayDeduction = reconciled (excessLeaveDeduction + shortHoursDeduction) OR round(dailySalaryRate * unpaidDays, 4)
    * 4. deductions = otherDeductions + lossOfPayDeduction
@@ -54,7 +60,9 @@ export class PayrollCalculationService {
   static calculatePayslip(input: CalculationInput): CalculationResult {
     const basicSalary = AccountingMath.from(input.basicSalary);
     const allowances = AccountingMath.from(input.allowances || 0);
-    const overtimePay = AccountingMath.from(input.overtimePay || 0);
+    // Mandatory policy: automatic overtime pay is strictly prohibited.
+    // Ignore any caller-supplied input.overtimePay (positive or negative) and always enforce 0.
+    const overtimePay = new Decimal(0);
     const otherDeductions = AccountingMath.from(input.otherDeductions || 0);
 
     // Negative values are guarded against
@@ -64,17 +72,14 @@ export class PayrollCalculationService {
     if (AccountingMath.lt(allowances, 0)) {
       throw new Error('Allowances cannot be negative.');
     }
-    if (AccountingMath.lt(overtimePay, 0)) {
-      throw new Error('Overtime pay cannot be negative.');
-    }
     if (AccountingMath.lt(otherDeductions, 0)) {
       throw new Error('Other deductions cannot be negative.');
     }
 
     const unpaidDays = Math.max(0, input.unpaidDays || 0);
 
-    // 1. Gross Salary = basicSalary + allowances + overtimePay
-    const grossSalary = basicSalary.plus(allowances).plus(overtimePay);
+    // 1. Gross Salary = basicSalary + allowances (overtime compensation is never added)
+    const grossSalary = basicSalary.plus(allowances);
 
     // 2. Loss-of-Pay Deduction:
     // Approved corporate daily salary formula: monthly salary / 30.

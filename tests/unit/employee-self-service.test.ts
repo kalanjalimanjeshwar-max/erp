@@ -917,19 +917,20 @@ describe('Employee Self-Service (ESS) & Monthly Leave Aggregation Tests', () => 
       expect(essSummary.shortHoursDeduction).toBe('40.00');
       expect(essSummary.totalSalaryDeductions).toBe('360.00'); // $320 + $40 = $360
 
-      // 2. Calculate Authoritative Payslip using the reconciled figures
+      // 2. Calculate Authoritative Payslip using the reconciled figures (any overtimePay input must be ignored)
       const payslipCalc = PayrollCalculationService.calculatePayslip({
         basicSalary: '4800.0000',
         allowances: '200.0000',
-        overtimePay: '0.0000',
+        overtimePay: '120.0000',
         lossOfPayDeduction: essSummary.totalSalaryDeductions,
         excessLeaveDeduction: essSummary.excessLeaveDeduction,
         shortHoursDeduction: essSummary.shortHoursDeduction,
       });
 
-      // 3. Verify exact agreement
+      // 3. Verify exact agreement and mandatory zero-overtime enforcement
       expect(payslipCalc.formatted.basicSalary).toBe('4800.0000');
-      expect(payslipCalc.formatted.grossSalary).toBe('5000.0000'); // 4800 + 200
+      expect(payslipCalc.formatted.overtimePay).toBe('0.0000');
+      expect(payslipCalc.formatted.grossSalary).toBe('5000.0000'); // 4800 + 200 (never +120 overtime)
       expect(payslipCalc.formatted.lossOfPayDeduction).toBe('360.0000');
       expect(payslipCalc.formatted.deductions).toBe('360.0000');
       expect(payslipCalc.formatted.netSalary).toBe('4640.0000'); // 5000 - 360

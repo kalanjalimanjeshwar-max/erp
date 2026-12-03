@@ -1775,6 +1775,7 @@ export interface PayslipItem {
   employeeName: string;
   basicSalary: string;
   allowances: string;
+  /** Backward-compatible field preserved for API/historical payslip compatibility; always '0.00' for newly calculated payslips. */
   overtimePay: string;
   grossSalary: string;
   deductions: string;

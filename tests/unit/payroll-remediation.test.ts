@@ -296,8 +296,11 @@ describe('Phase 7.3B: Critical Payroll Safety Remediation Test Suite', () => {
         basicSalary: totalBasic,
         calendarDays,
         unpaidDays: 0,
+        overtimePay: '300.0000', // Must be ignored under mandatory zero-overtime policy
       });
 
+      expect(calc.overtimePay.toString()).toBe('0');
+      expect(calc.formatted.overtimePay).toBe('0.0000');
       expect(calc.grossSalary.toString()).toBe('5000');
       expect(calc.netSalary.toString()).toBe('5000');
     });

@@ -51,27 +51,68 @@ describe('Phase 7.3: Payroll Backend & Calculation Engine Unit & Validation Test
   };
 
   describe('1. Decimal Calculation Precision, Rounding & Monetary Formulas', () => {
-    it('should calculate gross and net salary with exact decimal precision', () => {
+    it('should calculate gross and net salary with exact decimal precision while enforcing zero overtime pay (Tests A, B, C, E, F)', () => {
       const result = PayrollCalculationService.calculatePayslip({
         basicSalary: '5000.0000',
         calendarDays: 30,
         unpaidDays: 0,
         allowances: '750.5000',
-        overtimePay: '249.5000',
+        overtimePay: '249.5000', // Must be ignored under mandatory zero-overtime policy
         otherDeductions: '100.0000',
       });
 
-      // Gross = 5000 + 750.50 + 249.50 = 6000.0000
-      expect(result.grossSalary.toString()).toBe('6000');
-      expect(result.formatted.grossSalary).toBe('6000.0000');
+      // Mandatory policy: overtimePay is always 0 and never added to gross or net salary
+      expect(result.overtimePay.toString()).toBe('0');
+      expect(result.formatted.overtimePay).toBe('0.0000');
+
+      // Gross = 5000 + 750.50 = 5750.5000 (NOT 6000.0000)
+      expect(result.grossSalary.toString()).toBe('5750.5');
+      expect(result.formatted.grossSalary).toBe('5750.5000');
 
       // Deductions = 100.0000 + 0 = 100.0000
       expect(result.deductions.toString()).toBe('100');
       expect(result.formatted.deductions).toBe('100.0000');
 
-      // Net = 6000 - 100 = 5900.0000
-      expect(result.netSalary.toString()).toBe('5900');
-      expect(result.formatted.netSalary).toBe('5900.0000');
+      // Net = 5750.50 - 100 = 5650.5000 (NOT 5900.0000)
+      expect(result.netSalary.toString()).toBe('5650.5');
+      expect(result.formatted.netSalary).toBe('5650.5000');
+    });
+
+    it('should never allow positive or negative overtimePay inputs to alter grossSalary, netSalary, or Short Time deductions (Tests A, B, C, D, G)', () => {
+      const baseline = PayrollCalculationService.calculatePayslip({
+        basicSalary: '4500.0000',
+        allowances: '500.0000',
+        excessLeaveDeduction: '150.0000',
+        shortHoursDeduction: '40.0000',
+        otherDeductions: '50.0000',
+      });
+
+      const withPositiveOvertime = PayrollCalculationService.calculatePayslip({
+        basicSalary: '4500.0000',
+        allowances: '500.0000',
+        overtimePay: '999.9900',
+        excessLeaveDeduction: '150.0000',
+        shortHoursDeduction: '40.0000',
+        otherDeductions: '50.0000',
+      });
+
+      const withNegativeOvertime = PayrollCalculationService.calculatePayslip({
+        basicSalary: '4500.0000',
+        allowances: '500.0000',
+        overtimePay: '-250.0000',
+        excessLeaveDeduction: '150.0000',
+        shortHoursDeduction: '40.0000',
+        otherDeductions: '50.0000',
+      });
+
+      for (const candidate of [baseline, withPositiveOvertime, withNegativeOvertime]) {
+        expect(candidate.overtimePay.toString()).toBe('0');
+        expect(candidate.formatted.overtimePay).toBe('0.0000');
+        expect(candidate.formatted.grossSalary).toBe('5000.0000');
+        expect(candidate.formatted.lossOfPayDeduction).toBe('190.0000');
+        expect(candidate.formatted.deductions).toBe('240.0000');
+        expect(candidate.formatted.netSalary).toBe('4760.0000');
+      }
     });
 
     it('should avoid floating-point binary rounding errors', () => {
@@ -166,17 +207,20 @@ describe('Phase 7.3: Payroll Backend & Calculation Engine Unit & Validation Test
         PayrollCalculationService.calculatePayslip({
           basicSalary: '1000.0000',
           calendarDays: 30,
-          overtimePay: '-20.0000',
-        })
-      ).toThrowError(/Overtime pay cannot be negative/);
-
-      expect(() =>
-        PayrollCalculationService.calculatePayslip({
-          basicSalary: '1000.0000',
-          calendarDays: 30,
           otherDeductions: '-10.0000',
         })
       ).toThrowError(/Other deductions cannot be negative/);
+
+      // Negative overtimePay must be neutralized to 0 without enabling any alternative payment/deduction path (Test D)
+      const negativeOtResult = PayrollCalculationService.calculatePayslip({
+        basicSalary: '1000.0000',
+        calendarDays: 30,
+        overtimePay: '-20.0000',
+      });
+      expect(negativeOtResult.overtimePay.toString()).toBe('0');
+      expect(negativeOtResult.formatted.overtimePay).toBe('0.0000');
+      expect(negativeOtResult.formatted.grossSalary).toBe('1000.0000');
+      expect(negativeOtResult.formatted.netSalary).toBe('1000.0000');
     });
   });
 

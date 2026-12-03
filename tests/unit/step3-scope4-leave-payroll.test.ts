@@ -31,11 +31,14 @@ import {
   PayslipDetailModalContent,
   computePayslipDeductionSummary,
 } from '../../src/client/pages/PayrollPage.tsx';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   EssMonthlyWorkingHoursSummaryCard,
   EssPayslipVoucherContent,
   computeEssPayslipDeductionSummary,
 } from '../../src/client/pages/EmployeeSelfServicePage.tsx';
+import { PREVIEW_PAYSLIPS } from '../../src/client/services/previewStore.ts';
 import type { AuthUser, MonthlyLeaveSummary, PayslipItem } from '../../src/shared/types.ts';
 
 function createMockRes() {
@@ -417,7 +420,7 @@ describe('Step 3 Scope 4: Frontend UI rendering & deduction consistency', () => 
     });
   });
 
-  it('PayrollPage PayslipDetailModalContent renders reconciliation breakdown, 0.00 overtime, warnings, notes, and non-duplicated deductions', () => {
+  it('PayrollPage PayslipDetailModalContent renders reconciliation breakdown, informational Extra Time, warnings, notes, non-duplicated deductions, and NO Overtime Pay row (Test I)', () => {
     const html = renderToStaticMarkup(
       React.createElement(PayslipDetailModalContent, {
         payslip: samplePayslipItem,
@@ -433,7 +436,8 @@ describe('Step 3 Scope 4: Frontend UI rendering & deduction consistency', () => 
     expect(html).toContain('2.25 hrs');
     expect(html).toContain('1.5 hrs');
     expect(html).toContain('Informational only — never offsets Short Time');
-    expect(html).toContain('0.00 (Extra Time is not paid as OT)');
+    expect(html).not.toContain('Overtime Pay');
+    expect(html).not.toContain('Extra Time is not paid as OT');
     expect(html).toContain('50.00'); // Other Deductions = 178.13 - 128.13
     expect(html).toContain('178.13'); // Total Deductions
     expect(html).not.toContain('306.26'); // Would be double-counted (178.13 + 128.13)
@@ -467,7 +471,7 @@ describe('Step 3 Scope 4: Frontend UI rendering & deduction consistency', () => 
     expect(html).toContain('1 incomplete attendance record detected');
   });
 
-  it('ESS Payslip Voucher renders structured reconciliationBreakdown, preserved notes, and fixes LOP double-counting', () => {
+  it('ESS Payslip Voucher renders structured reconciliationBreakdown, preserved notes, fixes LOP double-counting, and displays NO Overtime Pay row (Test I)', () => {
     const html = renderToStaticMarkup(
       React.createElement(EssPayslipVoucherContent, {
         payslip: samplePayslipItem,
@@ -480,6 +484,8 @@ describe('Step 3 Scope 4: Frontend UI rendering & deduction consistency', () => 
     expect(html).toContain('50.00');
     expect(html).toContain('178.13');
     expect(html).not.toContain('306.26');
+    expect(html).not.toContain('Overtime Pay');
+    expect(html).not.toContain('Extra Time is not paid as OT');
     expect(html).toContain('Monthly Leave Allowance');
     expect(html).toContain('4 days');
     expect(html).toContain('2.25 hrs');
@@ -488,6 +494,31 @@ describe('Step 3 Scope 4: Frontend UI rendering & deduction consistency', () => 
     expect(html).toContain('Official Reconciliation Notes');
     expect(html).toContain(sampleNotesWithWarning);
     expect(html).toContain('missing check-out punches');
+  });
+
+  it('PayrollPage table, EmployeeSelfServicePage preview, and PREVIEW_PAYSLIPS contain zero active overtime compensation (Test I & J)', () => {
+    const payrollPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/client/pages/PayrollPage.tsx'),
+      'utf8'
+    );
+    const essPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/client/pages/EmployeeSelfServicePage.tsx'),
+      'utf8'
+    );
+
+    expect(payrollPageSrc).not.toContain('>Overtime<');
+    expect(payrollPageSrc).not.toContain('Overtime Pay');
+    expect(payrollPageSrc).not.toContain('ps.overtimePay');
+    expect(payrollPageSrc).toContain('Extra: {bd.extraTimeHours ?? 0}h (info only)');
+
+    expect(essPageSrc).not.toContain('Overtime Pay');
+    expect(essPageSrc).not.toContain("overtimePay: '120.00'");
+    expect(essPageSrc).toContain("overtimePay: '0.00'");
+
+    for (const ps of PREVIEW_PAYSLIPS) {
+      expect(Number(ps.overtimePay)).toBe(0);
+      expect(Number(ps.grossSalary)).toBe(Number(ps.basicSalary) + Number(ps.allowances));
+    }
   });
 });
 

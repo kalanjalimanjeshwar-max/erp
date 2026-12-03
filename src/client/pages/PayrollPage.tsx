@@ -81,7 +81,6 @@ export const PayslipDetailModalContent: React.FC<PayslipDetailModalContentProps>
   const { lopDeduction, otherDeductions, totalDeductions } = computePayslipDeductionSummary(payslip);
   const breakdown = payslip.reconciliationBreakdown;
   const currency = breakdown?.currency || baseCurrency;
-  const overtimeVal = Number(payslip.overtimePay) || 0;
 
   return (
     <div className="space-y-5">
@@ -119,17 +118,6 @@ export const PayslipDetailModalContent: React.FC<PayslipDetailModalContentProps>
               <span className="text-slate-400">Allowances</span>
               <span className="font-mono tabular-nums text-slate-200">
                 {formatMoney(payslip.allowances, currency, { decimals: roundingPrecision })}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="text-slate-400 block">Overtime Pay</span>
-                {overtimeVal === 0 && (
-                  <span className="text-[10px] text-slate-500">0.00 (Extra Time is not paid as OT)</span>
-                )}
-              </div>
-              <span className="font-mono tabular-nums text-slate-200">
-                {formatMoney(payslip.overtimePay, currency, { decimals: roundingPrecision })}
               </span>
             </div>
             <div className="flex items-center justify-between pt-2 border-t border-slate-800 font-semibold">
@@ -1402,7 +1390,6 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                           <th className="py-2.5 px-3 font-medium">Employee</th>
                           <th className="py-2.5 px-3 font-medium text-right">Basic</th>
                           <th className="py-2.5 px-3 font-medium text-right">Allowances</th>
-                          <th className="py-2.5 px-3 font-medium text-right">Overtime</th>
                           <th className="py-2.5 px-3 font-medium text-right">Gross Pay</th>
                           <th className="py-2.5 px-3 font-medium">Policy &amp; Hours</th>
                           <th className="py-2.5 px-3 font-medium text-right">LOP (Incl.)</th>
@@ -1427,9 +1414,6 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-400">
                                 {formatMoney(ps.allowances, rowCurrency, { decimals: roundingPrecision })}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-400">
-                                {formatMoney(ps.overtimePay, rowCurrency, { decimals: roundingPrecision })}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-200">
                                 {formatMoney(ps.grossSalary, rowCurrency, { decimals: roundingPrecision })}

@@ -673,7 +673,6 @@ export class PayrollService {
 
         const calc = PayrollCalculationService.calculatePayslip({
           basicSalary: calculatedBasicSalary,
-          overtimePay: '0.0000', // Policy: Extra Time is informational only and never automatically added to salary
           lossOfPayDeduction: totalReconciledLossOfPay,
           excessLeaveDeduction,
           shortHoursDeduction,
@@ -705,7 +704,7 @@ export class PayrollService {
             employeeId: emp.id,
             basicSalary: calc.basicSalary,
             allowances: calc.allowances,
-            overtimePay: calc.overtimePay,
+            overtimePay: new Decimal(0), // Policy: Extra Time is informational only and never automatically added to salary
             grossSalary: calc.grossSalary,
             deductions: calc.deductions,
             lossOfPayDeduction: calc.lossOfPayDeduction,

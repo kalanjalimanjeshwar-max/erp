@@ -1338,18 +1338,7 @@ export class LeaveService {
       : new Decimal(0);
 
     let shortHoursDeductionDecimal = new Decimal(0);
-    if (shortRateBuckets.size === 1) {
-      const onlyBucket = Array.from(shortRateBuckets.values())[0];
-      const bucketDailyRate = onlyBucket.salary
-        .dividedBy(30)
-        .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-      const bucketHourlyRate = bucketDailyRate
-        .dividedBy(onlyBucket.requiredHours)
-        .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-      shortHoursDeductionDecimal = bucketHourlyRate
-        .times(deductibleShortHours)
-        .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-    } else if (shortRateBuckets.size > 1) {
+    if (shortRateBuckets.size > 0) {
       let accumulatedDeduction = new Decimal(0);
       for (const bucket of shortRateBuckets.values()) {
         const bucketDailyRate = bucket.salary
