@@ -23,13 +23,20 @@ if (-not (Test-Path $EntryScript)) {
   throw "Build artifacts not found at '$EntryScript'. Run 'npm run build' first."
 }
 
-# Check for an already-running bridge instance before launching
+# Check for an already-running bridge instance before launching (verify PID matches this bridge)
 if (Test-Path $LockFilePath) {
   try {
     $lockData = Get-Content -Path $LockFilePath -Raw | ConvertFrom-Json
-    if ($lockData.pid -and (Get-Process -Id $lockData.pid -ErrorAction SilentlyContinue)) {
-      Write-Host "CoreERP Biometric Bridge is already running (PID $($lockData.pid)). Refusing to start duplicate process." -ForegroundColor Yellow
-      exit 0
+    if ($lockData.pid) {
+      $existingProc = Get-Process -Id ([int]$lockData.pid) -ErrorAction SilentlyContinue
+      if ($existingProc -and $existingProc.ProcessName -match '^node(\.exe)?$') {
+        $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$lockData.pid)" -ErrorAction SilentlyContinue
+        $cmdLine = if ($cim -and $cim.CommandLine) { ([string]$cim.CommandLine).ToLowerInvariant() } else { "" }
+        if ($cmdLine.Contains($EntryScript.ToLowerInvariant()) -or ($cmdLine.Contains($BridgeRoot.ToLowerInvariant()) -and $cmdLine.Contains("dist\index.js"))) {
+          Write-Host "CoreERP Biometric Bridge is already running (PID $($lockData.pid)). Refusing to start duplicate process." -ForegroundColor Yellow
+          exit 0
+        }
+      }
     }
   } catch {
     # Stale or unreadable lockfile will be cleaned by the bridge on startup

@@ -4,6 +4,7 @@ param(
   [string]$UserId = "$env:USERDOMAIN\$env:USERNAME",
   [ValidateSet("Limited", "Highest")]
   [string]$RunLevel = "Limited",
+  [switch]$RequireFullSyncMode,
   [switch]$NoStart
 )
 
@@ -39,19 +40,46 @@ if (-not (Test-Path $SupervisorScript)) {
 }
 if (-not (Test-Path $ConfigPath)) {
   Write-Warning "Configuration file '$ConfigPath' not found yet. Ensure bridge.config.json (or .env) is configured before starting."
+} else {
+  $validateArgs = @($EntryScript, "--validate-config")
+  if ($RequireFullSyncMode) {
+    $validateArgs += "--require-full"
+  }
+  $prevWorkDir = $env:BRIDGE_WORK_DIR
+  Push-Location $BridgeRoot
+  try {
+    $env:BRIDGE_WORK_DIR = $BridgeRoot
+    $validateOut = & $ResolvedNodePath @validateArgs 2>&1
+    $validateExitCode = $LASTEXITCODE
+  } finally {
+    if ($null -eq $prevWorkDir) {
+      Remove-Item Env:BRIDGE_WORK_DIR -ErrorAction SilentlyContinue
+    } else {
+      $env:BRIDGE_WORK_DIR = $prevWorkDir
+    }
+    Pop-Location
+  }
+  if ($validateExitCode -ne 0) {
+    throw "Bridge configuration validation failed before Scheduled Task registration:`n$($validateOut -join "`n")"
+  }
+  Write-Host "Pre-flight bridge configuration & checkpoint validation passed." -ForegroundColor Green
 }
 
-# Check DPAPI credential store metadata (scope only; never reads or displays secrets)
+# Check DPAPI credential store metadata (top-level scope & key count only; never reads or displays secrets)
 if (Test-Path $DpapiStorePath) {
   try {
     $storeMeta = Get-Content -Path $DpapiStorePath -Raw | ConvertFrom-Json
-    foreach ($prop in $storeMeta.PSObject.Properties) {
-      $entryScope = $prop.Value.scope
-      if ($entryScope -and $entryScope -eq "CurrentUser") {
-        Write-Host "DPAPI store entry '$($prop.Name)' uses scope 'CurrentUser' - compatible with user '$UserId'." -ForegroundColor Cyan
-      } elseif ($entryScope) {
-        Write-Host "DPAPI store entry '$($prop.Name)' uses scope '$entryScope'." -ForegroundColor Cyan
-      }
+    $storeScope = [string]$storeMeta.scope
+    $secretCount = 0
+    if ($storeMeta.secrets) {
+      $secretCount = @($storeMeta.secrets.PSObject.Properties).Count
+    }
+    if ($storeScope -eq "CurrentUser") {
+      Write-Host "DPAPI store uses scope 'CurrentUser' ($secretCount protected credential(s)) - compatible with interactive user '$UserId'." -ForegroundColor Cyan
+    } elseif (-not [string]::IsNullOrWhiteSpace($storeScope)) {
+      Write-Host "DPAPI store uses scope '$storeScope' ($secretCount protected credential(s))." -ForegroundColor Cyan
+    } else {
+      Write-Warning "DPAPI store at '$DpapiStorePath' does not declare a top-level 'scope' property."
     }
   } catch {
     Write-Warning "Could not inspect DPAPI store metadata at '$DpapiStorePath'."

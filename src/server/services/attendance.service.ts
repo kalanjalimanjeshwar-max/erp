@@ -23,7 +23,7 @@ import {
   addCalendarDaysToDateStr,
 } from '../../shared/timezone.js';
 
-const VALID_STATUSES: AttendanceStatus[] = ['PRESENT', 'ABSENT', 'HALF_DAY', 'LATE', 'ON_LEAVE'];
+const VALID_STATUSES: AttendanceStatus[] = ['PRESENT', 'ABSENT', 'HALF_DAY', 'ON_LEAVE'];
 const VALID_SOURCES: AttendanceSource[] = ['MANUAL', 'BIOMETRIC'];
 
 export class AttendanceService {
@@ -49,41 +49,15 @@ export class AttendanceService {
   }
 
   /**
-   * Helper: Calculates late minutes given UTC checkIn timestamp, shift, workDate, and company timezone
+   * Legacy compatibility helper: Late Arrival calculation is forbidden under current
+   * attendance policy. Always returns 0.
    */
   static calculateLateMinutes(
-    checkIn: Date | null,
-    workDateStr: string,
-    shift: { startTime: string; graceMinutes: number } | null,
-    timeZone = 'UTC'
+    _checkIn: Date | null,
+    _workDateStr: string,
+    _shift: { startTime: string; graceMinutes: number } | null,
+    _timeZone = 'UTC'
   ): number {
-    if (!checkIn || !shift || !shift.startTime) {
-      return 0;
-    }
-
-    // Parse shift start on workDate
-    const [startH, startM] = shift.startTime.split(':').map(Number);
-    if (isNaN(startH) || isNaN(startM) || startH < 0 || startH > 23 || startM < 0 || startM > 59) {
-      return 0;
-    }
-
-    // Interpret scheduled shift start on workDate in the company's local timezone,
-    // then compare as the corresponding UTC instant against the UTC checkIn timestamp.
-    const normalizedStartTime = `${String(startH).padStart(2, '0')}:${String(startM).padStart(2, '0')}`;
-    const scheduledStartIso = localDateTimeToUtcIso(workDateStr, normalizedStartTime, timeZone);
-    if (!scheduledStartIso) {
-      return 0;
-    }
-
-    const scheduledStart = new Date(scheduledStartIso);
-    const graceMs = (shift.graceMinutes || 0) * 60 * 1000;
-    const graceThreshold = new Date(scheduledStart.getTime() + graceMs);
-
-    if (checkIn.getTime() > graceThreshold.getTime()) {
-      const diffMs = checkIn.getTime() - scheduledStart.getTime();
-      return Math.max(0, Math.floor(diffMs / (60 * 1000)));
-    }
-
     return 0;
   }
 
@@ -647,20 +621,11 @@ export class AttendanceService {
       }
     }
 
-    // Calculate late minutes if applicable using the company's configured timezone
-    const companyTimezone =
-      checkInDate && shiftRecord
-        ? await WorkPolicyService.resolveCompanyTimezone(actor.companyId, prisma)
-        : 'UTC';
-    const lateMinutes = this.calculateLateMinutes(
-      checkInDate,
-      workDateStr,
-      shiftRecord,
-      companyTimezone
-    );
+    // Mandatory policy: Late Arrival calculation is forbidden; legacy field stays 0 and status is never LATE.
+    const lateMinutes = 0;
 
     // Validate status
-    let status: AttendanceStatus = input.status || (lateMinutes > 0 ? 'LATE' : 'PRESENT');
+    let status: AttendanceStatus = 'PRESENT';
     if (input.status) {
       if (!VALID_STATUSES.includes(input.status)) {
         const err = new Error(`Invalid status '${input.status}'. Allowed: ${VALID_STATUSES.join(', ')}.`);
@@ -849,6 +814,7 @@ export class AttendanceService {
       shiftId?: string | null;
       status?: AttendanceStatus;
       lateMinutes?: number;
+      overtimeMinutes?: number;
       actualWorkedMinutes?: number | null;
       hasIncompletePunch?: boolean;
       punchPairsCount?: number;
@@ -915,18 +881,10 @@ export class AttendanceService {
       }
     }
 
-    // Recompute late minutes if check-in or shift changed using the company's configured timezone
+    // Mandatory policy: Late Arrival and Overtime calculations are forbidden; keep legacy fields at 0.
     if (input.checkIn !== undefined || input.shiftId !== undefined) {
-      const companyTimezone =
-        effectiveCheckIn && effectiveShift
-          ? await WorkPolicyService.resolveCompanyTimezone(actor.companyId, prisma)
-          : 'UTC';
-      dataToUpdate.lateMinutes = this.calculateLateMinutes(
-        effectiveCheckIn,
-        workDateStr,
-        effectiveShift,
-        companyTimezone
-      );
+      dataToUpdate.lateMinutes = 0;
+      dataToUpdate.overtimeMinutes = 0;
     }
 
     let effectiveStatus = existing.status as AttendanceStatus;
@@ -1224,14 +1182,18 @@ export class AttendanceService {
         const shortDurationStr = shortH > 0 ? `${shortH}h ${shortM}m` : `${shortM}m`;
         statusMessage = `Short Hours: You completed ${workedDurationHours}h of work today, which is short by ${shortDurationStr} of ${scheduleTargetLabel}.`;
       } else if (workedMinutes > expectedMinutes) {
-        status = 'OVERTIME';
-        overtimeDurationMinutes = workedMinutes - expectedMinutes;
-        const otH = Math.floor(overtimeDurationMinutes / 60);
-        const otM = overtimeDurationMinutes % 60;
-        const otStr = otH > 0 ? `${otH}h ${otM}m` : `${otM}m`;
-        statusMessage = `Overtime Recorded: You completed ${workedDurationHours}h of work today, exceeding ${scheduleTargetLabel} by ${otStr} of overtime.`;
+        // Mandatory policy: Extra Time is NOT Overtime, carries no overtime pay or leave credit,
+        // and never offsets Short Time on other days. Keep overtimeDurationMinutes = 0 and status = HOURS_COMPLETED.
+        status = 'HOURS_COMPLETED';
+        overtimeDurationMinutes = 0;
+        const extraMinutes = workedMinutes - expectedMinutes;
+        const exH = Math.floor(extraMinutes / 60);
+        const exM = extraMinutes % 60;
+        const exStr = exH > 0 ? `${exH}h ${exM}m` : `${exM}m`;
+        statusMessage = `Workday Complete: You completed ${workedDurationHours}h of work today (${exStr} above ${scheduleTargetLabel}). Extra time is retained for attendance records only.`;
       } else {
         status = 'HOURS_COMPLETED';
+        overtimeDurationMinutes = 0;
         statusMessage = effectiveShift
           ? `Shift Complete: You have completed your scheduled ${expectedDurationHours}h working hours for today.`
           : `Workday Complete: You have completed your ${expectedDurationHours}h required working hours for today.`;

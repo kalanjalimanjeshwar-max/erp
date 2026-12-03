@@ -1,3 +1,4 @@
+import fs from 'fs';
 import path from 'path';
 import { loadBridgeConfig } from './config.js';
 import { CheckpointStore } from './checkpoint-store.js';
@@ -16,9 +17,30 @@ function getArgValue(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
+function resolveBridgeBaseDir(): string {
+  if (process.env.BRIDGE_WORK_DIR && process.env.BRIDGE_WORK_DIR.trim() !== '') {
+    return path.resolve(process.env.BRIDGE_WORK_DIR);
+  }
+  const cwd = process.cwd();
+  if (
+    fs.existsSync(path.join(cwd, 'bridge.config.json')) ||
+    fs.existsSync(path.join(cwd, '.env'))
+  ) {
+    return cwd;
+  }
+  const scriptParentDir = path.resolve(__dirname, '..');
+  if (
+    fs.existsSync(path.join(scriptParentDir, 'bridge.config.json')) ||
+    fs.existsSync(path.join(scriptParentDir, '.env'))
+  ) {
+    return scriptParentDir;
+  }
+  return cwd;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const baseDir = process.env.BRIDGE_WORK_DIR ? path.resolve(process.env.BRIDGE_WORK_DIR) : process.cwd();
+  const baseDir = resolveBridgeBaseDir();
 
   if (args.includes('--protect-secret')) {
     const config = loadBridgeConfig(baseDir);
@@ -47,6 +69,56 @@ async function main(): Promise<void> {
     checkpointStore,
     coreErpClient,
   });
+
+  if (args.includes('--validate-config')) {
+    try {
+      validateTransportUrl(config.coreErpBaseUrl, config.allowInsecureHttp);
+      const snapshot = runner.getStatusSnapshot();
+      const checkpointHealth = checkpointStore.getHealth();
+      const blockedTerminals = snapshot.terminals.filter((t) => t.punchSyncBlocked);
+      const requireFull = args.includes('--require-full');
+      const ok =
+        (!requireFull || snapshot.syncMode === 'FULL') &&
+        (snapshot.syncMode !== 'FULL' || (checkpointHealth.status === 'VALID' && blockedTerminals.length === 0));
+
+      console.log(
+        JSON.stringify(
+          {
+            ok,
+            syncMode: snapshot.syncMode,
+            requireFull,
+            coreErpBaseUrl: snapshot.coreErpBaseUrl,
+            checkpointHealth: {
+              status: checkpointHealth.status,
+              filePath: checkpointHealth.filePath,
+              error: checkpointHealth.error,
+            },
+            terminals: snapshot.terminals.map((t) => ({
+              id: t.id,
+              name: t.name,
+              serialNumber: t.serialNumber,
+              ipAddress: t.ipAddress,
+              port: t.port,
+              deviceTimezone: t.deviceTimezone,
+              syncMode: t.syncMode,
+              punchPollingEnabled: t.punchPollingEnabled,
+              punchSyncBlocked: t.punchSyncBlocked,
+              punchSyncBlockReason: t.punchSyncBlockReason,
+              effectiveCutoffIso: t.effectiveCutoffIso,
+              pendingQueueSize: t.pendingQueueSize,
+              lastSyncedPunchTimeIso: t.lastSyncedPunchTimeIso,
+            })),
+          },
+          null,
+          2
+        )
+      );
+      process.exit(ok ? 0 : 1);
+    } catch (err: unknown) {
+      console.error(JSON.stringify({ ok: false, error: redactSensitiveText((err as Error).message) }, null, 2));
+      process.exit(1);
+    }
+  }
 
   if (args.includes('--status')) {
     try {

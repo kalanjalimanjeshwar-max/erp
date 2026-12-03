@@ -1653,6 +1653,18 @@ export interface MonthlyLeaveSummaryByType {
   annualRemainingDays: number;
 }
 
+export interface MonthlyShortTimeDayDetail {
+  workDate: string;
+  requiredMinutes: number;
+  actualWorkedMinutes: number;
+  shortMinutes: number;
+  extraMinutes: number;
+  effectiveSalary: string | null;
+  dailyRequiredHours: number;
+  hourlyRate: string | null;
+  deductionAmount: string;
+}
+
 export interface MonthlyLeaveSummary {
   year: number;
   month: number;
@@ -1691,6 +1703,7 @@ export interface MonthlyLeaveSummary {
   shortHoursDeduction: string;
   totalSalaryDeductions: string;
   overlappingApprovedDays?: number;
+  shortTimeDailyBreakdown?: MonthlyShortTimeDayDetail[];
   warnings?: string[];
   byType: MonthlyLeaveSummaryByType[];
 }
@@ -1876,6 +1889,22 @@ export interface BiometricTerminalItem {
   discoveredUserCount?: number | null;
   syncedUserCount?: number | null;
   userSyncRequestedAt?: string | null;
+  // Bridge sync-mode & punch observability telemetry
+  syncMode?: 'USER_SYNC_ONLY' | 'FULL' | null;
+  punchSyncBlocked?: boolean | null;
+  punchSyncBlockReason?: string | null;
+  effectiveCutoffIso?: string | null;
+  pendingQueueSize?: number | null;
+  lastFilteredHistoricalCount?: number | null;
+  lastSkippedBeforeWatermarkCount?: number | null;
+  lastSkippedDuplicateCount?: number | null;
+  lastPulledRecordCount?: number | null;
+  lastUploadedPunchCount?: number | null;
+  lastDuplicatePunchCount?: number | null;
+  lastSyncedPunchTimeIso?: string | null;
+  latestPulledPunchTimeIso?: string | null;
+  lastAutoReconcileAt?: string | null;
+  lastAutoReconcileError?: string | null;
 }
 
 export interface CreateBiometricTerminalRequest {
@@ -1919,6 +1948,16 @@ export interface BatchPunchSubmissionRequest {
   bridgeVersion?: string;
 }
 
+export interface BatchPunchReconciliationSummary {
+  attempted: number;
+  processed: number;
+  pending: number;
+  ignored: number;
+  errors: number;
+  failed: boolean;
+  errorMessage?: string | null;
+}
+
 export interface BatchPunchSubmissionResponse {
   success: boolean;
   totalReceived: number;
@@ -1932,6 +1971,109 @@ export interface BatchPunchSubmissionResponse {
   companyTimezone?: string;
   terminalId: string;
   terminalName: string;
+  reconciliation?: BatchPunchReconciliationSummary;
+}
+
+export type BiometricHealthState =
+  | 'Healthy'
+  | 'Degraded'
+  | 'Blocked'
+  | 'Disconnected'
+  | 'Reconciliation Pending'
+  | 'Reconciliation Failed';
+
+export interface AutoCheckoutSchedulerStatus {
+  running: boolean;
+  inFlightCycle: boolean;
+  pollIntervalMs: number;
+  startedAt: string | null;
+  lastTickAt: string | null;
+  lastSuccessfulCycleAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  dbUnavailable: boolean;
+  lastCycleSummary: {
+    evaluatedCompanies: number;
+    dueCompanies: number;
+    recoveredCompanyDates: number;
+    totalAutoCheckedOut: number;
+    totalSkipped: number;
+    errorCount: number;
+  } | null;
+}
+
+export interface BiometricTerminalHealthItem {
+  terminalId: string;
+  name: string;
+  deviceSerialNumber: string;
+  ipAddress: string | null;
+  port: number;
+  isActive: boolean;
+  healthState: BiometricHealthState;
+  bridgeStatus: BiometricBridgeProcessStatus;
+  bridgeConnected: boolean;
+  bridgeHost: string | null;
+  bridgeVersion: string | null;
+  deviceConnectionStatus: BiometricDeviceConnectionStatus;
+  deviceReachable: boolean;
+  syncMode: 'USER_SYNC_ONLY' | 'FULL' | 'UNKNOWN';
+  punchPollingEnabled: boolean;
+  punchSyncBlocked: boolean;
+  punchSyncBlockReason: string | null;
+  effectiveCutoffIso: string | null;
+  lastDeviceContactAt: string | null;
+  lastHeartbeatAt: string | null;
+  lastSyncAt: string | null;
+  lastSyncAttemptAt: string | null;
+  lastSyncedPunchTimeIso: string | null;
+  latestPulledPunchTimeIso: string | null;
+  lastPulledRecordCount: number | null;
+  lastProcessedPunchCount: number;
+  lastUploadedPunchCount: number | null;
+  lastDuplicatePunchCount: number | null;
+  lastFilteredHistoricalCount: number | null;
+  lastSkippedBeforeWatermarkCount: number | null;
+  lastSkippedDuplicateCount: number | null;
+  pendingQueueSize: number | null;
+  currentDayRawPunchesPending: number;
+  currentDayRawPunchesPendingMapped: number;
+  currentDayRawPunchesPendingUnmapped: number;
+  currentDayRawPunchesErrors: number;
+  currentDayRawPunchesProcessed: number;
+  lastAutoReconcileAt: string | null;
+  lastAutoReconcileError: string | null;
+  lastConnectionError: string | null;
+}
+
+export interface BiometricHealthDiagnosticsResponse {
+  checkedAt: string;
+  overallHealthState: BiometricHealthState;
+  companyTimezone: string | null;
+  currentDayStartUtc: string | null;
+  currentDayUpperBoundUtc: string | null;
+  summary: {
+    totalTerminals: number;
+    activeTerminals: number;
+    healthyTerminals: number;
+    blockedTerminals: number;
+    disconnectedTerminals: number;
+    currentDayRawPunchesPending: number;
+    currentDayRawPunchesPendingMapped: number;
+    currentDayRawPunchesPendingUnmapped: number;
+    currentDayRawPunchesErrors: number;
+    currentDayRawPunchesProcessed: number;
+    historicalPendingIgnoredCount: number;
+  };
+  terminals: BiometricTerminalHealthItem[];
+  recentReconciliationErrors: Array<{
+    punchId: string;
+    terminalId: string;
+    userEnrollmentId: string;
+    punchTime: string;
+    errorMessage: string | null;
+    updatedAt: string;
+  }>;
+  autoCheckoutScheduler: AutoCheckoutSchedulerStatus;
 }
 
 export interface TerminalHeartbeatRequest {
@@ -1952,6 +2094,19 @@ export interface TerminalHeartbeatRequest {
   lastProcessedPunchCount?: number;
   lastSyncAttemptAt?: string;
   lastSyncAt?: string;
+  syncMode?: 'USER_SYNC_ONLY' | 'FULL';
+  punchSyncBlocked?: boolean;
+  punchSyncBlockReason?: string | null;
+  effectiveCutoffIso?: string | null;
+  pendingQueueSize?: number;
+  lastFilteredHistoricalCount?: number;
+  lastSkippedBeforeWatermarkCount?: number;
+  lastSkippedDuplicateCount?: number;
+  lastPulledRecordCount?: number;
+  lastUploadedPunchCount?: number;
+  lastDuplicatePunchCount?: number;
+  lastSyncedPunchTimeIso?: string | null;
+  latestPulledPunchTimeIso?: string | null;
   lastUserSyncAt?: string | null;
   lastUserSyncAttemptAt?: string | null;
   lastUserSyncError?: string | null;
@@ -2115,6 +2270,7 @@ export interface PunchReconciliationOptions {
   batchSize?: number;
   retryErrors?: boolean;
   keepUnmappedPending?: boolean;
+  mappedOnly?: boolean;
   fromPunchTime?: string | Date;
   toPunchTime?: string | Date;
   allowHistorical?: boolean;

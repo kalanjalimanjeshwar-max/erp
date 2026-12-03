@@ -305,12 +305,6 @@ export const AttendanceWorkedSummaryCell: React.FC<{
           </div>
         </div>
       )}
-      {record.lateMinutes > 0 && (
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-slate-400">Late:</span>
-          <span className="text-amber-400">{record.lateMinutes}m</span>
-        </div>
-      )}
     </div>
   );
 };
@@ -409,7 +403,7 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
               <div>
                 <div className="font-semibold">Biometric Punch Intervals Locked (Read-Only)</div>
                 <p className="text-[11px] text-amber-200/90 mt-0.5">
-                  Check-In/Check-Out timestamps and ABSENT/ON_LEAVE statuses are disabled because biometric punch events or work intervals exist for this record. You may still update Shift, permitted statuses (PRESENT, LATE, HALF_DAY), and Notes.
+                  Check-In/Check-Out timestamps and ABSENT/ON_LEAVE statuses are disabled because biometric punch events or work intervals exist for this record. You may still update Shift, permitted statuses (PRESENT, HALF_DAY), and Notes.
                 </p>
               </div>
             </div>
@@ -542,7 +536,6 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
               className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
             >
               <option value="PRESENT">PRESENT (Full Day)</option>
-              <option value="LATE">LATE (Grace Period Exceeded)</option>
               <option value="HALF_DAY">HALF_DAY (0.5 Day Attendance)</option>
               <option value="ABSENT" disabled={biometricLocked}>
                 ABSENT (Unpaid Absence){biometricLocked ? ' — Disabled for biometric records' : ''}
@@ -1062,7 +1055,6 @@ export const AttendancePage: React.FC<AttendancePageProps> = ({ currentUser, com
                   <option value="PRESENT">Present</option>
                   <option value="ABSENT">Absent</option>
                   <option value="HALF_DAY">Half Day</option>
-                  <option value="LATE">Late</option>
                   <option value="ON_LEAVE">On Leave</option>
                 </select>
               </div>
@@ -1481,7 +1473,7 @@ export const AttendancePage: React.FC<AttendancePageProps> = ({ currentUser, com
                     onChange={(e) => setShiftGraceMinutes(parseInt(e.target.value, 10) || 0)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-mono tabular-nums"
                   />
-                  <p className="text-[10px] text-slate-500 mt-0.5">Tolerance before marked LATE</p>
+                  <p className="text-[10px] text-slate-500 mt-0.5">Legacy shift schedule metadata (no late penalties applied)</p>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">Half-Day Threshold (Minutes)</label>

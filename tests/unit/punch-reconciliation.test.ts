@@ -252,7 +252,7 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
     });
   });
 
-  describe('3. Normal IN/OUT Pairs, Late Minutes & Overtime', () => {
+  describe('3. Normal IN/OUT Pairs & Mandatory Zero-Late / Zero-Overtime Policy', () => {
     const mockEmployee = {
       id: 'emp-uuid-1',
       companyId: companyAlphaId,
@@ -262,8 +262,7 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
       shift: standardShift,
     };
 
-    it('should record CHECK_IN with late minutes when arriving after shift start + grace period', async () => {
-      // Shift starts at 09:00 with 15m grace. Arrival at 09:30 is 30 minutes late.
+    it('should record CHECK_IN as PRESENT with lateMinutes=0 even when arriving after shift start + grace period', async () => {
       const rawPunch = {
         id: 'punch-late-in',
         companyId: companyAlphaId,
@@ -287,16 +286,16 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
       expect(createSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            status: 'LATE',
-            lateMinutes: 30,
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
             source: 'BIOMETRIC',
           }),
         })
       );
     });
 
-    it('should pair CHECK_OUT with existing attendance and compute overtime minutes', async () => {
-      // Shift ends at 18:00. Departure at 19:15 is 75 minutes overtime.
+    it('should pair CHECK_OUT with existing attendance and keep overtimeMinutes=0 when departing after shift end', async () => {
       const existingAttendance = {
         id: 'att-uuid-1',
         companyId: companyAlphaId,
@@ -334,7 +333,7 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
           where: { id: 'att-uuid-1' },
           data: expect.objectContaining({
             checkOut: punchOut.punchTime,
-            overtimeMinutes: 75,
+            overtimeMinutes: 0,
           }),
         })
       );
@@ -874,63 +873,63 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
   });
 
   describe('7. Phase 8.4 Timezone Conversions & Approved Leave Protections', () => {
-    it('should correctly calculate late minutes in Asia/Kolkata (UTC+5:30)', () => {
+    it('should always return 0 from calculateLateMinutes in Asia/Kolkata (Late Arrival forbidden)', () => {
       const shift = { startTime: '09:00', graceMinutes: 10 };
 
-      // 03:45 UTC is 09:15 IST -> 15 min late
       const punchLate = new Date('2026-10-19T03:45:00.000Z');
-      const lateMins = PunchReconciliationService.calculateLateMinutes(
-        punchLate,
-        '2026-10-19',
-        shift,
-        'Asia/Kolkata'
-      );
-      expect(lateMins).toBe(15);
+      expect(
+        PunchReconciliationService.calculateLateMinutes(
+          punchLate,
+          '2026-10-19',
+          shift,
+          'Asia/Kolkata'
+        )
+      ).toBe(0);
 
-      // 03:35 UTC is 09:05 IST -> within 10 min grace period -> 0 min late
       const punchOnTime = new Date('2026-10-19T03:35:00.000Z');
-      const onTimeMins = PunchReconciliationService.calculateLateMinutes(
-        punchOnTime,
-        '2026-10-19',
-        shift,
-        'Asia/Kolkata'
-      );
-      expect(onTimeMins).toBe(0);
+      expect(
+        PunchReconciliationService.calculateLateMinutes(
+          punchOnTime,
+          '2026-10-19',
+          shift,
+          'Asia/Kolkata'
+        )
+      ).toBe(0);
     });
 
-    it('should handle daylight-saving time transitions in America/New_York (EDT vs EST)', () => {
+    it('should always return 0 from calculateLateMinutes and calculateOvertimeMinutes across America/New_York DST transitions', () => {
       const shift = { startTime: '09:00', graceMinutes: 10 };
 
-      // Summer EDT (UTC-4): 13:15 UTC is 09:15 EDT -> 15 min late
       const summerPunch = new Date('2026-07-15T13:15:00.000Z');
-      const summerLate = PunchReconciliationService.calculateLateMinutes(
-        summerPunch,
-        '2026-07-15',
-        shift,
-        'America/New_York'
-      );
-      expect(summerLate).toBe(15);
+      expect(
+        PunchReconciliationService.calculateLateMinutes(
+          summerPunch,
+          '2026-07-15',
+          shift,
+          'America/New_York'
+        )
+      ).toBe(0);
 
-      // Winter EST (UTC-5): 14:15 UTC is 09:15 EST -> 15 min late
       const winterPunch = new Date('2026-01-15T14:15:00.000Z');
-      const winterLate = PunchReconciliationService.calculateLateMinutes(
-        winterPunch,
-        '2026-01-15',
-        shift,
-        'America/New_York'
-      );
-      expect(winterLate).toBe(15);
+      expect(
+        PunchReconciliationService.calculateLateMinutes(
+          winterPunch,
+          '2026-01-15',
+          shift,
+          'America/New_York'
+        )
+      ).toBe(0);
 
-      // Overtime in America/New_York: shift end 17:00, checkout 22:30 UTC is 18:30 EDT -> 90 min overtime
       const overtimeShift = { endTime: '17:00', isOvernight: false };
       const checkoutPunch = new Date('2026-07-15T22:30:00.000Z');
-      const otMins = PunchReconciliationService.calculateOvertimeMinutes(
-        checkoutPunch,
-        '2026-07-15',
-        overtimeShift,
-        'America/New_York'
-      );
-      expect(otMins).toBe(90);
+      expect(
+        PunchReconciliationService.calculateOvertimeMinutes(
+          checkoutPunch,
+          '2026-07-15',
+          overtimeShift,
+          'America/New_York'
+        )
+      ).toBe(0);
     });
 
     it('should fail closed when company timezone is missing or invalid (P0-B, never falls back to UTC)', async () => {

@@ -1,6 +1,7 @@
 export type BiometricVerifyType = 'FINGERPRINT' | 'CARD' | 'PASSWORD' | 'FACE';
 export type PunchInOutMode = 'CHECK_IN' | 'CHECK_OUT' | 'BREAK_OUT' | 'BREAK_IN';
 export type BridgeSyncMode = 'USER_SYNC_ONLY' | 'FULL';
+export type BridgeHealthState = 'Healthy' | 'Degraded' | 'Blocked' | 'Disconnected';
 export type CheckpointHealthState =
   | 'VALID'
   | 'MISSING'
@@ -119,7 +120,15 @@ export type UserSyncOutcome =
 export type BridgeUserSyncJobState = 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS' | 'FAILED';
 
 export interface ProtocolDiagnosticEvent {
-  operation: 'get_free_sizes' | 'get_users' | 'read_with_buffer' | 'read_chunk' | 'decode_users' | 'send_command';
+  operation:
+    | 'get_free_sizes'
+    | 'get_users'
+    | 'get_attendance'
+    | 'read_with_buffer'
+    | 'read_chunk'
+    | 'decode_users'
+    | 'decode_attendance'
+    | 'send_command';
   commandId?: number;
   commandName?: string;
   replyCommand?: number;
@@ -131,6 +140,7 @@ export interface ProtocolDiagnosticEvent {
   chunkOffset?: number;
   chunkLength?: number;
   reportedUserCount?: number | null;
+  reportedAttendanceCount?: number | null;
   recordSize?: number | null;
   recordCount?: number;
   outcome?: UserSyncOutcome;
@@ -197,12 +207,20 @@ export interface TerminalRuntimeStatus {
   ipAddress: string;
   port: number;
   deviceTimezone: string;
+  healthState: BridgeHealthState;
   syncMode: BridgeSyncMode;
+  punchPollingEnabled: boolean;
   punchSyncBlocked: boolean;
   punchSyncBlockReason: string | null;
   effectiveCutoffIso: string | null;
   lastFilteredHistoricalCount: number;
   lastSkippedBeforeWatermarkCount: number;
+  lastSkippedDuplicateCount: number;
+  lastPulledRecordCount: number;
+  lastUploadedPunchCount: number;
+  lastDuplicatePunchCount: number;
+  lastSyncedPunchTimeIso: string | null;
+  latestPulledPunchTimeIso: string | null;
   bridgeConnected: boolean;
   deviceReachable: boolean;
   lastDeviceContactAt: string | null;
@@ -231,6 +249,7 @@ export interface BridgeStatusSnapshot {
   bridgeHost: string;
   coreErpBaseUrl: string;
   syncMode: BridgeSyncMode;
+  healthState: BridgeHealthState;
   pid: number;
   startedAt: string;
   uptimeSeconds: number;

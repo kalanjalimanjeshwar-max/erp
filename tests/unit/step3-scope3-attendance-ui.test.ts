@@ -316,7 +316,7 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
     expect(resolveDefaultShiftIdForEmployee(employeeWithDirectShiftFallback)).toBe('shift-day');
   });
 
-  it('6. Locks checkIn/checkOut and ABSENT/ON_LEAVE in edit modal for biometric interval records while permitting notes/shiftId/PRESENT-LATE-HALF_DAY edits', () => {
+  it('6. Locks checkIn/checkOut and ABSENT/ON_LEAVE in edit modal for biometric interval records while omitting forbidden LATE option and permitting PRESENT/HALF_DAY edits', () => {
     expect(isBiometricIntervalLocked(multiIntervalRecord)).toBe(true);
 
     const modalHtml = renderToStaticMarkup(
@@ -331,7 +331,7 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
         formShiftId: '',
         formCheckIn: '09:00',
         formCheckOut: '18:00',
-        formStatus: 'LATE',
+        formStatus: 'HALF_DAY',
         formNotes: 'Updated note',
         attendanceFormError: null,
         isSubmittingAttendance: false,
@@ -354,7 +354,8 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
     expect(modalHtml).toContain('<option value="ABSENT" disabled="">');
     expect(modalHtml).toContain('<option value="ON_LEAVE" disabled="">');
     expect(modalHtml).toContain('<option value="PRESENT">');
-    expect(modalHtml).toContain('<option value="LATE" selected="">');
+    expect(modalHtml).toContain('<option value="HALF_DAY" selected="">');
+    expect(modalHtml).not.toContain('<option value="LATE"');
 
     const payload = buildAttendanceUpdatePayload({
       editingRecord: multiIntervalRecord,
@@ -587,8 +588,8 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
     });
   });
 
-  it('11. WorkingHoursLogoutModal displays punchPairsCount, intervals, actualWorkedMinutes, separate Short/Extra Time, and incomplete-punch warning', () => {
-    const summaryWithMultiIntervals: WorkingHoursSummaryWithIntervals = {
+  it('11. WorkingHoursLogoutModal displays punchPairsCount, intervals, actualWorkedMinutes, separate Short/Extra Time (no Overtime), and incomplete-punch warning', () => {
+    const summaryWithShortTime: WorkingHoursSummaryWithIntervals = {
       workDate: '2026-11-15',
       timezone: 'Asia/Kolkata',
       employeeId: 'emp-1',
@@ -605,7 +606,7 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
       punchPairsCount: 2,
       hasIncompletePunch: true,
       shortDurationMinutes: 30,
-      overtimeDurationMinutes: 15,
+      overtimeDurationMinutes: 0,
       status: 'INCOMPLETE_ATTENDANCE',
       statusMessage: 'Attendance Incomplete: You have an unclosed punch sequence for today.',
       requiresAttendanceAction: true,
@@ -635,19 +636,39 @@ describe('Step 3 Scope 3: Attendance UI, WorkingHoursLogoutModal, Controller & T
       ],
     };
 
-    const html = renderToStaticMarkup(
-      React.createElement(WorkingHoursSummaryContent, { summary: summaryWithMultiIntervals })
+    const shortHtml = renderToStaticMarkup(
+      React.createElement(WorkingHoursSummaryContent, { summary: summaryWithShortTime })
     );
-    expect(html).toContain('Punch Pairs: 2');
-    expect(html).toContain('Incomplete Punch Warning');
-    expect(html).toContain('7.5h');
-    expect(html).toContain('450 mins (7h 30m)');
-    expect(html).toContain('Recorded IN/OUT Intervals');
-    expect(html).toContain('180m');
-    expect(html).toContain('Short Time');
-    expect(html).toContain('30 mins');
-    expect(html).toContain('Extra Time');
-    expect(html).toContain('+15 mins');
-    expect(html).toContain('Informational only — does not offset Short Time');
+    expect(shortHtml).toContain('Punch Pairs: 2');
+    expect(shortHtml).toContain('Incomplete Punch Warning');
+    expect(shortHtml).toContain('7.5h');
+    expect(shortHtml).toContain('450 mins (7h 30m)');
+    expect(shortHtml).toContain('Recorded IN/OUT Intervals');
+    expect(shortHtml).toContain('180m');
+    expect(shortHtml).toContain('Short Time');
+    expect(shortHtml).toContain('30 mins');
+    expect(shortHtml).toContain('Extra Time');
+    expect(shortHtml).toContain('0 mins');
+    expect(shortHtml).toContain('Informational only — no overtime pay &amp; does not offset Short Time');
+
+    // Extra Time day: 510 mins worked vs 480 mins expected -> +30 mins informational Extra Time, 0 Short Time, no Overtime badge
+    const extraTimeHtml = renderToStaticMarkup(
+      React.createElement(WorkingHoursSummaryContent, {
+        summary: {
+          ...summaryWithShortTime,
+          workedDurationHours: 8.5,
+          actualWorkedMinutes: 510,
+          hasIncompletePunch: false,
+          shortDurationMinutes: 0,
+          overtimeDurationMinutes: 0,
+          status: 'HOURS_COMPLETED',
+          statusMessage: 'Shift Complete: You have logged 8.5h of work today (30m extra time beyond required 8h).',
+          requiresAttendanceAction: false,
+        },
+      })
+    );
+    expect(extraTimeHtml).toContain('+30 mins');
+    expect(extraTimeHtml).toContain('Informational only — no overtime pay &amp; does not offset Short Time');
+    expect(extraTimeHtml).not.toContain('Overtime Recorded');
   });
 });

@@ -16,6 +16,19 @@ export interface HeartbeatPayload {
   lastProcessedPunchCount?: number;
   lastSyncAttemptAt?: string;
   lastSyncAt?: string;
+  syncMode?: 'USER_SYNC_ONLY' | 'FULL';
+  punchSyncBlocked?: boolean;
+  punchSyncBlockReason?: string | null;
+  effectiveCutoffIso?: string | null;
+  pendingQueueSize?: number;
+  lastFilteredHistoricalCount?: number;
+  lastSkippedBeforeWatermarkCount?: number;
+  lastSkippedDuplicateCount?: number;
+  lastPulledRecordCount?: number;
+  lastUploadedPunchCount?: number;
+  lastDuplicatePunchCount?: number;
+  lastSyncedPunchTimeIso?: string | null;
+  latestPulledPunchTimeIso?: string | null;
   lastUserSyncAt?: string | null;
   lastUserSyncAttemptAt?: string | null;
   lastUserSyncError?: string | null;
@@ -123,6 +136,15 @@ export interface BatchSubmitResult {
   unmappedEmployees: number;
   terminalId: string;
   terminalName: string;
+  reconciliation?: {
+    attempted: number;
+    processed: number;
+    pending: number;
+    ignored: number;
+    errors: number;
+    failed: boolean;
+    errorMessage?: string | null;
+  };
 }
 
 export class CoreErpApiError extends Error {

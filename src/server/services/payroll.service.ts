@@ -513,6 +513,21 @@ export class PayrollService {
     });
 
     const calendarDays = PayrollCalculationService.getCalendarDays(period.startDate, period.endDate);
+    const shortTimeAuditTrail: Array<{
+      employeeId: string;
+      employeeCode: string;
+      shortTimeMinutes: number;
+      shortHoursDeduction: string;
+      extraTimeMinutes: number;
+      overtimePay: string;
+      days: Array<{
+        workDate: string;
+        requiredMinutes: number;
+        actualWorkedMinutes: number;
+        shortMinutes: number;
+        deductionAmount: string;
+      }>;
+    }> = [];
 
     // Atomically recalculate and replace payslips
     await prisma.$transaction(async (tx) => {
@@ -700,6 +715,22 @@ export class PayrollService {
             notes: payslipNotes,
           },
         });
+
+        shortTimeAuditTrail.push({
+          employeeId: emp.id,
+          employeeCode: emp.employeeCode,
+          shortTimeMinutes: leaveSummary.shortTimeMinutes ?? Math.round(shortHoursVal * 60),
+          shortHoursDeduction: leaveSummary.shortHoursDeduction || '0.00',
+          extraTimeMinutes: leaveSummary.extraTimeMinutes ?? Math.round(extraHoursVal * 60),
+          overtimePay: AccountingMath.format(calc.overtimePay, 2),
+          days: (leaveSummary.shortTimeDailyBreakdown || []).map((d) => ({
+            workDate: d.workDate,
+            requiredMinutes: d.requiredMinutes,
+            actualWorkedMinutes: d.actualWorkedMinutes,
+            shortMinutes: d.shortMinutes,
+            deductionAmount: d.deductionAmount,
+          })),
+        });
       }
 
       // 4. Transition period status to PROCESSED and atomically invalidate previous approvals
@@ -724,7 +755,10 @@ export class PayrollService {
       entity: 'PayrollPeriod',
       entityId: period.id,
       correlationId,
-      details: { employeesCount: employees.length },
+      details: {
+        employeesCount: employees.length,
+        shortTimeAuditTrail,
+      },
     });
 
     return this.getPeriodById(actor, period.id);

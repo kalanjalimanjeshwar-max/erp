@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { prisma } from '../../src/server/db/client.js';
 import { PayrollService } from '../../src/server/services/payroll.service.js';
+import { LeaveService } from '../../src/server/services/leave.service.js';
+import { AuditService } from '../../src/server/services/audit.service.js';
 import { BiometricService } from '../../src/server/services/biometric.service.js';
 import { PunchReconciliationService } from '../../src/server/services/punch-reconciliation.service.js';
 import { CompanyService } from '../../src/server/services/company.service.js';
@@ -208,6 +210,122 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
     expect(ps.netSalary.toString()).toBe('2825');
     expect(ps.notes).toContain('Allowance 2d');
     expect(ps.notes).toContain('5h short, 2h extra informational only');
+
+    // Part 5 Audit Traceability: PayrollService logs date-wise & minute-wise shortTimeAuditTrail
+    expect(AuditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'PAYROLL_PERIOD_PROCESS',
+        details: expect.objectContaining({
+          shortTimeAuditTrail: [
+            expect.objectContaining({
+              employeeId: empId,
+              shortTimeMinutes: 300,
+              extraTimeMinutes: 120,
+              shortHoursDeduction: '75.00',
+              overtimePay: '0.00',
+              days: [
+                expect.objectContaining({
+                  workDate: '2026-11-10',
+                  requiredMinutes: 480,
+                  actualWorkedMinutes: 360,
+                  shortMinutes: 120,
+                  deductionAmount: '25.00',
+                }),
+                expect.objectContaining({
+                  workDate: '2026-11-20',
+                  requiredMinutes: 360,
+                  actualWorkedMinutes: 180,
+                  shortMinutes: 180,
+                  deductionAmount: '50.00',
+                }),
+              ],
+            }),
+          ],
+        }),
+      })
+    );
+  });
+
+  it('LeaveService.getMonthlyLeaveSummary retains date-wise/minute-wise shortTimeDailyBreakdown, never offsets Short Time with Extra Time, and PayrollService blocks re-processing POSTED periods', async () => {
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue({
+      id: empId,
+      companyId,
+      employeeCode: 'EMP-S5',
+      fullName: 'Nadia Payroll',
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      status: 'ACTIVE',
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours: 8,
+      monthlyLeaveAllowance: 2,
+      salaryRevisions: [
+        {
+          fixedSalary: '3000.00', // $100/day, $12.50/hr
+          effectiveFrom: new Date('2025-01-01T00:00:00Z'),
+          effectiveTo: null,
+        },
+      ],
+    } as any);
+    vi.spyOn((prisma as any).employeeWorkPolicyRevision, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.leaveType, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.leaveRequest, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.attendance, 'findMany').mockResolvedValue([
+      // Day 1: 3h extra time (11h worked vs 8h required) -> MUST NOT offset Day 2 short time
+      {
+        id: 'att-extra',
+        workDate: new Date('2026-12-01T00:00:00Z'),
+        actualWorkedMinutes: 660,
+        hasIncompletePunch: false,
+        punchPairsCount: 2,
+        status: 'PRESENT',
+        shift: null,
+      },
+      // Day 2: 1.5h (90m) short time (6.5h worked vs 8h required) -> 90m @ $12.50/hr = $18.75
+      {
+        id: 'att-short',
+        workDate: new Date('2026-12-02T00:00:00Z'),
+        actualWorkedMinutes: 390,
+        hasIncompletePunch: false,
+        punchPairsCount: 2,
+        status: 'PRESENT',
+        shift: null,
+      },
+    ] as any);
+
+    const summary = await LeaveService.getMonthlyLeaveSummary(adminActor, {
+      employeeId: empId,
+      year: 2026,
+      month: 12,
+    });
+    expect(summary.shortTimeMinutes).toBe(90);
+    expect(summary.extraTimeMinutes).toBe(180);
+    expect(summary.shortHoursDeduction).toBe('18.75');
+    expect(summary.shortTimeDailyBreakdown).toEqual([
+      expect.objectContaining({
+        workDate: '2026-12-02',
+        requiredMinutes: 480,
+        actualWorkedMinutes: 390,
+        shortMinutes: 90,
+        extraMinutes: 0,
+        effectiveSalary: '3000.00',
+        dailyRequiredHours: 8,
+        hourlyRate: '12.50',
+        deductionAmount: '18.75',
+      }),
+    ]);
+
+    // Locked POSTED period cannot be re-processed (prevents tampering & duplicate deductions)
+    vi.spyOn(prisma.payrollPeriod, 'findUnique').mockResolvedValueOnce({
+      id: 'pp-posted-lock',
+      companyId,
+      month: 12,
+      year: 2026,
+      name: '2026-12 Payroll',
+      status: 'POSTED',
+    } as any);
+    await expect(PayrollService.processPeriod(adminActor, 'pp-posted-lock')).rejects.toThrow(
+      /Posted payroll period cannot be recalculated/i
+    );
   });
 
   it('BiometricService.triggerTerminalSync forwards optional fromPunchTime (clamped to current-day cutoff) to PunchReconciliationService.reconcilePendingPunches', async () => {

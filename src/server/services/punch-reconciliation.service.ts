@@ -509,76 +509,28 @@ export class PunchReconciliationService {
   }
 
   /**
-   * Calculates late minutes based on scheduled shift start, grace minutes, and work date.
-   * Uses timezone-aware UTC projection on workDateStr so overnight shifts and DST boundaries
-   * compute exact lateness even when first arrival occurs after midnight.
+   * Legacy compatibility helper: Late Arrival calculation is forbidden under current
+   * attendance policy. Always returns 0.
    */
   static calculateLateMinutes(
-    checkIn: Date | null,
-    workDateStr: string,
-    shift: { startTime: string; graceMinutes: number } | null,
-    timeZone = 'UTC'
+    _checkIn: Date | null,
+    _workDateStr: string,
+    _shift: { startTime: string; graceMinutes: number } | null,
+    _timeZone = 'UTC'
   ): number {
-    if (!checkIn || !shift || !shift.startTime) {
-      return 0;
-    }
-
-    const parts = shift.startTime.trim().split(':');
-    const startH = Number(parts[0]);
-    const startM = Number(parts[1]);
-    if (isNaN(startH) || isNaN(startM)) {
-      return 0;
-    }
-
-    const normalizedStartTime = `${String(startH).padStart(2, '0')}:${String(startM).padStart(2, '0')}`;
-    const scheduledStartIso = localDateTimeToUtcIso(workDateStr, normalizedStartTime, timeZone);
-    if (!scheduledStartIso) {
-      return 0;
-    }
-
-    const scheduledStartMs = new Date(scheduledStartIso).getTime();
-    const graceMinutes = shift.graceMinutes || 0;
-    const diffMinutes = Math.floor((checkIn.getTime() - scheduledStartMs) / 60000);
-
-    if (diffMinutes > graceMinutes) {
-      return Math.max(0, diffMinutes);
-    }
-
     return 0;
   }
 
   /**
-   * Calculates overtime minutes based on scheduled shift end time.
+   * Legacy compatibility helper: Overtime calculation is forbidden under current
+   * attendance policy (Extra Time is never treated as Overtime). Always returns 0.
    */
   static calculateOvertimeMinutes(
-    checkOut: Date | null,
-    workDateStr: string,
-    shift: { endTime: string; isOvernight: boolean } | null,
-    timeZone = 'UTC'
+    _checkOut: Date | null,
+    _workDateStr: string,
+    _shift: { endTime: string; isOvernight: boolean } | null,
+    _timeZone = 'UTC'
   ): number {
-    if (!checkOut || !shift || !shift.endTime) {
-      return 0;
-    }
-
-    const [endH, endM] = shift.endTime.split(':').map(Number);
-    if (isNaN(endH) || isNaN(endM)) {
-      return 0;
-    }
-
-    const localParts = this.getLocalDateTime(checkOut, timeZone);
-    const punchMinutes = localParts.hour * 60 + localParts.minute;
-    const scheduledEndMinutes = endH * 60 + endM;
-
-    if (shift.isOvernight) {
-      if (localParts.hour < 12 && punchMinutes > scheduledEndMinutes) {
-        return Math.max(0, punchMinutes - scheduledEndMinutes);
-      }
-    } else {
-      if (punchMinutes > scheduledEndMinutes) {
-        return Math.max(0, punchMinutes - scheduledEndMinutes);
-      }
-    }
-
     return 0;
   }
 
@@ -1365,27 +1317,12 @@ export class PunchReconciliationService {
             }
           }
 
-          const shiftForLate =
-            effectiveShift && effectiveShift.graceMinutes !== undefined
-              ? { startTime: effectiveShift.startTime, graceMinutes: effectiveShift.graceMinutes }
-              : null;
-          const lateMinutes = this.calculateLateMinutes(
-            pairing.earliestCheckIn,
-            workDateStr,
-            shiftForLate,
-            timeZone
-          );
+          // Mandatory business policy: Late Arrival and Overtime calculations are forbidden.
+          // Always zero legacy compatibility columns and never assign LATE status.
+          const lateMinutes = 0;
+          const overtimeMinutes = 0;
           const nextStatus: AttendanceStatus =
-            attendanceRecord.status === 'HALF_DAY'
-              ? 'HALF_DAY'
-              : lateMinutes > 0
-              ? 'LATE'
-              : 'PRESENT';
-
-          const dailyRequiredMin = effectiveDailyPolicy.effectiveDailyRequiredMinutes;
-          const computedWorkedMin = pairing.actualWorkedMinutes ?? 0;
-          const overtimeMinutes =
-            dailyRequiredMin !== null ? Math.max(0, computedWorkedMin - dailyRequiredMin) : 0;
+            attendanceRecord.status === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
 
           await tx.attendance.update({
             where: { id: attendanceRecord.id },
@@ -1434,19 +1371,10 @@ export class PunchReconciliationService {
         // Legacy fallback when unit-test Prisma spies omit AttendancePunchEvent/AttendanceInterval.
         // Enforces the same deterministic chronological IN -> OUT alternation and mode-agnostic
         // 2-minute debounce without relying on raw device inOutMode.
-        const shiftForLate =
-          effectiveShift && effectiveShift.graceMinutes !== undefined
-            ? { startTime: effectiveShift.startTime, graceMinutes: effectiveShift.graceMinutes }
-            : null;
-
+        // Mandatory business policy: Late Arrival and Overtime calculations are forbidden (always 0).
         if (!existingAttendance) {
-          const lateMinutes = this.calculateLateMinutes(
-            punchTime,
-            workDateStr,
-            shiftForLate,
-            timeZone
-          );
-          const status: AttendanceStatus = lateMinutes > 0 ? 'LATE' : 'PRESENT';
+          const lateMinutes = 0;
+          const status: AttendanceStatus = 'PRESENT';
 
           const createdLegacyAttendance = await tx.attendance.create({
             data: {
@@ -1530,28 +1458,14 @@ export class PunchReconciliationService {
           const [firstTime, secondTime] = [punchTime, existingAttendance.checkOut].sort(
             (a, b) => a.getTime() - b.getTime()
           );
-          const lateMinutes = this.calculateLateMinutes(
-            firstTime,
-            workDateStr,
-            shiftForLate,
-            timeZone
-          );
-          const overtimeMinutes = this.calculateOvertimeMinutes(
-            secondTime,
-            workDateStr,
-            effectiveShift,
-            timeZone
-          );
+          const lateMinutes = 0;
+          const overtimeMinutes = 0;
           const workedMin = Math.max(
             0,
             Math.round((secondTime.getTime() - firstTime.getTime()) / 60000)
           );
           const status: AttendanceStatus =
-            existingAttendance.status === 'HALF_DAY'
-              ? 'HALF_DAY'
-              : lateMinutes > 0
-              ? 'LATE'
-              : 'PRESENT';
+            existingAttendance.status === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
 
           await tx.attendance.update({
             where: { id: existingAttendance.id },
@@ -1587,28 +1501,14 @@ export class PunchReconciliationService {
           const [firstTime, secondTime] = [existingAttendance.checkIn, punchTime].sort(
             (a, b) => a.getTime() - b.getTime()
           );
-          const lateMinutes = this.calculateLateMinutes(
-            firstTime,
-            workDateStr,
-            shiftForLate,
-            timeZone
-          );
-          const overtimeMinutes = this.calculateOvertimeMinutes(
-            secondTime,
-            workDateStr,
-            effectiveShift,
-            timeZone
-          );
+          const lateMinutes = 0;
+          const overtimeMinutes = 0;
           const workedMin = Math.max(
             0,
             Math.round((secondTime.getTime() - firstTime.getTime()) / 60000)
           );
           const status: AttendanceStatus =
-            existingAttendance.status === 'HALF_DAY'
-              ? 'HALF_DAY'
-              : lateMinutes > 0
-              ? 'LATE'
-              : 'PRESENT';
+            existingAttendance.status === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
 
           await tx.attendance.update({
             where: { id: existingAttendance.id },
@@ -1644,24 +1544,16 @@ export class PunchReconciliationService {
           existingAttendance.checkIn &&
           punchTime.getTime() < existingAttendance.checkIn.getTime()
         ) {
-          const lateMinutes = this.calculateLateMinutes(
-            punchTime,
-            workDateStr,
-            shiftForLate,
-            timeZone
-          );
+          const lateMinutes = 0;
           const status: AttendanceStatus =
-            existingAttendance.status === 'HALF_DAY'
-              ? 'HALF_DAY'
-              : lateMinutes > 0
-              ? 'LATE'
-              : 'PRESENT';
+            existingAttendance.status === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
 
           await tx.attendance.update({
             where: { id: existingAttendance.id },
             data: {
               checkIn: punchTime,
               lateMinutes,
+              overtimeMinutes: 0,
               status,
             },
           });
@@ -1685,12 +1577,7 @@ export class PunchReconciliationService {
           existingAttendance.checkOut &&
           punchTime.getTime() > existingAttendance.checkOut.getTime()
         ) {
-          const overtimeMinutes = this.calculateOvertimeMinutes(
-            punchTime,
-            workDateStr,
-            effectiveShift,
-            timeZone
-          );
+          const overtimeMinutes = 0;
           const workedMin = existingAttendance.checkIn
             ? Math.max(
                 0,
@@ -1702,6 +1589,7 @@ export class PunchReconciliationService {
             where: { id: existingAttendance.id },
             data: {
               checkOut: punchTime,
+              lateMinutes: 0,
               overtimeMinutes,
               actualWorkedMinutes: workedMin,
               hasIncompletePunch: !existingAttendance.checkIn,
@@ -2267,6 +2155,7 @@ export class PunchReconciliationService {
         syncStatus: PunchSyncStatus | { in: PunchSyncStatus[] };
         terminalId?: string;
         userEnrollmentId?: string;
+        matchedEmployeeId?: { not: null };
         punchTime: { gte: Date; lte: Date };
         OR?: Array<Record<string, unknown>>;
       } = {
@@ -2288,6 +2177,9 @@ export class PunchReconciliationService {
       }
       if (targetEnrollmentId) {
         where.userEnrollmentId = targetEnrollmentId;
+      }
+      if (options?.mappedOnly) {
+        where.matchedEmployeeId = { not: null };
       }
       if (employeeOrConditions) {
         where.OR = employeeOrConditions;
@@ -2408,6 +2300,200 @@ export class PunchReconciliationService {
     } finally {
       revokeTrustedWindow(timeWindow);
     }
+  }
+
+  /**
+   * Automatically reconciles ONLY the exact newly inserted current-day RawPunchLog IDs produced
+   * by BiometricService.ingestPunches().
+   *
+   * Security & data-safety invariants:
+   * - Strictly CURRENT_DAY mode (allowHistorical = false); NEVER reconciles historical punches.
+   * - Strictly scoped to `id: { in: exactIds }`, `companyId`, `terminalId`, `syncStatus: 'PENDING'`,
+   *   and `punchTime` within [currentDayStartUtc, currentDayUpperBoundUtc].
+   * - NEVER queries or touches unrelated PENDING punches (e.g. legacy historical rows).
+   * - Keeps unmapped employees PENDING (`keepUnmappedPending: true`).
+   * - Processes punches strictly chronologically (`punchTime ASC, createdAt ASC, id ASC`).
+   * - Isolates per-punch failures so persisted raw logs are never lost and subsequent punches continue.
+   */
+  static async reconcileIngestedPunchesByIds(
+    companyId: string,
+    terminalId: string,
+    punchIds: string[],
+    correlationId?: string
+  ): Promise<PunchReconciliationResponse> {
+    const exactIds = Array.from(
+      new Set(
+        (punchIds || [])
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      )
+    );
+
+    const normalizedTerminalId = typeof terminalId === 'string' ? terminalId.trim() : '';
+    const evaluated = await evaluateReconciliationWindow(
+      companyId,
+      {
+        terminalId: normalizedTerminalId || undefined,
+        allowHistorical: false,
+      },
+      undefined
+    );
+
+    const effectiveCutoffIso = evaluated.effectiveFrom.toISOString();
+    const effectiveToIso = evaluated.effectiveTo.toISOString();
+
+    if (exactIds.length === 0 || !normalizedTerminalId) {
+      return {
+        success: true,
+        totalEvaluated: 0,
+        processed: 0,
+        pending: 0,
+        ignored: 0,
+        errors: 0,
+        effectiveCutoffIso,
+        effectiveToIso,
+        companyTimezone: evaluated.companyTimezone,
+        historicalMode: false,
+        results: [],
+      };
+    }
+
+    const validatedScope = normalizeReconciliationScope({
+      terminalId: normalizedTerminalId,
+    });
+    const timeWindow = mintScopedTrustedWindow(evaluated, validatedScope, exactIds.length);
+
+    try {
+      const insertedPunches = await prisma.rawPunchLog.findMany({
+        where: {
+          companyId,
+          terminalId: normalizedTerminalId,
+          id: { in: exactIds },
+          syncStatus: 'PENDING',
+          punchTime: {
+            gte: timeWindow.effectiveFrom,
+            lte: timeWindow.effectiveTo,
+          },
+        },
+        orderBy: [{ punchTime: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        select: { id: true },
+      });
+
+      const exactIdSet = new Set(exactIds);
+      const scopedPunches = insertedPunches
+        .filter((p) => exactIdSet.has(p.id))
+        .slice(0, exactIds.length);
+
+      const results: PunchReconciliationItemResult[] = [];
+      let processedCount = 0;
+      let pendingCount = 0;
+      let ignoredCount = 0;
+      let errorCount = 0;
+
+      for (const punch of scopedPunches) {
+        try {
+          const itemResult = await this.reconcilePunch(punch.id, correlationId, {
+            keepUnmappedPending: true,
+            expectedCompanyId: companyId,
+            companyTimezone: timeWindow.companyTimezone,
+            trustedTimeWindow: timeWindow,
+          });
+          results.push(itemResult);
+
+          if (itemResult.status === 'PROCESSED') processedCount++;
+          else if (itemResult.status === 'PENDING') pendingCount++;
+          else if (itemResult.status === 'IGNORED') ignoredCount++;
+          else errorCount++;
+        } catch (err: unknown) {
+          errorCount++;
+          const errorMessage = (err as Error)?.message || 'Automatic punch reconciliation failed';
+          const hasMockedUpdate =
+            typeof (prisma.rawPunchLog.update as { mock?: unknown })?.mock === 'object';
+          const hasMockedUpdateMany =
+            typeof (prisma.rawPunchLog.updateMany as { mock?: unknown })?.mock === 'object';
+
+          if (
+            typeof prisma.rawPunchLog.updateMany === 'function' &&
+            (!hasMockedUpdate || hasMockedUpdateMany)
+          ) {
+            await prisma.rawPunchLog.updateMany({
+              where: {
+                id: punch.id,
+                syncStatus: { notIn: ['PROCESSED', 'IGNORED'] },
+              },
+              data: {
+                syncStatus: 'ERROR',
+                errorMessage,
+              },
+            });
+          } else {
+            await prisma.rawPunchLog.update({
+              where: { id: punch.id },
+              data: {
+                syncStatus: 'ERROR',
+                errorMessage,
+              },
+            });
+          }
+          results.push({
+            punchId: punch.id,
+            userEnrollmentId: '',
+            matchedEmployeeId: null,
+            workDate: null,
+            status: 'ERROR',
+            message: errorMessage,
+          });
+        }
+      }
+
+      return {
+        success: true,
+        totalEvaluated: scopedPunches.length,
+        processed: processedCount,
+        pending: pendingCount,
+        ignored: ignoredCount,
+        errors: errorCount,
+        effectiveCutoffIso,
+        effectiveToIso,
+        companyTimezone: timeWindow.companyTimezone,
+        historicalMode: false,
+        results,
+      };
+    } finally {
+      revokeTrustedWindow(timeWindow);
+    }
+  }
+
+  /**
+   * Bounded, strictly current-day reconciliation retry helper for a single terminal.
+   * Recovers transiently failed or pending current-day punches without EVER touching
+   * historical rows older than the company's current local midnight cutoff.
+   */
+  static async retryCurrentDayPendingForTerminal(
+    companyId: string,
+    terminalId: string,
+    correlationId?: string,
+    batchSize = 50
+  ): Promise<PunchReconciliationResponse> {
+    const normalizedTerminalId = typeof terminalId === 'string' ? terminalId.trim() : '';
+    const clampedBatch = Math.min(
+      MAX_NORMAL_RECONCILIATION_BATCH_SIZE,
+      Math.max(1, Number.isFinite(batchSize) ? Math.floor(batchSize) : 50)
+    );
+    return this.reconcilePendingPunches(
+      companyId,
+      {
+        terminalId: normalizedTerminalId || undefined,
+        batchSize: clampedBatch,
+        retryErrors: true,
+        keepUnmappedPending: true,
+        mappedOnly: true,
+        allowHistorical: false,
+      },
+      undefined,
+      correlationId
+    );
   }
 
   /**

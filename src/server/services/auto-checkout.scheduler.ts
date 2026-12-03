@@ -7,7 +7,10 @@ import {
   parseHostAndPort,
   sanitizeDatabaseError,
 } from '../db/health.js';
+import type { AutoCheckoutSchedulerStatus } from '../../shared/types.js';
+import { redactSensitiveText } from '../../shared/biometric.js';
 
+export type { AutoCheckoutSchedulerStatus };
 export const DEFAULT_AUTO_CHECKOUT_POLL_INTERVAL_MS = 30_000;
 
 export interface AutoCheckoutSchedulerOptions {
@@ -73,6 +76,12 @@ export class AutoCheckoutScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
   private runningCycle = false;
   private dbUnavailableLogged = false;
+  private startedAt: string | null = null;
+  private lastTickAt: string | null = null;
+  private lastSuccessfulCycleAt: string | null = null;
+  private lastError: string | null = null;
+  private lastErrorAt: string | null = null;
+  private lastCycleSummary: AutoCheckoutSchedulerStatus['lastCycleSummary'] = null;
   private readonly completedKeys = new Set<string>();
   private readonly pollIntervalMs: number;
   private readonly nowProvider: () => Date;
@@ -93,10 +102,27 @@ export class AutoCheckoutScheduler {
     return this.timer !== null;
   }
 
+  getStatus(): AutoCheckoutSchedulerStatus {
+    return {
+      running: this.isRunning(),
+      inFlightCycle: this.runningCycle,
+      pollIntervalMs: this.pollIntervalMs,
+      startedAt: this.startedAt,
+      lastTickAt: this.lastTickAt,
+      lastSuccessfulCycleAt: this.lastSuccessfulCycleAt,
+      lastError: this.lastError ? redactSensitiveText(this.lastError) : null,
+      lastErrorAt: this.lastErrorAt,
+      dbUnavailable: this.dbUnavailableLogged,
+      lastCycleSummary: this.lastCycleSummary ? { ...this.lastCycleSummary } : null,
+    };
+  }
+
   start(): void {
     if (this.timer) {
       return;
     }
+
+    this.startedAt = this.nowProvider().toISOString();
 
     // Immediate non-blocking check on startup to recover any missed prior dates after an
     // outage and handle servers started inside the 23:55–23:59 local-time window
@@ -129,6 +155,8 @@ export class AutoCheckoutScheduler {
     }
 
     this.runningCycle = true;
+    const tickNow = referenceNow || this.nowProvider();
+    this.lastTickAt = tickNow.toISOString();
     try {
       const dbReachable = await this.dbReachabilityCheck();
       if (!dbReachable) {
@@ -138,10 +166,12 @@ export class AutoCheckoutScheduler {
             '[AutoCheckoutScheduler] PostgreSQL is currently unreachable; deferring auto check-out cycles until database connectivity is restored.'
           );
         }
+        this.lastError = 'PostgreSQL database is unreachable.';
+        this.lastErrorAt = this.lastTickAt;
         return null;
       }
 
-      const now = referenceNow || this.nowProvider();
+      const now = tickNow;
       const result = await AutoCheckoutService.runScheduledCycle(now, this.completedKeys);
 
       const connectivityErrors = result.errors.filter((e) =>
@@ -151,22 +181,39 @@ export class AutoCheckoutScheduler {
         (e) => !isPrismaConnectivityError({ message: e.message })
       );
 
+      this.lastCycleSummary = {
+        evaluatedCompanies: result.evaluatedCompanies,
+        dueCompanies: result.dueCompanies,
+        recoveredCompanyDates: result.recoveredCompanyDates,
+        totalAutoCheckedOut: result.totalAutoCheckedOut,
+        totalSkipped: result.totalSkipped,
+        errorCount: result.errors.length,
+      };
+
       if (connectivityErrors.length > 0) {
+        const sanitized = sanitizeDatabaseError(
+          new Error(connectivityErrors[0].message),
+          process.env.DATABASE_URL
+        );
+        this.lastError = redactSensitiveText(sanitized.sanitizedMessage);
+        this.lastErrorAt = now.toISOString();
         if (!this.dbUnavailableLogged) {
           this.dbUnavailableLogged = true;
-          const sanitized = sanitizeDatabaseError(
-            new Error(connectivityErrors[0].message),
-            process.env.DATABASE_URL
-          );
           this.logger.warn(
-            `[AutoCheckoutScheduler] Database connectivity unavailable during cycle (${sanitized.sanitizedMessage}); deferring auto check-out cycles until restored.`
+            `[AutoCheckoutScheduler] Database connectivity unavailable during cycle (${this.lastError}); deferring auto check-out cycles until restored.`
           );
         }
-      } else if (this.dbUnavailableLogged) {
-        this.dbUnavailableLogged = false;
-        this.logger.info(
-          '[AutoCheckoutScheduler] PostgreSQL connectivity restored; resumed auto check-out cycles.'
-        );
+      } else {
+        if (this.dbUnavailableLogged) {
+          this.dbUnavailableLogged = false;
+          this.logger.info(
+            '[AutoCheckoutScheduler] PostgreSQL connectivity restored; resumed auto check-out cycles.'
+          );
+        }
+        if (nonConnectivityErrors.length === 0) {
+          this.lastSuccessfulCycleAt = now.toISOString();
+          this.lastError = null;
+        }
       }
 
       if (result.totalAutoCheckedOut > 0) {
@@ -176,19 +223,32 @@ export class AutoCheckoutScheduler {
       }
 
       if (nonConnectivityErrors.length > 0) {
+        const safeFirstNonConnectivity = redactSensitiveText(
+          sanitizeDatabaseError(
+            new Error(nonConnectivityErrors[0].message),
+            process.env.DATABASE_URL
+          ).sanitizedMessage
+        );
+        this.lastError = safeFirstNonConnectivity;
+        this.lastErrorAt = now.toISOString();
         for (const err of nonConnectivityErrors) {
+          const safeMsg = redactSensitiveText(
+            sanitizeDatabaseError(new Error(err.message), process.env.DATABASE_URL).sanitizedMessage
+          );
           this.logger.error(
-            `[AutoCheckoutScheduler] Company ${err.companyId} auto check-out error: ${err.message}`
+            `[AutoCheckoutScheduler] Company ${err.companyId} auto check-out error: ${safeMsg}`
           );
         }
       }
 
       return result;
     } catch (err) {
+      const sanitized = sanitizeDatabaseError(err, process.env.DATABASE_URL);
+      this.lastError = redactSensitiveText(sanitized.sanitizedMessage);
+      this.lastErrorAt = tickNow.toISOString();
       if (isPrismaConnectivityError(err)) {
         if (!this.dbUnavailableLogged) {
           this.dbUnavailableLogged = true;
-          const sanitized = sanitizeDatabaseError(err, process.env.DATABASE_URL);
           this.logger.warn(
             `[AutoCheckoutScheduler] Database connectivity unavailable (${sanitized.sanitizedMessage}); deferring auto check-out cycles until restored.`
           );

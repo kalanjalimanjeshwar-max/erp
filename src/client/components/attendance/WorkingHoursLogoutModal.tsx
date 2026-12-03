@@ -63,10 +63,18 @@ export const WorkingHoursSummaryContent: React.FC<{
     ? [...summary.intervals].sort((a, b) => a.sequence - b.sequence)
     : [];
 
+  const expectedMinutes =
+    summary.expectedDurationHours !== null ? Math.round(summary.expectedDurationHours * 60) : null;
+  const extraTimeMinutes =
+    !summary.hasIncompletePunch &&
+    typeof summary.actualWorkedMinutes === 'number' &&
+    expectedMinutes !== null
+      ? Math.max(0, summary.actualWorkedMinutes - expectedMinutes)
+      : 0;
+
   const showWorkedBreakdown =
     summary.expectedDurationHours !== null ||
     summary.shortDurationMinutes > 0 ||
-    summary.overtimeDurationMinutes > 0 ||
     typeof summary.actualWorkedMinutes === 'number';
 
   return (
@@ -193,13 +201,13 @@ export const WorkingHoursSummaryContent: React.FC<{
             <div className="text-[11px] text-slate-400">Extra Time</div>
             <div
               className={`text-sm font-mono font-semibold mt-0.5 ${
-                summary.overtimeDurationMinutes > 0 ? 'text-indigo-300' : 'text-slate-300'
+                extraTimeMinutes > 0 ? 'text-indigo-300' : 'text-slate-300'
               }`}
             >
-              {summary.overtimeDurationMinutes > 0 ? `+${summary.overtimeDurationMinutes} mins` : '0 mins'}
+              {extraTimeMinutes > 0 ? `+${extraTimeMinutes} mins` : '0 mins'}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">
-              Informational only — does not offset Short Time
+              Informational only — no overtime pay &amp; does not offset Short Time
             </div>
           </div>
         </div>
@@ -212,8 +220,6 @@ export const WorkingHoursSummaryContent: React.FC<{
             ? 'bg-rose-950/30 border-rose-800/50 text-rose-200'
             : summary.status === 'SHORT_HOURS'
             ? 'bg-amber-950/30 border-amber-800/50 text-amber-200'
-            : summary.status === 'OVERTIME'
-            ? 'bg-indigo-950/30 border-indigo-800/50 text-indigo-200'
             : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200'
         }`}
       >
@@ -332,6 +338,7 @@ export const WorkingHoursLogoutModal: React.FC<WorkingHoursLogoutModalProps> = (
     if (!summary) return null;
     switch (summary.status) {
       case 'HOURS_COMPLETED':
+      case 'OVERTIME':
         return (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
             <CheckCircle2 className="w-3.5 h-3.5" />
@@ -343,13 +350,6 @@ export const WorkingHoursLogoutModal: React.FC<WorkingHoursLogoutModalProps> = (
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
             <AlertTriangle className="w-3.5 h-3.5" />
             Short Hours Recorded
-          </span>
-        );
-      case 'OVERTIME':
-        return (
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
-            <Clock className="w-3.5 h-3.5" />
-            Overtime Recorded
           </span>
         );
       case 'INCOMPLETE_ATTENDANCE':

@@ -223,7 +223,7 @@ export class AutoCheckoutService {
         companyId,
         workDate: { lt: currentLocalDateObj },
         checkIn: { not: null },
-        checkOut: null,
+        OR: [{ checkOut: null }, { hasIncompletePunch: true }],
         source: { not: 'SYSTEM_GENERATED' },
         status: { notIn: ['ON_LEAVE', 'ABSENT'] },
       },
@@ -334,7 +334,7 @@ export class AutoCheckoutService {
           companyId,
           workDate: targetDateObj,
           checkIn: { not: null },
-          checkOut: null,
+          OR: [{ checkOut: null }, { hasIncompletePunch: true }],
           source: { not: 'SYSTEM_GENERATED' },
           status: { notIn: ['ON_LEAVE', 'ABSENT'] },
         },
@@ -477,7 +477,11 @@ export class AutoCheckoutService {
         continue;
       }
 
-      if (candidate.checkOut !== null && candidate.checkOut !== undefined) {
+      if (
+        candidate.checkOut !== null &&
+        candidate.checkOut !== undefined &&
+        candidate.hasIncompletePunch !== true
+      ) {
         skippedCount++;
         outcomes.push({
           attendanceId: candidate.id,
@@ -648,11 +652,15 @@ export class AutoCheckoutService {
               })
             : candidate;
 
+          const hasOpenPunchSequence =
+            Boolean(current) &&
+            (current.checkOut === null || current.hasIncompletePunch === true);
+
           if (
             !current ||
             current.companyId !== companyId ||
             !current.checkIn ||
-            current.checkOut !== null ||
+            !hasOpenPunchSequence ||
             current.source === 'SYSTEM_GENERATED' ||
             current.status === 'ON_LEAVE' ||
             current.status === 'ABSENT'
@@ -666,7 +674,7 @@ export class AutoCheckoutService {
               reason:
                 current?.source === 'SYSTEM_GENERATED'
                   ? 'ALREADY_SYSTEM_GENERATED'
-                  : current?.checkOut !== null
+                  : current?.checkOut !== null && current?.hasIncompletePunch !== true
                   ? 'ALREADY_HAS_CHECK_OUT'
                   : 'NO_LONGER_ELIGIBLE',
             };
@@ -707,38 +715,129 @@ export class AutoCheckoutService {
             }
           }
 
-          // Extra defense-in-depth: never modify a record that already has any manual/biometric CHECK_OUT event
+          // Inspect persisted AttendanceInterval rows (if table/delegate available) to distinguish:
+          // - Complete multi-pair or single-pair attendance (all intervals closed) -> SKIP
+          // - Multi-pair attendance with completed earlier interval(s) + open trailing LOGIN -> CLOSE ONLY OPEN TRAILING INTERVAL
+          // - Legacy single-check-in attendance with no interval rows -> CLOSE AS SINGLE PAIR
+          let allIntervals: Array<{
+            id: string;
+            sequence: number;
+            checkIn: Date | null;
+            checkOut: Date | null;
+            durationMinutes: number;
+            isComplete: boolean;
+          }> = [];
+          if (canUsePrismaDelegate(tx, 'attendanceInterval', 'findMany')) {
+            allIntervals = await tx.attendanceInterval.findMany({
+              where: {
+                attendanceId: candidate.id,
+                companyId,
+              },
+              orderBy: { sequence: 'asc' },
+            });
+          }
+
+          const completedIntervals = allIntervals.filter(
+            (iv) => iv.isComplete === true && iv.checkOut !== null
+          );
+          const openIntervals = allIntervals.filter(
+            (iv) => iv.isComplete === false && iv.checkOut === null
+          );
+
+          if (allIntervals.length > 0 && openIntervals.length === 0) {
+            return {
+              attendanceId: candidate.id,
+              employeeId: candidate.employeeId,
+              employeeCode,
+              workDate: candidateWorkDateStr,
+              outcome: 'SKIPPED',
+              reason: 'ALREADY_HAS_CHECK_OUT',
+            };
+          }
+
+          // Never auto-check-out if the open trailing LOGIN occurred after 23:55 local time
+          const latestOpenInterval =
+            openIntervals.length > 0 ? openIntervals[openIntervals.length - 1] : null;
+          if (
+            latestOpenInterval?.checkIn &&
+            new Date(latestOpenInterval.checkIn).getTime() > candidateScheduledTime.getTime()
+          ) {
+            return {
+              attendanceId: candidate.id,
+              employeeId: candidate.employeeId,
+              employeeCode,
+              workDate: candidateWorkDateStr,
+              outcome: 'SKIPPED',
+              reason: 'CHECK_IN_AFTER_AUTO_CHECKOUT_CUTOFF',
+            };
+          }
+
+          // Defense-in-depth against closing a record whose final punch event is already a CHECK_OUT.
+          // For multi-pair records with an open trailing LOGIN (e.g., 3-punch or 5-punch sequence),
+          // earlier pairs legitimately contain CHECK_OUT events, while the latest chronological event
+          // is a CHECK_IN and `openIntervals.length > 0` / `hasIncompletePunch === true`.
           if (canUsePrismaDelegate(tx, 'attendancePunchEvent', 'findMany')) {
             const punchEvents = await tx.attendancePunchEvent.findMany({
               where: {
                 attendanceId: candidate.id,
                 companyId,
               },
-              select: { id: true, inOutMode: true },
+              orderBy: [{ punchTime: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+              select: { id: true, inOutMode: true, punchTime: true },
             });
-            if (punchEvents.some((ev) => ev.inOutMode === 'CHECK_OUT')) {
-              return {
-                attendanceId: candidate.id,
-                employeeId: candidate.employeeId,
-                employeeCode,
-                workDate: candidateWorkDateStr,
-                outcome: 'SKIPPED',
-                reason: 'MANUAL_OR_BIOMETRIC_OUT_EVENT_EXISTS',
-              };
+            if (punchEvents.length > 0) {
+              const lastEvent = punchEvents[punchEvents.length - 1];
+              const isLegacySingleCheckInWithUnexpectedOut =
+                current.checkOut === null &&
+                completedIntervals.length === 0 &&
+                punchEvents.some((ev) => ev.inOutMode === 'CHECK_OUT') &&
+                openIntervals.length === 0;
+              if (lastEvent.inOutMode === 'CHECK_OUT' || isLegacySingleCheckInWithUnexpectedOut) {
+                return {
+                  attendanceId: candidate.id,
+                  employeeId: candidate.employeeId,
+                  employeeCode,
+                  workDate: candidateWorkDateStr,
+                  outcome: 'SKIPPED',
+                  reason: 'MANUAL_OR_BIOMETRIC_OUT_EVENT_EXISTS',
+                };
+              }
             }
           }
+
+          // Preserve all previously completed intervals intact.
+          // When closing an open trailing LOGIN at 23:55 local time:
+          // - Single-punch / no completed intervals: total worked = configuredMinutes, trailing interval = configuredMinutes.
+          // - Multi-pair with completed intervals: keep completed intervals untouched, target configured required minutes
+          //   without erasing already-completed work, and always keep overtimeMinutes = 0 and lateMinutes = 0.
+          const completedIntervalsMinutes = completedIntervals.reduce(
+            (sum, iv) =>
+              sum + (typeof iv.durationMinutes === 'number' ? Math.max(0, iv.durationMinutes) : 0),
+            0
+          );
+          const finalWorkedMinutes =
+            completedIntervals.length > 0
+              ? Math.max(completedIntervalsMinutes, configuredMinutes)
+              : configuredMinutes;
+          const trailingIntervalDuration =
+            completedIntervals.length > 0
+              ? Math.max(0, configuredMinutes - completedIntervalsMinutes)
+              : configuredMinutes;
 
           const updatedNotes = appendAutoCheckoutNote(
             current.notes,
             companyTimezone,
-            configuredMinutes
+            finalWorkedMinutes
           );
-          const nextPunchPairsCount = Math.max(
-            1,
-            typeof (current as any).punchPairsCount === 'number'
-              ? (current as any).punchPairsCount
-              : 0
-          );
+          const nextPunchPairsCount =
+            completedIntervals.length > 0
+              ? completedIntervals.length + Math.max(1, openIntervals.length)
+              : Math.max(
+                  1,
+                  typeof (current as any).punchPairsCount === 'number'
+                    ? (current as any).punchPairsCount
+                    : 0
+                );
 
           // Conditional atomic update guarantees idempotency across concurrent executions.
           // Never creates RawPunchLog or AttendancePunchEvent rows.
@@ -747,13 +846,14 @@ export class AutoCheckoutService {
               id: candidate.id,
               companyId,
               checkIn: { not: null },
-              checkOut: null,
+              OR: [{ checkOut: null }, { hasIncompletePunch: true }],
               source: { not: 'SYSTEM_GENERATED' },
               status: { notIn: ['ON_LEAVE', 'ABSENT'] },
             },
             data: {
               checkOut: candidateScheduledTime,
-              actualWorkedMinutes: configuredMinutes,
+              actualWorkedMinutes: finalWorkedMinutes,
+              lateMinutes: 0,
               overtimeMinutes: 0,
               hasIncompletePunch: false,
               punchPairsCount: nextPunchPairsCount,
@@ -773,36 +873,29 @@ export class AutoCheckoutService {
             };
           }
 
-          // Close any open AttendanceInterval rows in-place (keeping outEventId = null so
-          // ZERO synthetic RawPunchLog or AttendancePunchEvent rows are ever created).
+          // Close ONLY open AttendanceInterval rows in-place (keeping completed intervals
+          // completely untouched and outEventId = null so ZERO synthetic RawPunchLog or
+          // AttendancePunchEvent rows are ever created).
           let closedIntervalsCount = 0;
           if (
-            canUsePrismaDelegate(tx, 'attendanceInterval', 'findMany') &&
+            openIntervals.length > 0 &&
             canUsePrismaDelegate(tx, 'attendanceInterval', 'update')
           ) {
-            const openIntervals = await tx.attendanceInterval.findMany({
-              where: {
-                attendanceId: candidate.id,
-                companyId,
-                isComplete: false,
-                checkOut: null,
-              },
-              orderBy: { sequence: 'asc' },
-            });
-
-            for (const openIv of openIntervals) {
+            for (let idx = 0; idx < openIntervals.length; idx++) {
+              const openIv = openIntervals[idx];
               const intervalCheckOut =
                 openIv.checkIn &&
                 new Date(openIv.checkIn).getTime() > candidateScheduledTime.getTime()
                   ? new Date(openIv.checkIn)
                   : candidateScheduledTime;
+              const isLastOpen = idx === openIntervals.length - 1;
 
               await tx.attendanceInterval.update({
                 where: { id: openIv.id },
                 data: {
                   checkOut: intervalCheckOut,
                   outEventId: null,
-                  durationMinutes: configuredMinutes,
+                  durationMinutes: isLastOpen ? trailingIntervalDuration : 0,
                   isComplete: true,
                 },
               });
@@ -828,8 +921,11 @@ export class AutoCheckoutService {
                 checkIn: new Date(current.checkIn).toISOString(),
                 checkOut: candidateScheduledTime.toISOString(),
                 scheduledAutoCheckoutAt: candidateScheduledTime.toISOString(),
-                actualWorkedMinutes: configuredMinutes,
+                actualWorkedMinutes: finalWorkedMinutes,
+                preservedCompletedIntervalsCount: completedIntervals.length,
+                preservedCompletedMinutes: completedIntervalsMinutes,
                 effectiveDailyWorkingHours: effectivePolicy.effectiveDailyWorkingHours,
+                lateMinutes: 0,
                 overtimeMinutes: 0,
                 closedIntervalsCount,
                 source: 'SYSTEM_GENERATED',
@@ -846,7 +942,7 @@ export class AutoCheckoutService {
             workDate: candidateWorkDateStr,
             outcome: 'AUTO_CHECKED_OUT',
             checkOut: candidateScheduledTime.toISOString(),
-            actualWorkedMinutes: configuredMinutes,
+            actualWorkedMinutes: finalWorkedMinutes,
             overtimeMinutes: 0,
             closedIntervalsCount,
             source: 'SYSTEM_GENERATED',

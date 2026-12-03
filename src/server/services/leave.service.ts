@@ -1208,6 +1208,17 @@ export class LeaveService {
       string,
       { salary: Decimal; requiredHours: number; shortMinutes: number }
     >();
+    const shortTimeDailyBreakdown: Array<{
+      workDate: string;
+      requiredMinutes: number;
+      actualWorkedMinutes: number;
+      shortMinutes: number;
+      extraMinutes: number;
+      effectiveSalary: string | null;
+      dailyRequiredHours: number;
+      hourlyRate: string | null;
+      deductionAmount: string;
+    }> = [];
 
     for (const att of monthlyAttendances as any[]) {
       const dateKey = att.workDate.toISOString().split('T')[0];
@@ -1269,6 +1280,9 @@ export class LeaveService {
 
         if (dayShortMin > 0) {
           const effectiveSalaryForDay = resolveEffectiveSalaryForDate(dateKey);
+          let dayHourlyRateStr: string | null = null;
+          let dayDeductionAmount = '0.00';
+
           if (effectiveSalaryForDay) {
             const bucketKey = `${AccountingMath.format(effectiveSalaryForDay, 4)}::${dayPolicy.effectiveDailyWorkingHours}`;
             const existingBucket = shortRateBuckets.get(bucketKey);
@@ -1281,7 +1295,35 @@ export class LeaveService {
                 shortMinutes: dayShortMin,
               });
             }
+
+            const dayDailyRate = effectiveSalaryForDay
+              .dividedBy(30)
+              .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const dayHourlyRate = dayDailyRate
+              .dividedBy(dayPolicy.effectiveDailyWorkingHours)
+              .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            dayHourlyRateStr = AccountingMath.format(dayHourlyRate, 2);
+            dayDeductionAmount = AccountingMath.format(
+              dayHourlyRate
+                .times(new Decimal(dayShortMin).dividedBy(60))
+                .toDecimalPlaces(4, Decimal.ROUND_HALF_UP),
+              2
+            );
           }
+
+          shortTimeDailyBreakdown.push({
+            workDate: dateKey,
+            requiredMinutes: expectedMin,
+            actualWorkedMinutes: workedMin,
+            shortMinutes: dayShortMin,
+            extraMinutes: dayExtraMin,
+            effectiveSalary: effectiveSalaryForDay
+              ? AccountingMath.format(effectiveSalaryForDay, 2)
+              : null,
+            dailyRequiredHours: dayPolicy.effectiveDailyWorkingHours,
+            hourlyRate: dayHourlyRateStr,
+            deductionAmount: dayDeductionAmount,
+          });
         }
       }
     }
@@ -1384,6 +1426,7 @@ export class LeaveService {
       shortHoursDeduction,
       totalSalaryDeductions,
       overlappingApprovedDays: cleanOverlappingMonthApprovedDays,
+      shortTimeDailyBreakdown,
       warnings,
       byType: Array.from(byTypeMap.values()),
     };

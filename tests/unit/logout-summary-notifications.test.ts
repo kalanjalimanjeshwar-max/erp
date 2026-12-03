@@ -176,7 +176,7 @@ describe('Stage 1.4: Working Hours Logout Summary & Admin Notifications Tests', 
       expect(summary.statusMessage).toContain('short by 2h 0m of your scheduled 8h shift');
     });
 
-    it('3. Returns OVERTIME when employee worked more than the scheduled shift duration', async () => {
+    it('3. Returns HOURS_COMPLETED (never OVERTIME) with overtimeDurationMinutes=0 when employee worked beyond required hours', async () => {
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
       vi.mocked(prisma.attendance.findFirst).mockResolvedValue({
         id: 'att-3',
@@ -191,15 +191,17 @@ describe('Stage 1.4: Working Hours Logout Summary & Admin Notifications Tests', 
 
       const summary = await AttendanceService.getWorkingHoursSummary(employeeActor);
 
-      expect(summary.status).toBe('OVERTIME');
+      expect(summary.status).toBe('HOURS_COMPLETED');
       expect(summary.expectedDurationHours).toBe(8);
       expect(summary.workedDurationHours).toBe(9.5);
       expect(summary.shortDurationMinutes).toBe(0);
-      expect(summary.overtimeDurationMinutes).toBe(90);
+      expect(summary.overtimeDurationMinutes).toBe(0);
       expect(summary.requiresAttendanceAction).toBe(false);
-      expect(summary.statusMessage).toContain('Overtime Recorded');
-      expect(summary.statusMessage).toContain('9.5h of work');
-      expect(summary.statusMessage).toContain('1h 30m of overtime');
+      expect(summary.statusMessage).toContain('Workday Complete');
+      expect(summary.statusMessage).toContain('9.5h');
+      expect(summary.statusMessage).toContain('1h 30m above');
+      expect(summary.statusMessage).toContain('Extra time is retained for attendance records only');
+      expect(summary.statusMessage.toLowerCase()).not.toContain('overtime');
     });
 
     it('4. Returns INCOMPLETE_ATTENDANCE when check-in exists without a check-out punch', async () => {

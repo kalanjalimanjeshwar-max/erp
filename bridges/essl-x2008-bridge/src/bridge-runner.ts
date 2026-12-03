@@ -1,5 +1,6 @@
 import {
   BridgeConfig,
+  BridgeHealthState,
   BridgeStatusSnapshot,
   BridgeSyncMode,
   DeviceAttendanceRecord,
@@ -304,12 +305,20 @@ export class BiometricBridgeRunner {
           ipAddress: term.ipAddress,
           port: term.port,
           deviceTimezone: term.deviceTimezone,
+          healthState: punchSyncBlocked ? 'Blocked' : 'Disconnected',
           syncMode: this.syncMode,
+          punchPollingEnabled: this.syncMode === 'FULL' && !punchSyncBlocked,
           punchSyncBlocked,
           punchSyncBlockReason,
           effectiveCutoffIso: initialCutoffIso,
           lastFilteredHistoricalCount: 0,
           lastSkippedBeforeWatermarkCount: 0,
+          lastSkippedDuplicateCount: 0,
+          lastPulledRecordCount: 0,
+          lastUploadedPunchCount: 0,
+          lastDuplicatePunchCount: 0,
+          lastSyncedPunchTimeIso: cp?.lastSyncedPunchTimeIso ?? null,
+          latestPulledPunchTimeIso: null,
           bridgeConnected: false,
           deviceReachable: false,
           lastDeviceContactAt: null,
@@ -565,6 +574,13 @@ export class BiometricBridgeRunner {
       if (typeof this.coreErpClient.claimUserSyncJob === 'function') {
         void this.trackTask(ctrl, this.pollPendingUserSyncJob(ctrl.config.id));
       }
+      if (this.syncMode === 'FULL' && !ctrl.runtime.punchSyncBlocked) {
+        if (ctrl.pollTimer) {
+          clearTimeout(ctrl.pollTimer);
+          ctrl.pollTimer = null;
+        }
+        void this.trackTask(ctrl, this.runTerminalPollCycle(ctrl.config.id));
+      }
     }
   }
 
@@ -622,17 +638,56 @@ export class BiometricBridgeRunner {
     });
   }
 
+  private computeTerminalHealthState(runtime: TerminalRuntimeStatus): BridgeHealthState {
+    if (runtime.punchSyncBlocked) return 'Blocked';
+    if (!runtime.bridgeConnected || !runtime.deviceReachable) return 'Disconnected';
+    if (
+      runtime.authError ||
+      runtime.consecutiveFailures > 0 ||
+      runtime.heartbeatConsecutiveFailures > 0 ||
+      runtime.pendingQueueSize > 0 ||
+      Boolean(runtime.lastError)
+    ) {
+      return 'Degraded';
+    }
+    return 'Healthy';
+  }
+
   getStatusSnapshot(): BridgeStatusSnapshot {
+    const terminals: TerminalRuntimeStatus[] = Array.from(this.controllers.values()).map((c) => {
+      const cp = this.checkpointStore.peekTerminal(c.config.id);
+      const snapshot: TerminalRuntimeStatus = {
+        ...c.runtime,
+        punchPollingEnabled: this.syncMode === 'FULL' && !c.runtime.punchSyncBlocked,
+        lastSyncedPunchTimeIso:
+          c.runtime.lastSyncedPunchTimeIso ?? cp?.lastSyncedPunchTimeIso ?? null,
+      };
+      snapshot.healthState = this.computeTerminalHealthState(snapshot);
+      return snapshot;
+    });
+
+    let healthState: BridgeHealthState = 'Healthy';
+    if (!this.running) {
+      healthState = 'Disconnected';
+    } else if (terminals.some((t) => t.healthState === 'Blocked')) {
+      healthState = 'Blocked';
+    } else if (terminals.some((t) => t.healthState === 'Disconnected')) {
+      healthState = 'Disconnected';
+    } else if (terminals.some((t) => t.healthState === 'Degraded')) {
+      healthState = 'Degraded';
+    }
+
     return {
       bridgeVersion: this.config.bridgeVersion,
       bridgeHost: this.config.bridgeHost,
       coreErpBaseUrl: this.config.coreErpBaseUrl,
       syncMode: this.syncMode,
+      healthState,
       pid: process.pid,
       startedAt: this.startedAt.toISOString(),
       uptimeSeconds: Math.floor((Date.now() - this.startedAt.getTime()) / 1000),
       running: this.running,
-      terminals: Array.from(this.controllers.values()).map((c) => ({ ...c.runtime })),
+      terminals,
     };
   }
 
@@ -825,8 +880,12 @@ export class BiometricBridgeRunner {
 
     let totalFilteredHistorical = filterResult.filteredHistoricalCount;
     ctrl.runtime.effectiveCutoffIso = cutoff.effectiveCutoffIso;
+    ctrl.runtime.lastPulledRecordCount = pulledRecords.length;
+    ctrl.runtime.latestPulledPunchTimeIso =
+      normalized.length > 0 ? normalized[normalized.length - 1].punchTime : null;
     ctrl.runtime.lastFilteredHistoricalCount = totalFilteredHistorical;
     ctrl.runtime.lastSkippedBeforeWatermarkCount = filterResult.skippedBeforeWatermarkCount;
+    ctrl.runtime.lastSkippedDuplicateCount = filterResult.skippedDuplicateCount;
 
     if (filterResult.filteredHistoricalCount > 0) {
       this.logger.info('terminal_historical_punches_filtered', {
@@ -906,6 +965,9 @@ export class BiometricBridgeRunner {
     ctrl.runtime.pendingQueueSize = updatedCp.pendingQueue.length;
     ctrl.runtime.lastSuccessfulSyncAt = updatedCp.lastSuccessfulSyncAt || attemptIso;
     ctrl.runtime.lastProcessedPunchCount = filterResult.eligible.length;
+    ctrl.runtime.lastUploadedPunchCount = uploadedCount;
+    ctrl.runtime.lastDuplicatePunchCount = duplicateCount;
+    ctrl.runtime.lastSyncedPunchTimeIso = updatedCp.lastSyncedPunchTimeIso;
     ctrl.runtime.consecutiveFailures = 0;
     ctrl.runtime.nextRetryAt = null;
 
@@ -1213,6 +1275,19 @@ export class BiometricBridgeRunner {
         lastProcessedPunchCount: ctrl.runtime.lastProcessedPunchCount,
         lastSyncAttemptAt: ctrl.runtime.lastSyncAttemptAt || undefined,
         lastSyncAt: ctrl.runtime.lastSuccessfulSyncAt || undefined,
+        syncMode: this.syncMode,
+        punchSyncBlocked: ctrl.runtime.punchSyncBlocked,
+        punchSyncBlockReason: ctrl.runtime.punchSyncBlockReason,
+        effectiveCutoffIso: ctrl.runtime.effectiveCutoffIso,
+        pendingQueueSize: ctrl.runtime.pendingQueueSize,
+        lastFilteredHistoricalCount: ctrl.runtime.lastFilteredHistoricalCount,
+        lastSkippedBeforeWatermarkCount: ctrl.runtime.lastSkippedBeforeWatermarkCount,
+        lastSkippedDuplicateCount: ctrl.runtime.lastSkippedDuplicateCount,
+        lastPulledRecordCount: ctrl.runtime.lastPulledRecordCount,
+        lastUploadedPunchCount: ctrl.runtime.lastUploadedPunchCount,
+        lastDuplicatePunchCount: ctrl.runtime.lastDuplicatePunchCount,
+        lastSyncedPunchTimeIso: ctrl.runtime.lastSyncedPunchTimeIso,
+        latestPulledPunchTimeIso: ctrl.runtime.latestPulledPunchTimeIso,
         lastUserSyncAt: ctrl.runtime.lastSuccessfulUserSyncAt,
         lastUserSyncAttemptAt: ctrl.runtime.lastUserSyncAttemptAt,
         lastUserSyncError: ctrl.runtime.lastUserSyncError,
@@ -1650,6 +1725,8 @@ export class BiometricBridgeRunner {
     }
 
     ctrl.inFlightJobPoll = true;
+    ctrl.inFlightUserSync = true;
+    let handedOffToExecution = false;
     let claimed = false;
     const baseJobPoll = ctrl.config.jobPollIntervalMs ?? this.config.jobPollIntervalMs ?? 5000;
 
@@ -1662,7 +1739,8 @@ export class BiometricBridgeRunner {
 
       if (claimRes.claimed && claimRes.job) {
         claimed = true;
-        await this.executeClaimedUserSyncJob(ctrl, claimRes.job.jobId);
+        handedOffToExecution = true;
+        await this.executeClaimedUserSyncJob(ctrl, claimRes.job.jobId, { lockAlreadyAcquired: true });
       }
     } catch (err: unknown) {
       const msg = redactSensitiveText((err as Error)?.message || 'User sync job poll failed');
@@ -1676,6 +1754,10 @@ export class BiometricBridgeRunner {
         error: msg,
       });
     } finally {
+      if (!handedOffToExecution) {
+        ctrl.inFlightUserSync = false;
+        this.drainDeferredPunchPollIfReady(ctrl);
+      }
       ctrl.inFlightJobPoll = false;
       if (this.running) {
         const nextDelay = ctrl.runtime.authError
@@ -1690,8 +1772,25 @@ export class BiometricBridgeRunner {
     return claimed;
   }
 
+  private drainDeferredPunchPollIfReady(ctrl: TerminalController): void {
+    if (
+      this.running &&
+      ctrl.deferredPunchSyncPending &&
+      this.syncMode === 'FULL' &&
+      !ctrl.runtime.punchSyncBlocked &&
+      !ctrl.inFlightSync &&
+      !ctrl.inFlightUserSync &&
+      !ctrl.inFlightHealthCheck
+    ) {
+      ctrl.deferredPunchSyncPending = false;
+      void this.trackTask(ctrl, this.runTerminalPollCycle(ctrl.config.id));
+    }
+  }
+
   /**
    * Executes a claimed or server-signaled User Sync job strictly via syncTerminalUsersOnce().
+   * Acquires `ctrl.inFlightUserSync` BEFORE calling `claimUserSyncJob()` so a concurrent punch
+   * poll can never interleave during claim and strand a claimed server job.
    * NEVER calls syncTerminalOnce(), getAttendanceLogs(), or submitPunches().
    */
   private async runTerminalUserSync(
@@ -1704,39 +1803,56 @@ export class BiometricBridgeRunner {
       return;
     }
 
+    ctrl.inFlightUserSync = true;
+    ctrl.deferredUserSyncPending = false;
+    let handedOffToExecution = false;
     let jobId = options?.knownJobId;
-    if (typeof this.coreErpClient.claimUserSyncJob === 'function') {
-      try {
-        const apiKey = this.resolveKey(ctrl.config);
-        const claimRes = await this.coreErpClient.claimUserSyncJob(apiKey, ctrl.config.serialNumber, {
-          bridgeHost: this.config.bridgeHost,
-          bridgeVersion: this.config.bridgeVersion,
-        });
-        if (!claimRes.claimed || !claimRes.job) {
-          // Another worker/poll already claimed or completed this job
+
+    try {
+      if (typeof this.coreErpClient.claimUserSyncJob === 'function') {
+        try {
+          const apiKey = this.resolveKey(ctrl.config);
+          const claimRes = await this.coreErpClient.claimUserSyncJob(apiKey, ctrl.config.serialNumber, {
+            bridgeHost: this.config.bridgeHost,
+            bridgeVersion: this.config.bridgeVersion,
+          });
+          if (!claimRes.claimed || !claimRes.job) {
+            return;
+          }
+          jobId = claimRes.job.jobId;
+        } catch (err: unknown) {
+          this.logger.warn('terminal_user_sync_claim_failed', {
+            terminalId: ctrl.config.id,
+            serialNumber: ctrl.config.serialNumber,
+            error: redactSensitiveText((err as Error)?.message || 'Claim failed'),
+          });
           return;
         }
-        jobId = claimRes.job.jobId;
-      } catch (err: unknown) {
-        this.logger.warn('terminal_user_sync_claim_failed', {
-          terminalId: ctrl.config.id,
-          serialNumber: ctrl.config.serialNumber,
-          error: redactSensitiveText((err as Error)?.message || 'Claim failed'),
-        });
-        return;
+      }
+
+      handedOffToExecution = true;
+      await this.executeClaimedUserSyncJob(ctrl, jobId, { lockAlreadyAcquired: true });
+    } finally {
+      if (!handedOffToExecution) {
+        ctrl.inFlightUserSync = false;
+        this.drainDeferredPunchPollIfReady(ctrl);
       }
     }
-
-    await this.executeClaimedUserSyncJob(ctrl, jobId);
   }
 
-  private async executeClaimedUserSyncJob(ctrl: TerminalController, jobId?: string): Promise<void> {
-    if (ctrl.inFlightUserSync || ctrl.inFlightSync || ctrl.inFlightHealthCheck) {
-      ctrl.deferredUserSyncPending = true;
-      return;
+  private async executeClaimedUserSyncJob(
+    ctrl: TerminalController,
+    jobId?: string,
+    options?: { lockAlreadyAcquired?: boolean }
+  ): Promise<void> {
+    if (!options?.lockAlreadyAcquired) {
+      if (ctrl.inFlightUserSync || ctrl.inFlightSync || ctrl.inFlightHealthCheck) {
+        ctrl.deferredUserSyncPending = true;
+        return;
+      }
+      ctrl.inFlightUserSync = true;
     }
 
-    ctrl.inFlightUserSync = true;
     ctrl.deferredUserSyncPending = false;
     ctrl.runtime.userSyncJobStatus = 'RUNNING';
     ctrl.runtime.activeUserSyncJobId = jobId || null;

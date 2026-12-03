@@ -386,9 +386,10 @@ describe('Step 2 Stage 3: Multi-Pair Chronological Punch Reconciliation Tests', 
       const att = attendances[0];
       expect(att.punchPairsCount).toBe(2);
       expect(att.hasIncompletePunch).toBe(false);
-      // 4h (240m) + 5h (300m) = 540m (9h worked vs 8h required -> 60m overtime)
+      // 4h (240m) + 5h (300m) = 540m (9h worked vs 8h required -> raw worked time retained; overtimeMinutes strictly 0)
       expect(att.actualWorkedMinutes).toBe(540);
-      expect(att.overtimeMinutes).toBe(60);
+      expect(att.overtimeMinutes).toBe(0);
+      expect(att.lateMinutes).toBe(0);
       expect(att.checkIn?.toISOString()).toBe('2026-11-10T09:00:00.000Z');
       expect(att.checkOut?.toISOString()).toBe('2026-11-10T19:00:00.000Z');
       expect(intervals).toHaveLength(2);

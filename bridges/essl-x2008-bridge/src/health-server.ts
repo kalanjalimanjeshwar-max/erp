@@ -30,18 +30,57 @@ export class BridgeHealthServer {
 
       if (req.method === 'GET' && urlPath === '/health') {
         const anyAuthError = snapshot.terminals.some((t) => t.authError);
-        const statusCode = snapshot.running && !anyAuthError ? 200 : 503;
+        const blockedCount = snapshot.terminals.filter((t) => t.punchSyncBlocked).length;
+        const disconnectedCount = snapshot.terminals.filter(
+          (t) => !t.bridgeConnected || !t.deviceReachable
+        ).length;
+        const pendingQueueTotal = snapshot.terminals.reduce(
+          (acc, t) => acc + (t.pendingQueueSize || 0),
+          0
+        );
+        const healthState = snapshot.healthState;
+        const isHealthy = snapshot.running && !anyAuthError && healthState === 'Healthy';
+        const statusCode = isHealthy ? 200 : 503;
+        const statusLabel =
+          healthState === 'Healthy'
+            ? 'ok'
+            : healthState === 'Blocked'
+            ? 'blocked'
+            : healthState === 'Disconnected'
+            ? 'disconnected'
+            : 'degraded';
+
         res.writeHead(statusCode, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
-            status: statusCode === 200 ? 'ok' : 'degraded',
+            status: statusLabel,
+            healthState,
             running: snapshot.running,
+            syncMode: snapshot.syncMode,
+            punchPollingEnabled:
+              snapshot.syncMode === 'FULL' && blockedCount === 0 && snapshot.terminals.length > 0,
             pid: snapshot.pid,
             uptimeSeconds: snapshot.uptimeSeconds,
             terminalCount: snapshot.terminals.length,
             bridgeConnectedCount: snapshot.terminals.filter((t) => t.bridgeConnected).length,
             deviceConnectedCount: snapshot.terminals.filter((t) => t.deviceReachable).length,
             onlineCount: snapshot.terminals.filter((t) => t.bridgeConnected && t.deviceReachable).length,
+            punchSyncBlockedCount: blockedCount,
+            disconnectedCount,
+            pendingQueueTotal,
+            terminals: snapshot.terminals.map((t) => ({
+              id: t.id,
+              serialNumber: t.serialNumber,
+              healthState: t.healthState,
+              syncMode: t.syncMode,
+              punchPollingEnabled: t.punchPollingEnabled,
+              punchSyncBlocked: t.punchSyncBlocked,
+              punchSyncBlockReason: t.punchSyncBlockReason,
+              bridgeConnected: t.bridgeConnected,
+              deviceReachable: t.deviceReachable,
+              pendingQueueSize: t.pendingQueueSize,
+              lastError: t.lastError,
+            })),
           })
         );
         return;

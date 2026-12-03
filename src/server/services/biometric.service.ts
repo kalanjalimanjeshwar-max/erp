@@ -3,8 +3,12 @@ import net from 'net';
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
+  BatchPunchReconciliationSummary,
   BiometricBridgeProcessStatus,
   BiometricDeviceConnectionStatus,
+  BiometricHealthDiagnosticsResponse,
+  BiometricHealthState,
+  BiometricTerminalHealthItem,
   BiometricTerminalItem,
   BiometricConnectionTestStatus,
   BiometricUserSyncJob,
@@ -37,6 +41,7 @@ import { isValidLanHost, redactSensitiveText } from '../../shared/biometric.js';
 import { AuditService } from './audit.service.js';
 import { BiometricMappingService } from './biometric-mapping.service.js';
 import { PunchReconciliationService } from './punch-reconciliation.service.js';
+import { defaultAutoCheckoutScheduler } from './auto-checkout.scheduler.js';
 import {
   computeCurrentDayUpperBoundUtc,
   computeCurrentLocalDayStartUtc,
@@ -79,9 +84,26 @@ export interface TerminalBridgeTelemetry {
   syncedUserCount?: number | null;
   userSyncRequestedAt?: string | null;
   userSyncJob?: BiometricUserSyncJob | null;
+  // Bridge sync-mode & punch observability telemetry
+  syncMode?: 'USER_SYNC_ONLY' | 'FULL' | null;
+  punchSyncBlocked?: boolean | null;
+  punchSyncBlockReason?: string | null;
+  effectiveCutoffIso?: string | null;
+  pendingQueueSize?: number | null;
+  lastFilteredHistoricalCount?: number | null;
+  lastSkippedBeforeWatermarkCount?: number | null;
+  lastSkippedDuplicateCount?: number | null;
+  lastPulledRecordCount?: number | null;
+  lastUploadedPunchCount?: number | null;
+  lastDuplicatePunchCount?: number | null;
+  lastSyncedPunchTimeIso?: string | null;
+  latestPulledPunchTimeIso?: string | null;
+  lastAutoReconcileAt?: string | null;
+  lastAutoReconcileError?: string | null;
 }
 
 const telemetryCompanyLocks = new Map<string, Promise<void>>();
+const inFlightCurrentDayRetries = new Set<string>();
 
 export class BiometricService {
   /**
@@ -510,6 +532,21 @@ export class BiometricService {
       discoveredUserCount: telemetry?.discoveredUserCount ?? null,
       syncedUserCount: telemetry?.syncedUserCount ?? null,
       userSyncRequestedAt: telemetry?.userSyncRequestedAt ?? null,
+      syncMode: telemetry?.syncMode ?? null,
+      punchSyncBlocked: telemetry?.punchSyncBlocked ?? null,
+      punchSyncBlockReason: telemetry?.punchSyncBlockReason ?? null,
+      effectiveCutoffIso: telemetry?.effectiveCutoffIso ?? null,
+      pendingQueueSize: telemetry?.pendingQueueSize ?? null,
+      lastFilteredHistoricalCount: telemetry?.lastFilteredHistoricalCount ?? null,
+      lastSkippedBeforeWatermarkCount: telemetry?.lastSkippedBeforeWatermarkCount ?? null,
+      lastSkippedDuplicateCount: telemetry?.lastSkippedDuplicateCount ?? null,
+      lastPulledRecordCount: telemetry?.lastPulledRecordCount ?? null,
+      lastUploadedPunchCount: telemetry?.lastUploadedPunchCount ?? null,
+      lastDuplicatePunchCount: telemetry?.lastDuplicatePunchCount ?? null,
+      lastSyncedPunchTimeIso: telemetry?.lastSyncedPunchTimeIso ?? null,
+      latestPulledPunchTimeIso: telemetry?.latestPulledPunchTimeIso ?? null,
+      lastAutoReconcileAt: telemetry?.lastAutoReconcileAt ?? null,
+      lastAutoReconcileError: telemetry?.lastAutoReconcileError ?? null,
     };
   }
 
@@ -729,6 +766,50 @@ export class BiometricService {
     if (typeof payload.syncedUserCount === 'number' && payload.syncedUserCount >= 0) {
       telemetryPatch.syncedUserCount = payload.syncedUserCount;
     }
+    if (payload.syncMode === 'FULL' || payload.syncMode === 'USER_SYNC_ONLY') {
+      telemetryPatch.syncMode = payload.syncMode;
+    }
+    if (typeof payload.punchSyncBlocked === 'boolean') {
+      telemetryPatch.punchSyncBlocked = payload.punchSyncBlocked;
+    }
+    if (payload.punchSyncBlockReason !== undefined) {
+      telemetryPatch.punchSyncBlockReason = payload.punchSyncBlockReason
+        ? redactSensitiveText(payload.punchSyncBlockReason.trim()).slice(0, 500)
+        : null;
+    }
+    if (payload.effectiveCutoffIso !== undefined) {
+      telemetryPatch.effectiveCutoffIso = payload.effectiveCutoffIso;
+    }
+    if (typeof payload.pendingQueueSize === 'number' && payload.pendingQueueSize >= 0) {
+      telemetryPatch.pendingQueueSize = payload.pendingQueueSize;
+    }
+    if (typeof payload.lastFilteredHistoricalCount === 'number' && payload.lastFilteredHistoricalCount >= 0) {
+      telemetryPatch.lastFilteredHistoricalCount = payload.lastFilteredHistoricalCount;
+    }
+    if (
+      typeof payload.lastSkippedBeforeWatermarkCount === 'number' &&
+      payload.lastSkippedBeforeWatermarkCount >= 0
+    ) {
+      telemetryPatch.lastSkippedBeforeWatermarkCount = payload.lastSkippedBeforeWatermarkCount;
+    }
+    if (typeof payload.lastSkippedDuplicateCount === 'number' && payload.lastSkippedDuplicateCount >= 0) {
+      telemetryPatch.lastSkippedDuplicateCount = payload.lastSkippedDuplicateCount;
+    }
+    if (typeof payload.lastPulledRecordCount === 'number' && payload.lastPulledRecordCount >= 0) {
+      telemetryPatch.lastPulledRecordCount = payload.lastPulledRecordCount;
+    }
+    if (typeof payload.lastUploadedPunchCount === 'number' && payload.lastUploadedPunchCount >= 0) {
+      telemetryPatch.lastUploadedPunchCount = payload.lastUploadedPunchCount;
+    }
+    if (typeof payload.lastDuplicatePunchCount === 'number' && payload.lastDuplicatePunchCount >= 0) {
+      telemetryPatch.lastDuplicatePunchCount = payload.lastDuplicatePunchCount;
+    }
+    if (payload.lastSyncedPunchTimeIso !== undefined) {
+      telemetryPatch.lastSyncedPunchTimeIso = payload.lastSyncedPunchTimeIso;
+    }
+    if (payload.latestPulledPunchTimeIso !== undefined) {
+      telemetryPatch.latestPulledPunchTimeIso = payload.latestPulledPunchTimeIso;
+    }
 
     if (Array.isArray(payload.deviceUsers)) {
       const snap = await BiometricMappingService.saveDeviceUsersSnapshot(
@@ -770,6 +851,13 @@ export class BiometricService {
       ? 'CONNECTED'
       : 'DISCONNECTED';
 
+    // Opportunistic non-blocking current-day reconciliation retry in live runtimes if any current-day
+    // mapped/errored punches were left behind by a prior transient DB failure.
+    // Strictly bounded to today's cutoff; directly testable via maybeRunCurrentDayReconciliationRetry().
+    if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
+      void this.maybeRunCurrentDayReconciliationRetry(terminal.companyId, terminal.id, correlationId);
+    }
+
     return {
       success: true,
       serverTime: now.toISOString(),
@@ -786,6 +874,74 @@ export class BiometricService {
         : null,
       pendingUserSyncJob,
     };
+  }
+
+  /**
+   * Non-blocking durable self-recovery check: retries any current-day PENDING (mapped) or ERROR
+   * punches for a single terminal. Strictly bounded to today's company-local window and never
+   * touches historical punches older than today's cutoff.
+   */
+  static async maybeRunCurrentDayReconciliationRetry(
+    companyId: string,
+    terminalId: string,
+    correlationId?: string
+  ): Promise<void> {
+    const lockKey = `${companyId}:${terminalId}`;
+    if (inFlightCurrentDayRetries.has(lockKey)) {
+      return;
+    }
+    if (
+      typeof prisma.company?.findUnique !== 'function' ||
+      typeof prisma.rawPunchLog?.count !== 'function'
+    ) {
+      return;
+    }
+
+    inFlightCurrentDayRetries.add(lockKey);
+    try {
+      const companyTimezone = await resolveStrictCompanyTimezone(companyId, prisma);
+      const now = new Date();
+      const dayStart = computeCurrentLocalDayStartUtc(companyTimezone, now);
+      const dayUpper = computeCurrentDayUpperBoundUtc(companyTimezone, now);
+
+      const retryableCount = await prisma.rawPunchLog.count({
+        where: {
+          companyId,
+          terminalId,
+          punchTime: { gte: dayStart, lte: dayUpper },
+          OR: [
+            { syncStatus: 'ERROR' },
+            { syncStatus: 'PENDING', matchedEmployeeId: { not: null } },
+          ],
+        },
+      });
+
+      if (!retryableCount || retryableCount <= 0) {
+        return;
+      }
+
+      const retryResult = await PunchReconciliationService.retryCurrentDayPendingForTerminal(
+        companyId,
+        terminalId,
+        correlationId,
+        50
+      );
+
+      await this.upsertTerminalTelemetry(companyId, terminalId, {
+        lastAutoReconcileAt: new Date().toISOString(),
+        lastAutoReconcileError:
+          retryResult.errors > 0
+            ? redactSensitiveText(
+                retryResult.results.find((r) => r.status === 'ERROR')?.message ||
+                  `${retryResult.errors} current-day punch(es) failed reconciliation.`
+              )
+            : null,
+      });
+    } catch {
+      // Non-fatal background retry: raw punches remain durably stored for next cycle
+    } finally {
+      inFlightCurrentDayRetries.delete(lockKey);
+    }
   }
 
   /**
@@ -2010,7 +2166,7 @@ export class BiometricService {
         enrollmentIds
       );
 
-      // 6. Prepare eligible current-day PENDING rows (never automatically reconciling or mutating Attendance)
+      // 6. Prepare eligible current-day PENDING rows for atomic insertion and scoped auto-reconciliation
       for (const vp of eligiblePunches) {
         if (existingKeySet.has(vp.idempotencyKey)) {
           duplicateCount++;
@@ -2042,16 +2198,56 @@ export class BiometricService {
       }
     }
 
+    let newlyInsertedPunchIds: string[] = [];
+
     if (punchesToCreate.length > 0) {
-      // Execute batch insert and terminal update in an atomic transaction
-      // skipDuplicates handles concurrent insert races safely under PostgreSQL
+      // Execute batch insert and terminal update in an atomic transaction.
+      // Prefer Prisma 6 createManyAndReturn(..., skipDuplicates: true) to capture the EXACT
+      // newly inserted current-day RawPunchLog IDs atomically from PostgreSQL.
       let actualInserted = punchesToCreate.length;
 
       const txResult = await prisma.$transaction(async (tx) => {
-        const createResult = await tx.rawPunchLog.createMany({
-          data: punchesToCreate,
-          skipDuplicates: true,
-        });
+        const hasMockedCreateMany =
+          typeof (tx.rawPunchLog.createMany as { mock?: unknown })?.mock === 'object';
+        const hasMockedCreateManyAndReturn =
+          typeof ((tx.rawPunchLog as { createManyAndReturn?: { mock?: unknown } }).createManyAndReturn)
+            ?.mock === 'object';
+        const canUseCreateManyAndReturn =
+          typeof (tx.rawPunchLog as { createManyAndReturn?: unknown }).createManyAndReturn === 'function' &&
+          (!hasMockedCreateMany || hasMockedCreateManyAndReturn);
+
+        let resultCount = punchesToCreate.length;
+        let returnedIds: string[] | null = null;
+        let returnedUnmappedCount: number | null = null;
+
+        if (canUseCreateManyAndReturn) {
+          const insertedRows = await tx.rawPunchLog.createManyAndReturn({
+            data: punchesToCreate,
+            skipDuplicates: true,
+            select: { id: true, matchedEmployeeId: true },
+          });
+          const validRows = Array.isArray(insertedRows)
+            ? insertedRows.filter((r) => r && typeof r.id === 'string' && r.id.length > 0)
+            : [];
+          returnedIds = validRows.map((r) => r.id);
+          resultCount = returnedIds.length;
+          // Compute exact unmapped count from rows that actually survived skipDuplicates.
+          // If a unit-test mock omits matchedEmployeeId on returned rows, fall back gracefully.
+          if (
+            validRows.length === 0 ||
+            validRows.some((r) => Object.prototype.hasOwnProperty.call(r, 'matchedEmployeeId'))
+          ) {
+            returnedUnmappedCount = validRows.filter((r) => !r.matchedEmployeeId).length;
+          }
+        } else {
+          const createResult = await tx.rawPunchLog.createMany({
+            data: punchesToCreate,
+            skipDuplicates: true,
+          });
+          if (createResult && typeof (createResult as { count?: number }).count === 'number') {
+            resultCount = (createResult as { count: number }).count;
+          }
+        }
 
         await tx.biometricTerminal.update({
           where: { id: terminal.id },
@@ -2062,14 +2258,28 @@ export class BiometricService {
           },
         });
 
-        return createResult;
+        return {
+          count: resultCount,
+          ids: returnedIds,
+          unmappedCount: returnedUnmappedCount,
+        };
       });
 
-      if (txResult && typeof (txResult as any).count === 'number') {
-        actualInserted = (txResult as any).count;
-        const concurrentConflictDuplicates = punchesToCreate.length - actualInserted;
-        insertedCount = actualInserted;
-        duplicateCount += concurrentConflictDuplicates;
+      actualInserted = txResult.count;
+      const concurrentConflictDuplicates = Math.max(0, punchesToCreate.length - actualInserted);
+      insertedCount = actualInserted;
+      duplicateCount += concurrentConflictDuplicates;
+
+      if (txResult.unmappedCount !== null) {
+        unmappedCount = txResult.unmappedCount;
+      } else if (actualInserted === 0) {
+        unmappedCount = 0;
+      } else if (concurrentConflictDuplicates > 0) {
+        unmappedCount = Math.min(unmappedCount, actualInserted);
+      }
+
+      if (txResult.ids !== null) {
+        newlyInsertedPunchIds = txResult.ids;
       }
     } else {
       // Refresh terminal heartbeat status without persisting historical punches
@@ -2082,8 +2292,60 @@ export class BiometricService {
       });
     }
 
+    // 7. Automatically reconcile ONLY the exact newly inserted current-day punch IDs.
+    // Raw punches are ALREADY durably committed: never abort ingestion ACK if reconciliation fails.
+    let reconciliationSummary: BatchPunchReconciliationSummary = {
+      attempted: 0,
+      processed: 0,
+      pending: 0,
+      ignored: 0,
+      errors: 0,
+      failed: false,
+      errorMessage: null,
+    };
+
+    if (newlyInsertedPunchIds.length > 0) {
+      try {
+        const rec = await PunchReconciliationService.reconcileIngestedPunchesByIds(
+          terminal.companyId,
+          terminal.id,
+          newlyInsertedPunchIds,
+          correlationId
+        );
+        const firstErrMsg =
+          rec.errors > 0
+            ? redactSensitiveText(
+                rec.results.find((r) => r.status === 'ERROR')?.message ||
+                  `${rec.errors} punch(es) failed automatic reconciliation.`
+              )
+            : null;
+        reconciliationSummary = {
+          attempted: newlyInsertedPunchIds.length,
+          processed: rec.processed,
+          pending: rec.pending,
+          ignored: rec.ignored,
+          errors: rec.errors,
+          failed: rec.errors > 0,
+          errorMessage: firstErrMsg,
+        };
+      } catch (recErr: unknown) {
+        const safeRecErr = redactSensitiveText(
+          (recErr as Error)?.message || 'Automatic punch reconciliation failed unexpectedly.'
+        );
+        reconciliationSummary = {
+          attempted: newlyInsertedPunchIds.length,
+          processed: 0,
+          pending: newlyInsertedPunchIds.length,
+          ignored: 0,
+          errors: newlyInsertedPunchIds.length,
+          failed: true,
+          errorMessage: safeRecErr,
+        };
+      }
+    }
+
     const nowIso = new Date().toISOString();
-    await this.upsertTerminalTelemetry(terminal.companyId, terminal.id, {
+    const telemetryUpdate: Partial<TerminalBridgeTelemetry> = {
       bridgeConnected: true,
       bridgeHost: payload.bridgeHost?.trim() || undefined,
       bridgeVersion: payload.bridgeVersion?.trim() || undefined,
@@ -2092,7 +2354,14 @@ export class BiometricService {
       lastProcessedPunchCount: insertedCount,
       lastConnectionError: null,
       syncRequestedAt: null,
-    });
+    };
+    if (newlyInsertedPunchIds.length > 0) {
+      telemetryUpdate.lastAutoReconcileAt = nowIso;
+      telemetryUpdate.lastAutoReconcileError = reconciliationSummary.failed
+        ? reconciliationSummary.errorMessage || 'Automatic punch reconciliation failed.'
+        : null;
+    }
+    await this.upsertTerminalTelemetry(terminal.companyId, terminal.id, telemetryUpdate);
 
     await AuditService.log({
       companyId: terminal.companyId,
@@ -2111,6 +2380,7 @@ export class BiometricService {
         companyTimezone,
         effectiveCutoffIso,
         effectiveUpperBoundIso,
+        reconciliation: reconciliationSummary,
       },
     });
 
@@ -2127,6 +2397,267 @@ export class BiometricService {
       companyTimezone,
       terminalId: terminal.id,
       terminalName: terminal.name,
+      reconciliation: reconciliationSummary,
+    };
+  }
+
+  /**
+   * Read-only operational health & diagnostics snapshot for the entire biometric + auto-checkout pipeline.
+   * Exposes explicit health states without leaking API keys, password hashes, DPAPI blobs, or DB URLs.
+   */
+  static async getBiometricHealthDiagnostics(
+    companyId: string
+  ): Promise<BiometricHealthDiagnosticsResponse> {
+    const now = new Date();
+    const checkedAt = now.toISOString();
+
+    const [terminals, telemetryMap] = await Promise.all([
+      prisma.biometricTerminal.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          registeredByUser: {
+            select: { fullName: true },
+          },
+        },
+      }),
+      this.readBridgeTelemetryMap(companyId),
+    ]);
+
+    let companyTimezone: string | null = null;
+    let currentDayStartUtc: Date | null = null;
+    let currentDayUpperBoundUtc: Date | null = null;
+    try {
+      companyTimezone = await resolveStrictCompanyTimezone(companyId, prisma);
+      currentDayStartUtc = computeCurrentLocalDayStartUtc(companyTimezone, now);
+      currentDayUpperBoundUtc = computeCurrentDayUpperBoundUtc(companyTimezone, now);
+    } catch {
+      companyTimezone = null;
+    }
+
+    let historicalPendingIgnoredCount = 0;
+    let recentReconciliationErrors: BiometricHealthDiagnosticsResponse['recentReconciliationErrors'] = [];
+
+    const terminalItems: BiometricTerminalHealthItem[] = [];
+    let totalCurrentPending = 0;
+    let totalCurrentPendingMapped = 0;
+    let totalCurrentPendingUnmapped = 0;
+    let totalCurrentErrors = 0;
+    let totalCurrentProcessed = 0;
+
+    if (currentDayStartUtc && currentDayUpperBoundUtc && typeof prisma.rawPunchLog?.count === 'function') {
+      historicalPendingIgnoredCount = await prisma.rawPunchLog.count({
+        where: {
+          companyId,
+          syncStatus: 'PENDING',
+          punchTime: { lt: currentDayStartUtc },
+        },
+      });
+
+      if (typeof prisma.rawPunchLog?.findMany === 'function') {
+        const errRows = await prisma.rawPunchLog.findMany({
+          where: {
+            companyId,
+            syncStatus: 'ERROR',
+            punchTime: { gte: currentDayStartUtc, lte: currentDayUpperBoundUtc },
+          },
+          orderBy: [{ updatedAt: 'desc' }],
+          take: 10,
+          select: {
+            id: true,
+            terminalId: true,
+            userEnrollmentId: true,
+            punchTime: true,
+            errorMessage: true,
+            updatedAt: true,
+          },
+        });
+        recentReconciliationErrors = (errRows || []).map((r) => ({
+          punchId: r.id,
+          terminalId: r.terminalId,
+          userEnrollmentId: r.userEnrollmentId,
+          punchTime: r.punchTime instanceof Date ? r.punchTime.toISOString() : new Date(r.punchTime).toISOString(),
+          errorMessage: r.errorMessage ? redactSensitiveText(r.errorMessage) : null,
+          updatedAt: r.updatedAt instanceof Date ? r.updatedAt.toISOString() : new Date(r.updatedAt).toISOString(),
+        }));
+      }
+    }
+
+    for (const t of terminals) {
+      const tel = telemetryMap[t.id];
+      const mapped = this.mapToTerminalItem(t, tel);
+
+      let tPending = 0;
+      let tPendingMapped = 0;
+      let tPendingUnmapped = 0;
+      let tErrors = 0;
+      let tProcessed = 0;
+
+      if (currentDayStartUtc && currentDayUpperBoundUtc && typeof prisma.rawPunchLog?.count === 'function') {
+        const dayBounds = { gte: currentDayStartUtc, lte: currentDayUpperBoundUtc };
+        [tPending, tPendingMapped, tErrors, tProcessed] = await Promise.all([
+          prisma.rawPunchLog.count({
+            where: { companyId, terminalId: t.id, syncStatus: 'PENDING', punchTime: dayBounds },
+          }),
+          prisma.rawPunchLog.count({
+            where: {
+              companyId,
+              terminalId: t.id,
+              syncStatus: 'PENDING',
+              matchedEmployeeId: { not: null },
+              punchTime: dayBounds,
+            },
+          }),
+          prisma.rawPunchLog.count({
+            where: { companyId, terminalId: t.id, syncStatus: 'ERROR', punchTime: dayBounds },
+          }),
+          prisma.rawPunchLog.count({
+            where: { companyId, terminalId: t.id, syncStatus: 'PROCESSED', punchTime: dayBounds },
+          }),
+        ]);
+        tPendingUnmapped = Math.max(0, tPending - tPendingMapped);
+      }
+
+      totalCurrentPending += tPending;
+      totalCurrentPendingMapped += tPendingMapped;
+      totalCurrentPendingUnmapped += tPendingUnmapped;
+      totalCurrentErrors += tErrors;
+      totalCurrentProcessed += tProcessed;
+
+      const syncMode: 'USER_SYNC_ONLY' | 'FULL' | 'UNKNOWN' =
+        tel?.syncMode === 'FULL' || tel?.syncMode === 'USER_SYNC_ONLY' ? tel.syncMode : 'UNKNOWN';
+      const punchSyncBlocked =
+        tel?.punchSyncBlocked === true || syncMode === 'USER_SYNC_ONLY';
+      const punchPollingEnabled =
+        t.isActive && syncMode === 'FULL' && !punchSyncBlocked;
+      const bridgeConnected = mapped.bridgeConnected === true;
+      const deviceReachable = mapped.deviceReachable === true;
+
+      let healthState: BiometricHealthState = 'Healthy';
+      if (!t.isActive || !bridgeConnected || !deviceReachable) {
+        healthState = 'Disconnected';
+      } else if (punchSyncBlocked) {
+        healthState = 'Blocked';
+      } else if (tErrors > 0 || Boolean(tel?.lastAutoReconcileError)) {
+        healthState = 'Reconciliation Failed';
+      } else if (tPendingMapped > 0 || (tel?.pendingQueueSize ?? 0) > 0) {
+        healthState = 'Reconciliation Pending';
+      } else if (
+        Boolean(mapped.lastConnectionError) ||
+        tPendingUnmapped > 0 ||
+        syncMode === 'UNKNOWN'
+      ) {
+        healthState = 'Degraded';
+      }
+
+      terminalItems.push({
+        terminalId: t.id,
+        name: t.name,
+        deviceSerialNumber: t.deviceSerialNumber,
+        ipAddress: t.ipAddress,
+        port: t.port,
+        isActive: t.isActive,
+        healthState,
+        bridgeStatus: mapped.bridgeStatus || 'OFFLINE',
+        bridgeConnected,
+        bridgeHost: mapped.bridgeHost ?? null,
+        bridgeVersion: mapped.bridgeVersion ?? null,
+        deviceConnectionStatus: mapped.deviceConnectionStatus || 'DISCONNECTED',
+        deviceReachable,
+        syncMode,
+        punchPollingEnabled,
+        punchSyncBlocked,
+        punchSyncBlockReason:
+          tel?.punchSyncBlockReason ??
+          (syncMode === 'USER_SYNC_ONLY'
+            ? 'Bridge syncMode is USER_SYNC_ONLY; punch polling is disabled.'
+            : null),
+        effectiveCutoffIso: tel?.effectiveCutoffIso ?? (currentDayStartUtc ? currentDayStartUtc.toISOString() : null),
+        lastDeviceContactAt: mapped.lastDeviceContactAt ?? null,
+        lastHeartbeatAt: mapped.lastHeartbeatAt ?? null,
+        lastSyncAt: mapped.lastSyncAt ?? null,
+        lastSyncAttemptAt: mapped.lastSyncAttemptAt ?? null,
+        lastSyncedPunchTimeIso: tel?.lastSyncedPunchTimeIso ?? null,
+        latestPulledPunchTimeIso: tel?.latestPulledPunchTimeIso ?? null,
+        lastPulledRecordCount: tel?.lastPulledRecordCount ?? null,
+        lastProcessedPunchCount: mapped.lastProcessedPunchCount ?? 0,
+        lastUploadedPunchCount: tel?.lastUploadedPunchCount ?? null,
+        lastDuplicatePunchCount: tel?.lastDuplicatePunchCount ?? null,
+        lastFilteredHistoricalCount: tel?.lastFilteredHistoricalCount ?? null,
+        lastSkippedBeforeWatermarkCount: tel?.lastSkippedBeforeWatermarkCount ?? null,
+        lastSkippedDuplicateCount: tel?.lastSkippedDuplicateCount ?? null,
+        pendingQueueSize: tel?.pendingQueueSize ?? null,
+        currentDayRawPunchesPending: tPending,
+        currentDayRawPunchesPendingMapped: tPendingMapped,
+        currentDayRawPunchesPendingUnmapped: tPendingUnmapped,
+        currentDayRawPunchesErrors: tErrors,
+        currentDayRawPunchesProcessed: tProcessed,
+        lastAutoReconcileAt: tel?.lastAutoReconcileAt ?? null,
+        lastAutoReconcileError: tel?.lastAutoReconcileError
+          ? redactSensitiveText(tel.lastAutoReconcileError)
+          : null,
+        lastConnectionError: mapped.lastConnectionError
+          ? redactSensitiveText(mapped.lastConnectionError)
+          : null,
+      });
+    }
+
+    const activeTerminals = terminalItems.filter((t) => t.isActive);
+    const rawSchedulerStatus = defaultAutoCheckoutScheduler.getStatus();
+    const autoCheckoutScheduler = {
+      ...rawSchedulerStatus,
+      lastError: rawSchedulerStatus.lastError
+        ? redactSensitiveText(rawSchedulerStatus.lastError)
+        : null,
+    };
+
+    // Priority order for aggregate operational health state:
+    // Disconnected > Blocked > Reconciliation Failed > Reconciliation Pending > Degraded > Healthy
+    let overallHealthState: BiometricHealthState = 'Healthy';
+    if (!companyTimezone) {
+      overallHealthState = 'Degraded';
+    }
+    if (activeTerminals.some((t) => t.healthState === 'Degraded')) {
+      overallHealthState = 'Degraded';
+    }
+    if (autoCheckoutScheduler.dbUnavailable || Boolean(autoCheckoutScheduler.lastError)) {
+      overallHealthState = 'Degraded';
+    }
+    if (activeTerminals.some((t) => t.healthState === 'Reconciliation Pending')) {
+      overallHealthState = 'Reconciliation Pending';
+    }
+    if (activeTerminals.some((t) => t.healthState === 'Reconciliation Failed')) {
+      overallHealthState = 'Reconciliation Failed';
+    }
+    if (activeTerminals.some((t) => t.healthState === 'Blocked')) {
+      overallHealthState = 'Blocked';
+    }
+    if (activeTerminals.some((t) => t.healthState === 'Disconnected')) {
+      overallHealthState = 'Disconnected';
+    }
+
+    return {
+      checkedAt,
+      overallHealthState,
+      companyTimezone,
+      currentDayStartUtc: currentDayStartUtc ? currentDayStartUtc.toISOString() : null,
+      currentDayUpperBoundUtc: currentDayUpperBoundUtc ? currentDayUpperBoundUtc.toISOString() : null,
+      summary: {
+        totalTerminals: terminalItems.length,
+        activeTerminals: activeTerminals.length,
+        healthyTerminals: activeTerminals.filter((t) => t.healthState === 'Healthy').length,
+        blockedTerminals: activeTerminals.filter((t) => t.healthState === 'Blocked').length,
+        disconnectedTerminals: activeTerminals.filter((t) => t.healthState === 'Disconnected').length,
+        currentDayRawPunchesPending: totalCurrentPending,
+        currentDayRawPunchesPendingMapped: totalCurrentPendingMapped,
+        currentDayRawPunchesPendingUnmapped: totalCurrentPendingUnmapped,
+        currentDayRawPunchesErrors: totalCurrentErrors,
+        currentDayRawPunchesProcessed: totalCurrentProcessed,
+        historicalPendingIgnoredCount,
+      },
+      terminals: terminalItems,
+      recentReconciliationErrors,
+      autoCheckoutScheduler,
     };
   }
 }

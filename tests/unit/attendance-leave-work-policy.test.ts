@@ -469,19 +469,26 @@ describe('Step 2 Stage 4: AttendanceService & LeaveService Work-Policy Integrati
 
     expect(updateSpy).not.toHaveBeenCalled();
 
-    // Non-timestamp metadata edit (e.g. notes + LATE status) succeeds and leaves biometric summary fields untouched
+    // Forbidden LATE status is rejected with HTTP 400
+    await expect(
+      AttendanceService.updateAttendance(adminActor, biometricAttendance.id, {
+        status: 'LATE' as any,
+      })
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    // Non-timestamp metadata edit (e.g. notes + HALF_DAY status) succeeds and leaves biometric summary fields untouched
     updateSpy.mockResolvedValueOnce({
       ...biometricAttendance,
-      status: 'LATE',
-      notes: 'Approved late arrival',
+      status: 'HALF_DAY',
+      notes: 'Reviewed attendance note',
     } as any);
 
     const updatedBio = await AttendanceService.updateAttendance(
       adminActor,
       biometricAttendance.id,
       {
-        status: 'LATE',
-        notes: 'Approved late arrival',
+        status: 'HALF_DAY',
+        notes: 'Reviewed attendance note',
       }
     );
     expect(updateSpy).toHaveBeenCalledTimes(1);
@@ -631,7 +638,7 @@ describe('Step 2 Stage 4: AttendanceService & LeaveService Work-Policy Integrati
   });
 });
 
-describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAttendance & updateAttendance)', () => {
+describe('P1-1: AttendanceService Mandatory Zero-Late & Zero-Overtime Policy Across Timezones', () => {
   const companyId = 'comp-tz-late-1';
   const employeeId = 'emp-tz-late-1';
   const shiftId = 'shift-day-0900';
@@ -655,9 +662,8 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
     vi.spyOn((prisma as any).attendanceInterval, 'count').mockResolvedValue(0);
   });
 
-  it('calculateLateMinutes: Asia/Kolkata (+05:30) treats 09:00 local as on-time and 09:30 local as 30m late subject to grace', () => {
+  it('calculateLateMinutes: always returns 0 for Asia/Kolkata regardless of arrival time (Late Arrival calculation forbidden)', () => {
     const workDate = '2026-11-10';
-    // 09:00 IST = 03:30:00Z, 09:15 IST = 03:45:00Z, 09:30 IST = 04:00:00Z
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-11-10T03:30:00.000Z'),
@@ -669,33 +675,13 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
 
     expect(
       AttendanceService.calculateLateMinutes(
-        new Date('2026-11-10T03:45:00.000Z'),
+        new Date('2026-11-10T04:00:00.000Z'),
         workDate,
         { startTime: '09:00', graceMinutes: 15 },
         'Asia/Kolkata'
       )
     ).toBe(0);
 
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-11-10T04:00:00.000Z'),
-        workDate,
-        { startTime: '09:00', graceMinutes: 15 },
-        'Asia/Kolkata'
-      )
-    ).toBe(30);
-
-    // Grace period of 30 minutes covers an exact 09:30 IST check-in
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-11-10T04:00:00.000Z'),
-        workDate,
-        { startTime: '09:00', graceMinutes: 30 },
-        'Asia/Kolkata'
-      )
-    ).toBe(0);
-
-    // Floor rounding preserved: 09:15:45 IST against 09:00 shift with 15m grace -> 15 late minutes
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-11-10T03:45:45.000Z'),
@@ -703,35 +689,15 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
         { startTime: '09:00', graceMinutes: 15 },
         'Asia/Kolkata'
       )
-    ).toBe(15);
+    ).toBe(0);
   });
 
-  it('calculateLateMinutes: America/New_York (EST & EDT) handles on-time and genuinely late check-ins across DST', () => {
-    // Winter EST (-05:00): 2026-11-10 09:00 EST = 14:00:00Z; 09:35 EST = 14:35:00Z
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-11-10T14:00:00.000Z'),
-        '2026-11-10',
-        { startTime: '09:00', graceMinutes: 15 },
-        'America/New_York'
-      )
-    ).toBe(0);
-
+  it('calculateLateMinutes: always returns 0 for America/New_York across EST & EDT DST transitions', () => {
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-11-10T14:35:00.000Z'),
         '2026-11-10',
         { startTime: '09:00', graceMinutes: 15 },
-        'America/New_York'
-      )
-    ).toBe(35);
-
-    // Summer EDT (-04:00): 2026-07-15 09:00 EDT = 13:00:00Z; 09:25 EDT = 13:25:00Z
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-07-15T13:00:00.000Z'),
-        '2026-07-15',
-        { startTime: '09:00', graceMinutes: 10 },
         'America/New_York'
       )
     ).toBe(0);
@@ -743,26 +709,10 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
         { startTime: '09:00', graceMinutes: 10 },
         'America/New_York'
       )
-    ).toBe(25);
+    ).toBe(0);
   });
 
-  it('calculateLateMinutes: preserves UTC behavior and handles overnight shifts in non-UTC timezones', () => {
-    // Existing UTC behavior unchanged (default and explicit 'UTC')
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-10-16T09:10:00.000Z'),
-        '2026-10-16',
-        { startTime: '09:00', graceMinutes: 15 }
-      )
-    ).toBe(0);
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-10-16T09:15:00.000Z'),
-        '2026-10-16',
-        { startTime: '09:00', graceMinutes: 15 },
-        'UTC'
-      )
-    ).toBe(0);
+  it('calculateLateMinutes: always returns 0 for UTC and overnight shifts in non-UTC timezones', () => {
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-10-16T09:30:00.000Z'),
@@ -770,26 +720,8 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
         { startTime: '09:00', graceMinutes: 15 },
         'UTC'
       )
-    ).toBe(30);
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-10-16T10:15:00.000Z'),
-        '2026-10-16',
-        { startTime: '09:00', graceMinutes: 15 },
-        'UTC'
-      )
-    ).toBe(75);
-
-    // Overnight shift (22:00 start) in America/New_York (EST -05:00):
-    // 2026-11-10 22:00 EST = 2026-11-11T03:00:00.000Z
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-11-11T03:00:00.000Z'),
-        '2026-11-10',
-        { startTime: '22:00', graceMinutes: 10 },
-        'America/New_York'
-      )
     ).toBe(0);
+
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-11-11T03:25:00.000Z'),
@@ -797,18 +729,8 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
         { startTime: '22:00', graceMinutes: 10 },
         'America/New_York'
       )
-    ).toBe(25);
-
-    // Overnight shift (22:00 start) in Asia/Kolkata (+05:30):
-    // 2026-11-10 22:00 IST = 2026-11-10T16:30:00.000Z; 00:15 IST next day = 2026-11-10T18:45:00.000Z (135m late)
-    expect(
-      AttendanceService.calculateLateMinutes(
-        new Date('2026-11-10T16:30:00.000Z'),
-        '2026-11-10',
-        { startTime: '22:00', graceMinutes: 10 },
-        'Asia/Kolkata'
-      )
     ).toBe(0);
+
     expect(
       AttendanceService.calculateLateMinutes(
         new Date('2026-11-10T18:45:00.000Z'),
@@ -816,10 +738,10 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
         { startTime: '22:00', graceMinutes: 10 },
         'Asia/Kolkata'
       )
-    ).toBe(135);
+    ).toBe(0);
   });
 
-  it('createAttendance uses company timezone consistently for Asia/Kolkata, America/New_York, and UTC', async () => {
+  it('createAttendance enforces lateMinutes=0, overtimeMinutes=0, never assigns LATE status, and rejects explicit LATE status', async () => {
     const dayShift = {
       id: shiftId,
       companyId,
@@ -855,7 +777,7 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
             checkOut: args.data.checkOut,
             status: args.data.status,
             lateMinutes: args.data.lateMinutes,
-            overtimeMinutes: 0,
+            overtimeMinutes: args.data.overtimeMinutes ?? 0,
             actualWorkedMinutes: args.data.actualWorkedMinutes,
             hasIncompletePunch: args.data.hasIncompletePunch,
             punchPairsCount: args.data.punchPairsCount,
@@ -880,65 +802,67 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
       return { result, persisted };
     };
 
-    // 1. Asia/Kolkata on-time 09:00 IST (03:30Z) -> PRESENT, 0 lateMinutes
+    // 1. Asia/Kolkata 09:00 IST (03:30Z) -> PRESENT, 0 lateMinutes
     const istOnTime = await runCreate(
       'Asia/Kolkata',
       '2026-11-10T03:30:00.000Z',
       '2026-11-10T12:00:00.000Z'
     );
     expect(istOnTime.persisted.lateMinutes).toBe(0);
+    expect(istOnTime.persisted.overtimeMinutes).toBe(0);
     expect(istOnTime.persisted.status).toBe('PRESENT');
-    expect(istOnTime.result.lateMinutes).toBe(0);
-    expect(istOnTime.result.status).toBe('PRESENT');
 
-    // 2. Asia/Kolkata late 09:30 IST (04:00Z) -> LATE, 30 lateMinutes
-    const istLate = await runCreate(
+    // 2. Asia/Kolkata 09:30 IST (04:00Z) -> PRESENT (never LATE), 0 lateMinutes
+    const istLaterArrival = await runCreate(
       'Asia/Kolkata',
       '2026-11-10T04:00:00.000Z',
       '2026-11-10T12:30:00.000Z'
     );
-    expect(istLate.persisted.lateMinutes).toBe(30);
-    expect(istLate.persisted.status).toBe('LATE');
+    expect(istLaterArrival.persisted.lateMinutes).toBe(0);
+    expect(istLaterArrival.persisted.overtimeMinutes).toBe(0);
+    expect(istLaterArrival.persisted.status).toBe('PRESENT');
 
-    // 3. America/New_York on-time 09:00 EST (14:00Z) -> PRESENT, 0 lateMinutes
-    const nyOnTime = await runCreate(
-      'America/New_York',
-      '2026-11-10T14:00:00.000Z',
-      '2026-11-10T22:00:00.000Z'
-    );
-    expect(nyOnTime.persisted.lateMinutes).toBe(0);
-    expect(nyOnTime.persisted.status).toBe('PRESENT');
-
-    // 4. America/New_York late 09:40 EST (14:40Z) -> LATE, 40 lateMinutes
-    const nyLate = await runCreate(
+    // 3. America/New_York 09:40 EST (14:40Z) -> PRESENT (never LATE), 0 lateMinutes
+    const nyLaterArrival = await runCreate(
       'America/New_York',
       '2026-11-10T14:40:00.000Z',
       '2026-11-10T22:40:00.000Z'
     );
-    expect(nyLate.persisted.lateMinutes).toBe(40);
-    expect(nyLate.persisted.status).toBe('LATE');
+    expect(nyLaterArrival.persisted.lateMinutes).toBe(0);
+    expect(nyLaterArrival.persisted.status).toBe('PRESENT');
 
-    // 5. UTC late 09:30Z -> LATE, 30 lateMinutes (unchanged)
-    const utcLate = await runCreate(
+    // 4. UTC 09:30Z -> PRESENT (never LATE), 0 lateMinutes
+    const utcLaterArrival = await runCreate(
       'UTC',
       '2026-11-10T09:30:00.000Z',
       '2026-11-10T17:30:00.000Z'
     );
-    expect(utcLate.persisted.lateMinutes).toBe(30);
-    expect(utcLate.persisted.status).toBe('LATE');
+    expect(utcLaterArrival.persisted.lateMinutes).toBe(0);
+    expect(utcLaterArrival.persisted.status).toBe('PRESENT');
+
+    // 5. Explicit LATE status is rejected with HTTP 400
+    vi.spyOn(prisma.employee, 'findUnique').mockResolvedValueOnce({ id: employeeId, companyId } as any);
+    vi.spyOn(prisma.attendance, 'findUnique').mockResolvedValueOnce(null);
+    await expect(
+      AttendanceService.createAttendance(adminActor, {
+        employeeId,
+        workDate: '2026-11-11',
+        status: 'LATE' as any,
+      })
+    ).rejects.toMatchObject({ statusCode: 400 });
   });
 
-  it('updateAttendance recomputes lateMinutes consistently using company timezone on checkIn and shift changes', async () => {
+  it('updateAttendance keeps lateMinutes=0 and overtimeMinutes=0 on checkIn and shift changes across timezones', async () => {
     const baseRecord = {
       id: 'att-upd-tz-1',
       companyId,
       employeeId,
       shiftId,
       workDate: new Date('2026-11-10T00:00:00.000Z'),
-      checkIn: new Date('2026-11-10T14:40:00.000Z'), // 09:40 EST
+      checkIn: new Date('2026-11-10T14:40:00.000Z'),
       checkOut: new Date('2026-11-10T22:00:00.000Z'),
-      status: 'LATE',
-      lateMinutes: 40,
+      status: 'PRESENT',
+      lateMinutes: 0,
       overtimeMinutes: 0,
       actualWorkedMinutes: 440,
       hasIncompletePunch: false,
@@ -978,27 +902,27 @@ describe('P1-1: AttendanceService Timezone-Aware calculateLateMinutes (createAtt
       return { updated, persisted };
     };
 
-    // 1. America/New_York: update checkIn to on-time 09:00 EST (14:00Z) -> lateMinutes = 0
-    const nyCorrectedOnTime = await runUpdate('America/New_York', {
+    const nyUpdated = await runUpdate('America/New_York', {
       checkIn: '2026-11-10T14:00:00.000Z',
     });
-    expect(nyCorrectedOnTime.persisted.lateMinutes).toBe(0);
-    expect(nyCorrectedOnTime.updated.lateMinutes).toBe(0);
+    expect(nyUpdated.persisted.lateMinutes).toBe(0);
+    expect(nyUpdated.persisted.overtimeMinutes).toBe(0);
+    expect(nyUpdated.updated.lateMinutes).toBe(0);
 
-    // 2. Asia/Kolkata: update checkIn to 09:30 IST (04:00Z) -> lateMinutes = 30
-    const istUpdatedLate = await runUpdate('Asia/Kolkata', {
+    const istUpdated = await runUpdate('Asia/Kolkata', {
       checkIn: '2026-11-10T04:00:00.000Z',
     });
-    expect(istUpdatedLate.persisted.lateMinutes).toBe(30);
-    expect(istUpdatedLate.updated.lateMinutes).toBe(30);
+    expect(istUpdated.persisted.lateMinutes).toBe(0);
+    expect(istUpdated.persisted.overtimeMinutes).toBe(0);
+    expect(istUpdated.updated.lateMinutes).toBe(0);
 
-    // 3. America/New_York: change shift to 10:00 EST start while keeping 09:40 EST checkIn -> lateMinutes = 0
     const nyShiftChanged = await runUpdate(
       'America/New_York',
       { shiftId: 'shift-late-1000' },
       { id: 'shift-late-1000', companyId, name: 'Late Morning', startTime: '10:00', graceMinutes: 15 }
     );
     expect(nyShiftChanged.persisted.lateMinutes).toBe(0);
+    expect(nyShiftChanged.persisted.overtimeMinutes).toBe(0);
     expect(nyShiftChanged.updated.lateMinutes).toBe(0);
   });
 });

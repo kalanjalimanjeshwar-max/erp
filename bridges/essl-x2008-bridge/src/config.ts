@@ -63,12 +63,16 @@ export function validateStrictIsoTimestamp(raw: string, fieldName: string): stri
   return new Date(ms).toISOString();
 }
 
+function stripUtf8Bom(raw: string): string {
+  return raw.replace(/^\uFEFF/, '');
+}
+
 /**
  * Lightweight zero-dependency .env loader (does not overwrite existing process.env values).
  */
 export function loadDotEnvFile(envFilePath: string): void {
   if (!fs.existsSync(envFilePath)) return;
-  const content = fs.readFileSync(envFilePath, 'utf8');
+  const content = stripUtf8Bom(fs.readFileSync(envFilePath, 'utf8'));
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -97,7 +101,7 @@ export function loadBridgeConfig(baseDir = process.cwd()): BridgeConfig {
 
   let fileConfig: Partial<BridgeConfig> = {};
   if (fs.existsSync(configPath)) {
-    fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<BridgeConfig>;
+    fileConfig = JSON.parse(stripUtf8Bom(fs.readFileSync(configPath, 'utf8'))) as Partial<BridgeConfig>;
   }
 
   const dataDir = path.resolve(baseDir, process.env.BRIDGE_DATA_DIR || fileConfig.dataDir || './data');

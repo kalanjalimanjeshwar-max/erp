@@ -165,6 +165,13 @@ function setupInMemoryStore(config: {
       if (where.checkIn.not === null && row.checkIn === null) return false;
     }
     if (where.checkOut === null && row.checkOut !== null) return false;
+    if (typeof where.hasIncompletePunch === 'boolean' && row.hasIncompletePunch !== where.hasIncompletePunch) {
+      return false;
+    }
+    if (Array.isArray(where.OR) && where.OR.length > 0) {
+      const anyMatch = where.OR.some((clause: any) => matchesAttendanceWhere(row, clause));
+      if (!anyMatch) return false;
+    }
     if (where.source && typeof where.source === 'object' && 'not' in where.source) {
       if (row.source === where.source.not) return false;
     }
@@ -2487,5 +2494,384 @@ describe('CoreERP Automatic 11:55 PM Check-Out & Biometric Safety Regression Sui
     const tick4Result = await scheduler.tick(new Date('2026-11-26T18:26:00.000Z'));
     expect(tick4Result).not.toBeNull();
     expect(runSpy).toHaveBeenCalledTimes(2);
+  });
+
+  describe('Part 3 Permanent Fix: Multi-Pair Open Trailing LOGIN Auto-Checkout (3-Punch / 5-Punch / Outage Recovery)', () => {
+    const compId = 'comp-multipair-ac';
+    const workDate = new Date('2026-12-02T00:00:00.000Z');
+    const emp8h: TestEmployee = {
+      id: 'emp-mp-1',
+      companyId: compId,
+      employeeCode: 'EMP-MP-1',
+      fullName: 'Multi-Pair Worker',
+      status: 'ACTIVE',
+      biometricDeviceId: '101',
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      shiftId: null,
+      shift: null,
+      dailyWorkingHours: 8, // 480 minutes required
+      monthlyLeaveAllowance: 2,
+    };
+
+    it('closes 3-punch attendance (1 completed pair + open trailing LOGIN) at 23:55 IST while preserving pair #1 untouched and creating zero fake punches', async () => {
+      const store = setupInMemoryStore({
+        companies: [{ id: compId, timezone: 'Asia/Kolkata' }],
+        employees: [emp8h],
+        attendances: [
+          {
+            id: 'att-3punch',
+            companyId: compId,
+            employeeId: emp8h.id,
+            shiftId: null,
+            workDate,
+            // 09:00 IST -> 12:00 IST completed (180m), then 13:00 IST open LOGIN
+            checkIn: new Date('2026-12-02T03:30:00.000Z'),
+            checkOut: new Date('2026-12-02T06:30:00.000Z'), // Non-null from pair #1!
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            actualWorkedMinutes: 180,
+            hasIncompletePunch: true,
+            punchPairsCount: 1,
+            source: 'BIOMETRIC',
+            notes: null,
+          },
+        ],
+        punchEvents: [
+          {
+            id: 'ev-1',
+            companyId: compId,
+            attendanceId: 'att-3punch',
+            rawPunchLogId: 'raw-1',
+            punchTime: new Date('2026-12-02T03:30:00.000Z'),
+            inOutMode: 'CHECK_IN',
+            source: 'BIOMETRIC',
+            createdAt: new Date('2026-12-02T03:30:01.000Z'),
+          },
+          {
+            id: 'ev-2',
+            companyId: compId,
+            attendanceId: 'att-3punch',
+            rawPunchLogId: 'raw-2',
+            punchTime: new Date('2026-12-02T06:30:00.000Z'),
+            inOutMode: 'CHECK_OUT',
+            source: 'BIOMETRIC',
+            createdAt: new Date('2026-12-02T06:30:01.000Z'),
+          },
+          {
+            id: 'ev-3',
+            companyId: compId,
+            attendanceId: 'att-3punch',
+            rawPunchLogId: 'raw-3',
+            punchTime: new Date('2026-12-02T07:30:00.000Z'),
+            inOutMode: 'CHECK_IN',
+            source: 'BIOMETRIC',
+            createdAt: new Date('2026-12-02T07:30:01.000Z'),
+          },
+        ],
+        intervals: [
+          {
+            id: 'iv-1',
+            companyId: compId,
+            attendanceId: 'att-3punch',
+            sequence: 1,
+            inEventId: 'ev-1',
+            outEventId: 'ev-2',
+            checkIn: new Date('2026-12-02T03:30:00.000Z'),
+            checkOut: new Date('2026-12-02T06:30:00.000Z'),
+            durationMinutes: 180,
+            isComplete: true,
+          },
+          {
+            id: 'iv-2',
+            companyId: compId,
+            attendanceId: 'att-3punch',
+            sequence: 2,
+            inEventId: 'ev-3',
+            outEventId: null,
+            checkIn: new Date('2026-12-02T07:30:00.000Z'),
+            checkOut: null,
+            durationMinutes: 0,
+            isComplete: false,
+          },
+        ],
+      });
+
+      // Trigger at 2026-12-02 23:55 IST = 2026-12-02T18:25:00.000Z
+      const res = await AutoCheckoutService.runForCompanyDate(
+        compId,
+        '2026-12-02',
+        { referenceNow: new Date('2026-12-02T18:25:00.000Z') }
+      );
+
+      expect(res.autoCheckedOut).toBe(1);
+      expect(res.skipped).toBe(0);
+
+      const att = store.attendances[0];
+      expect(att.checkOut?.toISOString()).toBe('2026-12-02T18:25:00.000Z');
+      expect(att.actualWorkedMinutes).toBe(480); // 180m prior + 300m trailing completion = 480m configured
+      expect(att.punchPairsCount).toBe(2);
+      expect(att.hasIncompletePunch).toBe(false);
+      expect(att.lateMinutes).toBe(0);
+      expect(att.overtimeMinutes).toBe(0);
+      expect(att.source).toBe('SYSTEM_GENERATED');
+
+      // Pair #1 preserved untouched; Pair #2 closed at 23:55 IST with outEventId: null
+      const iv1 = store.intervals.find((i) => i.id === 'iv-1')!;
+      expect(iv1.durationMinutes).toBe(180);
+      expect(iv1.outEventId).toBe('ev-2');
+      expect(iv1.checkOut?.toISOString()).toBe('2026-12-02T06:30:00.000Z');
+
+      const iv2 = store.intervals.find((i) => i.id === 'iv-2')!;
+      expect(iv2.isComplete).toBe(true);
+      expect(iv2.outEventId).toBeNull();
+      expect(iv2.checkOut?.toISOString()).toBe('2026-12-02T18:25:00.000Z');
+      expect(iv2.durationMinutes).toBe(300);
+
+      // Zero fake biometric punches or events created
+      expect(store.spies.rawPunchCreateSpy).not.toHaveBeenCalled();
+      expect(store.spies.punchEventCreateSpy).not.toHaveBeenCalled();
+    });
+
+    it('closes 5-punch attendance (2 completed pairs + open 5th LOGIN) while preserving both prior pairs intact', async () => {
+      const store = setupInMemoryStore({
+        companies: [{ id: compId, timezone: 'Asia/Kolkata' }],
+        employees: [emp8h],
+        attendances: [
+          {
+            id: 'att-5punch',
+            companyId: compId,
+            employeeId: emp8h.id,
+            shiftId: null,
+            workDate,
+            checkIn: new Date('2026-12-02T03:30:00.000Z'),
+            checkOut: new Date('2026-12-02T09:30:00.000Z'), // End of pair #2
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            actualWorkedMinutes: 300, // 180m + 120m
+            hasIncompletePunch: true,
+            punchPairsCount: 2,
+            source: 'BIOMETRIC',
+            notes: null,
+          },
+        ],
+        intervals: [
+          {
+            id: 'iv-5-1',
+            companyId: compId,
+            attendanceId: 'att-5punch',
+            sequence: 1,
+            inEventId: 'e1',
+            outEventId: 'e2',
+            checkIn: new Date('2026-12-02T03:30:00.000Z'),
+            checkOut: new Date('2026-12-02T06:30:00.000Z'),
+            durationMinutes: 180,
+            isComplete: true,
+          },
+          {
+            id: 'iv-5-2',
+            companyId: compId,
+            attendanceId: 'att-5punch',
+            sequence: 2,
+            inEventId: 'e3',
+            outEventId: 'e4',
+            checkIn: new Date('2026-12-02T07:30:00.000Z'),
+            checkOut: new Date('2026-12-02T09:30:00.000Z'),
+            durationMinutes: 120,
+            isComplete: true,
+          },
+          {
+            id: 'iv-5-3',
+            companyId: compId,
+            attendanceId: 'att-5punch',
+            sequence: 3,
+            inEventId: 'e5',
+            outEventId: null,
+            checkIn: new Date('2026-12-02T10:30:00.000Z'),
+            checkOut: null,
+            durationMinutes: 0,
+            isComplete: false,
+          },
+        ],
+      });
+
+      const res = await AutoCheckoutService.runForCompanyDate(
+        compId,
+        '2026-12-02',
+        { referenceNow: new Date('2026-12-02T18:25:00.000Z') }
+      );
+
+      expect(res.autoCheckedOut).toBe(1);
+      const att = store.attendances[0];
+      expect(att.actualWorkedMinutes).toBe(480);
+      expect(att.punchPairsCount).toBe(3);
+      expect(att.hasIncompletePunch).toBe(false);
+      expect(att.overtimeMinutes).toBe(0);
+      expect(store.intervals[0].durationMinutes).toBe(180);
+      expect(store.intervals[1].durationMinutes).toBe(120);
+      expect(store.intervals[2].durationMinutes).toBe(180);
+      expect(store.intervals[2].isComplete).toBe(true);
+      expect(store.intervals[2].outEventId).toBeNull();
+    });
+
+    it('skips completed 4-punch multi-pair attendance cleanly and never overwrites completed pairs exceeding required hours', async () => {
+      const store = setupInMemoryStore({
+        companies: [{ id: compId, timezone: 'Asia/Kolkata' }],
+        employees: [
+          emp8h,
+          { ...emp8h, id: 'emp-mp-2', employeeCode: 'EMP-MP-2', fullName: 'Over Required Worker' },
+        ],
+        attendances: [
+          // Employee 1: 4 punches, completely closed -> must NOT be selected or modified
+          {
+            id: 'att-4punch-closed',
+            companyId: compId,
+            employeeId: emp8h.id,
+            shiftId: null,
+            workDate,
+            checkIn: new Date('2026-12-02T03:30:00.000Z'),
+            checkOut: new Date('2026-12-02T12:00:00.000Z'),
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            actualWorkedMinutes: 450,
+            hasIncompletePunch: false,
+            punchPairsCount: 2,
+            source: 'BIOMETRIC',
+            notes: null,
+          },
+          // Employee 2: 540m already completed + open 3rd LOGIN -> keep 540m intact, trailing=0m, overtimeMinutes=0
+          {
+            id: 'att-3punch-extra',
+            companyId: compId,
+            employeeId: 'emp-mp-2',
+            shiftId: null,
+            workDate,
+            checkIn: new Date('2026-12-02T02:30:00.000Z'),
+            checkOut: new Date('2026-12-02T11:30:00.000Z'),
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            actualWorkedMinutes: 540,
+            hasIncompletePunch: true,
+            punchPairsCount: 1,
+            source: 'BIOMETRIC',
+            notes: null,
+          },
+        ],
+        intervals: [
+          {
+            id: 'iv-ex-1',
+            companyId: compId,
+            attendanceId: 'att-3punch-extra',
+            sequence: 1,
+            inEventId: 'ex-e1',
+            outEventId: 'ex-e2',
+            checkIn: new Date('2026-12-02T02:30:00.000Z'),
+            checkOut: new Date('2026-12-02T11:30:00.000Z'),
+            durationMinutes: 540,
+            isComplete: true,
+          },
+          {
+            id: 'iv-ex-2',
+            companyId: compId,
+            attendanceId: 'att-3punch-extra',
+            sequence: 2,
+            inEventId: 'ex-e3',
+            outEventId: null,
+            checkIn: new Date('2026-12-02T12:30:00.000Z'),
+            checkOut: null,
+            durationMinutes: 0,
+            isComplete: false,
+          },
+        ],
+      });
+
+      const res = await AutoCheckoutService.runForCompanyDate(
+        compId,
+        '2026-12-02',
+        { referenceNow: new Date('2026-12-02T18:25:00.000Z') }
+      );
+
+      expect(res.autoCheckedOut).toBe(1);
+      // 4-punch closed record was untouched
+      const closedAtt = store.attendances.find((a) => a.id === 'att-4punch-closed')!;
+      expect(closedAtt.source).toBe('BIOMETRIC');
+      expect(closedAtt.actualWorkedMinutes).toBe(450);
+
+      // Over-required 3-punch record preserved 540m completed, trailing duration=0, overtimeMinutes=0
+      const extraAtt = store.attendances.find((a) => a.id === 'att-3punch-extra')!;
+      expect(extraAtt.actualWorkedMinutes).toBe(540);
+      expect(extraAtt.overtimeMinutes).toBe(0);
+      expect(extraAtt.lateMinutes).toBe(0);
+      expect(extraAtt.hasIncompletePunch).toBe(false);
+      expect(extraAtt.punchPairsCount).toBe(2);
+      expect(store.intervals.find((i) => i.id === 'iv-ex-2')!.durationMinutes).toBe(0);
+    });
+
+    it('recovers missed prior-day 3-punch open attendance automatically via discoverMissedAutoCheckoutDates + runScheduledCycle', async () => {
+      const store = setupInMemoryStore({
+        companies: [{ id: compId, timezone: 'Asia/Kolkata' }],
+        employees: [emp8h],
+        attendances: [
+          {
+            id: 'att-missed-3punch',
+            companyId: compId,
+            employeeId: emp8h.id,
+            shiftId: null,
+            workDate: new Date('2026-12-01T00:00:00.000Z'),
+            checkIn: new Date('2026-12-01T03:30:00.000Z'),
+            checkOut: new Date('2026-12-01T07:00:00.000Z'), // Non-null from pair #1!
+            status: 'PRESENT',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            actualWorkedMinutes: 210,
+            hasIncompletePunch: true,
+            punchPairsCount: 1,
+            source: 'BIOMETRIC',
+            notes: null,
+          },
+        ],
+        intervals: [
+          {
+            id: 'iv-m-1',
+            companyId: compId,
+            attendanceId: 'att-missed-3punch',
+            sequence: 1,
+            inEventId: 'm-e1',
+            outEventId: 'm-e2',
+            checkIn: new Date('2026-12-01T03:30:00.000Z'),
+            checkOut: new Date('2026-12-01T07:00:00.000Z'),
+            durationMinutes: 210,
+            isComplete: true,
+          },
+          {
+            id: 'iv-m-2',
+            companyId: compId,
+            attendanceId: 'att-missed-3punch',
+            sequence: 2,
+            inEventId: 'm-e3',
+            outEventId: null,
+            checkIn: new Date('2026-12-01T08:00:00.000Z'),
+            checkOut: null,
+            durationMinutes: 0,
+            isComplete: false,
+          },
+        ],
+      });
+
+      // Next morning 2026-12-02 09:00 IST = 2026-12-02T03:30:00.000Z
+      const cycle = await AutoCheckoutService.runScheduledCycle(new Date('2026-12-02T03:30:00.000Z'));
+      expect(cycle.recoveredCompanyDates).toBe(1);
+      expect(cycle.totalAutoCheckedOut).toBe(1);
+
+      const att = store.attendances[0];
+      expect(att.checkOut?.toISOString()).toBe('2026-12-01T18:25:00.000Z');
+      expect(att.actualWorkedMinutes).toBe(480);
+      expect(att.hasIncompletePunch).toBe(false);
+      expect(att.punchPairsCount).toBe(2);
+      expect(att.source).toBe('SYSTEM_GENERATED');
+    });
   });
 });

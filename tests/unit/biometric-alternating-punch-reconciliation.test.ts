@@ -435,9 +435,10 @@ describe('Biometric Chronological IN/OUT Alternation & Reconciliation Regression
       expect(att.checkOut?.toISOString()).toBe('2026-11-20T18:30:00.000Z');
       expect(att.punchPairsCount).toBe(2);
       expect(att.hasIncompletePunch).toBe(false);
-      // 240m (09:00->13:00) + 270m (14:00->18:30) = 510m worked vs 480m required -> 30m overtime
+      // 240m (09:00->13:00) + 270m (14:00->18:30) = 510m worked vs 480m required -> raw worked time retained; overtimeMinutes strictly 0
       expect(att.actualWorkedMinutes).toBe(510);
-      expect(att.overtimeMinutes).toBe(30);
+      expect(att.overtimeMinutes).toBe(0);
+      expect(att.lateMinutes).toBe(0);
       expect(att.status).toBe('PRESENT');
 
       // Reconciled AttendancePunchEvent records alternate deterministically IN -> OUT -> IN -> OUT
@@ -905,14 +906,14 @@ describe('Biometric Chronological IN/OUT Alternation & Reconciliation Regression
           .map((e) => e.inOutMode)
       ).toEqual(['CHECK_IN', 'CHECK_OUT', 'CHECK_IN', 'CHECK_OUT']);
 
-      // Verify post-midnight arrival lateMinutes on overnight shift (00:15 IST next day vs 22:00 IST start = 135m late)
+      // Mandatory policy: post-midnight arrival never calculates Late Arrival minutes (always 0)
       const lateMinAfterMidnight = PunchReconciliationService.calculateLateMinutes(
         new Date('2026-11-20T18:45:00.000Z'), // 2026-11-21 00:15 IST
         '2026-11-20',
         { startTime: '22:00', graceMinutes: 15 },
         'Asia/Kolkata'
       );
-      expect(lateMinAfterMidnight).toBe(135);
+      expect(lateMinAfterMidnight).toBe(0);
 
       // Verify DST spring-forward overnight workDate subtraction in America/New_York (2026-03-08 03:30 EDT -> 2026-03-07)
       const dstOvernightWorkDate = PunchReconciliationService.determineWorkDate(

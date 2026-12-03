@@ -626,7 +626,8 @@ describe('Employee Biometric Enrollment Mapping, Activation & Targeted Reconcili
           employeeId: emp101.id,
           status: 'PRESENT',
           source: 'BIOMETRIC',
-          overtimeMinutes: 30,
+          lateMinutes: 0,
+          overtimeMinutes: 0,
         });
 
         expect(rawPunches.find((p) => p.id === 'punch-101-in')?.syncStatus).toBe('PROCESSED');

@@ -257,6 +257,7 @@ apiRouter.get('/biometric/enrollments', requireAuth, requirePermission('BIOMETRI
 apiRouter.get('/biometric/punches', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.listPunches);
 apiRouter.post('/biometric/sync', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.triggerSync);
 apiRouter.get('/biometric/sync/summary', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.getSummary);
+apiRouter.get('/biometric/health', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.getHealth);
 
 // 23. Employee Expense Claims & Reimbursements Endpoints (Stage 2.2)
 apiRouter.get('/expenses/capabilities', requireAuth, requirePermission('EXPENSE', 'VIEW'), ExpenseClaimController.getCapabilities);

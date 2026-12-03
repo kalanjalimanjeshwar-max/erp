@@ -10,6 +10,7 @@ import {
   resolveStrictCompanyTimezone,
 } from '../services/biometric-safety.js';
 import { AuthUser, BiometricTerminalStatus } from '../../shared/types.js';
+import { redactSensitiveText } from '../../shared/biometric.js';
 import { AuthenticatedDeviceRequest } from '../middleware/device-auth.middleware.js';
 
 const CALENDAR_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -762,6 +763,32 @@ export class BiometricController {
         error: {
           code: 'BIOMETRIC_SUMMARY_FAILED',
           message: (err as Error).message,
+        },
+      });
+    }
+  }
+
+  /**
+   * GET /api/biometric/health
+   * Returns read-only biometric bridge, punch reconciliation, and 23:55 auto-checkout diagnostics (requires BIOMETRIC:VIEW).
+   * HTTP 200 when Healthy or Reconciliation Pending; HTTP 503 when Blocked, Disconnected, Degraded, or Reconciliation Failed.
+   */
+  static async getHealth(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const result = await BiometricService.getBiometricHealthDiagnostics(actor.companyId);
+      const isUnavailable =
+        result.overallHealthState === 'Blocked' ||
+        result.overallHealthState === 'Disconnected' ||
+        result.overallHealthState === 'Degraded' ||
+        result.overallHealthState === 'Reconciliation Failed';
+      res.status(isUnavailable ? 503 : 200).json(result);
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: {
+          code: 'BIOMETRIC_HEALTH_FAILED',
+          message: redactSensitiveText((err as Error).message || 'Biometric health diagnostics failed.'),
         },
       });
     }

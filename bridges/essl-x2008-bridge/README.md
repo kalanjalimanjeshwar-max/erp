@@ -139,11 +139,68 @@ Safely stops and removes the Scheduled Task (and legacy NSSM service if installe
 
 ---
 
-## 7. Troubleshooting
+## 7. Operational Runbook — Read-Only Diagnostics vs State-Changing Maintenance
+
+### A. Read-Only Diagnostics (Safe Anytime — Zero Mutations)
+
+Run these commands first whenever verifying bridge health, punch detection, or reconciliation:
+
+```powershell
+# 1. Single-command read-only bridge diagnostic report (Scheduled Task, lockfile, /health, /status, redacted config, checkpoints, TCP 4370, redacted logs)
+powershell -ExecutionPolicy Bypass -File .\scripts\diagnose-bridge.ps1
+
+# 2. Validate configuration & checkpoint safety without starting or mutating anything
+npm run validate-config
+npm run validate-config:full
+
+# 3. Direct HTTP checks against the local bridge health server
+#    /health returns HTTP 200 ONLY when Healthy (running, FULL mode, not blocked, bridge & device connected).
+#    /health returns HTTP 503 when Blocked, Disconnected, or Degraded.
+Invoke-RestMethod http://127.0.0.1:4379/health
+Invoke-RestMethod http://127.0.0.1:4379/status
+```
+
+From CoreERP (authenticated user with `BIOMETRIC:VIEW` permission):
+- **`GET /api/biometric/health`** returns full end-to-end operational diagnostics across:
+  - Per-terminal bridge connectivity, physical device reachability, `syncMode`, `punchPollingEnabled`, `punchSyncBlocked`, `pendingQueueSize`, watermark timestamps, and last sync counts.
+  - Current-day raw punch counts (`PENDING`, `PENDING mapped`, `PENDING unmapped`, `ERROR`, `PROCESSED`) and `historicalPendingIgnoredCount`.
+  - Recent redacted reconciliation error details.
+  - Live `autoCheckoutScheduler` status (`running`, `lastTickAt`, `lastSuccessfulCycleAt`, `lastError`, `lastCycleSummary`).
+  - Explicit health states: `Healthy`, `Degraded`, `Blocked`, `Disconnected`, `Reconciliation Pending`, `Reconciliation Failed`.
+
+### B. State-Changing Install, Enable FULL Mode, Update & Repair (Requires Operator Approval)
+
+Use the idempotent `install-or-repair-bridge.ps1` script whenever deploying updates, switching `syncMode` to `FULL`, or repairing the Scheduled Task after host changes. It **never resets `data\checkpoints.json`, `data\credentials.dpapi.json`, or `.env`**:
+
+```powershell
+# Standard update/repair (keeps existing syncMode, validates config, restarts Scheduled Task, verifies /status)
+powershell -ExecutionPolicy Bypass -File .\scripts\install-or-repair-bridge.ps1
+
+# Explicitly enable automatic punch polling (syncMode=FULL), back up bridge.config.json, rebuild, validate, and restart
+powershell -ExecutionPolicy Bypass -File .\scripts\install-or-repair-bridge.ps1 -SetSyncMode FULL -RequireFullSyncMode
+```
+
+### C. Verifying Automatic Punch Ingestion, Reconciliation & 23:55 Auto Check-Out
+
+1. **Live Punch Flow**: When an employee punches on the eSSL X2008:
+   - The bridge detects the punch on the next poll cycle (protected against truncated tail reads via `CMD_GET_FREE_SIZES` count verification and Ver 6.60 `CMD_PREPARE_BUFFER` pagination).
+   - The bridge uploads only eligible current-day punches (`POST /api/biometric/punches`) and advances `data\checkpoints.json` only after CoreERP ACK.
+   - CoreERP persists the raw punches atomically (`createManyAndReturn` with `skipDuplicates`) and immediately reconciles **only those exact newly inserted current-day punch IDs** chronologically (`1=LOGIN, 2=LOGOUT, 3=LOGIN, 4=LOGOUT...`), leaving historical `PENDING` rows untouched and unmapped employees `PENDING`.
+2. **23:55 Automatic Check-Out**:
+   - Started automatically with CoreERP (`server.ts` -> `defaultAutoCheckoutScheduler.start()`), polling every 30 seconds and recovering missed prior dates on startup after downtime.
+   - Inspect live status anytime via `GET /api/biometric/health` (`autoCheckoutScheduler`).
+
+---
+
+## 8. Troubleshooting
 
 | Symptom | Cause | Resolution |
 |---|---|---|
-| CoreERP shows `Bridge: OFFLINE` | Continuous bridge daemon is not running or CoreERP API unreachable | Run `Invoke-RestMethod http://127.0.0.1:4379/health` or `Start-ScheduledTask -TaskName CoreERPBiometricBridge`. |
+| `/health` returns `503` with `healthState: "Blocked"` and `syncMode: "USER_SYNC_ONLY"` | Bridge `syncMode` was not explicitly configured to `FULL` (fail-closed default is `USER_SYNC_ONLY`) | Run `.\scripts\install-or-repair-bridge.ps1 -SetSyncMode FULL -RequireFullSyncMode` after confirming `data\checkpoints.json` is valid. |
+| CoreERP shows `Bridge: OFFLINE` or `healthState: "Disconnected"` | Continuous bridge daemon is not running or CoreERP API unreachable | Run `.\scripts\diagnose-bridge.ps1` or `Start-ScheduledTask -TaskName CoreERPBiometricBridge`. |
 | CoreERP shows `Bridge: ONLINE` and `Device: DISCONNECTED` | Bridge is running, but physical eSSL X2008 (`192.168.1.201:4370`) is unreachable or serial mismatched | Run `Test-NetConnection 192.168.1.201 -Port 4370` and check `logs\bridge.log`. |
+| Subsequent punch within 1 minute not recorded on device | Hardware eSSL `ReVerifyTime` debounce window suppressed duplicate punch on the terminal itself | Check `lastPulledRecordCount` & `latestPulledPunchTimeIso` in `.\scripts\diagnose-bridge.ps1` (if not in device log, verify terminal `ReVerifyTime` setting on the hardware). |
+| `healthState: "Reconciliation Pending"` or `"Reconciliation Failed"` | Current-day punches persisted in `RawPunchLog` but employee is unmapped or transient DB error occurred | Inspect `GET /api/biometric/health` (`recentReconciliationErrors` & `currentDayRawPunchesPendingUnmapped`). Mapped retryable current-day errors auto-recover on subsequent heartbeats. |
 | `DPAPI decryption failed` | Task running under a different Windows user or `SYSTEM` | Re-register with `scripts\install-task-scheduler.ps1` under the same Windows account that ran `protect-credentials.ps1`. |
 | `HTTP 401 INVALID_DEVICE_CREDENTIALS` | Key rotated or revoked in CoreERP | Rotate key in CoreERP UI and re-run `scripts\protect-credentials.ps1 -Scope CurrentUser`. |
+

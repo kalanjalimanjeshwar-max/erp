@@ -296,12 +296,23 @@ export function decodeAttendancePayload(rawPayload: Buffer): DeviceAttendanceRec
   let recordBuffer = rawPayload;
   if (rawPayload.length >= 4) {
     const declaredSize = rawPayload.readUInt32LE(0);
+    const remaining = rawPayload.length - 4;
     if (declaredSize === 0 && rawPayload.length === 4) {
       return [];
     }
-    if (declaredSize > 0 && rawPayload.length - 4 >= declaredSize) {
+    if (declaredSize > 0 && remaining >= declaredSize) {
       recordBuffer = rawPayload.subarray(4, 4 + declaredSize);
-    } else if (rawPayload.length > 4 && (rawPayload.length - 4) % 40 === 0) {
+    } else if (
+      declaredSize > remaining &&
+      declaredSize <= 64 * 1024 * 1024 &&
+      (declaredSize % 40 === 0 || declaredSize % 16 === 0 || declaredSize % 8 === 0)
+    ) {
+      // Never silently drop newest tail records when header declares more attendance bytes than received
+      throw new ZkProtocolError(
+        'MALFORMED_RESPONSE',
+        `Truncated ZK attendance payload: header declares ${declaredSize} bytes but only ${remaining} bytes were received.`
+      );
+    } else if (rawPayload.length > 4 && remaining % 40 === 0) {
       recordBuffer = rawPayload.subarray(4);
     }
   }
@@ -655,15 +666,14 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
       }
     };
 
-    const [serialNumber, platform, fingerprintAlgorithm, deviceName, oemVendor, firmwareVersion] =
-      await Promise.all([
-        readOption('~SerialNumber'),
-        readOption('~Platform'),
-        readOption('~ZKFPVersion'),
-        readOption('~DeviceName'),
-        readOption('~OEMVendor'),
-        readVersion(),
-      ]);
+    // Execute device metadata queries sequentially over the shared TCP session/frameQueue
+    // so concurrent commands never overlap or clear each other's queued frames.
+    const serialNumber = await readOption('~SerialNumber');
+    const platform = await readOption('~Platform');
+    const fingerprintAlgorithm = await readOption('~ZKFPVersion');
+    const deviceName = await readOption('~DeviceName');
+    const oemVendor = await readOption('~OEMVendor');
+    const firmwareVersion = await readVersion();
 
     return {
       serialNumber,
@@ -675,35 +685,47 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
     };
   }
 
-  async getAttendanceLogs(): Promise<DeviceAttendanceRecord[]> {
-    this.ensureConnected();
-
+  private async readAttendanceDirect(): Promise<Buffer> {
     const firstReply = await this.sendCommand(ZK_CMD.ATTLOG_RRQ);
+    this.emitDiagnostic({
+      operation: 'get_attendance',
+      commandId: ZK_CMD.ATTLOG_RRQ,
+      commandName: zkCmdName(ZK_CMD.ATTLOG_RRQ),
+      replyCommand: firstReply.command,
+      replyCommandName: zkCmdName(firstReply.command),
+      expectedReplyId: this.replyId,
+      receivedReplyId: firstReply.replyId,
+      payloadBytes: firstReply.payload.length,
+    });
 
     if (firstReply.command === ZK_CMD.ACK_OK) {
-      return firstReply.payload.length > 0 ? decodeAttendancePayload(firstReply.payload) : [];
+      return firstReply.payload;
     }
 
     if (firstReply.command === ZK_CMD.ACK_DATA) {
-      return decodeAttendancePayload(firstReply.payload);
+      return firstReply.payload;
+    }
+
+    if (firstReply.command === ZK_CMD.DATA) {
+      return this.assembleDirectDataReply(firstReply, 'attendance logs');
     }
 
     if (firstReply.command === ZK_CMD.PREPARE_DATA) {
-      const fullPayload = await this.receiveStreamedData(
+      return this.receiveStreamedData(
         firstReply.payload,
         'attendance logs',
         0,
         true,
         firstReply.replyId
       );
-      return decodeAttendancePayload(fullPayload);
     }
 
-    if (firstReply.command === ZK_CMD.ACK_ERROR) {
-      throw new ZkProtocolError('UNSUPPORTED_COMMAND', 'Device returned CMD_ACK_ERROR on CMD_ATTLOG_RRQ.', {
-        commandId: ZK_CMD.ATTLOG_RRQ,
-        replyCommand: firstReply.command,
-      });
+    if (firstReply.command === ZK_CMD.ACK_ERROR || firstReply.command === ZK_CMD.ACK_UNKNOWN) {
+      throw new ZkProtocolError(
+        'UNSUPPORTED_COMMAND',
+        `Device returned ${zkCmdName(firstReply.command)} on CMD_ATTLOG_RRQ.`,
+        { commandId: ZK_CMD.ATTLOG_RRQ, replyCommand: firstReply.command }
+      );
     }
 
     throw new ZkProtocolError(
@@ -711,6 +733,119 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
       `Unexpected response command ${firstReply.command} for CMD_ATTLOG_RRQ.`,
       { commandId: ZK_CMD.ATTLOG_RRQ, replyCommand: firstReply.command }
     );
+  }
+
+  async getAttendanceLogs(): Promise<DeviceAttendanceRecord[]> {
+    this.ensureConnected();
+
+    const freeSizes = await this.getFreeSizes();
+    const reportedCount = freeSizes.attendanceRecordCount;
+
+    // For large attendance tables (>= 1000 logs, >40 KB) on Ver 6.60 / ZLM60_TFT devices,
+    // prefer paginated CMD_PREPARE_BUFFER + CMD_READ_BUFFER first to avoid single-stream truncation,
+    // with automatic fallback to direct CMD_ATTLOG_RRQ. For smaller tables, run direct CMD_ATTLOG_RRQ
+    // first and automatically fall back to buffered reads if direct fails or returns fewer logs than reported.
+    const preferBufferedFirst = reportedCount !== null && reportedCount >= 1000;
+    const strategies: Array<{ name: string; run: () => Promise<Buffer> }> = preferBufferedFirst
+      ? [
+          {
+            name: 'CMD_PREPARE_BUFFER(ATTLOG_RRQ)',
+            run: () => this.readWithBuffer(ZK_CMD.ATTLOG_RRQ, ZK_FCT.ATTLOG, 0),
+          },
+          {
+            name: 'CMD_PREPARE_BUFFER(DB_RRQ)',
+            run: () => this.readWithBuffer(ZK_CMD.DB_RRQ, ZK_FCT.ATTLOG, 0),
+          },
+          {
+            name: 'CMD_ATTLOG_RRQ',
+            run: () => this.readAttendanceDirect(),
+          },
+        ]
+      : [
+          {
+            name: 'CMD_ATTLOG_RRQ',
+            run: () => this.readAttendanceDirect(),
+          },
+          {
+            name: 'CMD_PREPARE_BUFFER(ATTLOG_RRQ)',
+            run: () => this.readWithBuffer(ZK_CMD.ATTLOG_RRQ, ZK_FCT.ATTLOG, 0),
+          },
+          {
+            name: 'CMD_PREPARE_BUFFER(DB_RRQ)',
+            run: () => this.readWithBuffer(ZK_CMD.DB_RRQ, ZK_FCT.ATTLOG, 0),
+          },
+        ];
+
+    let bestRecords: DeviceAttendanceRecord[] | null = null;
+    let bestStrategyName: string | null = null;
+    let lastError: Error | null = null;
+
+    for (const strategy of strategies) {
+      try {
+        const rawPayload = await strategy.run();
+        const decoded = rawPayload.length > 0 ? decodeAttendancePayload(rawPayload) : [];
+
+        if (bestRecords === null || decoded.length > bestRecords.length) {
+          bestRecords = decoded;
+          bestStrategyName = strategy.name;
+        }
+
+        // Complete read satisfied: no need to probe additional strategies
+        if (reportedCount === null || decoded.length >= reportedCount) {
+          break;
+        }
+
+        this.emitDiagnostic({
+          operation: 'get_attendance',
+          reportedAttendanceCount: reportedCount,
+          recordCount: decoded.length,
+          payloadBytes: rawPayload.length,
+          message: `${strategy.name} returned ${decoded.length}/${reportedCount} attendance records; trying alternate read strategy to prevent tail truncation.`,
+        });
+      } catch (err: unknown) {
+        lastError = err as Error;
+        this.emitDiagnostic({
+          operation: 'get_attendance',
+          reportedAttendanceCount: reportedCount,
+          outcome: err instanceof ZkProtocolError ? err.code : 'COMMUNICATION_FAILURE',
+          message: `${strategy.name} failed: ${(err as Error)?.message || 'unknown error'}`,
+        });
+
+        // If socket died or disconnected, do not try further commands on a closed socket
+        if (!this.socket || this.socket.destroyed) {
+          break;
+        }
+      }
+    }
+
+    if (bestRecords === null) {
+      throw (
+        lastError ||
+        new ZkProtocolError('COMMUNICATION_FAILURE', 'Unable to retrieve attendance logs from device.')
+      );
+    }
+
+    if (reportedCount !== null && reportedCount > 0 && bestRecords.length < reportedCount) {
+      const msg = `Device reports ${reportedCount} attendance log(s) via CMD_GET_FREE_SIZES, but attendance read (${bestStrategyName}) returned only ${bestRecords.length} record(s); refusing truncated tail read.`;
+      this.emitDiagnostic({
+        operation: 'decode_attendance',
+        reportedAttendanceCount: reportedCount,
+        recordCount: bestRecords.length,
+        outcome: 'MALFORMED_RESPONSE',
+        message: msg,
+      });
+      throw new ZkProtocolError('MALFORMED_RESPONSE', msg);
+    }
+
+    this.emitDiagnostic({
+      operation: 'decode_attendance',
+      reportedAttendanceCount: reportedCount,
+      recordCount: bestRecords.length,
+      outcome: 'SUCCESS',
+      message: `Decoded ${bestRecords.length} attendance record(s) via ${bestStrategyName}.`,
+    });
+
+    return bestRecords;
   }
 
   /**
@@ -940,22 +1075,42 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
 
     const declaredSize = firstPayload.readUInt32LE(0);
     const remainingFirst = firstPayload.length - 4;
+    const declaredIsRecordAligned =
+      declaredSize > 0 &&
+      (declaredSize % 72 === 0 ||
+        declaredSize % 28 === 0 ||
+        declaredSize % 40 === 0 ||
+        declaredSize % 16 === 0 ||
+        declaredSize % 8 === 0);
+    const firstIsAligned =
+      firstPayload.length % 72 === 0 ||
+      firstPayload.length % 28 === 0 ||
+      firstPayload.length % 40 === 0;
 
     // Complete single-frame CMD_DATA response (with 4-byte LE size prefix)
     if (declaredSize === 0 && firstPayload.length === 4) {
       return firstPayload;
     }
-    if (declaredSize > 0 && remainingFirst >= declaredSize) {
+    if (declaredSize > 0 && remainingFirst === declaredSize) {
+      return firstPayload;
+    }
+    if (
+      declaredSize > 0 &&
+      remainingFirst > declaredSize &&
+      declaredIsRecordAligned &&
+      !firstIsAligned
+    ) {
       return firstPayload.subarray(0, 4 + declaredSize);
     }
 
-    // Headerless single-frame CMD_DATA response aligned to 72-byte or 28-byte user records
-    const firstIsAligned = firstPayload.length % 72 === 0 || firstPayload.length % 28 === 0;
+    // Multi-frame CMD_DATA (1501) split payload detection:
+    // Do NOT skip continuation assembly just because firstPayload.length happens to be
+    // divisible by 72, 28, or 40 (e.g., 400B/720B/1008B/1040B first TCP chunks).
+    // Headerless single-frame records have ASCII/small-UID headers that fail the size/alignment check.
     const isPlausibleSplitTable =
-      !firstIsAligned &&
       declaredSize > remainingFirst &&
-      declaredSize <= 16 * 1024 * 1024 &&
-      (declaredSize % 72 === 0 || declaredSize % 28 === 0);
+      declaredSize <= 64 * 1024 * 1024 &&
+      declaredIsRecordAligned;
 
     if (!isPlausibleSplitTable) {
       return firstPayload;
@@ -998,6 +1153,13 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
         chunks.push(nextFrame.payload);
         totalBytes += nextFrame.payload.length;
       } else if (nextFrame.command === ZK_CMD.ACK_OK) {
+        if (totalBytes < targetBytes) {
+          throw new ZkProtocolError(
+            'MALFORMED_RESPONSE',
+            `Truncated CMD_DATA transfer for ${label}: declared ${targetBytes} bytes, received ${totalBytes} bytes before CMD_ACK_OK.`,
+            { commandId: ZK_CMD.DATA, replyCommand: nextFrame.command }
+          );
+        }
         break;
       } else if (nextFrame.command === ZK_CMD.ACK_ERROR) {
         throw new ZkProtocolError(
@@ -1014,7 +1176,8 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
       }
     }
 
-    return Buffer.concat(chunks);
+    const assembled = Buffer.concat(chunks);
+    return assembled.length > targetBytes ? assembled.subarray(0, targetBytes) : assembled;
   }
 
   private async readUsersDirectCommand(command: number, payload: Buffer): Promise<Buffer> {
@@ -1231,6 +1394,13 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
         chunks.push(frame.payload);
         receivedBytes += frame.payload.length;
       } else if (frame.command === ZK_CMD.ACK_OK) {
+        if (expectedBytes > 0 && receivedBytes < expectedBytes) {
+          throw new ZkProtocolError(
+            'MALFORMED_RESPONSE',
+            `Truncated ZK stream while reading ${label}: expected ${expectedBytes} bytes, received ${receivedBytes} bytes before CMD_ACK_OK.`,
+            { replyCommand: frame.command }
+          );
+        }
         break;
       } else if (frame.command === ZK_CMD.ACK_ERROR) {
         throw new ZkProtocolError(
@@ -1296,7 +1466,18 @@ export class ZKTecoTcpAdapter implements IBiometricProtocolAdapter {
     }
   }
 
-  private async sendCommand(command: number, data: Buffer = Buffer.alloc(0)): Promise<ParsedZkFrame> {
+  private commandChain: Promise<void> = Promise.resolve();
+
+  private sendCommand(command: number, data: Buffer = Buffer.alloc(0)): Promise<ParsedZkFrame> {
+    const run = this.commandChain.then(() => this.sendCommandImmediate(command, data));
+    this.commandChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async sendCommandImmediate(command: number, data: Buffer = Buffer.alloc(0)): Promise<ParsedZkFrame> {
     this.ensureConnected();
     // Discard any orphaned trailing frames (e.g. delayed ACK_OK from a previous stream) before issuing a new command
     this.frameQueue.length = 0;
