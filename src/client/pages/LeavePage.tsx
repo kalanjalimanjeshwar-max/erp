@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   FileText,
   Plus,
@@ -33,6 +33,10 @@ import {
   UpdateLeaveTypeRequest,
 } from '../../shared/types.ts';
 import { formatMoney } from '../../shared/currency.ts';
+import {
+  resolveCompanyDefaultYearMonth,
+  syncCompanyTimezoneYearMonth,
+} from '../../shared/timezone.ts';
 
 function formatMinutesAsHoursMinutes(totalMinutes: number | null | undefined): string {
   if (totalMinutes === null || totalMinutes === undefined || !Number.isFinite(totalMinutes)) {
@@ -63,6 +67,12 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
   const extraTimeHours = summary.extraTimeHours ?? 0;
   const incompleteCount = summary.incompleteAttendanceCount ?? 0;
   const warnings = summary.warnings ?? [];
+  const isProvisional =
+    summary.reconciliationStatus !== undefined
+      ? summary.reconciliationStatus === 'PROVISIONAL'
+      : summary.isProvisional === true;
+  const isFinalEligible =
+    summary.reconciliationStatus === 'FINAL_ELIGIBLE' || summary.isMonthEnded === true;
 
   return (
     <div className="space-y-4">
@@ -70,13 +80,28 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
           <div>
-            <h3 className="text-sm font-bold text-slate-100">
-              {summary.employeeName}{' '}
-              <span className="font-mono text-xs text-slate-400 font-normal">({summary.employeeCode})</span>
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-100">
+                {summary.employeeName}{' '}
+                <span className="font-mono text-xs text-slate-400 font-normal">({summary.employeeCode})</span>
+              </h3>
+              {isProvisional && (
+                <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-950/70 text-amber-300 border border-amber-700/70">
+                  PROVISIONAL
+                </span>
+              )}
+              {!isProvisional && isFinalEligible && (
+                <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-emerald-950/70 text-emerald-300 border border-emerald-700/70">
+                  FINAL_ELIGIBLE
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Monthly Policy, Leave &amp; Working-Hours Summary • {summary.year}-
               {String(summary.month).padStart(2, '0')}
+              {summary.asOfDate && summary.companyTimezone
+                ? ` • As of ${summary.asOfDate} (${summary.companyTimezone})`
+                : ''}
             </p>
           </div>
           <div className="text-xs text-slate-400 font-mono text-right">
@@ -103,6 +128,45 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
             </div>
           </div>
         </div>
+
+        {/* Reconciliation Status Banner (Provisional vs Final-Eligible) */}
+        {isProvisional && (
+          <div className="p-3 bg-amber-950/40 border border-amber-700/70 rounded-lg flex items-start gap-2.5 text-xs text-amber-200">
+            <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-amber-100">
+                Provisional Month-to-Date Estimate (PROVISIONAL):
+              </span>{' '}
+              {summary.companyTimezone === null ? (
+                <>
+                  Company timezone is not configured or invalid, so calendar month-end cannot be confirmed. Excess Leave and Short Time deductions are shown as provisional estimates only until a valid IANA timezone is configured in Company Profile.
+                </>
+              ) : (
+                <>
+                  This calendar month has not ended yet
+                  {summary.asOfDate && summary.companyTimezone
+                    ? ` (as of ${summary.asOfDate} in ${summary.companyTimezone})`
+                    : ''}
+                  . Excess Leave and Short Time deductions are informational estimates only. Final payroll reconciliation becomes eligible
+                  {summary.eligibleForProcessingFrom
+                    ? ` on ${summary.eligibleForProcessingFrom}`
+                    : ' after the calendar month ends'}.
+                </>
+              )}
+            </div>
+          </div>
+        )}
+        {!isProvisional && isFinalEligible && (
+          <div className="p-3 bg-emerald-950/30 border border-emerald-800/60 rounded-lg flex items-start gap-2.5 text-xs text-emerald-200">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-emerald-100">
+                Completed Calendar Month (FINAL_ELIGIBLE):
+              </span>{' '}
+              This month has ended and is eligible for final payroll processing. Eligibility does not indicate that payroll has been approved or posted to the General Ledger.
+            </div>
+          </div>
+        )}
 
         {/* Incomplete Attendance & Policy Warnings */}
         {(incompleteCount > 0 || warnings.length > 0) && (
@@ -250,8 +314,16 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
         {/* Salary Deductions Breakdown */}
         <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 space-y-3">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-            <span>Monthly Salary Deductions</span>
-            <span className="text-[11px] text-slate-500 font-normal">Authoritative Leave &amp; Hours Computation</span>
+            <span>
+              {isProvisional ? 'Provisional Monthly Salary Deductions Estimate' : 'Monthly Salary Deductions'}
+            </span>
+            <span className="text-[11px] text-slate-500 font-normal">
+              {isProvisional
+                ? 'Provisional Month-to-Date Estimate (Not Final)'
+                : isFinalEligible
+                ? 'Final-Eligible Month-End Computation (Not Yet Approved/Posted)'
+                : 'Leave & Hours Computation'}
+            </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="p-3 bg-slate-900/60 rounded border border-slate-800/60 flex justify-between items-center">
@@ -325,13 +397,31 @@ export const LeavePage: React.FC<LeavePageProps> = ({ currentUser, companyProfil
   const [employees, setEmployees] = useState<EmployeeItem[]>([]);
 
   // Manager/Admin Monthly Policy & Summary Inspector State
-  const nowDate = new Date();
+  const companyTimezone = companyProfile?.timezone;
+  const initialCompanyYm = resolveCompanyDefaultYearMonth(companyTimezone);
   const [inspectorEmployeeId, setInspectorEmployeeId] = useState<string>('');
-  const [inspectorYear, setInspectorYear] = useState<number>(nowDate.getUTCFullYear());
-  const [inspectorMonth, setInspectorMonth] = useState<number>(nowDate.getUTCMonth() + 1);
+  const [inspectorYear, setInspectorYear] = useState<number>(initialCompanyYm.year);
+  const [inspectorMonth, setInspectorMonth] = useState<number>(initialCompanyYm.month);
+  const hasManuallyChangedInspectorPeriodRef = useRef<boolean>(false);
+  const lastSyncedTimezoneRef = useRef<string | null>(
+    initialCompanyYm.hasValidCompanyTimezone ? (companyTimezone?.trim() || null) : null
+  );
   const [inspectorSummary, setInspectorSummary] = useState<MonthlyLeaveSummary | null>(null);
   const [isLoadingInspector, setIsLoadingInspector] = useState<boolean>(false);
   const [inspectorError, setInspectorError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const sync = syncCompanyTimezoneYearMonth({
+      companyTimezone,
+      lastSyncedTimezone: lastSyncedTimezoneRef.current,
+      userManuallySelected: hasManuallyChangedInspectorPeriodRef.current,
+    });
+    lastSyncedTimezoneRef.current = sync.nextSyncedTimezone;
+    if (sync.shouldUpdate && sync.nextYear !== undefined && sync.nextMonth !== undefined) {
+      setInspectorYear(sync.nextYear);
+      setInspectorMonth(sync.nextMonth);
+    }
+  }, [companyTimezone]);
 
   // Modals
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState<boolean>(false);
@@ -1102,7 +1192,10 @@ export const LeavePage: React.FC<LeavePageProps> = ({ currentUser, companyProfil
                 </label>
                 <select
                   value={inspectorMonth}
-                  onChange={(e) => setInspectorMonth(Number(e.target.value))}
+                  onChange={(e) => {
+                    hasManuallyChangedInspectorPeriodRef.current = true;
+                    setInspectorMonth(Number(e.target.value));
+                  }}
                   className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                 >
                   {[
@@ -1132,7 +1225,10 @@ export const LeavePage: React.FC<LeavePageProps> = ({ currentUser, companyProfil
                 </label>
                 <select
                   value={inspectorYear}
-                  onChange={(e) => setInspectorYear(Number(e.target.value))}
+                  onChange={(e) => {
+                    hasManuallyChangedInspectorPeriodRef.current = true;
+                    setInspectorYear(Number(e.target.value));
+                  }}
                   className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
                 >
                   {[2024, 2025, 2026, 2027, 2028].map((yr) => (

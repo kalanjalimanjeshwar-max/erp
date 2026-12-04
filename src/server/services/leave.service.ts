@@ -1377,6 +1377,18 @@ export class LeaveService {
       );
     }
 
+    const tzClient = typeof (db as any)?.company?.findUnique === 'function' ? db : prisma;
+    const tzState = await WorkPolicyService.resolveReadOnlyCompanyTimezone(
+      actor.companyId,
+      tzClient
+    );
+    const monthEndMetadata = WorkPolicyService.buildReadOnlyMonthEndMetadata(
+      year,
+      month,
+      tzState,
+      new Date()
+    );
+
     return {
       year,
       month,
@@ -1418,6 +1430,12 @@ export class LeaveService {
       shortTimeDailyBreakdown,
       warnings,
       byType: Array.from(byTypeMap.values()),
+      reconciliationStatus: monthEndMetadata.reconciliationStatus,
+      isProvisional: monthEndMetadata.isProvisional,
+      isMonthEnded: monthEndMetadata.isMonthEnded,
+      asOfDate: monthEndMetadata.asOfDate,
+      companyTimezone: monthEndMetadata.companyTimezone,
+      eligibleForProcessingFrom: monthEndMetadata.eligibleForProcessingFrom,
     };
   }
 }

@@ -223,6 +223,7 @@ apiRouter.post('/leave/requests/:id/approve', requireAuth, requirePermission('AT
 apiRouter.post('/leave/requests/:id/reject', requireAuth, requirePermission('ATTENDANCE', 'APPROVE'), LeaveController.rejectRequest);
 
 // 19. Payroll Management & Calculation Endpoints (Phase 7.3)
+apiRouter.get('/payroll/scheduler/status', requireAuth, requirePermission('PAYROLL', 'VIEW'), PayrollController.getSchedulerStatus);
 apiRouter.get('/payroll/periods', requireAuth, requirePermission('PAYROLL', 'VIEW'), PayrollController.listPeriods);
 apiRouter.get('/payroll/periods/:id', requireAuth, requirePermission('PAYROLL', 'VIEW'), PayrollController.getPeriodById);
 apiRouter.post('/payroll/periods', requireAuth, requirePermission('PAYROLL', 'CREATE'), PayrollController.createPeriod);

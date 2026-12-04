@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../db/client.js';
 import { LeaveService } from '../services/leave.service.js';
+import { WorkPolicyService, getLocalCalendarDateStr } from '../services/work-policy.service.js';
 import { AuthUser, LeaveStatus } from '../../shared/types.js';
 
 export class LeaveController {
@@ -196,8 +197,18 @@ export class LeaveController {
       const { employeeId, year, month } = req.query;
       const now = new Date();
 
+      let defaultYear = 0;
+      let defaultMonth = 0;
+      if (year === undefined || month === undefined) {
+        const companyTz = await WorkPolicyService.requireCompanyTimezone(actor.companyId);
+        const localDateStr = getLocalCalendarDateStr(companyTz, now);
+        const [yStr, mStr] = localDateStr.split('-');
+        defaultYear = Number(yStr);
+        defaultMonth = Number(mStr);
+      }
+
       // Validate year (optional; integer 2000-2100)
-      let parsedYear = now.getUTCFullYear();
+      let parsedYear = defaultYear;
       if (year !== undefined) {
         if (typeof year !== 'string' || !/^\d{4}$/.test(year.trim())) {
           res.status(400).json({
@@ -221,7 +232,7 @@ export class LeaveController {
       }
 
       // Validate month (optional; integer 1-12)
-      let parsedMonth = now.getUTCMonth() + 1;
+      let parsedMonth = defaultMonth;
       if (month !== undefined) {
         if (typeof month !== 'string' || !/^\d{1,2}$/.test(month.trim())) {
           res.status(400).json({
@@ -288,14 +299,16 @@ export class LeaveController {
       res.json(summary);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       const code =
-        status === 400
+        customCode ||
+        (status === 400
           ? 'VALIDATION_ERROR'
           : status === 403
           ? 'FORBIDDEN'
           : status === 404
           ? 'NOT_FOUND'
-          : 'LEAVE_SUMMARY_FAILED';
+          : 'LEAVE_SUMMARY_FAILED');
       res.status(status).json({
         error: {
           code,

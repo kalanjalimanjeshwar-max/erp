@@ -113,6 +113,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     vi.restoreAllMocks();
     vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
     vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+    vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ timezone: 'UTC' } as any);
     vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
     vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue({
       id: 'default-ledger-id',
@@ -450,9 +451,19 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       vi.spyOn(prisma, '$transaction').mockImplementation(async (callback: any) => {
         const txMock = {
+          $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+            if (strings.join('?').includes('pg_try_advisory_xact_lock')) {
+              return [{ acquired: true }];
+            }
+            return [{ id: periodId }];
+          }),
+          payrollPeriod: {
+            findUnique: vi.fn().mockResolvedValue(processedPeriod),
+            update: updatePeriodMock,
+          },
+          employee: { findMany: vi.fn().mockResolvedValue([]) },
           payslip: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
           companySetting: { findUnique: vi.fn().mockResolvedValue(null) },
-          payrollPeriod: { update: updatePeriodMock },
         };
         return callback(txMock);
       });
@@ -621,7 +632,12 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
       // Inside transaction: period is already POSTED (e.g. postPeriod committed while waiting for lock)
       vi.spyOn(prisma, '$transaction').mockImplementation(async (callback: any) => {
         const txMock = {
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+            if (strings.join('?').includes('pg_try_advisory_xact_lock')) {
+              return [{ acquired: true }];
+            }
+            return [];
+          }),
           payrollPeriod: {
             findUnique: vi.fn().mockResolvedValue({
               ...initialPeriod,
@@ -629,6 +645,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
             }),
             update: updatePeriodSpy,
           },
+          employee: { findMany: vi.fn().mockResolvedValue([]) },
           payslip: {
             deleteMany: deleteManySpy,
           },
@@ -662,7 +679,12 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       vi.spyOn(prisma, '$transaction').mockImplementation(async (callback: any) => {
         const txMock = {
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+            if (strings.join('?').includes('pg_try_advisory_xact_lock')) {
+              return [{ acquired: true }];
+            }
+            return [];
+          }),
           payrollPeriod: {
             findUnique: vi.fn().mockResolvedValue({
               ...initialPeriod,
@@ -670,6 +692,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
             }),
             update: updatePeriodSpy,
           },
+          employee: { findMany: vi.fn().mockResolvedValue([]) },
           payslip: {
             deleteMany: vi.fn(),
           },
@@ -698,13 +721,19 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       vi.spyOn(prisma, '$transaction').mockImplementation(async (callback: any) => {
         const txMock = {
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+            if (strings.join('?').includes('pg_try_advisory_xact_lock')) {
+              return [{ acquired: true }];
+            }
+            return [];
+          }),
           payrollPeriod: {
             findUnique: vi.fn().mockResolvedValue({
               ...initialPeriod,
               status: 'POSTED',
             }),
           },
+          employee: { findMany: vi.fn().mockResolvedValue([]) },
           payslip: {
             deleteMany: deleteManySpy,
           },
@@ -745,11 +774,17 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       vi.spyOn(prisma, '$transaction').mockImplementation(async (callback: any) => {
         const txMock = {
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+            if (strings.join('?').includes('pg_try_advisory_xact_lock')) {
+              return [{ acquired: true }];
+            }
+            return [];
+          }),
           payrollPeriod: {
             findUnique: vi.fn().mockResolvedValue(approvedPeriod),
             update: updatePeriodSpy,
           },
+          employee: { findMany: vi.fn().mockResolvedValue([]) },
           payslip: {
             deleteMany: deleteManySpy,
           },

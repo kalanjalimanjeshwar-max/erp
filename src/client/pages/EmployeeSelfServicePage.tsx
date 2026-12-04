@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CalendarCheck,
   DollarSign,
@@ -29,7 +29,12 @@ import {
   CompanyProfile,
 } from '../../shared/types.ts';
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
-import { formatDateInTimezone, formatUtcTimestamp } from '../../shared/timezone.ts';
+import {
+  formatDateInTimezone,
+  formatUtcTimestamp,
+  resolveCompanyDefaultYearMonth,
+  syncCompanyTimezoneYearMonth,
+} from '../../shared/timezone.ts';
 
 interface EmployeeSelfServicePageProps {
   currentUser: AuthUser;
@@ -96,15 +101,31 @@ export const EssMonthlyWorkingHoursSummaryCard: React.FC<EssMonthlyWorkingHoursS
   const shortTimeHours = leaveSummary.shortTimeHours ?? leaveSummary.deductibleShortHours ?? 0;
   const extraTimeHours = leaveSummary.extraTimeHours ?? 0;
   const incompleteCount = leaveSummary.incompleteAttendanceCount ?? 0;
+  const isProvisional =
+    leaveSummary.reconciliationStatus !== undefined
+      ? leaveSummary.reconciliationStatus === 'PROVISIONAL'
+      : leaveSummary.isProvisional === true;
+  const isFinalEligible =
+    leaveSummary.reconciliationStatus === 'FINAL_ELIGIBLE' || leaveSummary.isMonthEnded === true;
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-sm space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Clock className="w-4 h-4 text-emerald-400" />
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
             Working Schedule &amp; Salary Deduction Breakdown ({selectedYear}-{String(selectedMonth).padStart(2, '0')})
           </h2>
+          {isProvisional && (
+            <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-950/70 text-amber-300 border border-amber-700/70">
+              PROVISIONAL
+            </span>
+          )}
+          {!isProvisional && isFinalEligible && (
+            <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-emerald-950/70 text-emerald-300 border border-emerald-700/70">
+              FINAL_ELIGIBLE
+            </span>
+          )}
         </div>
         <div className="text-xs text-slate-400 font-mono">
           {leaveSummary.shiftSchedule ? (
@@ -118,6 +139,40 @@ export const EssMonthlyWorkingHoursSummaryCard: React.FC<EssMonthlyWorkingHoursS
           )}
         </div>
       </div>
+
+      {/* Provisional vs Final-Eligible Banner */}
+      {isProvisional && (
+        <div className="p-3 bg-amber-950/40 border border-amber-700/70 rounded-lg flex items-start gap-2.5 text-xs text-amber-200">
+          <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            <strong>Provisional Estimate (PROVISIONAL):</strong>{' '}
+            {leaveSummary.companyTimezone === null ? (
+              <>
+                Company timezone is not configured or invalid, so month-end eligibility cannot be confirmed yet. Deductions shown here remain provisional until a valid company timezone is configured.
+              </>
+            ) : (
+              <>
+                This calendar month is still in progress
+                {leaveSummary.asOfDate && leaveSummary.companyTimezone
+                  ? ` (as of ${leaveSummary.asOfDate} in ${leaveSummary.companyTimezone})`
+                  : ''}
+                . Deductions shown here are provisional month-to-date estimates; final reconciliation occurs after month-end
+                {leaveSummary.eligibleForProcessingFrom
+                  ? ` (from ${leaveSummary.eligibleForProcessingFrom})`
+                  : ''}.
+              </>
+            )}
+          </span>
+        </div>
+      )}
+      {!isProvisional && isFinalEligible && (
+        <div className="p-3 bg-emerald-950/30 border border-emerald-800/60 rounded-lg flex items-start gap-2.5 text-xs text-emerald-200">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>
+            <strong>Completed Month (FINAL_ELIGIBLE):</strong> This calendar month has ended and is eligible for final payroll processing. Official payslip amounts are finalized only after payroll approval and posting.
+          </span>
+        </div>
+      )}
 
       {/* Incomplete Attendance Alert & Policy Warnings */}
       {(incompleteCount > 0 || (leaveSummary.warnings && leaveSummary.warnings.length > 0)) && (
@@ -258,7 +313,13 @@ export const EssMonthlyWorkingHoursSummaryCard: React.FC<EssMonthlyWorkingHoursS
       {/* Deductions Breakdown Box */}
       <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 space-y-3">
         <div className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-          <span>Payroll Deductions Computation</span>
+          <span>
+            {isProvisional
+              ? 'Provisional Payroll Deductions Estimate'
+              : isFinalEligible
+              ? 'Final-Eligible Payroll Deductions Computation'
+              : 'Payroll Deductions Computation'}
+          </span>
           <span className="text-[11px] text-slate-500">Extra Time is informational only and never offsets Short Time</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -516,10 +577,27 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
   const currencySymbol = getCurrencySymbol(baseCurrency);
   const [activeTab, setActiveTab] = useState<'leave' | 'payslips' | 'advances' | 'expenses'>('leave');
 
-  // Filter State
-  const currentDate = new Date();
-  const [selectedYear, setSelectedYear] = useState<number>(currentDate.getFullYear());
-  const [selectedMonth, setSelectedMonth] = useState<number>(currentDate.getMonth() + 1);
+  // Filter State (defaulted in company timezone; deterministically UTC if missing/invalid, never browser local)
+  const initialCompanyYm = resolveCompanyDefaultYearMonth(timezone);
+  const [selectedYear, setSelectedYear] = useState<number>(initialCompanyYm.year);
+  const [selectedMonth, setSelectedMonth] = useState<number>(initialCompanyYm.month);
+  const hasManuallyChangedPeriodRef = useRef<boolean>(false);
+  const lastSyncedTimezoneRef = useRef<string | null>(
+    initialCompanyYm.hasValidCompanyTimezone ? (timezone?.trim() || null) : null
+  );
+
+  useEffect(() => {
+    const sync = syncCompanyTimezoneYearMonth({
+      companyTimezone: timezone,
+      lastSyncedTimezone: lastSyncedTimezoneRef.current,
+      userManuallySelected: hasManuallyChangedPeriodRef.current,
+    });
+    lastSyncedTimezoneRef.current = sync.nextSyncedTimezone;
+    if (sync.shouldUpdate && sync.nextYear !== undefined && sync.nextMonth !== undefined) {
+      setSelectedYear(sync.nextYear);
+      setSelectedMonth(sync.nextMonth);
+    }
+  }, [timezone]);
 
   // Tab 1: Leave & Balance State
   const [leaveSummary, setLeaveSummary] = useState<MonthlyLeaveSummary | null>(null);
@@ -1051,7 +1129,10 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
               <span className="text-xs font-medium text-slate-400">Target Month:</span>
               <select
                 value={selectedMonth}
-                onChange={(e) => setSelectedMonth(Number(e.target.value))}
+                onChange={(e) => {
+                  hasManuallyChangedPeriodRef.current = true;
+                  setSelectedMonth(Number(e.target.value));
+                }}
                 className="bg-slate-950 border border-slate-800 text-slate-200 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-indigo-500"
               >
                 {monthsList.map((m) => (
@@ -1063,7 +1144,10 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
 
               <select
                 value={selectedYear}
-                onChange={(e) => setSelectedYear(Number(e.target.value))}
+                onChange={(e) => {
+                  hasManuallyChangedPeriodRef.current = true;
+                  setSelectedYear(Number(e.target.value));
+                }}
                 className="bg-slate-950 border border-slate-800 text-slate-200 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-indigo-500"
               >
                 <option value={2025}>2025</option>
@@ -1372,7 +1456,10 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
               <span className="text-xs font-medium text-slate-400">Filter Year:</span>
               <select
                 value={selectedYear}
-                onChange={(e) => setSelectedYear(Number(e.target.value))}
+                onChange={(e) => {
+                  hasManuallyChangedPeriodRef.current = true;
+                  setSelectedYear(Number(e.target.value));
+                }}
                 className="bg-slate-950 border border-slate-800 text-slate-200 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-indigo-500"
               >
                 <option value={2025}>2025</option>

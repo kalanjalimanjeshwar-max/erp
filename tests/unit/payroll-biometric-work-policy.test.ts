@@ -33,6 +33,7 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(CompanyService, 'getBaseCurrency').mockResolvedValue('USD');
+    vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ timezone: 'UTC' } as any);
   });
 
   it('computes payslip with employee allowance, mid-month hours change short-time deduction, non-offsetting extra time, and overtimePay = 0', async () => {
@@ -85,7 +86,12 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
 
     vi.spyOn(prisma.employee, 'findMany').mockResolvedValue([empRow] as any);
     vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
-    vi.spyOn(prisma as any, '$queryRaw').mockResolvedValue([{ id: periodId }] as any);
+    vi.spyOn(prisma as any, '$queryRaw').mockImplementation(async (strings: TemplateStringsArray) => {
+      if (Array.isArray(strings) && strings.join('?').includes('pg_try_advisory_xact_lock')) {
+        return [{ acquired: true }];
+      }
+      return [{ id: periodId }];
+    });
     vi.spyOn(prisma.payrollPeriod, 'findUnique').mockResolvedValueOnce(draftPeriod as any);
     vi.spyOn(prisma.payslip, 'deleteMany').mockResolvedValue({ count: 0 } as any);
     vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
@@ -242,7 +248,8 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
             }),
           ],
         }),
-      })
+      }),
+      expect.anything()
     );
   });
 
@@ -442,6 +449,9 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
   });
 
   it('RT-5: preserves Leave excess deduction, informational Extra Time, incomplete-punch exclusion, and zero overtimePay with exact 20m Short Time deduction in PayrollService.processPeriod', async () => {
+    vi.useFakeTimers();
+    try {
+    vi.setSystemTime(new Date('2027-01-02T00:00:00.000Z'));
     const createdPayslips: any[] = [];
     const rt5PeriodId = 'pp-rt5-dec';
 
@@ -492,7 +502,12 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
 
     vi.spyOn(prisma.employee, 'findMany').mockResolvedValue([empRow] as any);
     vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
-    vi.spyOn(prisma as any, '$queryRaw').mockResolvedValue([{ id: rt5PeriodId }] as any);
+    vi.spyOn(prisma as any, '$queryRaw').mockImplementation(async (strings: TemplateStringsArray) => {
+      if (Array.isArray(strings) && strings.join('?').includes('pg_try_advisory_xact_lock')) {
+        return [{ acquired: true }];
+      }
+      return [{ id: rt5PeriodId }];
+    });
     vi.spyOn(prisma.payslip, 'deleteMany').mockResolvedValue({ count: 0 } as any);
     vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
 
@@ -610,8 +625,12 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
             }),
           ],
         }),
-      })
+      }),
+      expect.anything()
     );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

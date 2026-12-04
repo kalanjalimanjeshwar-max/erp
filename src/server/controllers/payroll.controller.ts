@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { PayrollService } from '../services/payroll.service.js';
+import { defaultPayrollMonthEndScheduler } from '../services/payroll-month-end.scheduler.js';
 import { AuthUser, PayrollStatus, PayslipStatus } from '../../shared/types.js';
 
 export class PayrollController {
@@ -48,9 +49,12 @@ export class PayrollController {
       res.status(201).json(created);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       res.status(status).json({
         error: {
-          code: status === 409 ? 'PAYROLL_PERIOD_CONFLICT' : 'PAYROLL_PERIOD_CREATE_FAILED',
+          code:
+            customCode ||
+            (status === 409 ? 'PAYROLL_PERIOD_CONFLICT' : 'PAYROLL_PERIOD_CREATE_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -64,9 +68,10 @@ export class PayrollController {
       res.json(processed);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       res.status(status).json({
         error: {
-          code: 'PAYROLL_PROCESS_FAILED',
+          code: customCode || 'PAYROLL_PROCESS_FAILED',
           message: (err as Error).message,
         },
       });
@@ -86,14 +91,16 @@ export class PayrollController {
       res.json(approved);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       res.status(status).json({
         error: {
           code:
-            status === 403
+            customCode ||
+            (status === 403
               ? 'FORBIDDEN'
               : status === 404
               ? 'PAYROLL_PERIOD_NOT_FOUND'
-              : 'PAYROLL_ACCOUNTS_APPROVAL_FAILED',
+              : 'PAYROLL_ACCOUNTS_APPROVAL_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -107,9 +114,10 @@ export class PayrollController {
       res.json(posted);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       res.status(status).json({
         error: {
-          code: 'PAYROLL_POST_FAILED',
+          code: customCode || 'PAYROLL_POST_FAILED',
           message: (err as Error).message,
         },
       });
@@ -123,9 +131,10 @@ export class PayrollController {
       res.json(cancelled);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const customCode = (err as { errorCode?: string }).errorCode;
       res.status(status).json({
         error: {
-          code: 'PAYROLL_CANCEL_FAILED',
+          code: customCode || 'PAYROLL_CANCEL_FAILED',
           message: (err as Error).message,
         },
       });
@@ -189,5 +198,28 @@ export class PayrollController {
         },
       });
     }
+  }
+
+  static getSchedulerStatus(req: Request, res: Response): void {
+    const actor = req.user as AuthUser | undefined;
+    if (!actor?.companyId) {
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHENTICATED',
+          message: 'Authenticated company context is required to inspect payroll scheduler status.',
+        },
+      });
+      return;
+    }
+    if (actor.role === 'EMPLOYEE') {
+      res.status(403).json({
+        error: {
+          code: 'FORBIDDEN',
+          message: 'Employees are not authorized to view company payroll scheduler status.',
+        },
+      });
+      return;
+    }
+    res.json(defaultPayrollMonthEndScheduler.getCompanyStatus(actor.companyId));
   }
 }

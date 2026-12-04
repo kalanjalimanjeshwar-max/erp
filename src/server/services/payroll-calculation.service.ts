@@ -42,8 +42,17 @@ export class PayrollCalculationService {
    * Calculates calendar days between two dates inclusive
    */
   static getCalendarDays(startDate: Date, endDate: Date): number {
-    const diffMs = endDate.getTime() - startDate.getTime();
-    const days = Math.round(diffMs / (1000 * 60 * 60 * 24)) + 1;
+    const startUtcMidnight = Date.UTC(
+      startDate.getUTCFullYear(),
+      startDate.getUTCMonth(),
+      startDate.getUTCDate()
+    );
+    const endUtcMidnight = Date.UTC(
+      endDate.getUTCFullYear(),
+      endDate.getUTCMonth(),
+      endDate.getUTCDate()
+    );
+    const days = Math.round((endUtcMidnight - startUtcMidnight) / (1000 * 60 * 60 * 24)) + 1;
     return Math.max(1, days);
   }
 

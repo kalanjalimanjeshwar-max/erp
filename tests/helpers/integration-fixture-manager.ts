@@ -339,6 +339,21 @@ export interface FixturePrismaSubset {
   payrollPeriod?: {
     deleteMany: (args: any) => Promise<any>;
   };
+  salaryRevision?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
+  leaveRequest?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
+  leaveType?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
+  notificationUserState?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
+  notification?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
   rolePermission?: {
     deleteMany: (args: any) => Promise<any>;
   };
@@ -653,6 +668,16 @@ export class IntegrationFixtureScope {
           client.auditLog!.deleteMany({ where: { companyId: { in: companyIds } } })
         );
       }
+      if (client.notificationUserState) {
+        await runStep('notificationUserState.deleteMany(owned companies)', () =>
+          client.notificationUserState!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
+      if (client.notification) {
+        await runStep('notification.deleteMany(owned companies)', () =>
+          client.notification!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
       if (client.attendanceInterval) {
         await runStep('attendanceInterval.deleteMany(owned companies)', () =>
           client.attendanceInterval!.deleteMany({ where: { companyId: { in: companyIds } } })
@@ -673,6 +698,16 @@ export class IntegrationFixtureScope {
           client.rawPunchLog!.deleteMany({ where: { companyId: { in: companyIds } } })
         );
       }
+      if (client.leaveRequest) {
+        await runStep('leaveRequest.deleteMany(owned companies)', () =>
+          client.leaveRequest!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
+      if (client.leaveType) {
+        await runStep('leaveType.deleteMany(owned companies)', () =>
+          client.leaveType!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
       if (client.payslip) {
         await runStep('payslip.deleteMany(owned companies)', () =>
           client.payslip!.deleteMany({ where: { companyId: { in: companyIds } } })
@@ -681,6 +716,11 @@ export class IntegrationFixtureScope {
       if (client.payrollPeriod) {
         await runStep('payrollPeriod.deleteMany(owned companies)', () =>
           client.payrollPeriod!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
+      if (client.salaryRevision) {
+        await runStep('salaryRevision.deleteMany(owned companies)', () =>
+          client.salaryRevision!.deleteMany({ where: { companyId: { in: companyIds } } })
         );
       }
       if (client.companySettingsChangeRequest) {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   DollarSign,
   Calendar,
@@ -35,7 +35,13 @@ import {
   CompanyProfile,
 } from '../../shared/types.ts';
 import { formatMoney } from '../../shared/currency.ts';
-import { formatDateTimeInTimezone, formatUtcTimestamp } from '../../shared/timezone.ts';
+import {
+  formatDateTimeInTimezone,
+  formatUtcTimestamp,
+  getUtcCalendarMonthBounds,
+  resolveCompanyDefaultYearMonth,
+  syncCompanyTimezoneYearMonth,
+} from '../../shared/timezone.ts';
 import {
   PREVIEW_PAYROLL_PERIODS,
   PREVIEW_PAYSLIPS,
@@ -267,6 +273,108 @@ export const PayslipDetailModalContent: React.FC<PayslipDetailModalContentProps>
   );
 };
 
+export function getCreatePeriodDefaultMonthYear(
+  companyTimezone?: string | null,
+  referenceDate: Date = new Date()
+): { month: number; year: number; dateStr: string; hasValidCompanyTimezone: boolean } {
+  return resolveCompanyDefaultYearMonth(companyTimezone, referenceDate);
+}
+
+export interface PayrollPeriodEligibilityDisplay {
+  isBlocked: boolean;
+  isMissingTimezone: boolean;
+  listBadgeLabel: string | null;
+  listBadgeTone: 'amber' | 'rose' | 'emerald' | null;
+  lockReason: string | null;
+}
+
+export function getPayrollPeriodEligibilityDisplay(
+  period: Pick<
+    PayrollPeriodItem,
+    'status' | 'isMonthEnded' | 'reconciliationStatus' | 'companyTimezone' | 'eligibleForProcessingFrom'
+  >
+): PayrollPeriodEligibilityDisplay {
+  if (period.status === 'POSTED' || period.status === 'CANCELLED') {
+    return {
+      isBlocked: false,
+      isMissingTimezone: false,
+      listBadgeLabel: null,
+      listBadgeTone: null,
+      lockReason: null,
+    };
+  }
+
+  if (period.isMonthEnded === false) {
+    if (!period.companyTimezone) {
+      return {
+        isBlocked: true,
+        isMissingTimezone: true,
+        listBadgeLabel: 'PROVISIONAL · Timezone Required',
+        listBadgeTone: 'rose',
+        lockReason:
+          'Company timezone is not configured or invalid. Configure a valid IANA timezone in Company Profile before processing, approving, or posting payroll.',
+      };
+    }
+
+    return {
+      isBlocked: true,
+      isMissingTimezone: false,
+      listBadgeLabel: 'PROVISIONAL · Month Open',
+      listBadgeTone: 'amber',
+      lockReason: `Calendar month has not ended yet in ${period.companyTimezone}${
+        period.eligibleForProcessingFrom
+          ? ` (eligible from ${period.eligibleForProcessingFrom} 00:00)`
+          : ''
+      }.`,
+    };
+  }
+
+  if (period.reconciliationStatus === 'FINAL_ELIGIBLE') {
+    return {
+      isBlocked: false,
+      isMissingTimezone: false,
+      listBadgeLabel: 'FINAL_ELIGIBLE',
+      listBadgeTone: 'emerald',
+      lockReason: null,
+    };
+  }
+
+  return {
+    isBlocked: false,
+    isMissingTimezone: false,
+    listBadgeLabel: null,
+    listBadgeTone: null,
+    lockReason: null,
+  };
+}
+
+export const PayrollPeriodEligibilityBadge: React.FC<{
+  period: Pick<
+    PayrollPeriodItem,
+    'status' | 'isMonthEnded' | 'reconciliationStatus' | 'companyTimezone' | 'eligibleForProcessingFrom'
+  >;
+}> = ({ period }) => {
+  const display = getPayrollPeriodEligibilityDisplay(period);
+  if (!display.listBadgeLabel) {
+    return null;
+  }
+  const colorClass =
+    display.listBadgeTone === 'rose'
+      ? 'text-rose-400'
+      : display.listBadgeTone === 'emerald'
+      ? 'text-emerald-400'
+      : 'text-amber-400';
+
+  return (
+    <span
+      className={`text-[10px] font-medium ${colorClass}`}
+      title={display.lockReason || undefined}
+    >
+      {display.listBadgeLabel}
+    </span>
+  );
+};
+
 export const PayrollPage: React.FC<PayrollPageProps> = ({
   currentUser,
   companyProfile,
@@ -285,9 +393,14 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   const [isLoadingPayslips, setIsLoadingPayslips] = useState<boolean>(false);
   const [periodsError, setPeriodsError] = useState<string | null>(null);
 
-  // Filter State
-  const [filterYear, setFilterYear] = useState<number | ''>(new Date().getFullYear());
+  // Filter State (defaulted in company timezone; deterministically UTC if missing/invalid, never browser local)
+  const initialCompanyYm = resolveCompanyDefaultYearMonth(timezone);
+  const [filterYear, setFilterYear] = useState<number | ''>(initialCompanyYm.year);
   const [filterStatus, setFilterStatus] = useState<string>('');
+  const hasManuallyChangedFilterYearRef = useRef<boolean>(false);
+  const lastSyncedTimezoneRef = useRef<string | null>(
+    initialCompanyYm.hasValidCompanyTimezone ? (timezone?.trim() || null) : null
+  );
 
   // Employee State: Self-Service Payslips
   const [myPayslips, setMyPayslips] = useState<PayslipItem[]>([]);
@@ -301,8 +414,8 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   const [isCreatePeriodModalOpen, setIsCreatePeriodModalOpen] = useState<boolean>(false);
   const [createPeriodError, setCreatePeriodError] = useState<string | null>(null);
   const [isSubmittingPeriod, setIsSubmittingPeriod] = useState<boolean>(false);
-  const [formMonth, setFormMonth] = useState<number>(new Date().getMonth() + 1);
-  const [formYear, setFormYear] = useState<number>(new Date().getFullYear());
+  const [formMonth, setFormMonth] = useState<number>(initialCompanyYm.month);
+  const [formYear, setFormYear] = useState<number>(initialCompanyYm.year);
   const [formStartDate, setFormStartDate] = useState<string>('');
   const [formEndDate, setFormEndDate] = useState<string>('');
   const [formName, setFormName] = useState<string>('');
@@ -331,14 +444,14 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   const [payableLedgerId, setPayableLedgerId] = useState<string>('');
   const [deductionsLedgerId, setDeductionsLedgerId] = useState<string>('');
 
-  // Auto-populate dates when month/year change in Create Period modal
+  // Auto-populate exact UTC full calendar-month dates when month/year change in Create Period modal
   const updateDatesForMonthYear = useCallback((m: number, y: number) => {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const start = `${y}-${pad(m)}-01`;
-    const lastDay = new Date(y, m, 0).getDate();
-    const end = `${y}-${pad(m)}-${pad(lastDay)}`;
-    setFormStartDate(start);
-    setFormEndDate(end);
+    if (!Number.isInteger(m) || m < 1 || m > 12 || !Number.isInteger(y) || y < 2000 || y > 2100) {
+      return;
+    }
+    const { startDate, endDate } = getUtcCalendarMonthBounds(y, m);
+    setFormStartDate(startDate);
+    setFormEndDate(endDate);
     const monthNames = [
       'January', 'February', 'March', 'April', 'May', 'June',
       'July', 'August', 'September', 'October', 'November', 'December',
@@ -448,6 +561,18 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   }, [currentUser?.isPreview, isEmployee]);
 
   useEffect(() => {
+    const sync = syncCompanyTimezoneYearMonth({
+      companyTimezone: timezone,
+      lastSyncedTimezone: lastSyncedTimezoneRef.current,
+      userManuallySelected: hasManuallyChangedFilterYearRef.current,
+    });
+    lastSyncedTimezoneRef.current = sync.nextSyncedTimezone;
+    if (sync.shouldUpdate && sync.nextYear !== undefined) {
+      setFilterYear(sync.nextYear);
+    }
+  }, [timezone]);
+
+  useEffect(() => {
     if (isEmployee) {
       loadMyPayslips();
     } else {
@@ -462,10 +587,9 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
     loadPeriodPayslips(period.id);
   };
 
-  // Open Create Period Modal
+  // Open Create Period Modal (always defaults in company timezone, never browser local clock)
   const handleOpenCreatePeriod = () => {
-    const nextMonth = new Date().getMonth() + 1;
-    const nextYear = new Date().getFullYear();
+    const { month: nextMonth, year: nextYear } = getCreatePeriodDefaultMonthYear(timezone);
     setFormMonth(nextMonth);
     setFormYear(nextYear);
     updateDatesForMonthYear(nextMonth, nextYear);
@@ -760,7 +884,10 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
               </span>
               <select
                 value={filterYear}
-                onChange={(e) => setFilterYear(e.target.value ? Number(e.target.value) : '')}
+                onChange={(e) => {
+                  hasManuallyChangedFilterYearRef.current = true;
+                  setFilterYear(e.target.value ? Number(e.target.value) : '');
+                }}
                 className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono tabular-nums focus:outline-none focus:border-indigo-500"
               >
                 <option value="">All Years</option>
@@ -923,7 +1050,10 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                 <div>
                   <select
                     value={filterYear}
-                    onChange={(e) => setFilterYear(e.target.value ? Number(e.target.value) : '')}
+                    onChange={(e) => {
+                      hasManuallyChangedFilterYearRef.current = true;
+                      setFilterYear(e.target.value ? Number(e.target.value) : '');
+                    }}
                     className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono tabular-nums focus:outline-none focus:border-indigo-500"
                   >
                     <option value="">All Years</option>
@@ -951,6 +1081,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                 {(filterYear !== '' || filterStatus !== '') && (
                   <button
                     onClick={() => {
+                      hasManuallyChangedFilterYearRef.current = true;
                       setFilterYear('');
                       setFilterStatus('');
                     }}
@@ -965,11 +1096,21 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
               </span>
             </div>
 
+            {periodsError && (
+              <div
+                role="alert"
+                className="bg-rose-950/40 border border-rose-900 rounded-xl p-4 text-xs text-rose-300 flex items-center gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{periodsError}</span>
+              </div>
+            )}
+
             {isLoadingPeriods ? (
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-12">
                 <LoadingSpinner message="Loading payroll cycles..." />
               </div>
-            ) : periods.length === 0 ? (
+            ) : periods.length === 0 && periodsError ? null : periods.length === 0 ? (
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-8">
                 <EmptyState
                   icon={<Calendar className="w-6 h-6" />}
@@ -1024,9 +1165,12 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                             {p.startDate} <span className="text-slate-600">to</span> {p.endDate}
                           </td>
                           <td className="py-3 px-4">
-                            <span className={`font-semibold ${getStatusTextClass(p.status)}`}>
-                              {p.status}
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                              <span className={`font-semibold ${getStatusTextClass(p.status)}`}>
+                                {p.status}
+                              </span>
+                              <PayrollPeriodEligibilityBadge period={p} />
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
                             {p.payslipsCount ?? '—'}
@@ -1082,6 +1226,9 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                     selectedPeriod.accountsApprovedByUserId &&
                       selectedPeriod.accountsApprovedByUserId === currentUserId
                   );
+                  const eligibilityDisplay = getPayrollPeriodEligibilityDisplay(selectedPeriod);
+                  const monthNotEndedBlocked = eligibilityDisplay.isBlocked;
+                  const monthLockReason = eligibilityDisplay.lockReason || '';
 
                   return (
                     <div className="flex flex-col items-end gap-2.5">
@@ -1090,11 +1237,23 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                         {selectedPeriod.status !== 'POSTED' && selectedPeriod.status !== 'CANCELLED' && (
                           <button
                             onClick={handleProcessPeriod}
-                            disabled={isProcessing}
-                            className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-50"
-                            title="Run calculation engine against employee revisions and attendance records"
+                            disabled={isProcessing || monthNotEndedBlocked}
+                            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-50 ${
+                              monthNotEndedBlocked
+                                ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed'
+                                : 'text-white bg-indigo-600 hover:bg-indigo-500'
+                            }`}
+                            title={
+                              monthNotEndedBlocked
+                                ? monthLockReason
+                                : 'Run calculation engine against employee revisions and attendance records'
+                            }
                           >
-                            <Play className={`w-3.5 h-3.5 ${isProcessing ? 'animate-spin' : ''}`} />
+                            {monthNotEndedBlocked ? (
+                              <Lock className="w-3.5 h-3.5" />
+                            ) : (
+                              <Play className={`w-3.5 h-3.5 ${isProcessing ? 'animate-spin' : ''}`} />
+                            )}
                             <span>
                               {selectedPeriod.status === 'DRAFT'
                                 ? 'Process Payroll'
@@ -1107,10 +1266,23 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                         {selectedPeriod.status === 'PROCESSED' && (
                           <button
                             onClick={handleOpenAccountsApproveModal}
-                            className="px-3.5 py-1.5 text-xs font-medium text-white bg-cyan-600 hover:bg-cyan-500 rounded-lg transition-colors flex items-center gap-1.5 shadow-sm"
-                            title="Review and grant Accounts approval (requires ACCOUNTING:APPROVE)"
+                            disabled={monthNotEndedBlocked}
+                            className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-50 ${
+                              monthNotEndedBlocked
+                                ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed'
+                                : 'text-white bg-cyan-600 hover:bg-cyan-500'
+                            }`}
+                            title={
+                              monthNotEndedBlocked
+                                ? monthLockReason
+                                : 'Review and grant Accounts approval (requires ACCOUNTING:APPROVE)'
+                            }
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {monthNotEndedBlocked ? (
+                              <Lock className="w-3.5 h-3.5" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
                             <span>Approve Accounts</span>
                           </button>
                         )}
@@ -1119,19 +1291,21 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                         {selectedPeriod.status === 'ACCOUNTS_APPROVED' && (
                           <button
                             onClick={handleOpenPostModal}
-                            disabled={isPosting || isAccountsApprover}
+                            disabled={isPosting || isAccountsApprover || monthNotEndedBlocked}
                             className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 shadow-sm ${
-                              isAccountsApprover
+                              isAccountsApprover || monthNotEndedBlocked
                                 ? 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-75'
                                 : 'text-white bg-emerald-600 hover:bg-emerald-500'
                             }`}
                             title={
-                              isAccountsApprover
+                              monthNotEndedBlocked
+                                ? monthLockReason
+                                : isAccountsApprover
                                 ? 'Four-Eyes Dual Approval: You approved this period in Accounts stage. A distinct administrator must authorize final posting.'
                                 : 'Post to General Ledger and lock period (requires PAYROLL:APPROVE)'
                             }
                           >
-                            {isAccountsApprover ? (
+                            {isAccountsApprover || monthNotEndedBlocked ? (
                               <Lock className="w-3.5 h-3.5" />
                             ) : (
                               <BookOpen className="w-3.5 h-3.5" />
@@ -1162,6 +1336,47 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                           </button>
                         )}
                       </div>
+
+                      {/* Month-End Processing Lock Banner for Open/Future or Missing-Timezone Periods */}
+                      {monthNotEndedBlocked && (
+                        <div
+                          className={`w-full rounded-lg p-2.5 text-xs flex items-center gap-2 ${
+                            eligibilityDisplay.isMissingTimezone
+                              ? 'bg-rose-950/40 border border-rose-800/80 text-rose-200'
+                              : 'bg-amber-950/40 border border-amber-800/80 text-amber-200'
+                          }`}
+                        >
+                          <Lock
+                            className={`w-4 h-4 shrink-0 ${
+                              eligibilityDisplay.isMissingTimezone ? 'text-rose-400' : 'text-amber-400'
+                            }`}
+                          />
+                          <span>
+                            <strong>
+                              {eligibilityDisplay.isMissingTimezone
+                                ? 'Timezone Configuration Required (PROVISIONAL):'
+                                : 'Month-End Lock (PROVISIONAL):'}
+                            </strong>{' '}
+                            {monthLockReason}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Completed Month Final-Eligible Clarification Banner */}
+                      {!monthNotEndedBlocked &&
+                        selectedPeriod.reconciliationStatus === 'FINAL_ELIGIBLE' &&
+                        (selectedPeriod.status === 'DRAFT' || selectedPeriod.status === 'PROCESSED') && (
+                          <div className="w-full bg-emerald-950/30 border border-emerald-800/60 rounded-lg p-2.5 text-xs text-emerald-200 flex items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                            <span>
+                              <strong>Month Ended (FINAL_ELIGIBLE):</strong> Eligible for final payroll processing
+                              {selectedPeriod.asOfDate && selectedPeriod.companyTimezone
+                                ? ` (as of ${selectedPeriod.asOfDate} in ${selectedPeriod.companyTimezone})`
+                                : ''}
+                              . Accounts Approval and Admin GL Posting are still required before finalization.
+                            </span>
+                          </div>
+                        )}
 
                       {/* Four-Eyes Warning Banner when user is the Accounts Approver */}
                       {selectedPeriod.status === 'ACCOUNTS_APPROVED' && isAccountsApprover && (
@@ -1333,7 +1548,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                   <div className="text-lg font-bold font-mono tabular-nums text-slate-100 mt-1">
                     {formatMoney(selectedPeriod.totalGross || 0, baseCurrency, { decimals: roundingPrecision })}
                   </div>
-                  <div className="text-[10px] text-slate-500 mt-0.5">Basic + Allowances + OT</div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">Basic Salary + Allowances</div>
                 </div>
 
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-4">
@@ -1654,6 +1869,10 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                 </div>
               </div>
 
+              <div className="p-2.5 bg-slate-950/80 border border-slate-800 rounded-lg text-[11px] text-slate-400">
+                Complete calendar-month boundaries (1st to actual last calendar day) are required. Open or future months can be created as DRAFT shells now, but processing, approval, and posting remain blocked until the calendar month ends in the company timezone.
+              </div>
+
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
                 <button
                   type="button"
@@ -1693,6 +1912,16 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {actionError && (
+              <div
+                role="alert"
+                className="bg-rose-950/40 border border-rose-900 rounded-lg p-3 text-xs text-rose-300 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{actionError}</span>
+              </div>
+            )}
 
             <div className="text-xs text-slate-300 space-y-3">
               <p>
@@ -1786,6 +2015,16 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {actionError && (
+              <div
+                role="alert"
+                className="bg-rose-950/40 border border-rose-900 rounded-lg p-3 text-xs text-rose-300 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{actionError}</span>
+              </div>
+            )}
 
             <div className="text-xs text-slate-300 space-y-3">
               <p>

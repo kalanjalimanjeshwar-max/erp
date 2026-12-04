@@ -277,3 +277,99 @@ export function localDateTimeToUtcIso(
   return new Date(secondPassMs).toISOString();
 }
 
+/**
+ * Computes deterministic full calendar-month UTC boundaries (YYYY-MM-01 to YYYY-MM-<28|29|30|31>)
+ * without depending on browser or server local timezone.
+ */
+export function getUtcCalendarMonthBounds(
+  year: number,
+  month: number
+): { startDate: string; endDate: string; lastDay: number } {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    startDate: `${year}-${pad(month)}-01`,
+    endDate: `${year}-${pad(month)}-${pad(lastDay)}`,
+    lastDay,
+  };
+}
+
+/**
+ * Returns the current local calendar year, month (1..12), and YYYY-MM-DD date string
+ * in the configured IANA timezone (falling back to UTC only when timezone is omitted/invalid).
+ */
+export function getLocalYearMonthInTimezone(
+  tz?: string | null,
+  referenceDate: Date = new Date()
+): { year: number; month: number; dateStr: string } {
+  const dateStr = formatDateInTimezone(referenceDate, tz, referenceDate.toISOString().split('T')[0]);
+  const [yStr, mStr] = dateStr.split('-');
+  return {
+    year: Number(yStr),
+    month: Number(mStr),
+    dateStr,
+  };
+}
+
+/**
+ * Computes default calendar year/month in the company's configured IANA timezone.
+ * When companyTimezone is missing or invalid, deterministically uses UTC rather than
+ * silently drifting to the user's browser local timezone.
+ */
+export function resolveCompanyDefaultYearMonth(
+  companyTimezone?: string | null,
+  referenceDate: Date = new Date()
+): { year: number; month: number; dateStr: string; hasValidCompanyTimezone: boolean } {
+  const trimmed = typeof companyTimezone === 'string' ? companyTimezone.trim() : '';
+  const hasValidCompanyTimezone = Boolean(trimmed && isValidTimeZone(trimmed));
+  const resolved = getLocalYearMonthInTimezone(
+    hasValidCompanyTimezone ? trimmed : 'UTC',
+    referenceDate
+  );
+  return {
+    ...resolved,
+    hasValidCompanyTimezone,
+  };
+}
+
+/**
+ * Pure state-transition helper for synchronizing page default year/month state
+ * when asynchronous companyProfile loading completes or its configured timezone updates,
+ * while strictly preserving any manual selection made by the user.
+ */
+export function syncCompanyTimezoneYearMonth(params: {
+  companyTimezone?: string | null;
+  lastSyncedTimezone: string | null;
+  userManuallySelected: boolean;
+  referenceDate?: Date;
+}): {
+  shouldUpdate: boolean;
+  nextYear?: number;
+  nextMonth?: number;
+  nextSyncedTimezone: string | null;
+} {
+  const trimmed = typeof params.companyTimezone === 'string' ? params.companyTimezone.trim() : '';
+  const validTz = trimmed && isValidTimeZone(trimmed) ? trimmed : null;
+
+  if (!validTz || validTz === params.lastSyncedTimezone) {
+    return {
+      shouldUpdate: false,
+      nextSyncedTimezone: params.lastSyncedTimezone,
+    };
+  }
+
+  if (params.userManuallySelected) {
+    return {
+      shouldUpdate: false,
+      nextSyncedTimezone: validTz,
+    };
+  }
+
+  const ym = getLocalYearMonthInTimezone(validTz, params.referenceDate ?? new Date());
+  return {
+    shouldUpdate: true,
+    nextYear: ym.year,
+    nextMonth: ym.month,
+    nextSyncedTimezone: validTz,
+  };
+}

@@ -2,7 +2,9 @@ import { prisma } from '../db/client.js';
 import {
   EmployeeWorkPolicyRevisionItem,
   EmployeeWorkPolicyRevisionItem as WorkPolicyRevItem,
+  MonthlyReconciliationStatus,
 } from '../../shared/types.js';
+import { isValidTimeZone } from '../../shared/timezone.js';
 
 export const DEFAULT_MONTHLY_LEAVE_ALLOWANCE = 4.0;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -158,6 +160,234 @@ export function parseUtcDateOnly(input: string | Date, fieldLabel = 'date'): Dat
 
 export function formatUtcDateOnly(d: Date): string {
   return d.toISOString().split('T')[0];
+}
+
+export interface FullCalendarMonthValidationResult {
+  startDate: Date;
+  endDate: Date;
+  startDateStr: string;
+  endDateStr: string;
+  calendarDays: number;
+}
+
+export interface CalendarMonthEndEligibility {
+  year: number;
+  month: number;
+  companyTimezone: string;
+  asOfDate: string;
+  currentLocalYear: number;
+  currentLocalMonth: number;
+  currentLocalDay: number;
+  currentLocalHour: number;
+  currentLocalMinute: number;
+  isMonthEnded: boolean;
+  reconciliationStatus: MonthlyReconciliationStatus;
+  isProvisional: boolean;
+  eligibleForProcessingFrom: string;
+}
+
+function createPolicyValidationError(
+  message: string,
+  statusCode: number,
+  errorCode: string
+): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number; errorCode?: string }).statusCode = statusCode;
+  (err as { statusCode?: number; errorCode?: string }).errorCode = errorCode;
+  return err;
+}
+
+/**
+ * BD-1 Option A: Strictly validates that startDate and endDate represent the exact
+ * complete calendar month (YYYY-MM-01 through YYYY-MM-<28|29|30|31>) for (year, month) in UTC.
+ * Rejects partial, off-cycle, cross-month, mismatched, malformed, and JS rollover dates.
+ */
+export function validateFullCalendarMonthDates(
+  year: number,
+  month: number,
+  startDateInput: string,
+  endDateInput: string
+): FullCalendarMonthValidationResult {
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw createPolicyValidationError(
+      'Payroll month must be an integer between 1 and 12.',
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    throw createPolicyValidationError(
+      'Payroll year must be a valid 4-digit integer between 2000 and 2100.',
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  const startStr = String(startDateInput || '').trim();
+  const endStr = String(endDateInput || '').trim();
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startStr)) {
+    throw createPolicyValidationError(
+      'Start date is required and must be a strict YYYY-MM-DD date.',
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(endStr)) {
+    throw createPolicyValidationError(
+      'End date is required and must be a strict YYYY-MM-DD date.',
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  let startDate: Date;
+  let endDate: Date;
+  try {
+    startDate = parseUtcDateOnly(startStr, 'start date');
+  } catch {
+    throw createPolicyValidationError(
+      `Invalid calendar start date '${startStr}'.`,
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  try {
+    endDate = parseUtcDateOnly(endStr, 'end date');
+  } catch {
+    throw createPolicyValidationError(
+      `Invalid calendar end date '${endStr}'.`,
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  if (endDate.getTime() < startDate.getTime()) {
+    throw createPolicyValidationError(
+      'End date cannot be earlier than start date.',
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const expectedStartStr = `${year}-${pad(month)}-01`;
+  const expectedEndStr = `${year}-${pad(month)}-${pad(lastDay)}`;
+
+  if (startStr !== expectedStartStr || endStr !== expectedEndStr) {
+    throw createPolicyValidationError(
+      `Payroll periods must span a complete calendar month. For ${year}-${pad(month)}, startDate must be '${expectedStartStr}' and endDate must be '${expectedEndStr}' (received '${startStr}' to '${endStr}').`,
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  return {
+    startDate,
+    endDate,
+    startDateStr: expectedStartStr,
+    endDateStr: expectedEndStr,
+    calendarDays: lastDay,
+  };
+}
+
+/**
+ * Pure, deterministic evaluation of whether calendar month (year, month) has completely ended
+ * in the company's configured IANA timezone at referenceNow (00:00 local time on the 1st of the next month).
+ * Strictly fail-closed on missing/invalid timezone or invalid year/month.
+ */
+export function evaluateCalendarMonthEndEligibility(
+  year: number,
+  month: number,
+  companyTimezone: string,
+  referenceNow: Date = new Date()
+): CalendarMonthEndEligibility {
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    throw createPolicyValidationError(
+      `Invalid payroll year '${year}'. Expected an integer between 2000 and 2100.`,
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw createPolicyValidationError(
+      `Invalid payroll month '${month}'. Expected an integer between 1 and 12.`,
+      400,
+      'INVALID_PAYROLL_PERIOD_DATES'
+    );
+  }
+
+  const trimmedTz = typeof companyTimezone === 'string' ? companyTimezone.trim() : '';
+  if (!trimmedTz) {
+    throw createPolicyValidationError(
+      'Company timezone is not configured. Month-end payroll eligibility requires a valid company IANA timezone.',
+      400,
+      'COMPANY_TIMEZONE_MISSING'
+    );
+  }
+  if (!isValidTimeZone(trimmedTz)) {
+    throw createPolicyValidationError(
+      `Invalid company timezone '${trimmedTz}'. Month-end payroll eligibility requires a valid company IANA timezone.`,
+      400,
+      'COMPANY_TIMEZONE_INVALID'
+    );
+  }
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: trimmedTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(referenceNow);
+
+  const partMap: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') {
+      partMap[p.type] = p.value;
+    }
+  }
+
+  const currentLocalYear = Number(partMap.year);
+  const currentLocalMonth = Number(partMap.month);
+  const currentLocalDay = Number(partMap.day);
+  const rawHour = Number(partMap.hour || '0');
+  const currentLocalHour = rawHour === 24 ? 0 : rawHour;
+  const currentLocalMinute = Number(partMap.minute || '0');
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const asOfDate = `${currentLocalYear}-${pad(currentLocalMonth)}-${pad(currentLocalDay)}`;
+
+  const targetYm = year * 12 + month;
+  const currentLocalYm = currentLocalYear * 12 + currentLocalMonth;
+  const isMonthEnded = targetYm < currentLocalYm;
+
+  const nextMonthYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const eligibleForProcessingFrom = `${nextMonthYear}-${pad(nextMonth)}-01`;
+
+  return {
+    year,
+    month,
+    companyTimezone: trimmedTz,
+    asOfDate,
+    currentLocalYear,
+    currentLocalMonth,
+    currentLocalDay,
+    currentLocalHour,
+    currentLocalMinute,
+    isMonthEnded,
+    reconciliationStatus: isMonthEnded ? 'FINAL_ELIGIBLE' : 'PROVISIONAL',
+    isProvisional: !isMonthEnded,
+    eligibleForProcessingFrom,
+  };
 }
 
 export function addUtcDays(d: Date, days: number): Date {
@@ -329,6 +559,146 @@ export class WorkPolicyService {
       }
     }
     return 'UTC';
+  }
+
+  /**
+   * Authoritative, strictly FAIL-CLOSED company timezone resolver for payroll month-end enforcement.
+   * Never falls back to UTC when the company record is missing, timezone is blank/null,
+   * timezone is not a valid IANA identifier, or the database lookup fails.
+   */
+  static async requireCompanyTimezone(companyId: string, db: any = prisma): Promise<string> {
+    if (!companyId || typeof companyId !== 'string' || !companyId.trim()) {
+      throw createPolicyValidationError(
+        'Company identifier is required to resolve company timezone configuration.',
+        400,
+        'COMPANY_TIMEZONE_MISSING'
+      );
+    }
+
+    let company: { timezone?: string | null } | null = null;
+    try {
+      if (!db || typeof db.company?.findUnique !== 'function') {
+        throw new Error('Company timezone lookup delegate is unavailable.');
+      }
+      company = await db.company.findUnique({
+        where: { id: companyId },
+        select: { timezone: true },
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('[UNIT TEST DB ISOLATION ERROR]')) {
+        throw err;
+      }
+      throw createPolicyValidationError(
+        'Failed to load company timezone configuration; payroll month-end eligibility cannot be verified.',
+        503,
+        'COMPANY_TIMEZONE_LOOKUP_FAILED'
+      );
+    }
+
+    const candidate = typeof company?.timezone === 'string' ? company.timezone.trim() : '';
+    if (!candidate) {
+      throw createPolicyValidationError(
+        'Company timezone is not configured. Configure a valid IANA timezone in Company Profile before processing, approving, or posting payroll.',
+        400,
+        'COMPANY_TIMEZONE_MISSING'
+      );
+    }
+
+    if (!isValidTimeZone(candidate)) {
+      throw createPolicyValidationError(
+        `Invalid company timezone '${candidate}'. Configure a valid IANA timezone in Company Profile before processing, approving, or posting payroll.`,
+        400,
+        'COMPANY_TIMEZONE_INVALID'
+      );
+    }
+
+    return candidate;
+  }
+
+  /**
+   * Authoritative fail-closed read-only company timezone resolver shared by Payroll and Leave summaries.
+   * Never substitutes 'UTC' when company timezone is missing, blank, invalid, or cannot be retrieved.
+   */
+  static async resolveReadOnlyCompanyTimezone(
+    companyId: string,
+    db: any = prisma
+  ): Promise<{ available: boolean; timezone: string | null }> {
+    if (!canUsePrismaDelegate(db, 'company', 'findUnique')) {
+      return { available: false, timezone: null };
+    }
+    try {
+      const company = await db.company.findUnique({
+        where: { id: companyId },
+        select: { timezone: true },
+      });
+      const candidate = typeof company?.timezone === 'string' ? company.timezone.trim() : '';
+      if (candidate && isValidTimeZone(candidate)) {
+        return { available: true, timezone: candidate };
+      }
+      return { available: true, timezone: null };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('[UNIT TEST DB ISOLATION ERROR]')) {
+        throw err;
+      }
+      return { available: true, timezone: null };
+    }
+  }
+
+  /**
+   * Builds consistent fail-closed read-only month-end eligibility metadata for Payroll and Leave APIs.
+   * When timezone is missing, blank, invalid, or lookup failed, always fails closed to PROVISIONAL
+   * with isProvisional: true, isMonthEnded: false, asOfDate: null, companyTimezone: null.
+   */
+  static buildReadOnlyMonthEndMetadata(
+    year: number,
+    month: number,
+    tzState: { available: boolean; timezone: string | null },
+    referenceNow: Date = new Date(),
+    options?: { omitWhenDelegateUnavailable?: boolean }
+  ): {
+    reconciliationStatus?: 'PROVISIONAL' | 'FINAL_ELIGIBLE';
+    isProvisional?: boolean;
+    isMonthEnded?: boolean;
+    asOfDate?: string | null;
+    companyTimezone?: string | null;
+    eligibleForProcessingFrom?: string;
+  } {
+    if (!tzState.available && options?.omitWhenDelegateUnavailable) {
+      return {};
+    }
+
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const nextMonthYear = month === 12 ? year + 1 : year;
+    const nextMonth = month === 12 ? 1 : month + 1;
+    const eligibleForProcessingFrom = `${nextMonthYear}-${pad(nextMonth)}-01`;
+
+    if (!tzState.timezone) {
+      return {
+        reconciliationStatus: 'PROVISIONAL',
+        isProvisional: true,
+        isMonthEnded: false,
+        asOfDate: null,
+        companyTimezone: null,
+        eligibleForProcessingFrom,
+      };
+    }
+
+    const eligibility = evaluateCalendarMonthEndEligibility(
+      year,
+      month,
+      tzState.timezone,
+      referenceNow
+    );
+    return {
+      reconciliationStatus: eligibility.reconciliationStatus,
+      isProvisional: eligibility.isProvisional,
+      isMonthEnded: eligibility.isMonthEnded,
+      asOfDate: eligibility.asOfDate,
+      companyTimezone: eligibility.companyTimezone,
+      eligibleForProcessingFrom: eligibility.eligibleForProcessingFrom,
+    };
   }
 
   static async listRevisionsForEmployee(

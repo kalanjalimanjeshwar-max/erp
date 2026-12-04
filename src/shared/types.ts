@@ -1665,6 +1665,8 @@ export interface MonthlyShortTimeDayDetail {
   deductionAmount: string;
 }
 
+export type MonthlyReconciliationStatus = 'PROVISIONAL' | 'FINAL_ELIGIBLE';
+
 export interface MonthlyLeaveSummary {
   year: number;
   month: number;
@@ -1706,6 +1708,12 @@ export interface MonthlyLeaveSummary {
   shortTimeDailyBreakdown?: MonthlyShortTimeDayDetail[];
   warnings?: string[];
   byType: MonthlyLeaveSummaryByType[];
+  reconciliationStatus?: MonthlyReconciliationStatus;
+  isProvisional?: boolean;
+  isMonthEnded?: boolean;
+  asOfDate?: string | null;
+  companyTimezone?: string | null;
+  eligibleForProcessingFrom?: string;
 }
 
 // ============================================================================
@@ -1736,6 +1744,12 @@ export interface PayrollPeriodItem {
   totalDeductions?: string;
   totalNet?: string;
   payslipsCount?: number;
+  reconciliationStatus?: MonthlyReconciliationStatus;
+  isProvisional?: boolean;
+  isMonthEnded?: boolean;
+  asOfDate?: string | null;
+  companyTimezone?: string | null;
+  eligibleForProcessingFrom?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1999,6 +2013,68 @@ export interface AutoCheckoutSchedulerStatus {
     recoveredCompanyDates: number;
     totalAutoCheckedOut: number;
     totalSkipped: number;
+    errorCount: number;
+  } | null;
+}
+
+export type PayrollSchedulerErrorCode =
+  | 'DATABASE_UNAVAILABLE'
+  | 'COMPANY_TIMEZONE_MISSING'
+  | 'COMPANY_TIMEZONE_INVALID'
+  | 'COMPANY_TIMEZONE_LOOKUP_FAILED'
+  | 'PAYROLL_MONTH_NOT_ENDED'
+  | 'LEGACY_PARTIAL_PERIOD_SKIPPED'
+  | 'LOCK_ACQUISITION_FAILED'
+  | 'PAYROLL_VALIDATION_FAILED'
+  | 'SCHEDULER_PROCESSING_ERROR';
+
+export interface PayrollMonthEndSchedulerStatus {
+  running: boolean;
+  inFlightCycle: boolean;
+  pollIntervalMs: number;
+  triggerLocalTime: string;
+  shellStrategy: 'S-1';
+  startedAt: string | null;
+  lastTickAt: string | null;
+  lastSuccessfulCycleAt: string | null;
+  lastError: string | null;
+  lastErrorCode: PayrollSchedulerErrorCode | null;
+  lastErrorAt: string | null;
+  dbUnavailable: boolean;
+  lastCycleSummary: {
+    evaluatedCompanies: number;
+    processedPeriods: number;
+    skippedNonDraft: number;
+    skippedInvalidLegacy: number;
+    lockContended: number;
+    missingShellNotifications: number;
+    deferredBackoff: number;
+    errorCount: number;
+  } | null;
+}
+
+export interface CompanyPayrollMonthEndSchedulerStatus {
+  scope: 'COMPANY';
+  companyId: string;
+  running: boolean;
+  inFlightCycle: boolean;
+  pollIntervalMs: number;
+  triggerLocalTime: string;
+  shellStrategy: 'S-1';
+  startedAt: string | null;
+  lastTickAt: string | null;
+  lastSuccessfulCycleAt: string | null;
+  lastError: string | null;
+  lastErrorCode: PayrollSchedulerErrorCode | null;
+  lastErrorAt: string | null;
+  dbUnavailable: boolean;
+  lastCycleSummary: {
+    processedPeriods: number;
+    skippedNonDraft: number;
+    skippedInvalidLegacy: number;
+    lockContended: number;
+    missingShellNotifications: number;
+    deferredBackoff: number;
     errorCount: number;
   } | null;
 }

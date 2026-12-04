@@ -686,4 +686,406 @@ describe('ExpenseClaimService - Lifecycle State Machine & Separation of Duties',
       message: expect.stringContaining('concurrently'),
     });
   });
+
+  // --------------------------------------------------------------------------
+  // Phase 1 Regression Extensions: Submission, SoD, Ownership & State Guards
+  // --------------------------------------------------------------------------
+  it('15. should transition a valid DRAFT claim to SUBMITTED via submitClaim and record event', async () => {
+    const draftClaim = {
+      id: 'claim-submit-ok',
+      companyId,
+      claimNumber: 'EXP-2026-00101',
+      employeeId: 'emp-01',
+      title: 'Client Site Visit',
+      description: 'Train and lunch',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      currency: 'USD',
+      totalAmount: 180.0,
+      status: 'DRAFT',
+      managerId: 'emp-02',
+      employee: { id: 'emp-01', userId: employeeUser.id, fullName: 'Alice Submitter', employeeCode: 'EMP-001' },
+      lines: [
+        {
+          id: 'line-sub-1',
+          claimId: 'claim-submit-ok',
+          companyId,
+          category: 'TRAVEL',
+          description: 'Train ticket',
+          expenseDate: new Date('2026-01-20T00:00:00.000Z'),
+          amount: 180.0,
+          merchant: 'Rail Corp',
+          expenseLedgerId: null,
+          attachmentId: null,
+          createdAt: new Date('2026-01-20T00:00:00.000Z'),
+          updatedAt: new Date('2026-01-20T00:00:00.000Z'),
+        },
+      ],
+      attachments: [],
+      events: [],
+      createdAt: new Date('2026-01-20T00:00:00.000Z'),
+      updatedAt: new Date('2026-01-20T00:00:00.000Z'),
+    };
+
+    const submittedClaim = {
+      ...draftClaim,
+      status: 'SUBMITTED',
+      returnReason: null,
+      rejectionReason: null,
+    };
+
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: employeeUser.id,
+      companyId,
+    });
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'fp-open',
+      periodName: 'Jan 2026',
+      status: 'OPEN',
+      isLocked: false,
+    });
+    (prisma.expenseClaim.findUnique as any)
+      .mockResolvedValueOnce(draftClaim)
+      .mockResolvedValueOnce(submittedClaim);
+
+    const result = await ExpenseClaimService.submitClaim(employeeUser, 'claim-submit-ok', 'corr-sub-1');
+
+    expect(result.status).toBe('SUBMITTED');
+    expect(prisma.expenseClaim.updateMany).toHaveBeenCalledWith({
+      where: { id: 'claim-submit-ok', companyId, status: 'DRAFT' },
+      data: { status: 'SUBMITTED', returnReason: null, rejectionReason: null },
+    });
+    expect(prisma.expenseClaimEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          claimId: 'claim-submit-ok',
+          action: 'SUBMITTED',
+          fromStatus: 'DRAFT',
+          toStatus: 'SUBMITTED',
+        }),
+      })
+    );
+  });
+
+  it('16. should reject submitting a DRAFT claim with zero itemized lines (400)', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-empty',
+      companyId,
+      claimNumber: 'EXP-2026-00102',
+      employeeId: 'emp-01',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id },
+      lines: [],
+    });
+
+    await expect(ExpenseClaimService.submitClaim(employeeUser, 'claim-empty')).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringMatching(/without any itemized lines/i),
+    });
+
+    expect(prisma.expenseClaim.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('17. should reject submitting a DRAFT claim when the covering fiscal period is closed or locked (400)', async () => {
+    const draftClaim = {
+      id: 'claim-closed-fp',
+      companyId,
+      claimNumber: 'EXP-2026-00103',
+      employeeId: 'emp-01',
+      originalExpenseDate: new Date('2025-12-15T00:00:00.000Z'),
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id },
+      lines: [{ id: 'line-1', amount: 50 }],
+    };
+
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: employeeUser.id,
+      companyId,
+    });
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue(draftClaim);
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'fp-closed-2025',
+      periodName: 'Dec 2025',
+      status: 'CLOSED',
+      isLocked: true,
+    });
+
+    await expect(ExpenseClaimService.submitClaim(employeeUser, 'claim-closed-fp')).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringMatching(/fiscal period "Dec 2025" is closed and locked/i),
+    });
+
+    expect(prisma.expenseClaim.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('18. should reject non-owner EMPLOYEE attempting to submit another employee DRAFT claim (403)', async () => {
+    const peerEmployee: AuthUser = {
+      ...employeeUser,
+      id: 'user-emp-peer',
+      userId: 'user-emp-peer',
+      email: 'peer@company.com',
+      fullName: 'Peer Employee',
+    };
+
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-other-owner',
+      companyId,
+      claimNumber: 'EXP-2026-00104',
+      employeeId: 'emp-01',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id },
+      lines: [{ id: 'line-1', amount: 75 }],
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-peer',
+      userId: peerEmployee.id,
+      companyId,
+    });
+
+    await expect(ExpenseClaimService.submitClaim(peerEmployee, 'claim-other-owner')).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/You can only submit your own expense claims/i),
+    });
+
+    expect(prisma.expenseClaim.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('19. should reject concurrent submitClaim transition with 409 Conflict when updateMany count is 0', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-submit-race',
+      companyId,
+      claimNumber: 'EXP-2026-00105',
+      employeeId: 'emp-01',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id },
+      lines: [{ id: 'line-1', amount: 120 }],
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: employeeUser.id,
+      companyId,
+    });
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'fp-open',
+      periodName: 'Jan 2026',
+      status: 'OPEN',
+      isLocked: false,
+    });
+    (prisma.expenseClaim.updateMany as any).mockResolvedValue({ count: 0 });
+
+    await expect(ExpenseClaimService.submitClaim(employeeUser, 'claim-submit-race')).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringMatching(/concurrently submitted or modified/i),
+    });
+  });
+
+  it('20. should reject employee assigning themselves as approving manager on createClaim and updateClaim (400)', async () => {
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: employeeUser.id,
+      companyId,
+    });
+
+    await expect(
+      ExpenseClaimService.createClaim(employeeUser, {
+        title: 'Self-Assigned Manager Attempt',
+        originalExpenseDate: '2026-01-20',
+        managerId: 'emp-01',
+        lines: [
+          {
+            category: 'TRAVEL',
+            description: 'Cab fare',
+            expenseDate: '2026-01-20',
+            amount: 40,
+          },
+        ],
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringMatching(/cannot assign yourself as approving manager/i),
+    });
+
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-self-mgr-update',
+      companyId,
+      employeeId: 'emp-01',
+      status: 'DRAFT',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      totalAmount: 40,
+      employee: { id: 'emp-01', userId: employeeUser.id },
+    });
+
+    await expect(
+      ExpenseClaimService.updateClaim(employeeUser, 'claim-self-mgr-update', {
+        managerId: 'emp-01',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringMatching(/Submitter cannot be assigned as approving manager/i),
+    });
+  });
+
+  it('21. should enforce separation of duties: Submitter CANNOT approve their own claim at Accounts stage (403)', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-self-accounts',
+      companyId,
+      claimNumber: 'EXP-2026-00106',
+      employeeId: 'emp-01',
+      status: 'MANAGER_APPROVED',
+      managerApprovedById: managerUser.id,
+      employee: { id: 'emp-01', userId: accountsUser.id, fullName: 'Carol Accounts' },
+      lines: [{ id: 'line-1', amount: 200, category: 'MEALS', description: 'Client lunch' }],
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: accountsUser.id,
+      companyId,
+    });
+
+    await expect(
+      ExpenseClaimService.reviewAsAccounts(accountsUser, 'claim-self-accounts', { decision: 'APPROVE' })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/Submitter cannot perform accounts verification on their own expense claim/i),
+    });
+  });
+
+  it('22. should reject peer EMPLOYEE viewing, editing, or cancelling another employee claim (403)', async () => {
+    const peerEmployee: AuthUser = {
+      ...employeeUser,
+      id: 'user-emp-peer-2',
+      userId: 'user-emp-peer-2',
+      email: 'peer2@company.com',
+      fullName: 'Peer Two',
+    };
+
+    const aliceDraftClaim = {
+      id: 'claim-alice-private',
+      companyId,
+      claimNumber: 'EXP-2026-00107',
+      employeeId: 'emp-01',
+      managerId: 'emp-02', // Not peer
+      title: 'Private Travel Claim',
+      originalExpenseDate: new Date('2026-01-20T00:00:00.000Z'),
+      currency: 'USD',
+      totalAmount: 150,
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id, fullName: 'Alice Submitter', employeeCode: 'EMP-001' },
+      lines: [],
+      attachments: [],
+      events: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-peer-2',
+      userId: peerEmployee.id,
+      companyId,
+    });
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue(aliceDraftClaim);
+
+    await expect(
+      ExpenseClaimService.getClaimById(peerEmployee, 'claim-alice-private')
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/do not have permission to view this expense claim/i),
+    });
+
+    await expect(
+      ExpenseClaimService.updateClaim(peerEmployee, 'claim-alice-private', { title: 'Tampered' })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/You can only modify your own expense claims/i),
+    });
+
+    await expect(
+      ExpenseClaimService.cancelClaim(peerEmployee, 'claim-alice-private', 'Unauthorized cancel')
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.stringMatching(/You can only cancel your own expense claims/i),
+    });
+  });
+
+  it('23. should reject cross-tenant claim read and mutation operations with 404', async () => {
+    const foreignAdmin: AuthUser = {
+      id: 'user-foreign-admin',
+      userId: 'user-foreign-admin',
+      companyId: '99999999-9999-9999-9999-999999999999',
+      email: 'admin@foreign.test',
+      fullName: 'Foreign Admin',
+      role: 'ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+    };
+
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-tenant-a',
+      companyId,
+      claimNumber: 'EXP-2026-00108',
+      employeeId: 'emp-01',
+      status: 'DRAFT',
+      employee: { id: 'emp-01', userId: employeeUser.id },
+      lines: [{ id: 'line-1', amount: 100 }],
+    });
+
+    await expect(ExpenseClaimService.getClaimById(foreignAdmin, 'claim-tenant-a')).rejects.toMatchObject({
+      statusCode: 404,
+      message: expect.stringMatching(/Expense claim not found/i),
+    });
+    await expect(
+      ExpenseClaimService.updateClaim(foreignAdmin, 'claim-tenant-a', { title: 'Cross-tenant edit' })
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(ExpenseClaimService.submitClaim(foreignAdmin, 'claim-tenant-a')).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(ExpenseClaimService.cancelClaim(foreignAdmin, 'claim-tenant-a')).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(
+      ExpenseClaimService.reviewAsManager(foreignAdmin, 'claim-tenant-a', { decision: 'APPROVE' })
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      ExpenseClaimService.reviewAsAccounts(foreignAdmin, 'claim-tenant-a', { decision: 'APPROVE' })
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      ExpenseClaimService.recordPayment(foreignAdmin, 'claim-tenant-a', { paymentMethod: 'BANK_TRANSFER' })
+    ).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('24. should reject updateClaim in MANAGER_APPROVED, ACCOUNTS_APPROVED, PAID, and REJECTED states (400)', async () => {
+    const lockedStatuses = ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED', 'PAID', 'REJECTED'] as const;
+
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-01',
+      userId: employeeUser.id,
+      companyId,
+    });
+
+    for (const status of lockedStatuses) {
+      (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+        id: `claim-locked-${status}`,
+        companyId,
+        employeeId: 'emp-01',
+        status,
+        employee: { id: 'emp-01', userId: employeeUser.id },
+      });
+
+      await expect(
+        ExpenseClaimService.updateClaim(employeeUser, `claim-locked-${status}`, {
+          title: `Illegal edit in ${status}`,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        message: `Only claims in DRAFT status can be modified. Current status is ${status}.`,
+      });
+    }
+
+    expect(prisma.expenseClaim.updateMany).not.toHaveBeenCalled();
+  });
 });
+

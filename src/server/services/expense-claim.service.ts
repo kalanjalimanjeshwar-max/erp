@@ -263,6 +263,120 @@ export class ExpenseClaimService {
   }
 
   /**
+   * Strict canonical UUID validator compatible with Prisma @db.Uuid / PostgreSQL uuid columns.
+   */
+  private static readonly ATTACHMENT_UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /**
+   * Validates all referenced attachment IDs inside an active transaction BEFORE inserting or updating claim lines.
+   * Returns deduplicated list of currently unattached attachment IDs that must be conditionally bound to the claim.
+   */
+  private static async validateAttachmentsForClaimTx(
+    tx: any,
+    actor: AuthUser,
+    attachmentIds: Array<string | null | undefined>,
+    options: { existingClaimId?: string | null } = {}
+  ): Promise<string[]> {
+    const uniqueIds = Array.from(
+      new Set(
+        attachmentIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+
+    const malformedId = uniqueIds.find((id) => !this.ATTACHMENT_UUID_REGEX.test(id));
+    if (malformedId) {
+      const err = new Error('One or more referenced receipt attachment IDs have an invalid UUID format.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    const found = await tx.expenseClaimAttachment.findMany({
+      where: {
+        id: { in: uniqueIds },
+        companyId: actor.companyId,
+      },
+      select: {
+        id: true,
+        companyId: true,
+        claimId: true,
+        uploadedByUserId: true,
+      },
+    });
+
+    if (found.length !== uniqueIds.length) {
+      const err = new Error('One or more referenced receipt attachments were not found in this company.');
+      (err as { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+
+    const actorUserId = actor.userId || actor.id;
+    const existingClaimId = options.existingClaimId ?? null;
+    const unattachedIdsToBind: string[] = [];
+
+    for (const att of found) {
+      if (att.claimId !== null) {
+        if (existingClaimId && att.claimId === existingClaimId) {
+          // Retaining an attachment already linked to this editable DRAFT claim
+          continue;
+        }
+        const err = new Error('One or more receipt attachments are already linked to another expense claim.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // EMPLOYEE actors may only bind unattached receipts they uploaded themselves.
+      // Administrative roles (e.g. ADMIN / SUPER_ADMIN) retain supported company-scoped draft management
+      // while remaining strictly blocked from cross-company or already-linked attachments above.
+      if (actor.role === 'EMPLOYEE' && att.uploadedByUserId !== actorUserId) {
+        const err = new Error('You do not have permission to attach a receipt uploaded by another user.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+
+      unattachedIdsToBind.push(att.id);
+    }
+
+    return unattachedIdsToBind;
+  }
+
+  /**
+   * Conditionally binds verified unattached attachments to the target claim within the active transaction.
+   * Fails with HTTP 409 if any attachment was concurrently claimed by another transaction.
+   */
+  private static async bindUnattachedAttachmentsTx(
+    tx: any,
+    companyId: string,
+    claimId: string,
+    unattachedIds: string[]
+  ): Promise<void> {
+    if (unattachedIds.length === 0) {
+      return;
+    }
+
+    const bindResult = await tx.expenseClaimAttachment.updateMany({
+      where: {
+        id: { in: unattachedIds },
+        companyId,
+        claimId: null,
+      },
+      data: { claimId },
+    });
+
+    if (bindResult.count !== unattachedIds.length) {
+      const err = new Error('One or more receipt attachments were concurrently linked to another expense claim.');
+      (err as { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+  }
+
+  /**
    * Creates a new Expense Claim (in DRAFT or SUBMITTED status)
    */
   static async createClaim(
@@ -348,7 +462,7 @@ export class ExpenseClaimService {
         amount: amt,
         merchant: line.merchant?.trim() || null,
         expenseLedgerId: line.expenseLedgerId || null,
-        attachmentId: line.attachmentId || null,
+        attachmentId: line.attachmentId?.trim() || null,
       };
     });
 
@@ -367,6 +481,13 @@ export class ExpenseClaimService {
       (await CompanyService.getBaseCurrency(actor.companyId));
 
     const claim = await prisma.$transaction(async (tx) => {
+      // Strictly validate all referenced attachments inside the transaction BEFORE creating claim lines
+      const unattachedAttachmentIds = await this.validateAttachmentsForClaimTx(
+        tx,
+        actor,
+        validatedLines.map((l) => l.attachmentId)
+      );
+
       const claimNumber = await this.allocateClaimNumber(actor.companyId, originalExpenseDate, tx);
 
       const created = await tx.expenseClaim.create({
@@ -403,20 +524,8 @@ export class ExpenseClaimService {
         },
       });
 
-      // Link any referenced attachments to this claim
-      const attachmentIds = validatedLines
-        .map((l) => l.attachmentId)
-        .filter((id): id is string => Boolean(id));
-
-      if (attachmentIds.length > 0) {
-        await tx.expenseClaimAttachment.updateMany({
-          where: {
-            id: { in: attachmentIds },
-            companyId: actor.companyId,
-          },
-          data: { claimId: created.id },
-        });
-      }
+      // Conditionally bind only verified unattached attachments to this claim
+      await this.bindUnattachedAttachmentsTx(tx, actor.companyId, created.id, unattachedAttachmentIds);
 
       // Record lifecycle event
       await tx.expenseClaimEvent.create({
@@ -554,7 +663,7 @@ export class ExpenseClaimService {
           amount: amt,
           merchant: line.merchant?.trim() || null,
           expenseLedgerId: line.expenseLedgerId || null,
-          attachmentId: line.attachmentId || null,
+          attachmentId: line.attachmentId?.trim() || null,
         };
       });
       totalAmount = sum;
@@ -586,19 +695,19 @@ export class ExpenseClaimService {
       }
 
       if (computedLines) {
+        // Strictly validate all referenced attachments inside the transaction BEFORE modifying claim lines
+        const unattachedAttachmentIds = await this.validateAttachmentsForClaimTx(
+          tx,
+          actor,
+          computedLines.map((l) => l.attachmentId),
+          { existingClaimId: claimId }
+        );
+
         await tx.expenseClaimLine.deleteMany({ where: { claimId } });
         await tx.expenseClaimLine.createMany({ data: computedLines });
 
-        const attachmentIds = computedLines
-          .map((l) => l.attachmentId)
-          .filter((id): id is string => Boolean(id));
-
-        if (attachmentIds.length > 0) {
-          await tx.expenseClaimAttachment.updateMany({
-            where: { id: { in: attachmentIds }, companyId: actor.companyId },
-            data: { claimId },
-          });
-        }
+        // Conditionally bind only newly linked verified unattached attachments
+        await this.bindUnattachedAttachmentsTx(tx, actor.companyId, claimId, unattachedAttachmentIds);
       }
 
       await tx.expenseClaimEvent.create({

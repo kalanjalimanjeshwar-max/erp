@@ -232,6 +232,10 @@ export class EmployeeService {
       ];
     }
 
+    const timezone = await WorkPolicyService.resolveCompanyTimezone(companyId);
+    const todayStr = getLocalCalendarDateStr(timezone);
+    const todayDate = parseUtcDateOnly(todayStr);
+
     const [total, records] = await Promise.all([
       prisma.employee.count({ where }),
       prisma.employee.findMany({
@@ -246,6 +250,7 @@ export class EmployeeService {
           user: { select: { email: true, isActive: true } },
           ledger: { select: { code: true, name: true } },
           salaryRevisions: {
+            where: { effectiveFrom: { lte: todayDate } },
             orderBy: { effectiveFrom: 'desc' },
             take: 1,
             select: { fixedSalary: true },
@@ -255,7 +260,7 @@ export class EmployeeService {
       }),
     ]);
 
-    const [mappingsMap, policyRevsMap, timezone] = await Promise.all([
+    const [mappingsMap, policyRevsMap] = await Promise.all([
       BiometricMappingService.getMappingsMapForEmployees(
         companyId,
         records.map((r) => r.id)
@@ -264,10 +269,7 @@ export class EmployeeService {
         companyId,
         records.map((r) => r.id)
       ),
-      WorkPolicyService.resolveCompanyTimezone(companyId),
     ]);
-
-    const todayStr = getLocalCalendarDateStr(timezone);
 
     const items: EmployeeItem[] = records.map((e) =>
       this.mapEmployeeToItem(e, mappingsMap.get(e.id) || [], policyRevsMap.get(e.id) || [], todayStr)
@@ -280,6 +282,10 @@ export class EmployeeService {
    * Gets single employee by ID
    */
   static async getEmployeeById(companyId: string, id: string): Promise<EmployeeItem> {
+    const timezone = await WorkPolicyService.resolveCompanyTimezone(companyId);
+    const todayStr = getLocalCalendarDateStr(timezone);
+    const todayDate = parseUtcDateOnly(todayStr);
+
     const e = await prisma.employee.findUnique({
       where: { id },
       include: {
@@ -289,6 +295,7 @@ export class EmployeeService {
         user: { select: { email: true, isActive: true } },
         ledger: { select: { code: true, name: true } },
         salaryRevisions: {
+          where: { effectiveFrom: { lte: todayDate } },
           orderBy: { effectiveFrom: 'desc' },
           take: 1,
           select: { fixedSalary: true },
@@ -303,13 +310,11 @@ export class EmployeeService {
       throw err;
     }
 
-    const [biometricMappings, policyRevisions, timezone] = await Promise.all([
+    const [biometricMappings, policyRevisions] = await Promise.all([
       BiometricMappingService.listMappingsForEmployee(companyId, e.id),
       WorkPolicyService.listRevisionsForEmployee(companyId, e.id),
-      WorkPolicyService.resolveCompanyTimezone(companyId),
     ]);
 
-    const todayStr = getLocalCalendarDateStr(timezone);
     return this.mapEmployeeToItem(e, biometricMappings, policyRevisions, todayStr);
   }
 
@@ -317,6 +322,10 @@ export class EmployeeService {
    * Gets employee self profile derived strictly from the authenticated session userId
    */
   static async getEmployeeForSelf(companyId: string, userId: string): Promise<EmployeeItem> {
+    const timezone = await WorkPolicyService.resolveCompanyTimezone(companyId);
+    const todayStr = getLocalCalendarDateStr(timezone);
+    const todayDate = parseUtcDateOnly(todayStr);
+
     const e = await prisma.employee.findUnique({
       where: { userId },
       include: {
@@ -326,6 +335,7 @@ export class EmployeeService {
         user: { select: { email: true, isActive: true } },
         ledger: { select: { code: true, name: true } },
         salaryRevisions: {
+          where: { effectiveFrom: { lte: todayDate } },
           orderBy: { effectiveFrom: 'desc' },
           take: 1,
           select: { fixedSalary: true },
@@ -340,13 +350,11 @@ export class EmployeeService {
       throw err;
     }
 
-    const [biometricMappings, policyRevisions, timezone] = await Promise.all([
+    const [biometricMappings, policyRevisions] = await Promise.all([
       BiometricMappingService.listMappingsForEmployee(companyId, e.id),
       WorkPolicyService.listRevisionsForEmployee(companyId, e.id),
-      WorkPolicyService.resolveCompanyTimezone(companyId),
     ]);
 
-    const todayStr = getLocalCalendarDateStr(timezone);
     return this.mapEmployeeToItem(e, biometricMappings, policyRevisions, todayStr);
   }
 

@@ -7,6 +7,7 @@ import { createApp } from './src/server/app.js';
 import { checkPostgresHealth } from './src/server/db/health.js';
 import { getPrismaClient, verifyDatabaseUrlConsistency } from './src/server/db/client.js';
 import { defaultAutoCheckoutScheduler } from './src/server/services/auto-checkout.scheduler.js';
+import { defaultPayrollMonthEndScheduler } from './src/server/services/payroll-month-end.scheduler.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +85,12 @@ async function startServer() {
     ) {
       defaultAutoCheckoutScheduler.start();
     }
+    if (
+      config.NODE_ENV !== 'test' &&
+      process.env.DISABLE_PAYROLL_MONTH_END_SCHEDULER !== 'true'
+    ) {
+      defaultPayrollMonthEndScheduler.start();
+    }
   });
 
   server.on('error', (err: NodeJS.ErrnoException) => {
@@ -95,11 +102,18 @@ async function startServer() {
   });
 
   // Graceful shutdown handling
+  let isShuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
     console.log(`\n[CoreERP] Received ${signal}. Shutting down gracefully...`);
     defaultAutoCheckoutScheduler.stop();
+    const schedulerStopped = defaultPayrollMonthEndScheduler.stop();
     server.close(async () => {
       console.log('[CoreERP] HTTP server closed.');
+      await schedulerStopped;
       try {
         const { prisma } = await import('./src/server/db/client.js');
         await prisma.$disconnect();
@@ -111,8 +125,8 @@ async function startServer() {
     });
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

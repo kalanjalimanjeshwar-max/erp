@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
@@ -17,6 +18,154 @@ import { JournalService } from './journal.service.js';
 import { AuditService } from './audit.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
+import {
+  WorkPolicyService,
+  evaluateCalendarMonthEndEligibility,
+  validateFullCalendarMonthDates,
+  CalendarMonthEndEligibility,
+} from './work-policy.service.js';
+
+export type PayrollAdvisoryLockFailureReason =
+  | 'CONTENDED'
+  | 'UNCONFIRMED'
+  | 'UNAVAILABLE'
+  | 'QUERY_ERROR';
+
+export type PayrollAdvisoryLockResult =
+  | { acquired: true; reason?: undefined; message?: undefined }
+  | { acquired: false; reason: PayrollAdvisoryLockFailureReason; message: string };
+
+/**
+ * Derives a deterministic pair of signed 32-bit integers for PostgreSQL
+ * `pg_try_advisory_xact_lock(int4, int4)` scoped to (companyId, year, month).
+ * Shared by BOTH manual `PayrollService.processPeriod()` and the S-1 scheduler.
+ */
+export function derivePayrollMonthEndAdvisoryLockKeys(
+  companyId: string,
+  year: number,
+  month: number
+): [number, number] {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const digest = crypto
+    .createHash('sha256')
+    .update(`payroll_month_end_process:${companyId}:${year}:${pad(month)}`)
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+/**
+ * Strictly fail-closed acquisition of PostgreSQL transaction-scoped advisory lock
+ * (`pg_try_advisory_xact_lock`). Processing MUST NEVER proceed unless an explicit
+ * PostgreSQL boolean `true` result is confirmed from a single returned row.
+ */
+export async function acquirePayrollPeriodAdvisoryLock(
+  tx: any,
+  companyId: string,
+  year: number,
+  month: number
+): Promise<PayrollAdvisoryLockResult> {
+  if (!tx || typeof tx.$queryRaw !== 'function') {
+    return {
+      acquired: false,
+      reason: 'UNAVAILABLE',
+      message:
+        'Database transaction client does not support PostgreSQL advisory locking ($queryRaw unavailable).',
+    };
+  }
+
+  const [lockKey1, lockKey2] = derivePayrollMonthEndAdvisoryLockKeys(companyId, year, month);
+
+  let lockRows: unknown;
+  try {
+    lockRows = await tx.$queryRaw`
+      SELECT pg_try_advisory_xact_lock(${lockKey1}::integer, ${lockKey2}::integer) AS acquired
+    `;
+  } catch {
+    return {
+      acquired: false,
+      reason: 'QUERY_ERROR',
+      message: 'Failed to execute payroll period advisory lock query.',
+    };
+  }
+
+  if (!Array.isArray(lockRows) || lockRows.length !== 1) {
+    return {
+      acquired: false,
+      reason: 'UNCONFIRMED',
+      message: 'Advisory lock acquisition could not be confirmed (unexpected result row count).',
+    };
+  }
+
+  const firstRow = lockRows[0];
+  if (!firstRow || typeof firstRow !== 'object' || Array.isArray(firstRow)) {
+    return {
+      acquired: false,
+      reason: 'UNCONFIRMED',
+      message: 'Advisory lock acquisition could not be confirmed (malformed result row).',
+    };
+  }
+
+  const record = firstRow as Record<string, unknown>;
+  const hasAcquired = Object.prototype.hasOwnProperty.call(record, 'acquired');
+  const hasPgCol = Object.prototype.hasOwnProperty.call(record, 'pg_try_advisory_xact_lock');
+
+  if (!hasAcquired && !hasPgCol) {
+    return {
+      acquired: false,
+      reason: 'UNCONFIRMED',
+      message: 'Advisory lock acquisition could not be confirmed (missing lock result column).',
+    };
+  }
+
+  const rawVal = hasAcquired ? record.acquired : record.pg_try_advisory_xact_lock;
+  if (typeof rawVal !== 'boolean') {
+    return {
+      acquired: false,
+      reason: 'UNCONFIRMED',
+      message: 'Advisory lock acquisition could not be confirmed (non-boolean lock result).',
+    };
+  }
+
+  if (rawVal === true) {
+    return { acquired: true };
+  }
+
+  return {
+    acquired: false,
+    reason: 'CONTENDED',
+    message: 'Payroll period is currently being processed by another operation.',
+  };
+}
+
+export interface ProcessPeriodInTxParams {
+  tx: any;
+  actor: AuthUser;
+  period: {
+    id: string;
+    companyId: string;
+    year: number;
+    month: number;
+    name: string | null;
+    startDate: Date;
+    endDate: Date;
+    status: string;
+  };
+  employees?: Array<any>;
+  allowedStatuses: PayrollStatus[];
+  expectedInitialStatus?: PayrollStatus;
+  auditUserId: string | null;
+  triggerSource: 'MANUAL' | 'SCHEDULER';
+  correlationId?: string;
+  referenceNow?: Date;
+  skipIfDisallowedStatus?: boolean;
+}
+
+export interface ProcessPeriodInTxResult {
+  processed: boolean;
+  skippedStatus?: PayrollStatus;
+  employeesCount: number;
+  eligibility?: CalendarMonthEndEligibility;
+}
 
 /**
  * Pure read-only parser that derives structured reconciliation metadata from persisted payslip.notes.
@@ -164,6 +313,65 @@ export class PayrollService {
   }
 
   /**
+   * Authoritative, fail-closed month-end guard for payroll processing, approval, and posting.
+   * Rejects missing/invalid company timezone and any period whose calendar month has not ended
+   * in the company's configured IANA timezone.
+   */
+  static async assertMonthEndedForPayroll(
+    companyId: string,
+    year: number,
+    month: number,
+    db: any = prisma,
+    referenceNow: Date = new Date()
+  ): Promise<CalendarMonthEndEligibility> {
+    const companyTimezone = await WorkPolicyService.requireCompanyTimezone(companyId, db);
+    const eligibility = evaluateCalendarMonthEndEligibility(year, month, companyTimezone, referenceNow);
+
+    if (!eligibility.isMonthEnded) {
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const err = new Error(
+        `Payroll period ${year}-${pad(month)} cannot be processed, approved, or posted before the calendar month has ended in company timezone ${companyTimezone} (current local date: ${eligibility.asOfDate}; eligible from: ${eligibility.eligibleForProcessingFrom}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'PAYROLL_MONTH_NOT_ENDED';
+      throw err;
+    }
+
+    return eligibility;
+  }
+
+  private static async resolveReadOnlyCompanyTimezone(
+    companyId: string
+  ): Promise<{ available: boolean; timezone: string | null }> {
+    return WorkPolicyService.resolveReadOnlyCompanyTimezone(companyId, prisma);
+  }
+
+  private static buildEligibilityMetadata(
+    year: number,
+    month: number,
+    tzState: { available: boolean; timezone: string | null },
+    referenceNow: Date = new Date()
+  ): Partial<
+    Pick<
+      PayrollPeriodItem,
+      | 'reconciliationStatus'
+      | 'isProvisional'
+      | 'isMonthEnded'
+      | 'asOfDate'
+      | 'companyTimezone'
+      | 'eligibleForProcessingFrom'
+    >
+  > {
+    return WorkPolicyService.buildReadOnlyMonthEndMetadata(
+      year,
+      month,
+      tzState,
+      referenceNow,
+      { omitWhenDelegateUnavailable: true }
+    );
+  }
+
+  /**
    * Lists payroll periods scoped to company.
    * Enforces privacy: EMPLOYEE role is blocked from aggregate company payroll periods.
    */
@@ -198,6 +406,9 @@ export class PayrollService {
         },
       },
     });
+
+    const tzState = await this.resolveReadOnlyCompanyTimezone(actor.companyId);
+    const referenceNow = new Date();
 
     return periods.map((p) => {
       let sumGross = new Decimal(0);
@@ -234,6 +445,7 @@ export class PayrollService {
         totalDeductions: AccountingMath.format(sumDeductions, 2),
         totalNet: AccountingMath.format(sumNet, 2),
         payslipsCount: p.payslips.length,
+        ...this.buildEligibilityMetadata(p.year, p.month, tzState, referenceNow),
         createdAt: p.createdAt.toISOString(),
         updatedAt: p.updatedAt.toISOString(),
       };
@@ -279,6 +491,8 @@ export class PayrollService {
       sumNet = sumNet.plus(ps.netSalary);
     }
 
+    const tzState = await this.resolveReadOnlyCompanyTimezone(actor.companyId);
+
     return {
       id: p.id,
       companyId: p.companyId,
@@ -303,6 +517,7 @@ export class PayrollService {
       totalDeductions: AccountingMath.format(sumDeductions, 2),
       totalNet: AccountingMath.format(sumNet, 2),
       payslipsCount: p.payslips.length,
+      ...this.buildEligibilityMetadata(p.year, p.month, tzState),
       createdAt: p.createdAt.toISOString(),
       updatedAt: p.updatedAt.toISOString(),
     };
@@ -348,7 +563,9 @@ export class PayrollService {
   }
 
   /**
-   * Creates a new company-scoped payroll period in DRAFT status
+   * Creates a new company-scoped payroll period shell in DRAFT status.
+   * BD-1 Option A: Strictly enforces complete calendar-month UTC boundaries (YYYY-MM-01 to month end).
+   * BD-6: Open and future calendar-month DRAFT shells are allowed; zero payslips are created.
    */
   static async createPeriod(
     actor: AuthUser,
@@ -357,48 +574,11 @@ export class PayrollService {
   ): Promise<PayrollPeriodItem> {
     const month = Number(input.month);
     const year = Number(input.year);
-
-    if (isNaN(month) || month < 1 || month > 12) {
-      const err = new Error('Payroll month must be an integer between 1 and 12.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (isNaN(year) || year < 2000 || year > 2100) {
-      const err = new Error('Payroll year must be a valid 4-digit year between 2000 and 2100.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
     const startStr = (input.startDate || '').trim();
     const endStr = (input.endDate || '').trim();
 
-    if (!startStr || !/^\d{4}-\d{2}-\d{2}$/.test(startStr)) {
-      const err = new Error('Start date is required and must be in YYYY-MM-DD format.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (!endStr || !/^\d{4}-\d{2}-\d{2}$/.test(endStr)) {
-      const err = new Error('End date is required and must be in YYYY-MM-DD format.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    const startDate = new Date(`${startStr}T00:00:00.000Z`);
-    const endDate = new Date(`${endStr}T23:59:59.999Z`);
-
-    if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
-      const err = new Error('Invalid start or end date format.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (endDate.getTime() < startDate.getTime()) {
-      const err = new Error('End date cannot be earlier than start date.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+    const validatedBounds = validateFullCalendarMonthDates(year, month, startStr, endStr);
+    const { startDate, endDate } = validatedBounds;
 
     // Check unique constraint for companyId, year, month
     const existing = await prisma.payrollPeriod.findUnique({
@@ -413,7 +593,8 @@ export class PayrollService {
 
     if (existing) {
       const err = new Error(`Payroll period for ${year}-${String(month).padStart(2, '0')} already exists in this company.`);
-      (err as { statusCode?: number }).statusCode = 409;
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 409;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'PAYROLL_PERIOD_CONFLICT';
       throw err;
     }
 
@@ -442,8 +623,16 @@ export class PayrollService {
       entity: 'PayrollPeriod',
       entityId: created.id,
       correlationId,
-      details: { year, month, name, startDate: startStr, endDate: endStr },
+      details: {
+        year,
+        month,
+        name,
+        startDate: validatedBounds.startDateStr,
+        endDate: validatedBounds.endDateStr,
+      },
     });
+
+    const tzState = await this.resolveReadOnlyCompanyTimezone(actor.companyId);
 
     return {
       id: created.id,
@@ -462,57 +651,134 @@ export class PayrollService {
       totalDeductions: '0.00',
       totalNet: '0.00',
       payslipsCount: 0,
+      ...this.buildEligibilityMetadata(created.year, created.month, tzState),
       createdAt: created.createdAt.toISOString(),
       updatedAt: created.updatedAt.toISOString(),
     };
   }
 
   /**
-   * Processes or recalculates payslips for a DRAFT or PROCESSED payroll period
-   * Completely deterministic: replaces draft payslips inside an atomic transaction
+   * Executes the core locked payroll processing workflow inside an active database transaction.
+   * Shared by both manual `processPeriod()` and the S-1 `PayrollMonthEndService` scheduler so that
+   * advisory locks (when held by the caller), `PayrollPeriod FOR UPDATE` row locks, status checks,
+   * month-end eligibility rechecks, payslip persistence, status transition, and audit logging all
+   * commit or roll back atomically inside a single database transaction.
    */
-  static async processPeriod(
-    actor: AuthUser,
-    id: string,
-    correlationId?: string
-  ): Promise<PayrollPeriodItem> {
-    const period = await prisma.payrollPeriod.findUnique({
-      where: { id },
-    });
+  static async executeProcessPeriodInTransaction(
+    params: ProcessPeriodInTxParams
+  ): Promise<ProcessPeriodInTxResult> {
+    const {
+      tx,
+      actor,
+      period,
+      allowedStatuses,
+      auditUserId,
+      triggerSource,
+      correlationId,
+      skipIfDisallowedStatus,
+    } = params;
+    const referenceNow = params.referenceNow || new Date();
 
-    if (!period || period.companyId !== actor.companyId) {
+    // Concurrency lock & atomic state revalidation inside the interactive transaction
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`SELECT id FROM "PayrollPeriod" WHERE id = ${period.id}::uuid FOR UPDATE`;
+    }
+
+    const currentInTx =
+      typeof tx.payrollPeriod?.findUnique === 'function'
+        ? await tx.payrollPeriod.findUnique({ where: { id: period.id } })
+        : period;
+
+    if (!currentInTx || currentInTx.companyId !== actor.companyId) {
       const err = new Error('Payroll period not found in this company.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
 
-    // Check valid status transition: only DRAFT or PROCESSED can be processed/recalculated
-    if (period.status === 'POSTED') {
+    if (
+      skipIfDisallowedStatus &&
+      !allowedStatuses.includes(currentInTx.status as PayrollStatus)
+    ) {
+      return {
+        processed: false,
+        skippedStatus: currentInTx.status as PayrollStatus,
+        employeesCount: 0,
+      };
+    }
+
+    // Explicit fail-safe: Once POSTED, a period is strictly immutable
+    if (currentInTx.status === 'POSTED') {
       const err = new Error('Posted payroll period cannot be recalculated or modified.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    if (period.status === 'CANCELLED') {
+    if (currentInTx.status === 'CANCELLED') {
       const err = new Error('Cancelled payroll period cannot be processed.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    // Fetch active employees belonging to this company
-    const employees = await prisma.employee.findMany({
-      where: {
-        companyId: actor.companyId,
-        status: 'ACTIVE',
-        dateOfJoining: { lte: period.endDate },
-      },
-      include: {
-        ledger: { select: { id: true, code: true, name: true } },
-      },
-      orderBy: { employeeCode: 'asc' },
-    });
+    if (
+      params.expectedInitialStatus &&
+      currentInTx.status !== params.expectedInitialStatus
+    ) {
+      const isDraftAlreadyProcessed =
+        params.expectedInitialStatus === 'DRAFT' && currentInTx.status === 'PROCESSED';
+      const err = new Error(
+        isDraftAlreadyProcessed
+          ? 'Payroll period was already processed concurrently (for example by the month-end scheduler or another user). Refresh to review the generated payslips before recalculating.'
+          : `Payroll period status changed concurrently from '${params.expectedInitialStatus}' to '${currentInTx.status}'. Refresh and review the latest period state before retrying.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 409;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = isDraftAlreadyProcessed
+        ? 'PAYROLL_PERIOD_ALREADY_PROCESSED'
+        : 'PAYROLL_PERIOD_STATUS_CONFLICT';
+      throw err;
+    }
 
-    const calendarDays = PayrollCalculationService.getCalendarDays(period.startDate, period.endDate);
+    if (!allowedStatuses.includes(currentInTx.status as PayrollStatus)) {
+      const err = new Error(
+        `Cannot recalculate payroll period: Current status is '${currentInTx.status}'.`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    // Authoritative in-transaction month-end recheck under FOR UPDATE lock, BEFORE any destructive writes
+    const tzClient = typeof tx?.company?.findUnique === 'function' ? tx : prisma;
+    const effectiveYear = currentInTx.year ?? period.year;
+    const effectiveMonth = currentInTx.month ?? period.month;
+    const effectiveStartDate = currentInTx.startDate ?? period.startDate;
+    const effectiveEndDate = currentInTx.endDate ?? period.endDate;
+
+    const txEligibility = await this.assertMonthEndedForPayroll(
+      actor.companyId,
+      effectiveYear,
+      effectiveMonth,
+      tzClient,
+      referenceNow
+    );
+
+    const employees =
+      params.employees !== undefined
+        ? params.employees
+        : await (typeof tx?.employee?.findMany === 'function' ? tx : prisma).employee.findMany({
+            where: {
+              companyId: actor.companyId,
+              status: 'ACTIVE',
+              dateOfJoining: { lte: effectiveEndDate },
+            },
+            include: {
+              ledger: { select: { id: true, code: true, name: true } },
+            },
+            orderBy: { employeeCode: 'asc' },
+          });
+
+    const calendarDays = PayrollCalculationService.getCalendarDays(
+      effectiveStartDate,
+      effectiveEndDate
+    );
     const shortTimeAuditTrail: Array<{
       employeeId: string;
       employeeCode: string;
@@ -529,235 +795,295 @@ export class PayrollService {
       }>;
     }> = [];
 
-    // Atomically recalculate and replace payslips
-    await prisma.$transaction(async (tx) => {
-      // Concurrency lock & atomic state revalidation inside the interactive transaction
-      if (typeof (tx as any).$queryRaw === 'function') {
-        await (tx as any).$queryRaw`SELECT id FROM "PayrollPeriod" WHERE id = ${period.id}::uuid FOR UPDATE`;
-      }
+    let totalExcessLeaveDeduction = new Decimal(0);
+    let totalShortHoursDeduction = new Decimal(0);
+    let totalReconciledLossOfPay = new Decimal(0);
 
-      const currentInTx = typeof tx.payrollPeriod?.findUnique === 'function'
-        ? await tx.payrollPeriod.findUnique({ where: { id: period.id } })
-        : period;
-
-      if (!currentInTx || currentInTx.companyId !== actor.companyId) {
-        const err = new Error('Payroll period not found in this company.');
-        (err as { statusCode?: number }).statusCode = 404;
-        throw err;
-      }
-
-      // Explicit fail-safe: Once POSTED, a period is strictly immutable
-      if (currentInTx.status === 'POSTED') {
-        const err = new Error('Posted payroll period cannot be recalculated or modified.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (currentInTx.status === 'CANCELLED') {
-        const err = new Error('Cancelled payroll period cannot be processed.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // Valid recalculation states: DRAFT, PROCESSED, or ACCOUNTS_APPROVED (which resets approval atomically)
-      if (
-        currentInTx.status !== 'DRAFT' &&
-        currentInTx.status !== 'PROCESSED' &&
-        currentInTx.status !== 'ACCOUNTS_APPROVED'
-      ) {
-        const err = new Error(
-          `Cannot recalculate payroll period: Current status is '${currentInTx.status}'.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // 1. Delete existing draft payslips for this period to prevent duplication
-      await tx.payslip.deleteMany({
-        where: { payrollPeriodId: period.id },
-      });
-
-      // 2. Fetch company proration policy if configured
-      const prorationSetting = await tx.companySetting.findUnique({
-        where: { companyId_key: { companyId: actor.companyId, key: 'PRORATION_POLICY' } },
-      });
-      const prorationPolicy = prorationSetting?.value?.trim().toUpperCase();
-
-      // 3. Calculate payslip for each active employee
-      for (const emp of employees) {
-        // Validation: Joining-date proration check
-        const joinedMidPeriod = emp.dateOfJoining > period.startDate;
-        if (joinedMidPeriod && prorationPolicy !== 'CALENDAR_DAYS') {
-          const err = new Error(
-            `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) joined mid-period on ${emp.dateOfJoining.toISOString().split('T')[0]}, but no company proration policy (PRORATION_POLICY) is configured. To prevent silent full-month overpayment, configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings before processing.`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-
-        // Query all revisions applicable to this period
-        const revisions = await tx.salaryRevision.findMany({
-          where: {
-            companyId: actor.companyId,
-            employeeId: emp.id,
-            effectiveFrom: { lte: period.endDate },
-            OR: [{ effectiveTo: null }, { effectiveTo: { gte: period.startDate } }],
-          },
-          orderBy: [
-            { effectiveFrom: 'asc' },
-            { createdAt: 'asc' },
-            { id: 'asc' },
-          ],
-        });
-
-        // Validation: Missing salary revision
-        if (revisions.length === 0) {
-          const err = new Error(
-            `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has no active salary revision applicable on or before ${period.endDate.toISOString().split('T')[0]}. Please establish a salary revision before processing payroll.`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-
-        // Validation: Mid-period revision check
-        const hasMidPeriodRevision = revisions.some((r) => r.effectiveFrom > period.startDate);
-        if ((hasMidPeriodRevision || revisions.length > 1) && prorationPolicy !== 'CALENDAR_DAYS') {
-          const latestRev = revisions[revisions.length - 1];
-          const err = new Error(
-            `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has a salary revision effective mid-period (${latestRev.effectiveFrom.toISOString().split('T')[0]}), but no company proration policy (PRORATION_POLICY) is configured. Please configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings or align revision dates to period boundaries.`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-
-        // Calculate basic salary with proration if applicable
-        let calculatedBasicSalary: Decimal;
-
-        if (prorationPolicy === 'CALENDAR_DAYS' && (joinedMidPeriod || hasMidPeriodRevision || revisions.length > 1)) {
-          const empActiveStart = emp.dateOfJoining > period.startDate ? emp.dateOfJoining : period.startDate;
-          let weightedSalary = new Decimal(0);
-
-          for (const rev of revisions) {
-            const revStart = rev.effectiveFrom > empActiveStart ? rev.effectiveFrom : empActiveStart;
-            const revEnd = rev.effectiveTo && rev.effectiveTo < period.endDate ? rev.effectiveTo : period.endDate;
-
-            if (revStart <= revEnd) {
-              const intervalDays = PayrollCalculationService.getCalendarDays(revStart, revEnd);
-              const portion = AccountingMath.from(rev.fixedSalary)
-                .times(intervalDays)
-                .dividedBy(calendarDays);
-              weightedSalary = weightedSalary.plus(portion);
-            }
-          }
-
-          calculatedBasicSalary = weightedSalary.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        } else {
-          const activeRevision = revisions[revisions.length - 1];
-          calculatedBasicSalary = AccountingMath.from(activeRevision.fixedSalary);
-        }
-
-        // Reconcile monthly excess-leave and short-hours deductions with authoritative LeaveService
-        const leaveSummary = await LeaveService.getMonthlyLeaveSummary(
-          actor,
-          {
-            employeeId: emp.id,
-            year: period.year,
-            month: period.month,
-          },
-          tx
-        );
-
-        const excessLeaveDeduction = AccountingMath.from(leaveSummary.excessLeaveDeduction || 0);
-        const shortHoursDeduction = AccountingMath.from(leaveSummary.shortHoursDeduction || 0);
-        const totalReconciledLossOfPay = excessLeaveDeduction.plus(shortHoursDeduction);
-
-        const calc = PayrollCalculationService.calculatePayslip({
-          basicSalary: calculatedBasicSalary,
-          lossOfPayDeduction: totalReconciledLossOfPay,
-          excessLeaveDeduction,
-          shortHoursDeduction,
-        });
-
-        // Guard: deductions cannot exceed gross salary
-        if (AccountingMath.gt(calc.deductions, calc.grossSalary)) {
-          const err = new Error(
-            `Cannot process payroll: Total deductions (${AccountingMath.format(calc.deductions, 2)}) exceed gross salary (${AccountingMath.format(calc.grossSalary, 2)}) for employee ${emp.fullName} (${emp.employeeCode}). Under current company policy, negative net pay and arbitrary deduction truncation are prohibited. Please review deductions or attendance before processing.`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-
-        const baseCurrency = await CompanyService.getBaseCurrency(actor.companyId);
-        const shortHoursVal = leaveSummary.shortTimeHours ?? leaveSummary.deductibleShortHours ?? 0;
-        const extraHoursVal = leaveSummary.extraTimeHours ?? 0;
-        const allowanceVal = leaveSummary.monthlyLeaveAllowance ?? 4;
-        const summaryNote = `Reconciled: Excess Leave -${baseCurrency} ${leaveSummary.excessLeaveDeduction} (Allowance ${allowanceVal}d), Short Hours -${baseCurrency} ${leaveSummary.shortHoursDeduction} (${shortHoursVal}h short, ${extraHoursVal}h extra informational only).`;
-        const payslipNotes =
-          leaveSummary.warnings && leaveSummary.warnings.length > 0
-            ? `${summaryNote} ${leaveSummary.warnings.join(' ')}`
-            : summaryNote;
-
-        await tx.payslip.create({
-          data: {
-            companyId: actor.companyId,
-            payrollPeriodId: period.id,
-            employeeId: emp.id,
-            basicSalary: calc.basicSalary,
-            allowances: calc.allowances,
-            overtimePay: new Decimal(0), // Policy: Extra Time is informational only and never automatically added to salary
-            grossSalary: calc.grossSalary,
-            deductions: calc.deductions,
-            lossOfPayDeduction: calc.lossOfPayDeduction,
-            netSalary: calc.netSalary,
-            status: 'DRAFT',
-            ledgerId: emp.ledgerId || null,
-            notes: payslipNotes,
-          },
-        });
-
-        shortTimeAuditTrail.push({
-          employeeId: emp.id,
-          employeeCode: emp.employeeCode,
-          shortTimeMinutes: leaveSummary.shortTimeMinutes ?? Math.round(shortHoursVal * 60),
-          shortHoursDeduction: leaveSummary.shortHoursDeduction || '0.00',
-          extraTimeMinutes: leaveSummary.extraTimeMinutes ?? Math.round(extraHoursVal * 60),
-          overtimePay: AccountingMath.format(calc.overtimePay, 2),
-          days: (leaveSummary.shortTimeDailyBreakdown || []).map((d) => ({
-            workDate: d.workDate,
-            requiredMinutes: d.requiredMinutes,
-            actualWorkedMinutes: d.actualWorkedMinutes,
-            shortMinutes: d.shortMinutes,
-            deductionAmount: d.deductionAmount,
-          })),
-        });
-      }
-
-      // 4. Transition period status to PROCESSED and atomically invalidate previous approvals
-      await tx.payrollPeriod.update({
-        where: { id: period.id },
-        data: {
-          status: 'PROCESSED',
-          processedAt: new Date(),
-          accountsApprovedAt: null,
-          accountsApprovedByUserId: null,
-          accountsApprovalNotes: null,
-          adminApprovedAt: null,
-          adminApprovedByUserId: null,
-        },
-      });
+    // 1. Delete existing draft payslips for this period to prevent duplication
+    await tx.payslip.deleteMany({
+      where: { payrollPeriodId: period.id },
     });
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId || actor.id,
-      action: 'PAYROLL_PERIOD_PROCESS',
-      entity: 'PayrollPeriod',
-      entityId: period.id,
-      correlationId,
-      details: {
-        employeesCount: employees.length,
-        shortTimeAuditTrail,
+    // 2. Fetch company proration policy if configured
+    const prorationSetting = await tx.companySetting.findUnique({
+      where: { companyId_key: { companyId: actor.companyId, key: 'PRORATION_POLICY' } },
+    });
+    const prorationPolicy = prorationSetting?.value?.trim().toUpperCase();
+
+    // 3. Calculate payslip for each active employee
+    for (const emp of employees) {
+      // Validation: Joining-date proration check
+      const joinedMidPeriod = emp.dateOfJoining > effectiveStartDate;
+      if (joinedMidPeriod && prorationPolicy !== 'CALENDAR_DAYS') {
+        const err = new Error(
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) joined mid-period on ${emp.dateOfJoining.toISOString().split('T')[0]}, but no company proration policy (PRORATION_POLICY) is configured. To prevent silent full-month overpayment, configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings before processing.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Query all revisions applicable to this period
+      const revisions = await tx.salaryRevision.findMany({
+        where: {
+          companyId: actor.companyId,
+          employeeId: emp.id,
+          effectiveFrom: { lte: effectiveEndDate },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveStartDate } }],
+        },
+        orderBy: [
+          { effectiveFrom: 'asc' },
+          { createdAt: 'asc' },
+          { id: 'asc' },
+        ],
+      });
+
+      // Validation: Missing salary revision
+      if (revisions.length === 0) {
+        const err = new Error(
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has no active salary revision applicable on or before ${effectiveEndDate.toISOString().split('T')[0]}. Please establish a salary revision before processing payroll.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Validation: Mid-period revision check
+      const hasMidPeriodRevision = revisions.some((r: any) => r.effectiveFrom > effectiveStartDate);
+      if ((hasMidPeriodRevision || revisions.length > 1) && prorationPolicy !== 'CALENDAR_DAYS') {
+        const latestRev = revisions[revisions.length - 1];
+        const err = new Error(
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has a salary revision effective mid-period (${latestRev.effectiveFrom.toISOString().split('T')[0]}), but no company proration policy (PRORATION_POLICY) is configured. Please configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings or align revision dates to period boundaries.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Calculate basic salary with proration if applicable
+      let calculatedBasicSalary: Decimal;
+
+      if (prorationPolicy === 'CALENDAR_DAYS' && (joinedMidPeriod || hasMidPeriodRevision || revisions.length > 1)) {
+        const empActiveStart = emp.dateOfJoining > effectiveStartDate ? emp.dateOfJoining : effectiveStartDate;
+        let weightedSalary = new Decimal(0);
+
+        for (const rev of revisions) {
+          const revStart = rev.effectiveFrom > empActiveStart ? rev.effectiveFrom : empActiveStart;
+          const revEnd = rev.effectiveTo && rev.effectiveTo < effectiveEndDate ? rev.effectiveTo : effectiveEndDate;
+
+          if (revStart <= revEnd) {
+            const intervalDays = PayrollCalculationService.getCalendarDays(revStart, revEnd);
+            const portion = AccountingMath.from(rev.fixedSalary)
+              .times(intervalDays)
+              .dividedBy(calendarDays);
+            weightedSalary = weightedSalary.plus(portion);
+          }
+        }
+
+        calculatedBasicSalary = weightedSalary.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      } else {
+        const activeRevision = revisions[revisions.length - 1];
+        calculatedBasicSalary = AccountingMath.from(activeRevision.fixedSalary);
+      }
+
+      // Reconcile monthly excess-leave and short-hours deductions with authoritative LeaveService
+      const leaveSummary = await LeaveService.getMonthlyLeaveSummary(
+        actor,
+        {
+          employeeId: emp.id,
+          year: effectiveYear,
+          month: effectiveMonth,
+        },
+        tx
+      );
+
+      const excessLeaveDeduction = AccountingMath.from(leaveSummary.excessLeaveDeduction || 0);
+      const shortHoursDeduction = AccountingMath.from(leaveSummary.shortHoursDeduction || 0);
+      const employeeTotalReconciledLop = excessLeaveDeduction.plus(shortHoursDeduction);
+
+      totalExcessLeaveDeduction = totalExcessLeaveDeduction.plus(excessLeaveDeduction);
+      totalShortHoursDeduction = totalShortHoursDeduction.plus(shortHoursDeduction);
+      totalReconciledLossOfPay = totalReconciledLossOfPay.plus(employeeTotalReconciledLop);
+
+      const calc = PayrollCalculationService.calculatePayslip({
+        basicSalary: calculatedBasicSalary,
+        lossOfPayDeduction: employeeTotalReconciledLop,
+        excessLeaveDeduction,
+        shortHoursDeduction,
+      });
+
+      // Guard: deductions cannot exceed gross salary
+      if (AccountingMath.gt(calc.deductions, calc.grossSalary)) {
+        const err = new Error(
+          `Cannot process payroll: Total deductions (${AccountingMath.format(calc.deductions, 2)}) exceed gross salary (${AccountingMath.format(calc.grossSalary, 2)}) for employee ${emp.fullName} (${emp.employeeCode}). Under current company policy, negative net pay and arbitrary deduction truncation are prohibited. Please review deductions or attendance before processing.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const baseCurrency = await CompanyService.getBaseCurrency(actor.companyId);
+      const shortHoursVal = leaveSummary.shortTimeHours ?? leaveSummary.deductibleShortHours ?? 0;
+      const extraHoursVal = leaveSummary.extraTimeHours ?? 0;
+      const allowanceVal = leaveSummary.monthlyLeaveAllowance ?? 4;
+      const summaryNote = `Reconciled: Excess Leave -${baseCurrency} ${leaveSummary.excessLeaveDeduction} (Allowance ${allowanceVal}d), Short Hours -${baseCurrency} ${leaveSummary.shortHoursDeduction} (${shortHoursVal}h short, ${extraHoursVal}h extra informational only).`;
+      const payslipNotes =
+        leaveSummary.warnings && leaveSummary.warnings.length > 0
+          ? `${summaryNote} ${leaveSummary.warnings.join(' ')}`
+          : summaryNote;
+
+      await tx.payslip.create({
+        data: {
+          companyId: actor.companyId,
+          payrollPeriodId: period.id,
+          employeeId: emp.id,
+          basicSalary: calc.basicSalary,
+          allowances: calc.allowances,
+          overtimePay: new Decimal(0), // Policy: Extra Time is informational only and never automatically added to salary
+          grossSalary: calc.grossSalary,
+          deductions: calc.deductions,
+          lossOfPayDeduction: calc.lossOfPayDeduction,
+          netSalary: calc.netSalary,
+          status: 'DRAFT',
+          ledgerId: emp.ledgerId || null,
+          notes: payslipNotes,
+        },
+      });
+
+      shortTimeAuditTrail.push({
+        employeeId: emp.id,
+        employeeCode: emp.employeeCode,
+        shortTimeMinutes: leaveSummary.shortTimeMinutes ?? Math.round(shortHoursVal * 60),
+        shortHoursDeduction: leaveSummary.shortHoursDeduction || '0.00',
+        extraTimeMinutes: leaveSummary.extraTimeMinutes ?? Math.round(extraHoursVal * 60),
+        overtimePay: AccountingMath.format(calc.overtimePay, 2),
+        days: (leaveSummary.shortTimeDailyBreakdown || []).map((d) => ({
+          workDate: d.workDate,
+          requiredMinutes: d.requiredMinutes,
+          actualWorkedMinutes: d.actualWorkedMinutes,
+          shortMinutes: d.shortMinutes,
+          deductionAmount: d.deductionAmount,
+        })),
+      });
+    }
+
+    // 4. Transition period status to PROCESSED and atomically invalidate previous approvals
+    await tx.payrollPeriod.update({
+      where: { id: period.id },
+      data: {
+        status: 'PROCESSED',
+        processedAt: referenceNow,
+        accountsApprovedAt: null,
+        accountsApprovedByUserId: null,
+        accountsApprovalNotes: null,
+        adminApprovedAt: null,
+        adminApprovedByUserId: null,
       },
+    });
+
+    // 5. Atomic in-transaction audit log: commits or rolls back together with processing
+    await AuditService.log(
+      {
+        companyId: actor.companyId,
+        userId: auditUserId,
+        action: 'PAYROLL_PERIOD_PROCESS',
+        entity: 'PayrollPeriod',
+        entityId: period.id,
+        correlationId,
+        details: {
+          year: effectiveYear,
+          month: effectiveMonth,
+          triggerSource,
+          companyTimezone: txEligibility.companyTimezone,
+          evaluatedLocalDate: txEligibility.asOfDate,
+          employeesCount: employees.length,
+          totalExcessLeaveDeduction: AccountingMath.format(totalExcessLeaveDeduction, 2),
+          totalShortHoursDeduction: AccountingMath.format(totalShortHoursDeduction, 2),
+          totalReconciledLossOfPay: AccountingMath.format(totalReconciledLossOfPay, 2),
+          shortTimeAuditTrail,
+        },
+      },
+      tx
+    );
+
+    return {
+      processed: true,
+      employeesCount: employees.length,
+      eligibility: txEligibility,
+    };
+  }
+
+  /**
+   * Processes or recalculates payslips for a DRAFT, PROCESSED, or ACCOUNTS_APPROVED payroll period.
+   * Completely deterministic: replaces draft payslips inside an atomic transaction.
+   * Strictly blocked until the calendar month has ended in the company's configured IANA timezone.
+   */
+  static async processPeriod(
+    actor: AuthUser,
+    id: string,
+    correlationId?: string
+  ): Promise<PayrollPeriodItem> {
+    const period = await prisma.payrollPeriod.findUnique({
+      where: { id },
+    });
+
+    if (!period || period.companyId !== actor.companyId) {
+      const err = new Error('Payroll period not found in this company.');
+      (err as { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+
+    // Check valid status transition: only DRAFT, PROCESSED, or ACCOUNTS_APPROVED can be processed/recalculated
+    if (period.status === 'POSTED') {
+      const err = new Error('Posted payroll period cannot be recalculated or modified.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (period.status === 'CANCELLED') {
+      const err = new Error('Cancelled payroll period cannot be processed.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    // Pre-transaction fast-fail month-end check (also re-verified inside tx after locks)
+    await this.assertMonthEndedForPayroll(actor.companyId, period.year, period.month, prisma);
+
+    // SINGLE ATOMIC SERIALIZED TRANSACTION:
+    // 1. Acquire transaction-scoped advisory lock (shared with S-1 scheduler)
+    // 2. Acquire PayrollPeriod FOR UPDATE row lock
+    // 3. Re-read period and reject concurrent status transitions (e.g. scheduler DRAFT -> PROCESSED)
+    // 4. Re-verify month-end eligibility inside the lock
+    // 5. Load fresh active employee snapshot strictly AFTER locks are held
+    // 6. Recalculate payslips, update period status, and write atomic AuditLog
+    await prisma.$transaction(async (tx) => {
+      const lockResult = await acquirePayrollPeriodAdvisoryLock(
+        tx,
+        actor.companyId,
+        period.year,
+        period.month
+      );
+      if (!lockResult.acquired) {
+        const err = new Error(
+          lockResult.reason === 'CONTENDED'
+            ? 'This payroll period is currently being processed by another request or the month-end scheduler. Please wait and refresh.'
+            : lockResult.message
+        );
+        (err as { statusCode?: number; errorCode?: string }).statusCode =
+          lockResult.reason === 'CONTENDED' ? 409 : 503;
+        (err as { statusCode?: number; errorCode?: string }).errorCode =
+          lockResult.reason === 'CONTENDED'
+            ? 'PAYROLL_PERIOD_PROCESSING_IN_PROGRESS'
+            : 'PAYROLL_ADVISORY_LOCK_FAILED';
+        throw err;
+      }
+
+      await this.executeProcessPeriodInTransaction({
+        tx,
+        actor,
+        period,
+        allowedStatuses: ['DRAFT', 'PROCESSED', 'ACCOUNTS_APPROVED'],
+        expectedInitialStatus: period.status as PayrollStatus,
+        auditUserId: actor.userId || actor.id,
+        triggerSource: 'MANUAL',
+        correlationId,
+      });
     });
 
     return this.getPeriodById(actor, period.id);
@@ -1020,6 +1346,9 @@ export class PayrollService {
       throw err;
     }
 
+    // Pre-transaction fast-fail month-end check (also re-verified inside tx after FOR UPDATE lock)
+    await this.assertMonthEndedForPayroll(actor.companyId, period.year, period.month, prisma);
+
     const approverId = actor.userId || actor.id;
     const trimmedNotes = notes ? notes.trim().slice(0, 500) : null;
 
@@ -1033,7 +1362,7 @@ export class PayrollService {
       const current = typeof tx.payrollPeriod?.findUnique === 'function'
         ? await tx.payrollPeriod.findUnique({
             where: { id: period.id },
-            select: { status: true },
+            select: { status: true, year: true, month: true },
           })
         : period;
 
@@ -1044,6 +1373,15 @@ export class PayrollService {
         (err as { statusCode?: number }).statusCode = 409;
         throw err;
       }
+
+      // In-transaction month-end recheck under FOR UPDATE lock before committing approval
+      const tzClient = typeof (tx as any)?.company?.findUnique === 'function' ? tx : prisma;
+      const txEligibility = await this.assertMonthEndedForPayroll(
+        actor.companyId,
+        current.year ?? period.year,
+        current.month ?? period.month,
+        tzClient
+      );
 
       await tx.payrollPeriod.update({
         where: { id: period.id },
@@ -1069,6 +1407,8 @@ export class PayrollService {
           name: period.name,
           accountsApprovedByUserId: approverId,
           notes: trimmedNotes,
+          companyTimezone: txEligibility.companyTimezone,
+          evaluatedLocalDate: txEligibility.asOfDate,
         },
       }, tx);
     });
@@ -1170,6 +1510,9 @@ export class PayrollService {
         throw err;
       }
     }
+
+    // Pre-transaction fast-fail month-end check (runs after POSTED idempotency return; also re-verified inside tx under lock)
+    await this.assertMonthEndedForPayroll(actor.companyId, period.year, period.month, prisma);
 
     // Resolve required account mappings
     const mappings = await this.resolveAccountMappings(actor.companyId, accountOverrides);
@@ -1315,6 +1658,15 @@ export class PayrollService {
         throw err;
       }
 
+      // In-transaction month-end recheck under FOR UPDATE lock, AFTER POSTED idempotency check and BEFORE journal creation
+      const tzClient = typeof (tx as any)?.company?.findUnique === 'function' ? tx : prisma;
+      const txEligibility = await this.assertMonthEndedForPayroll(
+        actor.companyId,
+        currentInTx.year ?? period.year,
+        currentInTx.month ?? period.month,
+        tzClient
+      );
+
       // 1. Create and post journal passing the active transaction client
       const journal = await JournalService.createJournal(
         actor,
@@ -1373,6 +1725,8 @@ export class PayrollService {
           totalNet: AccountingMath.format(totalNet, 2),
           accountsApprovedByUserId: currentInTx.accountsApprovedByUserId,
           adminApprovedByUserId: currentUserId,
+          companyTimezone: txEligibility.companyTimezone,
+          evaluatedLocalDate: txEligibility.asOfDate,
         },
       }, tx);
     });
