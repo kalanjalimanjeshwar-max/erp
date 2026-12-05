@@ -2329,6 +2329,7 @@ export interface RawPunchLogItem {
   punchTime: string;
   verifyType: BiometricVerifyType;
   inOutMode: PunchInOutMode;
+  attendanceDirection?: PunchInOutMode | null;
   syncStatus: PunchSyncStatus;
   errorMessage: string | null;
   idempotencyKey: string;

@@ -1217,7 +1217,8 @@ export const api = {
     if (params?.limit) searchParams.append('limit', params.limit.toString());
     const qs = searchParams.toString();
     return request<{ items: RawPunchLogItem[]; total: number; page: number; limit: number }>(
-      `/api/biometric/punches${qs ? `?${qs}` : ''}`
+      `/api/biometric/punches${qs ? `?${qs}` : ''}`,
+      { cache: 'no-store' }
     );
   },
   getBiometricEnrollments: (params?: { terminalId?: string; employeeId?: string }) => {
@@ -1241,7 +1242,7 @@ export const api = {
       body: JSON.stringify(data || {}),
     }),
   getBiometricSyncSummary: () =>
-    request<PunchSyncSummaryResponse>('/api/biometric/sync/summary'),
+    request<PunchSyncSummaryResponse>('/api/biometric/sync/summary', { cache: 'no-store' }),
 
   // ==========================================
   // Stage 2.2 Employee Expense Claims & Reimbursements

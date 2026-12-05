@@ -2639,6 +2639,7 @@ export class PunchReconciliationService {
         include: {
           terminal: { select: { name: true, deviceSerialNumber: true } },
           matchedEmployee: { select: { employeeCode: true, fullName: true } },
+          attendanceEvent: { select: { inOutMode: true } },
         },
       }),
     ]);
@@ -2654,6 +2655,7 @@ export class PunchReconciliationService {
       punchTime: r.punchTime.toISOString(),
       verifyType: r.verifyType,
       inOutMode: r.inOutMode,
+      attendanceDirection: r.attendanceEvent?.inOutMode ?? null,
       syncStatus: r.syncStatus,
       errorMessage: r.errorMessage,
       idempotencyKey: r.idempotencyKey,

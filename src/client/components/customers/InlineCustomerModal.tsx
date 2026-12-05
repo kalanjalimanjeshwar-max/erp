@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Building2, Check, UserPlus, X } from 'lucide-react';
 import {
   AuthUser,
@@ -65,6 +65,7 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [remoteDuplicates, setRemoteDuplicates] = useState<CustomerDuplicateMatch[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef<boolean>(false);
 
   // Reset form each time modal opens
   useEffect(() => {
@@ -88,6 +89,8 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
     setFieldErrors({});
     setSubmitError(null);
     setRemoteDuplicates([]);
+    isSubmittingRef.current = false;
+    setIsSubmitting(false);
   }, [isOpen, initialSearchName, defaultCountry]);
 
   // Synchronous local duplicate check against loaded customers
@@ -179,6 +182,10 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
     e.preventDefault();
     e.stopPropagation();
 
+    if (isSubmittingRef.current || isSubmitting) {
+      return;
+    }
+
     setSubmitError(null);
     const validation = validateInlineCustomerInput({
       name,
@@ -224,8 +231,10 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
       paymentTermsDays: Number.isFinite(paymentTermsDays) ? Math.max(0, paymentTermsDays) : 30,
     };
 
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+
     try {
-      setIsSubmitting(true);
       const created = currentUser?.isPreview
         ? previewStore.createCustomer(payload)
         : await api.createCustomer(payload);
@@ -242,6 +251,7 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
         setSubmitError(err instanceof Error ? err.message : 'Failed to create customer.');
       }
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -271,15 +281,16 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition cursor-pointer"
+            className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition cursor-pointer"
             aria-label="Close New Customer Modal"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+        <form onSubmit={handleSubmit} noValidate className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
           {submitError && (
             <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-xs text-rose-200 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -380,10 +391,11 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
           {/* Primary Name & Contact Person */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label htmlFor="inline-customer-name" className="block text-xs font-medium text-slate-300 mb-1">
                 Customer / Business Name <span className="text-rose-400">*</span>
               </label>
               <input
+                id="inline-customer-name"
                 type="text"
                 required
                 value={name}
@@ -404,10 +416,11 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label htmlFor="inline-customer-contact-person" className="block text-xs font-medium text-slate-300 mb-1">
                 Contact Person
               </label>
               <input
+                id="inline-customer-contact-person"
                 type="text"
                 value={contactPerson}
                 onChange={(e) => setContactPerson(e.target.value)}
@@ -420,8 +433,9 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
           {/* Email & Phone */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
+              <label htmlFor="inline-customer-email" className="block text-xs font-medium text-slate-300 mb-1">Email</label>
               <input
+                id="inline-customer-email"
                 type="email"
                 value={email}
                 onChange={(e) => {
@@ -441,8 +455,9 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Phone</label>
+              <label htmlFor="inline-customer-phone" className="block text-xs font-medium text-slate-300 mb-1">Phone</label>
               <input
+                id="inline-customer-phone"
                 type="text"
                 value={phone}
                 onChange={(e) => {
@@ -630,8 +645,9 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={onClose}
-              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
             >
               Cancel
             </button>

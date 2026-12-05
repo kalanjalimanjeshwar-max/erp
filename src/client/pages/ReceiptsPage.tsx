@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   DollarSign,
   Plus,
@@ -32,6 +32,7 @@ import {
 } from '../../shared/types.ts';
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
+import { InlineCustomerModal } from '../components/customers/InlineCustomerModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -86,6 +87,11 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 
   // Create Receipt Modal
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [isNewCustomerModalOpen, setIsNewCustomerModalOpen] = useState(false);
+  const [modalFeedback, setModalFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Create Form State
@@ -103,6 +109,17 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   // Unpaid invoices for selected customer
   const [customerInvoices, setCustomerInvoices] = useState<InvoiceAllocationRow[]>([]);
   const [isLoadingInvoices, setIsLoadingInvoices] = useState(false);
+  const [invoicesError, setInvoicesError] = useState<string | null>(null);
+  const invoiceFetchSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      invoiceFetchSeqRef.current += 1;
+    };
+  }, []);
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -170,10 +187,16 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     }
   }, [preselectedInvoice]);
 
-  // Fetch unpaid invoices for a customer
+  // Fetch unpaid invoices for a customer (sequence-guarded against stale/out-of-order responses)
   const fetchCustomerInvoices = async (customerId: string, targetInvoiceId?: string) => {
+    const requestSeq = ++invoiceFetchSeqRef.current;
+
+    // Immediately clear previous customer's invoices and any prior invoice-loading error
+    setCustomerInvoices([]);
+    setInvoicesError(null);
+
     if (!customerId) {
-      setCustomerInvoices([]);
+      setIsLoadingInvoices(false);
       return;
     }
     setIsLoadingInvoices(true);
@@ -198,13 +221,22 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
             : '0.00',
       }));
 
+      if (!isMountedRef.current || requestSeq !== invoiceFetchSeqRef.current) {
+        return;
+      }
+
       setCustomerInvoices(rows);
+      setInvoicesError(null);
       setIsLoadingInvoices(false);
       return;
     }
 
     try {
       const invoices = await api.getInvoices({ customerId });
+      if (!isMountedRef.current || requestSeq !== invoiceFetchSeqRef.current) {
+        return;
+      }
+
       const unpaid = invoices.filter(
         (inv) =>
           (inv.status === 'ISSUED' || inv.status === 'PARTIALLY_PAID') &&
@@ -224,22 +256,72 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       }));
 
       setCustomerInvoices(rows);
-    } catch {
-      setErrorMessage('Failed to fetch open invoices for this customer.');
+      setInvoicesError(null);
+    } catch (err: unknown) {
+      if (!isMountedRef.current || requestSeq !== invoiceFetchSeqRef.current) {
+        return;
+      }
+      setCustomerInvoices([]);
+      setInvoicesError(
+        err instanceof ApiError
+          ? err.message
+          : 'Failed to load outstanding invoices for the selected customer.'
+      );
     } finally {
-      setIsLoadingInvoices(false);
+      if (isMountedRef.current && requestSeq === invoiceFetchSeqRef.current) {
+        setIsLoadingInvoices(false);
+      }
     }
   };
 
-  const handleCustomerChange = (cId: string) => {
+  const handleCustomerChange = (cId: string, customerOverride?: CustomerItem) => {
+    setModalFeedback(null);
     setSelectedCustomerId(cId);
-    fetchCustomerInvoices(cId);
+    void fetchCustomerInvoices(cId);
 
-    // Auto-select receivable ledger if customer has configured one
-    const cust = customers.find((c) => c.id === cId);
-    if (cust && cust.receivableLedgerId) {
-      setReceivableLedgerId(cust.receivableLedgerId);
+    // Auto-select receivable ledger if customer has configured one; clear stale ledger otherwise
+    const cust = customerOverride || customers.find((c) => c.id === cId);
+    setReceivableLedgerId(cust?.receivableLedgerId || '');
+  };
+
+  const handleCustomerCreated = async (newCustomer: CustomerItem) => {
+    // 1. Immediately add/update the newly created customer in the dropdown options
+    setCustomers((prev) => {
+      const exists = prev.some((c) => c.id === newCustomer.id);
+      return exists
+        ? prev.map((c) => (c.id === newCustomer.id ? newCustomer : c))
+        : [newCustomer, ...prev];
+    });
+
+    // 2. Automatically select the newly created customer & update derived ledger/feedback
+    setSelectedCustomerId(newCustomer.id);
+    setReceivableLedgerId(newCustomer.receivableLedgerId || '');
+    setModalFeedback({
+      type: 'success',
+      message: `Customer "${newCustomer.name}"${newCustomer.code ? ` (${newCustomer.code})` : ''} created and selected.`,
+    });
+
+    // 3. Refresh Outstanding Invoices to Settle & refresh active customer list
+    const invoicesPromise = fetchCustomerInvoices(newCustomer.id);
+    const customersPromise = currentUser?.isPreview
+      ? Promise.resolve(previewStore.getCustomers({ isActive: true }))
+      : api.getCustomers({ isActive: true }).catch(() => null);
+
+    const [, refreshedCustomers] = await Promise.all([invoicesPromise, customersPromise]);
+    if (isMountedRef.current && refreshedCustomers) {
+      setCustomers(() => {
+        const exists = refreshedCustomers.some((c) => c.id === newCustomer.id);
+        return exists ? refreshedCustomers : [newCustomer, ...refreshedCustomers];
+      });
     }
+  };
+
+  const handleSelectExistingCustomer = (existingCustomer: CustomerItem) => {
+    handleCustomerChange(existingCustomer.id, existingCustomer);
+    setModalFeedback({
+      type: 'success',
+      message: `Selected existing customer "${existingCustomer.name}"${existingCustomer.code ? ` (${existingCustomer.code})` : ''}.`,
+    });
   };
 
   const handleAllocateAmountChange = (index: number, val: string) => {
@@ -358,7 +440,17 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     }
   };
 
+  const closeCreateModal = () => {
+    invoiceFetchSeqRef.current += 1;
+    setIsLoadingInvoices(false);
+    setInvoicesError(null);
+    setModalFeedback(null);
+    setIsNewCustomerModalOpen(false);
+    setIsCreateModalOpen(false);
+  };
+
   const resetCreateForm = () => {
+    invoiceFetchSeqRef.current += 1;
     setSelectedCustomerId('');
     setReceiptDate(new Date().toISOString().split('T')[0]);
     setAmount('');
@@ -368,6 +460,10 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     setReceivableLedgerId('');
     setNotes('');
     setCustomerInvoices([]);
+    setIsLoadingInvoices(false);
+    setInvoicesError(null);
+    setModalFeedback(null);
+    setIsNewCustomerModalOpen(false);
   };
 
   // Void receipt
@@ -437,6 +533,8 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         l.name.toLowerCase().includes('checking') ||
         l.name.toLowerCase().includes('operating'))
   );
+
+  const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) || null;
 
   return (
     <div className="space-y-6">
@@ -665,40 +763,94 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                 <h3 className="text-base font-bold text-white">Record Customer Receipt</h3>
               </div>
               <button
-                onClick={() => setIsCreateModalOpen(false)}
+                type="button"
+                onClick={closeCreateModal}
                 className="text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Close Record Customer Receipt Modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
+            {modalFeedback && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                  modalFeedback.type === 'success'
+                    ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+                    : 'bg-rose-950/50 border-rose-800 text-rose-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {modalFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  )}
+                  <span>{modalFeedback.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModalFeedback(null)}
+                  className="cursor-pointer text-slate-400 hover:text-white shrink-0"
+                  aria-label="Dismiss notification"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <form onSubmit={handleCreateSubmit} className="space-y-5">
               {/* Customer, Date & Total Amount */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-4">
+                <div className="sm:col-span-2 md:col-span-6">
+                  <label htmlFor="receipt-customer-select" className="block text-xs font-medium text-slate-300 mb-1">
                     Customer <span className="text-rose-400">*</span>
                   </label>
-                  <select
-                    required
-                    value={selectedCustomerId}
-                    onChange={(e) => handleCustomerChange(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  >
-                    <option value="">-- Choose Customer --</option>
-                    {customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.code ? `(${c.code})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex flex-col sm:flex-row items-stretch gap-2">
+                    <select
+                      id="receipt-customer-select"
+                      required
+                      value={selectedCustomerId}
+                      onChange={(e) => handleCustomerChange(e.target.value)}
+                      className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                    >
+                      <option value="">-- Choose Customer --</option>
+                      {customers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} {c.code ? `(${c.code})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setIsNewCustomerModalOpen(true)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>New Customer</span>
+                    </button>
+                  </div>
+                  {selectedCustomer &&
+                    (selectedCustomer.email || selectedCustomer.phone || selectedCustomer.taxId) && (
+                      <p className="text-[11px] text-slate-400 mt-1 truncate">
+                        {[
+                          selectedCustomer.code,
+                          selectedCustomer.taxId,
+                          selectedCustomer.email,
+                          selectedCustomer.phone,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    )}
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                <div className="sm:col-span-1 md:col-span-3">
+                  <label htmlFor="receipt-date-input" className="block text-xs font-medium text-slate-300 mb-1">
                     Receipt Date <span className="text-rose-400">*</span>
                   </label>
                   <input
+                    id="receipt-date-input"
                     type="date"
                     required
                     value={receiptDate}
@@ -707,11 +859,12 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                <div className="sm:col-span-1 md:col-span-3">
+                  <label htmlFor="receipt-amount-input" className="block text-xs font-medium text-slate-300 mb-1">
                     Amount Received ({currencySymbol}) <span className="text-rose-400">*</span>
                   </label>
                   <input
+                    id="receipt-amount-input"
                     type="number"
                     step="0.01"
                     min="0.01"
@@ -792,9 +945,30 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                   </div>
                 </div>
 
+                {invoicesError && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center justify-between gap-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{invoicesError}</span>
+                    </div>
+                    {selectedCustomerId && (
+                      <button
+                        type="button"
+                        onClick={() => void fetchCustomerInvoices(selectedCustomerId)}
+                        className="px-2.5 py-1 bg-rose-900/70 hover:bg-rose-800 text-rose-100 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {isLoadingInvoices ? (
                   <div className="p-4 text-center text-xs text-slate-400">Loading customer invoices...</div>
-                ) : customerInvoices.length === 0 ? (
+                ) : invoicesError ? null : customerInvoices.length === 0 ? (
                   <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 text-center text-xs text-slate-400">
                     {selectedCustomerId
                       ? 'No outstanding open invoices for this customer. Payment can still be recorded on account.'
@@ -879,7 +1053,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
               <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
+                  onClick={closeCreateModal}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg cursor-pointer"
                 >
                   Cancel
@@ -896,6 +1070,19 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           </div>
         </div>
       )}
+
+      {/* Reusable New Customer Modal (layered above Record Customer Receipt without form nesting) */}
+      <InlineCustomerModal
+        isOpen={isCreateModalOpen && isNewCustomerModalOpen}
+        onClose={() => setIsNewCustomerModalOpen(false)}
+        onCreated={(created) => {
+          void handleCustomerCreated(created);
+        }}
+        onSelectExisting={handleSelectExistingCustomer}
+        currentUser={currentUser}
+        companyProfile={companyProfile}
+        existingCustomers={customers}
+      />
 
       {/* Void Receipt Modal */}
       {voidModalReceipt && (

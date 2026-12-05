@@ -38,6 +38,7 @@ import {
   BiometricTerminalItem,
   BiometricTerminalStatus,
   RawPunchLogItem,
+  PunchInOutMode,
   PunchSyncStatus,
   PunchSyncSummaryResponse,
   PunchReconciliationOptions,
@@ -63,6 +64,28 @@ const LOCAL_DATETIME_INPUT_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::
 const ISO_DATETIME_TZ_INPUT_REGEX =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
 export const TERMINAL_STATUS_REFRESH_INTERVAL_MS = 15000;
+export const RAW_PUNCH_LOGS_REFRESH_INTERVAL_MS = 15000;
+
+const VALID_ATTENDANCE_DIRECTIONS: ReadonlySet<PunchInOutMode> = new Set([
+  'CHECK_IN',
+  'CHECK_OUT',
+  'BREAK_OUT',
+  'BREAK_IN',
+]);
+
+/**
+ * Returns the persisted Attendance Engine direction ONLY when explicitly provided
+ * by backend source data (never inferred from syncStatus or raw device inOutMode).
+ */
+export function resolveRawPunchAttendanceDirection(
+  punch: Pick<RawPunchLogItem, 'attendanceDirection'>
+): PunchInOutMode | null {
+  const dir = punch.attendanceDirection;
+  if (typeof dir === 'string' && VALID_ATTENDANCE_DIRECTIONS.has(dir as PunchInOutMode)) {
+    return dir as PunchInOutMode;
+  }
+  return null;
+}
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1 || day > 31) return false;
@@ -294,6 +317,9 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
   // Sync Summary State
   const [syncSummary, setSyncSummary] = useState<PunchSyncSummaryResponse | null>(null);
   const [isLoadingSummary, setIsLoadingSummary] = useState<boolean>(false);
+  const isSummaryRequestInFlightRef = useRef<boolean>(false);
+  const summaryActiveRequestsRef = useRef<number>(0);
+  const summaryRequestSeqRef = useRef<number>(0);
 
   // Raw Punch Logs State
   const [punches, setPunches] = useState<RawPunchLogItem[]>([]);
@@ -302,6 +328,12 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
   const [punchLimit] = useState<number>(20);
   const [isLoadingPunches, setIsLoadingPunches] = useState<boolean>(false);
   const [punchesError, setPunchesError] = useState<string | null>(null);
+  const [punchesRefreshError, setPunchesRefreshError] = useState<string | null>(null);
+  const [punchesLastUpdatedAt, setPunchesLastUpdatedAt] = useState<string | null>(null);
+  const hasLoadedPunchesRef = useRef<boolean>(false);
+  const isPunchesRequestInFlightRef = useRef<boolean>(false);
+  const punchesActiveRequestsRef = useRef<number>(0);
+  const punchesRequestSeqRef = useRef<number>(0);
 
   // Punch Log Filters
   const [filterSyncStatus, setFilterSyncStatus] = useState<string>('');
@@ -399,23 +431,52 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
     }
   }, []);
 
-  // Load Sync Summary Telemetry
-  const loadSyncSummary = useCallback(async () => {
-    setIsLoadingSummary(true);
+  // Load Sync Summary Telemetry (supports silent background refresh without spinner or overlap)
+  const loadSyncSummary = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (silent && isSummaryRequestInFlightRef.current) {
+      return;
+    }
+
+    const requestSeq = ++summaryRequestSeqRef.current;
+    summaryActiveRequestsRef.current += 1;
+    isSummaryRequestInFlightRef.current = true;
+    if (!silent) {
+      setIsLoadingSummary(true);
+    }
     try {
       const summary = await api.getBiometricSyncSummary();
+      if (!isMountedRef.current || requestSeq !== summaryRequestSeqRef.current) return;
       setSyncSummary(summary);
     } catch {
       // Non-fatal telemetry probe
     } finally {
-      setIsLoadingSummary(false);
+      summaryActiveRequestsRef.current = Math.max(0, summaryActiveRequestsRef.current - 1);
+      isSummaryRequestInFlightRef.current = summaryActiveRequestsRef.current > 0;
+      if (!silent && isMountedRef.current && requestSeq === summaryRequestSeqRef.current) {
+        setIsLoadingSummary(false);
+      }
     }
   }, []);
 
-  // Load Raw Punch Logs
-  const loadPunches = useCallback(async () => {
-    setIsLoadingPunches(true);
-    setPunchesError(null);
+  // Load Raw Punch Logs (supports silent background polling, overlap & stale-response guards, and retaining last valid rows on error)
+  const loadPunches = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (silent && isPunchesRequestInFlightRef.current) {
+      return;
+    }
+
+    const requestSeq = ++punchesRequestSeqRef.current;
+    punchesActiveRequestsRef.current += 1;
+    isPunchesRequestInFlightRef.current = true;
+
+    if (!silent) {
+      if (!hasLoadedPunchesRef.current) {
+        setIsLoadingPunches(true);
+      }
+      setPunchesError(null);
+    }
+
     try {
       const res = await api.getBiometricPunches({
         syncStatus: (filterSyncStatus as PunchSyncStatus) || undefined,
@@ -426,17 +487,30 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
         page: punchPage,
         limit: punchLimit,
       });
+      if (!isMountedRef.current || requestSeq !== punchesRequestSeqRef.current) return;
       setPunches(res.items);
       setPunchTotal(res.total);
+      setPunchesError(null);
+      setPunchesRefreshError(null);
+      setPunchesLastUpdatedAt(new Date().toISOString());
+      hasLoadedPunchesRef.current = true;
     } catch (err: unknown) {
+      if (!isMountedRef.current || requestSeq !== punchesRequestSeqRef.current) return;
       const apiErr = err as ApiError;
       if (apiErr.statusCode === 403) {
         setPermissionDeniedMessage('Permission denied: Elevated role required to inspect biometric punches.');
+      } else if (hasLoadedPunchesRef.current) {
+        setPunchesRefreshError(apiErr.message || 'Failed to refresh biometric punch logs.');
       } else {
+        setPunchesRefreshError(null);
         setPunchesError(apiErr.message || 'Failed to load biometric punch logs.');
       }
     } finally {
-      setIsLoadingPunches(false);
+      punchesActiveRequestsRef.current = Math.max(0, punchesActiveRequestsRef.current - 1);
+      isPunchesRequestInFlightRef.current = punchesActiveRequestsRef.current > 0;
+      if (isMountedRef.current && requestSeq === punchesRequestSeqRef.current) {
+        setIsLoadingPunches(false);
+      }
     }
   }, [filterSyncStatus, filterTerminalId, filterEnrollmentId, filterStartDate, filterEndDate, punchPage, punchLimit]);
 
@@ -589,11 +663,66 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
     };
   }, [terminals, pollingUserSyncTerminalId, selectedUserSyncTerminalId]);
 
+  // Raw Punch Logs immediate load + visibility-aware 15-second silent auto-refresh
   useEffect(() => {
-    if (activeTab === 'punches') {
-      loadPunches();
+    if (activeTab !== 'punches') {
+      return;
     }
-  }, [activeTab, loadPunches]);
+
+    void loadPunches();
+    void loadSyncSummary({ silent: true });
+
+    const isDocumentHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    let timerId: number | null = null;
+
+    const stopPolling = () => {
+      if (timerId !== null && typeof window !== 'undefined') {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (typeof window === 'undefined' || timerId !== null || isDocumentHidden()) {
+        return;
+      }
+      timerId = window.setInterval(() => {
+        if (isDocumentHidden()) {
+          stopPolling();
+          return;
+        }
+        void loadPunches({ silent: true });
+        void loadSyncSummary({ silent: true });
+      }, RAW_PUNCH_LOGS_REFRESH_INTERVAL_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        stopPolling();
+      } else {
+        void loadPunches({ silent: true });
+        void loadSyncSummary({ silent: true });
+        startPolling();
+      }
+    };
+
+    if (!isDocumentHidden()) {
+      startPolling();
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      stopPolling();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [activeTab, loadPunches, loadSyncSummary]);
 
   useEffect(() => {
     if (activeTab === 'sync' || isSyncModalOpen) {
@@ -1819,12 +1948,44 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                   setFilterEndDate('');
                   setPunchPage(1);
                 }}
-                className="text-xs text-indigo-400 hover:text-indigo-300 ml-auto cursor-pointer"
+                className="text-xs text-indigo-400 hover:text-indigo-300 cursor-pointer"
               >
                 Clear Filters
               </button>
             )}
+
+            <div className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums whitespace-nowrap">
+              <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+              <span>Auto-refresh: 15s</span>
+              {punchesLastUpdatedAt && (
+                <span>
+                  · Updated{' '}
+                  {formatDateTimeInTimezone(punchesLastUpdatedAt, timezone, {
+                    includeSeconds: true,
+                    includeZoneAbbr: true,
+                  })}
+                </span>
+              )}
+            </div>
           </div>
+
+          {punchesRefreshError && (
+            <div className="px-3.5 py-2 bg-amber-950/40 border border-amber-800/60 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  Background refresh failed ({punchesRefreshError}). Showing last loaded records.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadPunches()}
+                className="px-2.5 py-1 bg-amber-900/50 hover:bg-amber-800/70 text-amber-100 rounded-md text-[11px] font-medium cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {/* Punch Table */}
           {isLoadingPunches ? (
@@ -1835,8 +1996,9 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
             <div className="p-4 bg-red-950/40 border border-red-800/60 rounded-xl text-center space-y-2">
               <div className="text-xs text-red-200">{punchesError}</div>
               <button
-                onClick={loadPunches}
-                className="px-3 py-1 bg-red-900/60 hover:bg-red-800 text-red-100 rounded-lg text-xs font-semibold"
+                type="button"
+                onClick={() => void loadPunches()}
+                className="px-3 py-1 bg-red-900/60 hover:bg-red-800 text-red-100 rounded-lg text-xs font-semibold cursor-pointer"
               >
                 Retry
               </button>
@@ -1856,7 +2018,8 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                       <th className="py-3 px-4">Punch Timestamp</th>
                       <th className="py-3 px-4">Enrollment ID</th>
                       <th className="py-3 px-4">Matched Employee</th>
-                      <th className="py-3 px-4">Event Mode</th>
+                      <th className="py-3 px-4">Device Event Mode</th>
+                      <th className="py-3 px-4">Attendance Direction</th>
                       <th className="py-3 px-4">Verify Type</th>
                       <th className="py-3 px-4">Terminal</th>
                       <th className="py-3 px-4">Sync Status</th>
@@ -1870,6 +2033,7 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                       const isIgnored = p.syncStatus === 'IGNORED';
                       const isError = p.syncStatus === 'ERROR';
                       const isPending = p.syncStatus === 'PENDING';
+                      const attendanceDirection = resolveRawPunchAttendanceDirection(p);
 
                       return (
                         <tr key={p.id} className="hover:bg-slate-800/30 transition-colors">
@@ -1896,8 +2060,33 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                               <span className="text-rose-400 text-[11px] font-medium">Unmapped</span>
                             )}
                           </td>
-                          <td className="py-3 px-4 font-mono text-[11px] text-slate-300">
+                          <td
+                            className="py-3 px-4 font-mono text-[11px] text-slate-300 whitespace-nowrap"
+                            title="Original event mode reported by the biometric device and stored in RawPunchLog"
+                          >
                             {p.inOutMode}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-[11px] whitespace-nowrap">
+                            {attendanceDirection ? (
+                              <span
+                                className={
+                                  attendanceDirection === 'CHECK_OUT'
+                                    ? 'text-sky-300 font-semibold'
+                                    : attendanceDirection === 'CHECK_IN'
+                                    ? 'text-emerald-300 font-semibold'
+                                    : 'text-slate-300 font-semibold'
+                                }
+                                title={
+                                  attendanceDirection !== p.inOutMode
+                                    ? 'Assigned by Attendance Engine chronological pairing (original device event mode preserved)'
+                                    : 'Assigned by Attendance Engine during reconciliation'
+                                }
+                              >
+                                {attendanceDirection}
+                              </span>
+                            ) : (
+                              <span className="font-sans text-slate-500">Not available</span>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-slate-400 text-[11px]">
                             {p.verifyType}
