@@ -106,4 +106,41 @@ export class CustomerController {
       });
     }
   }
+
+  static async delete(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const correlationId =
+        req.correlationId || (req.headers['x-correlation-id'] as string | undefined);
+      const result = await CustomerService.deleteCustomer(actor, req.params.id, correlationId);
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      const typedErr = err as { statusCode?: number; code?: string; details?: unknown; message?: string };
+      const status =
+        typeof typedErr.statusCode === 'number' && typedErr.statusCode >= 400 && typedErr.statusCode < 600
+          ? typedErr.statusCode
+          : 500;
+      const isServerError = status >= 500;
+      const code =
+        typedErr.code ||
+        (status === 404
+          ? 'CUSTOMER_NOT_FOUND'
+          : status === 409
+          ? 'CUSTOMER_DELETE_BLOCKED'
+          : status === 400
+          ? 'INVALID_CUSTOMER_ID'
+          : 'CUSTOMER_DELETE_FAILED');
+      const message = isServerError
+        ? 'Unable to delete customer due to an unexpected error. Please try again later.'
+        : typedErr.message || 'Unable to delete customer.';
+
+      res.status(status).json({
+        error: {
+          code,
+          message,
+          ...(isServerError || typedErr.details === undefined ? {} : { details: typedErr.details }),
+        },
+      });
+    }
+  }
 }

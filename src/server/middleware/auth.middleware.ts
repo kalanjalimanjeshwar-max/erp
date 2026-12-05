@@ -166,6 +166,52 @@ export function requirePermission(module: AppModule, action: AppAction) {
 }
 
 /**
+ * Server-side authorization check allowing access when the user holds ANY of the
+ * specified existing module/action permissions via PermissionService.hasPermission.
+ * Fails closed on infrastructure errors via PermissionService.
+ */
+export function requireAnyPermission(
+  permissions: Array<{ module: AppModule; action: AppAction }>
+) {
+  return async (req: Request, res: Response<ApiErrorResponse>, next: NextFunction): Promise<void> => {
+    const timestamp = new Date().toISOString();
+
+    if (!req.user) {
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHENTICATED',
+          message: 'Authentication required.',
+          timestamp,
+        },
+      });
+      return;
+    }
+
+    for (const perm of permissions) {
+      const isGranted = await PermissionService.hasPermission(
+        req.user.companyId,
+        req.user.role,
+        perm.module,
+        perm.action
+      );
+      if (isGranted) {
+        next();
+        return;
+      }
+    }
+
+    const requiredLabel = permissions.map((p) => `${p.module}:${p.action}`).join(' or ');
+    res.status(403).json({
+      error: {
+        code: 'FORBIDDEN_PERMISSION_DENIED',
+        message: `Access denied. Role "${req.user.role}" requires one of the following permissions: ${requiredLabel}.`,
+        timestamp,
+      },
+    });
+  };
+}
+
+/**
  * Enforces company boundary isolation
  * Guarantees that any companyId route parameter matches the authenticated user's company scope
  */

@@ -24,7 +24,7 @@ import { PayrollController } from '../controllers/payroll.controller.js';
 import { BiometricController } from '../controllers/biometric.controller.js';
 import { ExpenseClaimController } from '../controllers/expense-claim.controller.js';
 import { DocumentExportController } from '../controllers/document-export.controller.js';
-import { requireAuth, requirePermission } from '../middleware/auth.middleware.js';
+import { requireAuth, requirePermission, requireAnyPermission } from '../middleware/auth.middleware.js';
 import { requireDeviceAuth } from '../middleware/device-auth.middleware.js';
 
 export const apiRouter = Router();
@@ -132,6 +132,15 @@ apiRouter.post('/customers/check-duplicates', requireAuth, requirePermission('CU
 apiRouter.get('/customers/:id', requireAuth, requirePermission('CUSTOMER', 'VIEW'), CustomerController.getById);
 apiRouter.post('/customers', requireAuth, requirePermission('CUSTOMER', 'CREATE'), CustomerController.create);
 apiRouter.patch('/customers/:id', requireAuth, requirePermission('CUSTOMER', 'EDIT'), CustomerController.update);
+apiRouter.delete(
+  '/customers/:id',
+  requireAuth,
+  requireAnyPermission([
+    { module: 'CUSTOMER', action: 'CREATE' },
+    { module: 'CUSTOMER', action: 'EDIT' },
+  ]),
+  CustomerController.delete
+);
 
 // 10. Quotations Endpoints (Accounting-Neutral, Phase 5)
 apiRouter.get('/quotations', requireAuth, requirePermission('QUOTATION', 'VIEW'), QuotationController.list);

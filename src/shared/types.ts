@@ -940,6 +940,24 @@ export interface UpdateCustomerRequest {
   isActive?: boolean;
 }
 
+export interface DeleteCustomerDependencyCounts {
+  invoices: number;
+  receipts: number;
+  receiptAllocations: number;
+  quotations: number;
+  journalEntries: number;
+  ledgerReferences: number;
+  sharedArManualJournals?: number;
+}
+
+export interface DeleteCustomerResponse {
+  success: boolean;
+  deletedCustomerId: string;
+  code: string;
+  name: string;
+  message: string;
+}
+
 export interface QuotationLineItem {
   id?: string;
   lineNumber: number;

@@ -43,6 +43,7 @@ import {
   CashBankBookReport,
   CustomerItem,
   CreateCustomerRequest,
+  DeleteCustomerResponse,
   UpdateCustomerRequest,
   QuotationItem,
   QuotationStatus,
@@ -728,6 +729,10 @@ export const api = {
     request<CustomerItem>(`/api/customers/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
+    }),
+  deleteCustomer: (id: string) =>
+    request<DeleteCustomerResponse>(`/api/customers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   // Quotations

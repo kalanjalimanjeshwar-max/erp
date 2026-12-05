@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
@@ -5,6 +6,8 @@ import {
   CustomerItem,
   CustomerType,
   CreateCustomerRequest,
+  DeleteCustomerDependencyCounts,
+  DeleteCustomerResponse,
   UpdateCustomerRequest,
 } from '../../shared/types.js';
 import {
@@ -679,5 +682,405 @@ export class CustomerService {
     });
 
     return this.getCustomerById(actor.companyId, id);
+  }
+
+  private static isValidUuid(value: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  }
+
+  private static isSharedControlReceivableLedgerName(name: string | null | undefined): boolean {
+    if (!name) return false;
+    return /^(accounts?\s+receivable|trade\s+receivables?|sundry\s+debtors?)$/i.test(name.trim());
+  }
+
+  private static buildDependencyErrorMessage(
+    customer: { name: string; code: string; isActive: boolean },
+    deps: DeleteCustomerDependencyCounts
+  ): string {
+    const parts: string[] = [];
+    if (deps.invoices > 0) {
+      parts.push(`${deps.invoices} sales invoice${deps.invoices === 1 ? '' : 's'}`);
+    }
+    if (deps.receipts > 0) {
+      parts.push(`${deps.receipts} customer receipt${deps.receipts === 1 ? '' : 's'}`);
+    }
+    if (deps.receiptAllocations > 0 && deps.invoices === 0 && deps.receipts === 0) {
+      parts.push(
+        `${deps.receiptAllocations} payment allocation${deps.receiptAllocations === 1 ? '' : 's'}`
+      );
+    }
+    if (deps.quotations > 0) {
+      parts.push(`${deps.quotations} quotation${deps.quotations === 1 ? '' : 's'}`);
+    }
+    const sharedArManualJournals = deps.sharedArManualJournals ?? 0;
+    const directAndDedicatedJournals = Math.max(0, deps.journalEntries - sharedArManualJournals);
+    if (directAndDedicatedJournals > 0) {
+      parts.push(
+        `${directAndDedicatedJournals} accounting journal entr${directAndDedicatedJournals === 1 ? 'y' : 'ies'}`
+      );
+    }
+    if (sharedArManualJournals > 0) {
+      parts.push(
+        `${sharedArManualJournals} unattributed manual journal entr${sharedArManualJournals === 1 ? 'y' : 'ies'} on the shared Accounts Receivable ledger`
+      );
+    }
+    if (deps.ledgerReferences > 0) {
+      parts.push(
+        `${deps.ledgerReferences} dedicated ledger balance/reference${deps.ledgerReferences === 1 ? '' : 's'}`
+      );
+    }
+
+    const summary = parts.length > 0 ? parts.join(', ') : 'linked financial or commercial records';
+    const deactivationHint = customer.isActive
+      ? ' You can deactivate this customer instead to preserve historical records while preventing new transactions.'
+      : ' Historical records must remain preserved.';
+
+    return `Cannot permanently delete customer "${customer.name}" (${customer.code}) because it has linked historical records: ${summary}.${deactivationHint}`;
+  }
+
+  /**
+   * Atomically verifies protected dependencies and permanently deletes a customer
+   * only when no linked financial, accounting, or commercial history exists.
+   * Enforces strict company-level tenant isolation and concurrency safety.
+   */
+  static async deleteCustomer(
+    actor: AuthUser,
+    id: string,
+    correlationId?: string
+  ): Promise<DeleteCustomerResponse> {
+    const customerId = typeof id === 'string' ? id.trim() : '';
+    if (!customerId) {
+      const err = new Error('Customer ID is required.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { code?: string }).code = 'INVALID_CUSTOMER_ID';
+      throw err;
+    }
+
+    try {
+      return await prisma.$transaction(async (tx) => {
+        // Acquire a row-level lock on PostgreSQL when valid UUIDs are provided to serialize concurrent deletes
+        if (
+          this.isValidUuid(customerId) &&
+          this.isValidUuid(actor.companyId) &&
+          typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function'
+        ) {
+          await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${customerId}::uuid AND "companyId" = ${actor.companyId}::uuid FOR UPDATE`;
+        }
+
+        const existing = await tx.customer.findUnique({
+          where: { id: customerId },
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          const err = new Error('Customer not found in this company.');
+          (err as { statusCode?: number; code?: string }).statusCode = 404;
+          (err as { code?: string }).code = 'CUSTOMER_NOT_FOUND';
+          throw err;
+        }
+
+        const companyId = actor.companyId;
+
+        const trimmedCode = existing.code.trim();
+        const directJournalOrConditions: Prisma.JournalEntryWhereInput[] = [
+          { invoices: { some: { customerId: existing.id } } },
+          { receipts: { some: { customerId: existing.id } } },
+          { reference: { contains: existing.id, mode: 'insensitive' } },
+          { narration: { contains: existing.id, mode: 'insensitive' } },
+        ];
+        if (trimmedCode.length > 0) {
+          directJournalOrConditions.push(
+            { reference: { contains: trimmedCode, mode: 'insensitive' } },
+            { narration: { contains: trimmedCode, mode: 'insensitive' } }
+          );
+        }
+
+        const [
+          invoiceCount,
+          receiptCount,
+          receiptAllocationCount,
+          quotationCount,
+          journalEntryCount,
+        ] = await Promise.all([
+          tx.invoice.count({
+            where: { companyId, customerId: existing.id },
+          }),
+          tx.customerReceipt.count({
+            where: { companyId, customerId: existing.id },
+          }),
+          typeof tx.receiptAllocation?.count === 'function'
+            ? tx.receiptAllocation.count({
+                where: {
+                  companyId,
+                  OR: [
+                    { receipt: { customerId: existing.id } },
+                    { invoice: { customerId: existing.id } },
+                  ],
+                },
+              })
+            : Promise.resolve(0),
+          tx.quotation.count({
+            where: { companyId, customerId: existing.id },
+          }),
+          typeof tx.journalEntry?.count === 'function'
+            ? tx.journalEntry.count({
+                where: {
+                  companyId,
+                  OR: directJournalOrConditions,
+                },
+              })
+            : Promise.resolve(0),
+        ]);
+
+        let totalJournalEntries = journalEntryCount;
+        let ledgerReferences = 0;
+        let sharedArManualJournals = 0;
+
+        const defaultArSetting =
+          typeof tx.companySetting?.findUnique === 'function'
+            ? await tx.companySetting.findUnique({
+                where: {
+                  companyId_key: { companyId, key: 'DEFAULT_RECEIVABLES_LEDGER_ID' },
+                },
+              })
+            : null;
+
+        const sharedArLedgerIds = new Set<string>();
+
+        // Check dedicated customer receivable ledger activity/opening balance, or resolve shared AR control ledger
+        if (existing.receivableLedgerId) {
+          const [otherCustomersUsingLedger, ledger] = await Promise.all([
+            typeof tx.customer?.count === 'function'
+              ? tx.customer.count({
+                  where: {
+                    companyId,
+                    receivableLedgerId: existing.receivableLedgerId,
+                    id: { not: existing.id },
+                  },
+                })
+              : Promise.resolve(0),
+            typeof tx.accountLedger?.findUnique === 'function'
+              ? tx.accountLedger.findUnique({
+                  where: { id: existing.receivableLedgerId },
+                  select: {
+                    id: true,
+                    companyId: true,
+                    name: true,
+                    openingBalance: true,
+                  },
+                })
+              : Promise.resolve(null),
+          ]);
+
+          const isSharedControlLedger =
+            Boolean(defaultArSetting?.value && defaultArSetting.value === existing.receivableLedgerId) ||
+            otherCustomersUsingLedger > 0 ||
+            this.isSharedControlReceivableLedgerName(ledger?.name);
+
+          if (!isSharedControlLedger && ledger && ledger.companyId === companyId) {
+            const dedicatedJournalLines =
+              typeof tx.journalLine?.count === 'function'
+                ? await tx.journalLine.count({
+                    where: { companyId, ledgerId: existing.receivableLedgerId },
+                  })
+                : 0;
+            const hasOpeningBalance = !AccountingMath.from(ledger.openingBalance ?? 0).isZero();
+
+            if (dedicatedJournalLines > 0) {
+              totalJournalEntries += dedicatedJournalLines;
+              ledgerReferences += 1;
+            } else if (hasOpeningBalance) {
+              ledgerReferences += 1;
+            }
+          } else if (isSharedControlLedger && ledger && ledger.companyId === companyId) {
+            sharedArLedgerIds.add(ledger.id);
+          }
+        } else {
+          // Customer has no explicit receivableLedgerId; resolve the company's shared/default AR control ledger
+          if (defaultArSetting?.value && typeof tx.accountLedger?.findUnique === 'function') {
+            const defaultLedger = await tx.accountLedger.findUnique({
+              where: { id: defaultArSetting.value },
+              select: {
+                id: true,
+                companyId: true,
+                name: true,
+              },
+            });
+            if (defaultLedger && defaultLedger.companyId === companyId) {
+              sharedArLedgerIds.add(defaultLedger.id);
+            }
+          }
+
+          if (sharedArLedgerIds.size === 0 && typeof tx.accountLedger?.findFirst === 'function') {
+            const autoArLedger = await tx.accountLedger.findFirst({
+              where: {
+                companyId,
+                isActive: true,
+                group: { rootType: 'ASSET' },
+                name: { contains: 'Receivable', mode: 'insensitive' },
+              },
+              select: {
+                id: true,
+                companyId: true,
+                name: true,
+              },
+            });
+            if (autoArLedger && autoArLedger.companyId === companyId) {
+              sharedArLedgerIds.add(autoArLedger.id);
+            }
+          }
+        }
+
+        // Conservative Shared AR Ledger Journal Protection:
+        // Manual journal entries posted to a shared Accounts Receivable control ledger have no customerId FK
+        // and may reference this customer via a prefixed reference or free-text narration.
+        // System-generated sub-ledger journals (invoices, receipts, payslips, expense claims) are excluded
+        // so attributed history for other customers never blocks deleting an unused customer.
+        if (sharedArLedgerIds.size > 0 && typeof tx.journalEntry?.count === 'function') {
+          const arIds = Array.from(sharedArLedgerIds);
+          sharedArManualJournals = await tx.journalEntry.count({
+            where: {
+              companyId,
+              invoices: { none: {} },
+              receipts: { none: {} },
+              payslips: { none: {} },
+              expenseClaims: { none: {} },
+              expensePaymentClaims: { none: {} },
+              lines: {
+                some: {
+                  companyId,
+                  ledgerId: arIds.length === 1 ? arIds[0] : { in: arIds },
+                },
+              },
+              NOT: {
+                OR: directJournalOrConditions,
+              },
+            },
+          });
+          if (sharedArManualJournals > 0) {
+            totalJournalEntries += sharedArManualJournals;
+          }
+        }
+
+        const dependencies: DeleteCustomerDependencyCounts = {
+          invoices: invoiceCount,
+          receipts: receiptCount,
+          receiptAllocations: receiptAllocationCount,
+          quotations: quotationCount,
+          journalEntries: totalJournalEntries,
+          ledgerReferences,
+          ...(sharedArManualJournals > 0 ? { sharedArManualJournals } : {}),
+        };
+
+        const hasProtectedDependencies =
+          dependencies.invoices > 0 ||
+          dependencies.receipts > 0 ||
+          dependencies.receiptAllocations > 0 ||
+          dependencies.quotations > 0 ||
+          dependencies.journalEntries > 0 ||
+          dependencies.ledgerReferences > 0;
+
+        if (hasProtectedDependencies) {
+          const err = new Error(this.buildDependencyErrorMessage(existing, dependencies));
+          (err as { statusCode?: number; code?: string; details?: unknown }).statusCode = 409;
+          (err as { code?: string }).code = 'CUSTOMER_DELETE_BLOCKED';
+          (err as { details?: unknown }).details = {
+            dependencies,
+            isActive: existing.isActive,
+          };
+          throw err;
+        }
+
+        // Remove optional extended metadata key scoped strictly to this company and customer
+        if (typeof tx.companySetting?.deleteMany === 'function') {
+          await tx.companySetting.deleteMany({
+            where: {
+              companyId,
+              key: `${CUSTOMER_META_KEY_PREFIX}${existing.id}`,
+            },
+          });
+        }
+
+        // Atomic tenant-scoped deletion protects against cross-company mutations and concurrent races
+        const deleteResult = await tx.customer.deleteMany({
+          where: {
+            id: existing.id,
+            companyId,
+          },
+        });
+
+        if (deleteResult.count === 0) {
+          const err = new Error('Customer not found or has already been deleted.');
+          (err as { statusCode?: number; code?: string }).statusCode = 404;
+          (err as { code?: string }).code = 'CUSTOMER_NOT_FOUND';
+          throw err;
+        }
+
+        await AuditService.log(
+          {
+            companyId,
+            userId: actor.userId,
+            action: 'CUSTOMER_DELETE',
+            entity: 'Customer',
+            entityId: existing.id,
+            severity: 'WARN',
+            correlationId,
+            details: {
+              code: existing.code,
+              name: existing.name,
+              email: existing.email,
+              taxId: existing.taxId,
+              wasActive: existing.isActive,
+              deletedByRole: actor.role,
+            },
+          },
+          tx
+        );
+
+        return {
+          success: true,
+          deletedCustomerId: existing.id,
+          code: existing.code,
+          name: existing.name,
+          message: `Customer "${existing.name}" (${existing.code}) was permanently deleted.`,
+        };
+      });
+    } catch (err: unknown) {
+      const typedErr = err as { statusCode?: number; code?: string };
+      if (typeof typedErr.statusCode === 'number' && typedErr.statusCode >= 400 && typedErr.statusCode < 500) {
+        throw err;
+      }
+
+      if (typedErr.code === 'P2003') {
+        const conflictErr = new Error(
+          'Cannot permanently delete this customer because linked financial or commercial records exist. Historical records must be preserved.'
+        );
+        (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (conflictErr as { code?: string }).code = 'CUSTOMER_DELETE_BLOCKED';
+        throw conflictErr;
+      }
+
+      if (typedErr.code === 'P2025' || typedErr.code === 'P2023') {
+        const notFoundErr = new Error('Customer not found in this company.');
+        (notFoundErr as { statusCode?: number; code?: string }).statusCode = 404;
+        (notFoundErr as { code?: string }).code = 'CUSTOMER_NOT_FOUND';
+        throw notFoundErr;
+      }
+
+      if (typedErr.code === 'P2034') {
+        const concurrentErr = new Error(
+          'This customer was modified by another concurrent request. Please refresh and try again.'
+        );
+        (concurrentErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (concurrentErr as { code?: string }).code = 'CUSTOMER_CONCURRENT_CONFLICT';
+        throw concurrentErr;
+      }
+
+      const safeErr = new Error(
+        'Unable to delete customer due to an unexpected error. Please try again later.'
+      );
+      (safeErr as { statusCode?: number; code?: string }).statusCode = 500;
+      (safeErr as { code?: string }).code = 'CUSTOMER_DELETE_FAILED';
+      throw safeErr;
+    }
   }
 }

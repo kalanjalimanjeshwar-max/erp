@@ -31,6 +31,7 @@ import {
   UpdateQuotationRequest,
   QuotationStatus,
   CreateCustomerRequest,
+  DeleteCustomerResponse,
   UpdateCustomerRequest,
   CustomerDuplicateMatch,
   CreateInvoiceRequest,
@@ -1840,6 +1841,49 @@ class PreviewUserStore {
     };
     this.customers[idx] = updated;
     return updated;
+  }
+
+  deleteCustomer(id: string): DeleteCustomerResponse {
+    const idx = this.customers.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      throw new Error('Customer not found in this company.');
+    }
+    const existing = this.customers[idx];
+
+    const invoiceCount = this.invoices.filter((inv) => inv.customerId === existing.id).length;
+    const receiptCount = this.receipts.filter((r) => r.customerId === existing.id).length;
+    const quotationCount = this.quotations.filter((q) => q.customerId === existing.id).length;
+    const journalCount = this.journals.filter(
+      (j) =>
+        (j.reference && j.reference.toUpperCase() === existing.code.toUpperCase()) ||
+        j.reference === existing.id
+    ).length;
+
+    const parts: string[] = [];
+    if (invoiceCount > 0) parts.push(`${invoiceCount} sales invoice${invoiceCount === 1 ? '' : 's'}`);
+    if (receiptCount > 0) parts.push(`${receiptCount} customer receipt${receiptCount === 1 ? '' : 's'}`);
+    if (quotationCount > 0) parts.push(`${quotationCount} quotation${quotationCount === 1 ? '' : 's'}`);
+    if (journalCount > 0) {
+      parts.push(`${journalCount} accounting journal entr${journalCount === 1 ? 'y' : 'ies'}`);
+    }
+
+    if (parts.length > 0) {
+      const err = new Error(
+        `Cannot permanently delete customer "${existing.name}" (${existing.code}) because it has linked historical records: ${parts.join(', ')}.${existing.isActive ? ' You can deactivate this customer instead to preserve historical records while preventing new transactions.' : ' Historical records must remain preserved.'}`
+      );
+      (err as { code?: string; statusCode?: number }).code = 'CUSTOMER_DELETE_BLOCKED';
+      (err as { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+
+    this.customers = this.customers.filter((c) => c.id !== existing.id);
+    return {
+      success: true,
+      deletedCustomerId: existing.id,
+      code: existing.code,
+      name: existing.name,
+      message: `Customer "${existing.name}" (${existing.code}) was permanently deleted.`,
+    };
   }
 
   // ==========================================
