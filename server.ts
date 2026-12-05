@@ -38,27 +38,12 @@ async function startServer() {
     );
   }
 
-  // 2. Safe Diagnostics probe using application client
-  const dbHealth = await checkPostgresHealth({
-    client: appPrisma,
-    targetUrl: config.DATABASE_URL,
-  });
-  if (dbHealth.status === 'connected') {
-    console.log(`[CoreERP] PostgreSQL Connected successfully (${dbHealth.latencyMs}ms).`);
-  } else {
-    console.warn(
-      `[CoreERP] Notice: PostgreSQL is currently not reachable (${dbHealth.error || 'Connection pending'}).`
-    );
-    console.warn(
-      `[CoreERP] The server will still boot to provide health diagnostic endpoints (/api/health, /api/ready) and setup guidance on the frontend.`
-    );
-  }
-
-  // 3. Create Express Application
+  // 2. Create Express Application
   const app = createApp();
 
-  // 4. Vite middleware in dev or static files in production
+  // 3. Vite middleware in dev or static files in production
   const isProduction = config.NODE_ENV === 'production';
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -66,6 +51,7 @@ async function startServer() {
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -75,10 +61,32 @@ async function startServer() {
     });
   }
 
-  // 5. Start listening on port 3000 (standard AI Studio upstream port)
+  // 4. Start listening on port 3000 (standard AI Studio upstream port)
   const port = config.PORT || 3000;
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`[CoreERP] Server running at http://0.0.0.0:${port}`);
+
+    // Non-blocking startup diagnostics probe so HTTP requests are served immediately
+    void checkPostgresHealth({
+      client: appPrisma,
+      targetUrl: config.DATABASE_URL,
+    })
+      .then((dbHealth) => {
+        if (dbHealth.status === 'connected') {
+          console.log(`[CoreERP] PostgreSQL Connected successfully (${dbHealth.latencyMs}ms).`);
+        } else {
+          console.warn(
+            `[CoreERP] Notice: PostgreSQL is currently not reachable (${dbHealth.error || 'Connection pending'}).`
+          );
+          console.warn(
+            `[CoreERP] The server is running to provide health diagnostic endpoints (/api/health, /api/ready) and setup guidance on the frontend.`
+          );
+        }
+      })
+      .catch((probeErr) => {
+        console.warn('[CoreERP] Startup PostgreSQL diagnostics probe failed:', probeErr);
+      });
+
     if (
       config.NODE_ENV !== 'test' &&
       process.env.DISABLE_AUTO_CHECKOUT_SCHEDULER !== 'true'
@@ -93,9 +101,14 @@ async function startServer() {
     }
   });
 
+  // Prevent premature keep-alive socket resets behind reverse proxies / pre-warmers
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`[CoreERP] Port ${port} is already in use.`);
+      process.exit(1);
     } else {
       console.error('[CoreERP] Server error:', err);
     }
@@ -111,8 +124,25 @@ async function startServer() {
     console.log(`\n[CoreERP] Received ${signal}. Shutting down gracefully...`);
     defaultAutoCheckoutScheduler.stop();
     const schedulerStopped = defaultPayrollMonthEndScheduler.stop();
+
+    const forceExitTimer = setTimeout(() => {
+      console.warn('[CoreERP] Shutdown timed out waiting for connections; forcing exit.');
+      server.closeAllConnections?.();
+      process.exit(0);
+    }, 10_000);
+    forceExitTimer.unref?.();
+
+    server.closeIdleConnections?.();
     server.close(async () => {
+      clearTimeout(forceExitTimer);
       console.log('[CoreERP] HTTP server closed.');
+      if (viteServer) {
+        try {
+          await viteServer.close();
+        } catch {
+          // Ignore Vite close errors during shutdown
+        }
+      }
       await schedulerStopped;
       try {
         const { prisma } = await import('./src/server/db/client.js');
