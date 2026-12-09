@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, within, cleanup } from '@testing-library/react';
 import { PrintableDocumentView } from '../../src/client/components/print/PrintableDocumentView.tsx';
 import { createDefaultPrintSettings } from '../../src/shared/print-settings.ts';
 import type {
@@ -90,6 +90,17 @@ function makeReceipt(overrides: Partial<CustomerReceiptItem> = {}): CustomerRece
   };
 }
 
+function getRenderSurfaces(container: HTMLElement) {
+  const portalEl = screen.getByTestId('print-portal-embedded');
+  const preview = within(container);
+  const printPortal = within(portalEl);
+  return {
+    preview,
+    printPortal,
+    all: [preview, printPortal] as const,
+  };
+}
+
 describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Method, and 4-Decimal Precision', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -111,7 +122,7 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         voidedByUserName: 'Chief Audit Officer',
       });
 
-      render(
+      const { container } = render(
         <PrintableDocumentView
           document={{ type: 'RECEIPT', data: voidReceipt }}
           companyProfile={makeCompanyProfile(mode.visual)}
@@ -121,17 +132,19 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      const topStrip = screen.getByTestId('void-receipt-top-strip');
-      expect(topStrip.textContent).toContain('VOID RECEIPT');
+      for (const surface of getRenderSurfaces(container).all) {
+        const topStrip = surface.getByTestId('void-receipt-top-strip');
+        expect(topStrip.textContent).toContain('VOID RECEIPT');
 
-      const banner = screen.getByTestId('void-receipt-banner');
-      expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
-      expect(banner.textContent).toContain('Duplicate payment recorded by mistake');
-      expect(banner.textContent).toContain('Chief Audit Officer');
-      expect(banner.textContent).toContain('Voided On:');
-      expect(screen.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
-      expect(screen.getAllByText('$900.1234').length).toBeGreaterThan(0);
-      expect(screen.getAllByText('$350.2222').length).toBeGreaterThan(0);
+        const banner = surface.getByTestId('void-receipt-banner');
+        expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
+        expect(banner.textContent).toContain('Duplicate payment recorded by mistake');
+        expect(banner.textContent).toContain('Chief Audit Officer');
+        expect(banner.textContent).toContain('Voided On:');
+        expect(surface.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
+        expect(surface.getAllByText('$900.1234').length).toBeGreaterThan(0);
+        expect(surface.getAllByText('$350.2222').length).toBeGreaterThan(0);
+      }
     });
 
     it(`does not invent missing void metadata on VOID receipt and hides VOID banner on POSTED receipt in ${mode.label} (F-05)`, () => {
@@ -142,7 +155,7 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         voidedByUserName: null,
       });
 
-      const { unmount } = render(
+      const { container, unmount } = render(
         <PrintableDocumentView
           document={{ type: 'RECEIPT', data: minimalVoid }}
           companyProfile={makeCompanyProfile(mode.visual)}
@@ -152,11 +165,13 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      const banner = screen.getByTestId('void-receipt-banner');
-      expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
-      expect(banner.textContent).not.toContain('Void Reason:');
-      expect(banner.textContent).not.toContain('Voided On:');
-      expect(banner.textContent).not.toContain('Voided By:');
+      for (const surface of getRenderSurfaces(container).all) {
+        const banner = surface.getByTestId('void-receipt-banner');
+        expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
+        expect(banner.textContent).not.toContain('Void Reason:');
+        expect(banner.textContent).not.toContain('Voided On:');
+        expect(banner.textContent).not.toContain('Voided By:');
+      }
       unmount();
 
       render(
@@ -181,7 +196,7 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         voidedByUserName: 'Finance Controller',
       });
 
-      render(
+      const { container } = render(
         <PrintableDocumentView
           document={{ type: 'RECEIPT', data: invalidDateVoid }}
           companyProfile={makeCompanyProfile(mode.visual)}
@@ -191,16 +206,28 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      const banner = screen.getByTestId('void-receipt-banner');
-      expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
-      expect(banner.textContent).toContain('Invalid legacy timestamp check');
-      expect(banner.textContent).toContain('Finance Controller');
-      expect(banner.textContent).not.toContain('Voided On:');
-      expect(banner.textContent).not.toContain('—');
+      for (const surface of getRenderSurfaces(container).all) {
+        const banner = surface.getByTestId('void-receipt-banner');
+        const bannerText = banner.textContent ?? '';
+        // Legitimate em dash in the VOID title must still be rendered
+        expect(bannerText).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
+        expect(bannerText).toContain('Invalid legacy timestamp check');
+        expect(bannerText).toContain('Finance Controller');
+        // Invalid voidedAt must omit the Voided On row entirely rather than emitting a dash placeholder
+        expect(bannerText).not.toContain('Voided On:');
+        expect(bannerText.replace('VOID RECEIPT — CANCELLED / NOT VALID', '')).not.toContain('—');
+        const detailRowTexts = Array.from(banner.children)
+          .slice(2)
+          .flatMap((section) => Array.from(section.children).map((row) => row.textContent ?? ''));
+        expect(detailRowTexts).toEqual([
+          'Void Reason: Invalid legacy timestamp check',
+          'Voided By: Finance Controller',
+        ]);
+      }
     });
 
     it(`respects showTotalsSummary=false and showTotalsSummary=true in ${mode.label} (NEW-08)`, () => {
-      const { unmount } = render(
+      const { container: hiddenContainer, unmount } = render(
         <PrintableDocumentView
           document={{ type: 'RECEIPT', data: makeReceipt() }}
           companyProfile={makeCompanyProfile(mode.visual, { showTotalsSummary: false })}
@@ -210,12 +237,14 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      expect(screen.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
+      for (const surface of getRenderSurfaces(hiddenContainer).all) {
+        expect(surface.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
+      }
       expect(screen.queryByText(/Allocated to Invoices/i)).toBeNull();
       expect(screen.queryByText(/Unallocated Credit/i)).toBeNull();
       unmount();
 
-      render(
+      const { container: shownContainer } = render(
         <PrintableDocumentView
           document={{ type: 'RECEIPT', data: makeReceipt() }}
           companyProfile={makeCompanyProfile(mode.visual, { showTotalsSummary: true })}
@@ -225,9 +254,11 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      expect(screen.getByText(/Allocated to Invoices/i)).toBeTruthy();
-      expect(screen.getByText(/Unallocated Credit/i)).toBeTruthy();
-      expect(screen.getAllByText('$350.2222').length).toBeGreaterThan(0);
+      for (const surface of getRenderSurfaces(shownContainer).all) {
+        expect(surface.getByText(/Allocated to Invoices/i)).toBeTruthy();
+        expect(surface.getByText(/Unallocated Credit/i)).toBeTruthy();
+        expect(surface.getAllByText('$350.2222').length).toBeGreaterThan(0);
+      }
     });
 
     it(`renders defensively without throwing TypeError if paymentMethod is missing in ${mode.label} (F-06)`, () => {
@@ -299,14 +330,16 @@ describe('Phase 1 — PrintableDocumentView VOID Receipt, Defensive Payment Meth
         />
       );
 
-      expect(screen.getByTestId('void-receipt-top-strip').textContent).toContain('VOID RECEIPT');
-      const banner = screen.getByTestId('void-receipt-banner');
-      expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
-      expect(banner.textContent).toContain(c.receipt.voidReason!);
-      expect(banner.textContent).toContain('Audit Lead');
-      expect(screen.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
-      if (c.expectAllocations) {
-        expect(screen.getByText('INV-2026-0701')).toBeTruthy();
+      for (const surface of getRenderSurfaces(container).all) {
+        expect(surface.getByTestId('void-receipt-top-strip').textContent).toContain('VOID RECEIPT');
+        const banner = surface.getByTestId('void-receipt-banner');
+        expect(banner.textContent).toContain('VOID RECEIPT — CANCELLED / NOT VALID');
+        expect(banner.textContent).toContain(c.receipt.voidReason!);
+        expect(banner.textContent).toContain('Audit Lead');
+        expect(surface.getAllByText('$1,250.3456').length).toBeGreaterThan(0);
+        if (c.expectAllocations) {
+          expect(surface.getByText('INV-2026-0701')).toBeTruthy();
+        }
       }
 
       // Single-page invariants: all blocks fit on Page 1 without false multi-page state
