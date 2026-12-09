@@ -447,7 +447,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
       vi.spyOn(api, 'getMe')
         .mockResolvedValueOnce({ user: unhydratedAdmin, company: companyProfile })
         .mockImplementationOnce(() => staleHydrationDeferred.promise);
-      vi.spyOn(api, 'logout').mockResolvedValue({ message: 'Logged out' });
+      vi.spyOn(api, 'logout').mockResolvedValue({ success: true, message: 'Logged out' });
 
       render(<App />);
 
@@ -499,7 +499,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
       vi.spyOn(api, 'getMe')
         .mockResolvedValueOnce({ user: userAUnhydrated, company: companyProfile })
         .mockImplementationOnce(() => staleUserADeferred.promise);
-      vi.spyOn(api, 'logout').mockResolvedValue({ message: 'Logged out' });
+      vi.spyOn(api, 'logout').mockResolvedValue({ success: true, message: 'Logged out' });
       vi.spyOn(api, 'login').mockResolvedValue({ user: userBEmployee, company: companyProfile });
 
       render(<App />);
@@ -663,7 +663,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
         .mockResolvedValueOnce({ user: unhydratedAdmin, company: companyProfile })
         .mockResolvedValueOnce({ user: incompleteHydratedAdmin, company: companyProfile });
 
-      const logoutDeferred = createDeferred<{ message: string }>();
+      const logoutDeferred = createDeferred<{ success: boolean; message: string }>();
       vi.spyOn(api, 'logout').mockImplementationOnce(() => logoutDeferred.promise);
 
       render(<App />);
@@ -684,7 +684,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
 
       // Complete logout
       await act(async () => {
-        logoutDeferred.resolve({ message: 'Logged out' });
+        logoutDeferred.resolve({ success: true, message: 'Logged out' });
         await Promise.resolve();
       });
 
@@ -713,10 +713,10 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
 
       vi.spyOn(api, 'getMe').mockResolvedValueOnce({ user: userA, company: companyProfile });
 
-      const slowLogout1Deferred = createDeferred<{ message: string }>();
+      const slowLogout1Deferred = createDeferred<{ success: boolean; message: string }>();
       vi.spyOn(api, 'logout')
         .mockImplementationOnce(() => slowLogout1Deferred.promise)
-        .mockResolvedValueOnce({ message: 'Logged out' });
+        .mockResolvedValueOnce({ success: true, message: 'Logged out' });
       vi.spyOn(api, 'login').mockResolvedValueOnce({ user: userB, company: companyProfile });
 
       render(<App />);
@@ -742,7 +742,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
 
       // Now User A's stale first api.logout() finally resolves — must NOT clear User B's session
       await act(async () => {
-        slowLogout1Deferred.resolve({ message: 'Stale logout settled' });
+        slowLogout1Deferred.resolve({ success: true, message: 'Stale logout settled' });
         await Promise.resolve();
       });
 
@@ -753,7 +753,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
       // Also verify unmount while api.logout() is pending does not mutate hash or throw
       cleanup();
       window.history.replaceState(null, '', '/#/payments');
-      const unmountLogoutDeferred = createDeferred<{ message: string }>();
+      const unmountLogoutDeferred = createDeferred<{ success: boolean; message: string }>();
       vi.spyOn(api, 'getMe').mockResolvedValueOnce({ user: userA, company: companyProfile });
       vi.spyOn(api, 'logout').mockImplementationOnce(() => unmountLogoutDeferred.promise);
 
@@ -763,7 +763,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
       unmount();
 
       await act(async () => {
-        unmountLogoutDeferred.resolve({ message: 'Settled after unmount' });
+        unmountLogoutDeferred.resolve({ success: true, message: 'Settled after unmount' });
         await Promise.resolve();
       });
       expect(window.location.hash).toBe('#/payments');
@@ -793,10 +793,10 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
         .mockResolvedValue(offlineReadiness);
       vi.spyOn(api, 'getMe').mockResolvedValueOnce({ user: userA, company: companyProfile });
 
-      const slowLogoutDeferred = createDeferred<{ message: string }>();
+      const slowLogoutDeferred = createDeferred<{ success: boolean; message: string }>();
       vi.spyOn(api, 'logout')
         .mockImplementationOnce(() => slowLogoutDeferred.promise)
-        .mockResolvedValueOnce({ message: 'Logged out' });
+        .mockResolvedValueOnce({ success: true, message: 'Logged out' });
       vi.spyOn(api, 'previewLogin').mockRejectedValueOnce(new Error('Offline fallback'));
 
       render(<App />);
@@ -821,7 +821,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
 
       // Late logout settles — Preview Mode session must remain completely intact
       await act(async () => {
-        slowLogoutDeferred.resolve({ message: 'Late logout settled' });
+        slowLogoutDeferred.resolve({ success: true, message: 'Late logout settled' });
         await Promise.resolve();
       });
 
@@ -847,7 +847,7 @@ describe('Phase 1 Task A — Payment Voucher Sidebar Visibility & Fail-Closed Gu
       vi.spyOn(api, 'getSetupStatus')
         .mockResolvedValueOnce(setupCompletedResponse)
         .mockImplementationOnce(() => staleSetupDeferred.promise);
-      vi.spyOn(api, 'logout').mockResolvedValueOnce({ message: 'Logged out' });
+      vi.spyOn(api, 'logout').mockResolvedValueOnce({ success: true, message: 'Logged out' });
 
       render(<App />);
       expect(await screen.findByText('User A Diagnostics')).toBeTruthy();

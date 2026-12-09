@@ -846,6 +846,9 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
       quotationNumber: 'QT-2026-0007',
       customerId: 'cust-1',
       customerName: 'Quotation Client Corp',
+      customerEmail: null,
+      customerPhone: null,
+      customerAddress: null,
       quotationDate: '2026-05-01',
       validUntilDate: '2026-05-31',
       status: 'SENT',
@@ -856,6 +859,8 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
       total: '550.00',
       notes: 'Valid for 30 days',
       terms: 'Net 15',
+      documentTitle: null,
+      convertedToInvoiceId: null,
       lines: [
         {
           id: 'ql-1',
@@ -879,6 +884,10 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
       quotationId: null,
       customerId: 'cust-1',
       customerName: 'Invoice Client Corp',
+      customerEmail: null,
+      customerPhone: null,
+      customerAddress: null,
+      customerTaxId: null,
       invoiceDate: '2026-05-05',
       dueDate: '2026-05-20',
       status: 'ISSUED',
@@ -952,7 +961,7 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
       visible: true,
       yMm: 90,
     };
-    delete (visualSettings.layouts.RECEIPT.elements as Record<string, unknown>).tableHeadings;
+    delete (visualSettings.layouts.RECEIPT.elements as unknown as Record<string, unknown>).tableHeadings;
 
     const visualUnconfiguredProfile: CompanyProfile = {
       ...companyProfileA,
@@ -1271,7 +1280,7 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
 
     const fallbackSettings = createDefaultPrintSettings({ defaultDocumentLanguage: 'EN' });
     fallbackSettings.layouts.RECEIPT.visualLayoutEnabled = true;
-    delete (fallbackSettings.layouts.RECEIPT.elements as Record<string, unknown>).tableHeadings;
+    delete (fallbackSettings.layouts.RECEIPT.elements as unknown as Record<string, unknown>).tableHeadings;
     fallbackSettings.layouts.RECEIPT.elements.financialTotals = {
       ...fallbackSettings.layouts.RECEIPT.elements.financialTotals,
       visible: true,

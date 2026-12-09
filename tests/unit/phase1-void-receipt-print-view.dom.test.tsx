@@ -34,7 +34,7 @@ function makeCompanyProfile(
     settings.layouts.RECEIPT.showTotalsSummary = options.showTotalsSummary;
   }
   if (options?.omitTableHeadings) {
-    delete (settings.layouts.RECEIPT.elements as Record<string, unknown>).tableHeadings;
+    delete (settings.layouts.RECEIPT.elements as unknown as Record<string, unknown>).tableHeadings;
   }
   return {
     id: 'comp-1',

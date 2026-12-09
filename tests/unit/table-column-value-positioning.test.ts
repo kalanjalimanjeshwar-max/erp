@@ -959,7 +959,7 @@ describe('Invoice Table Column Data-Value Independent Positioning & Sizing', () 
 
   it('10. Legacy saved layouts without the 4 new keys remain valid with zero false warnings and render inline table values untouched', async () => {
     const base = createDefaultPrintSettings().layouts.INVOICE;
-    const legacyElements = { ...base.elements } as Record<string, unknown>;
+    const legacyElements = { ...base.elements } as unknown as Record<string, unknown>;
     for (const key of TABLE_COLUMN_VALUE_ELEMENT_KEYS) {
       delete legacyElements[key];
     }

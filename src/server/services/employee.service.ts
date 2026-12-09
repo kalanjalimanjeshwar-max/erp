@@ -1618,7 +1618,7 @@ export class EmployeeService {
               // AUDIT-1: Always execute createWork via executeInPgSavepoint inside tx so a
               // transaction client without $executeRawUnsafe returns rolledBack: false and
               // never issues follow-up queries on a potentially aborted PostgreSQL transaction (25P02).
-              const outcome = await executeInPgSavepoint(
+              const outcome = await executeInPgSavepoint<{ id: string }>(
                 tx,
                 'sp_employee_ledger_create',
                 createWork

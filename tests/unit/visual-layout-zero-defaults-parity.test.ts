@@ -929,7 +929,7 @@ describe('CoreERP Universal Visual Layout Fix — Exact User Positioning, Zero D
 
   it('Test G: Missing geometry is NEVER substituted with default positions across settings, Designer UI, Preview, PDF, DOCX, JPG/PNG, and XLSX', async () => {
     const base = buildInv20260021Layout();
-    const partialElements = { ...base.elements } as Record<string, unknown>;
+    const partialElements = { ...base.elements } as unknown as Record<string, unknown>;
     delete partialElements.paymentQr;
     delete partialElements.bankDetails;
     delete partialElements.seal;

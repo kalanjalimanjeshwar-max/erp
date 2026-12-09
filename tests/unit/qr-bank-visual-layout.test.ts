@@ -821,7 +821,9 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
 
   it('7. Legacy saved layouts without elements.paymentQr or elements.bankDetails load cleanly with backward-compatible defaults', () => {
     const defaults = createDefaultPrintSettings();
-    const legacyElementsWithoutQrOrBank = { ...defaults.layouts.INVOICE.elements } as Record<string, unknown>;
+    const legacyElementsWithoutQrOrBank = {
+      ...defaults.layouts.INVOICE.elements,
+    } as unknown as Record<string, unknown>;
     delete legacyElementsWithoutQrOrBank.paymentQr;
     delete legacyElementsWithoutQrOrBank.bankDetails;
 
@@ -1774,7 +1776,7 @@ describe('QR Code & Bank Details Independent Print Layout Controls', () => {
 
     // Legacy saved layout with bankDetailsPosition: 'bottom-right' and no elements.bankDetails:
     // In visual layout mode, missing element geometry is NEVER silently invented from defaults
-    const legacyElements = { ...defaults.elements } as Record<string, unknown>;
+    const legacyElements = { ...defaults.elements } as unknown as Record<string, unknown>;
     delete legacyElements.bankDetails;
     const hydrated = mergeDocumentPrintSettings({
       version: 1,

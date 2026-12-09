@@ -324,7 +324,7 @@ describe('PostgreSQL 16 Integration Test: Phase 2 Payment Voucher Concurrency & 
   });
 
   function guardIntegrationReady(ctx: {
-    annotate: (msg: string, type?: string) => Promise<void>;
+    annotate: (msg: string, type?: string) => Promise<unknown>;
     skip: (note?: string) => never;
   }): Promise<PrismaClient> {
     if (blockedReason) {
