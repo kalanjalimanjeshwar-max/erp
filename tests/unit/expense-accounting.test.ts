@@ -10,6 +10,7 @@ vi.mock('../../src/server/db/client.js', () => ({
     accountLedger: { findFirst: vi.fn(), create: vi.fn() },
     accountGroup: { findFirst: vi.fn(), create: vi.fn() },
     fiscalPeriod: { findFirst: vi.fn() },
+    journalLine: { aggregate: vi.fn() },
     expenseClaim: {
       findUnique: vi.fn(),
       update: vi.fn(),
@@ -52,6 +53,9 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
   beforeEach(() => {
     vi.clearAllMocks();
     (prisma.expenseClaim.updateMany as any).mockResolvedValue({ count: 1 });
+    (prisma.journalLine.aggregate as any).mockResolvedValue({
+      _sum: { debit: '0.0000', credit: '1000.0000' },
+    });
   });
 
   it('1. should reject accounts approval if fiscal period covering originalExpenseDate is LOCKED or CLOSED', async () => {
@@ -141,11 +145,12 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
       isLocked: false,
     });
 
-    // Accounts Payable & Expense ledgers
+    // Accounts Payable & Expense ledgers (predicate-aware mock)
     (prisma.accountLedger.findFirst as any).mockImplementation(({ where }: any) => {
       if (where?.id === 'ledger-printing') {
         return Promise.resolve({
           id: 'ledger-printing',
+          companyId,
           name: 'Printing & Supplies',
           isActive: true,
           group: { rootType: 'EXPENSE' },
@@ -154,17 +159,23 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
       if (where?.id === 'ledger-meals') {
         return Promise.resolve({
           id: 'ledger-meals',
+          companyId,
           name: 'Meals & Entertainment',
           isActive: true,
           group: { rootType: 'EXPENSE' },
         });
       }
-      return Promise.resolve({
-        id: 'ledger-ap-liability',
-        name: 'Employee Reimbursements Payable',
-        isActive: true,
-        group: { rootType: 'LIABILITY' },
-      });
+      if (where?.id === 'ledger-ap-liability' || where?.group?.rootType === 'LIABILITY') {
+        return Promise.resolve({
+          id: 'ledger-ap-liability',
+          companyId,
+          name: 'Employee Reimbursements Payable',
+          isActive: true,
+          employeeId: null,
+          group: { rootType: 'LIABILITY' },
+        });
+      }
+      return Promise.resolve(null);
     });
 
     await ExpenseClaimService.reviewAsAccounts(accountsUser, 'claim-202', { decision: 'APPROVE' });
@@ -256,11 +267,28 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
       isLocked: false,
     });
 
-    (prisma.accountLedger.findFirst as any).mockResolvedValue({
-      id: 'ledger-bank-asset',
-      name: 'Corporate Checking Account',
-      isActive: true,
-      group: { rootType: 'ASSET' },
+    (prisma.accountLedger.findFirst as any).mockImplementation(({ where }: any) => {
+      if (where?.id === 'ledger-ap-liability' || where?.group?.rootType === 'LIABILITY') {
+        return Promise.resolve({
+          id: 'ledger-ap-liability',
+          companyId,
+          name: 'Employee Reimbursements Payable',
+          isActive: true,
+          openingBalance: '0.0000',
+          openingBalanceType: 'CREDIT',
+          group: { rootType: 'LIABILITY' },
+        });
+      }
+      if (where?.id === 'ledger-bank-asset' || where?.group?.rootType === 'ASSET') {
+        return Promise.resolve({
+          id: 'ledger-bank-asset',
+          companyId,
+          name: 'Corporate Checking Account',
+          isActive: true,
+          group: { rootType: 'ASSET' },
+        });
+      }
+      return Promise.resolve(null);
     });
 
     await ExpenseClaimService.recordPayment(accountsUser, 'claim-303', {
@@ -333,18 +361,47 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
     });
     (prisma.employee.findFirst as any).mockResolvedValue({ id: 'emp-fin', userId: accountsUser.id, companyId });
     (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({ id: 'p-1', status: 'OPEN', isLocked: false });
-    (prisma.accountLedger.findFirst as any).mockResolvedValue({
-      id: 'ledger-default',
-      name: 'Default',
+
+    const payableLedger = {
+      id: 'ledger-ap-liability',
+      companyId,
+      name: 'Employee Reimbursements Payable',
       isActive: true,
+      employeeId: null,
       group: { rootType: 'LIABILITY' },
+    };
+    const expenseLedger = {
+      id: 'ledger-meals-expense',
+      companyId,
+      name: 'Travel & Meals Expense',
+      isActive: true,
+      group: { rootType: 'EXPENSE' },
+    };
+
+    (prisma.accountLedger.findFirst as any).mockImplementation(({ where }: any) => {
+      if (where?.id === payableLedger.id || where?.group?.rootType === 'LIABILITY') {
+        return Promise.resolve(payableLedger);
+      }
+      if (where?.id === expenseLedger.id || where?.group?.rootType === 'EXPENSE') {
+        return Promise.resolve(expenseLedger);
+      }
+      return Promise.resolve(null);
     });
     (prisma.expenseClaim.updateMany as any).mockResolvedValue({ count: 0 });
 
     await expect(
       ExpenseClaimService.reviewAsAccounts(accountsUser, 'claim-race-ap', { decision: 'APPROVE' })
-    ).rejects.toMatchObject({ statusCode: 409 });
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      message: expect.stringContaining('already been approved or modified concurrently'),
+    });
 
+    expect(prisma.expenseClaim.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.expenseClaim.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'claim-race-ap', companyId, status: 'MANAGER_APPROVED' },
+      })
+    );
     expect(JournalService.createJournal).not.toHaveBeenCalled();
   });
 
@@ -362,11 +419,28 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
     });
     (prisma.employee.findFirst as any).mockResolvedValue({ id: 'emp-fin', userId: accountsUser.id, companyId });
     (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({ id: 'p-1', status: 'OPEN', isLocked: false });
-    (prisma.accountLedger.findFirst as any).mockResolvedValue({
-      id: 'ledger-bank',
-      name: 'Bank',
-      isActive: true,
-      group: { rootType: 'ASSET' },
+    (prisma.accountLedger.findFirst as any).mockImplementation(({ where }: any) => {
+      if (where?.id === 'ledger-ap' || where?.group?.rootType === 'LIABILITY') {
+        return Promise.resolve({
+          id: 'ledger-ap',
+          companyId,
+          name: 'Employee Reimbursements Payable',
+          isActive: true,
+          openingBalance: '0.0000',
+          openingBalanceType: 'CREDIT',
+          group: { rootType: 'LIABILITY' },
+        });
+      }
+      if (where?.id === 'ledger-bank' || where?.group?.rootType === 'ASSET') {
+        return Promise.resolve({
+          id: 'ledger-bank',
+          companyId,
+          name: 'Bank',
+          isActive: true,
+          group: { rootType: 'ASSET' },
+        });
+      }
+      return Promise.resolve(null);
     });
     (prisma.expenseClaim.updateMany as any).mockResolvedValue({ count: 0 });
 
@@ -448,4 +522,184 @@ describe('ExpenseClaimService - Accounts Payable Double-Entry Accounting', () =>
       message: expect.stringContaining('is inactive'),
     });
   });
+
+  it('7. should reject unmapped CompanyBankAccount with 400 and never use substring matching or auto-create a GL ledger', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-unmapped-bank',
+      companyId,
+      claimNumber: 'EXP-2026-00092',
+      employeeId: 'emp-submitter',
+      status: 'ACCOUNTS_APPROVED',
+      totalAmount: 250.0,
+      payableLedgerId: 'ledger-ap',
+      employee: { id: 'emp-submitter', userId: 'user-submitter-99', fullName: 'Jane Submitter' },
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-fin',
+      userId: accountsUser.id,
+      companyId,
+    });
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'p-1',
+      status: 'OPEN',
+      isLocked: false,
+    });
+    (prisma.companyBankAccount.findFirst as any).mockResolvedValue({
+      id: 'bank-acc-unmapped',
+      companyId,
+      bankName: 'Legacy Unmapped Bank',
+      isActive: true,
+      ledgerId: null,
+      ledger: null,
+    });
+
+    await expect(
+      ExpenseClaimService.recordPayment(accountsUser, 'claim-unmapped-bank', {
+        paymentMethod: 'BANK_TRANSFER',
+        bankAccountId: 'bank-acc-unmapped',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringContaining('is not mapped to a General Ledger account'),
+    });
+
+    expect(prisma.accountLedger.create).not.toHaveBeenCalled();
+    expect(JournalService.createJournal).not.toHaveBeenCalled();
+  });
+
+  it('8. should post expense payout strictly to bankAccount.ledgerId and reject conflicting bankLedgerId', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-mapped-bank',
+      companyId,
+      claimNumber: 'EXP-2026-00093',
+      employeeId: 'emp-submitter',
+      status: 'ACCOUNTS_APPROVED',
+      totalAmount: 425.0,
+      payableLedgerId: 'ledger-ap',
+      employee: { id: 'emp-submitter', userId: 'user-submitter-99', fullName: 'Jane Submitter' },
+      lines: [],
+      attachments: [],
+      events: [],
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-fin',
+      userId: accountsUser.id,
+      companyId,
+    });
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'p-1',
+      status: 'OPEN',
+      isLocked: false,
+    });
+    (prisma.companyBankAccount.findFirst as any).mockResolvedValue({
+      id: 'bank-acc-mapped',
+      companyId,
+      bankName: 'ICICI Treasury',
+      isActive: true,
+      ledgerId: 'ledger-explicit-mapped-1022',
+      ledger: {
+        id: 'ledger-explicit-mapped-1022',
+        companyId,
+        name: 'Treasury Settlement GL',
+        isActive: true,
+        group: { rootType: 'ASSET', name: 'Cash & Bank' },
+      },
+    });
+
+    // Conflicting bankLedgerId must reject with 400
+    await expect(
+      ExpenseClaimService.recordPayment(accountsUser, 'claim-mapped-bank', {
+        paymentMethod: 'BANK_TRANSFER',
+        bankAccountId: 'bank-acc-mapped',
+        bankLedgerId: 'different-ledger-id',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringContaining('Conflicting payment bank configuration'),
+    });
+    expect(JournalService.createJournal).not.toHaveBeenCalled();
+
+    (prisma.accountLedger.findFirst as any).mockImplementation(({ where }: any) => {
+      if (where?.id === 'ledger-ap' || where?.group?.rootType === 'LIABILITY') {
+        return Promise.resolve({
+          id: 'ledger-ap',
+          companyId,
+          name: 'Employee Reimbursements Payable',
+          isActive: true,
+          openingBalance: '0.0000',
+          openingBalanceType: 'CREDIT',
+          group: { rootType: 'LIABILITY' },
+        });
+      }
+      if (where?.id === 'ledger-explicit-mapped-1022' || where?.group?.rootType === 'ASSET') {
+        return Promise.resolve({
+          id: 'ledger-explicit-mapped-1022',
+          companyId,
+          name: 'Treasury Settlement GL',
+          isActive: true,
+          group: { rootType: 'ASSET', name: 'Cash & Bank' },
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    // Valid mapped bankAccountId posts to exact mapped ledger
+    await ExpenseClaimService.recordPayment(accountsUser, 'claim-mapped-bank', {
+      paymentMethod: 'BANK_TRANSFER',
+      bankAccountId: 'bank-acc-mapped',
+      paymentDate: '2026-03-01',
+    });
+
+    expect(JournalService.createJournal).toHaveBeenCalledWith(
+      accountsUser,
+      expect.objectContaining({
+        lines: expect.arrayContaining([
+          expect.objectContaining({
+            ledgerId: 'ledger-explicit-mapped-1022',
+            credit: '425.0000',
+          }),
+        ]),
+      }),
+      undefined,
+      expect.anything()
+    );
+  });
+
+  it('9. should reject payout with 400 instead of silently creating 1010 Main Operating Bank Account when no Bank/Cash ledger exists', async () => {
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-no-bank-ledger',
+      companyId,
+      claimNumber: 'EXP-2026-00094',
+      employeeId: 'emp-submitter',
+      status: 'ACCOUNTS_APPROVED',
+      totalAmount: 90.0,
+      payableLedgerId: 'ledger-ap',
+      employee: { id: 'emp-submitter', userId: 'user-submitter-99', fullName: 'Jane Submitter' },
+    });
+    (prisma.employee.findFirst as any).mockResolvedValue({
+      id: 'emp-fin',
+      userId: accountsUser.id,
+      companyId,
+    });
+    (prisma.fiscalPeriod.findFirst as any).mockResolvedValue({
+      id: 'p-1',
+      status: 'OPEN',
+      isLocked: false,
+    });
+    (prisma.accountLedger.findFirst as any).mockResolvedValue(null);
+
+    await expect(
+      ExpenseClaimService.recordPayment(accountsUser, 'claim-no-bank-ledger', {
+        paymentMethod: 'CASH',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: expect.stringContaining('No active Bank or Cash ASSET ledger is configured'),
+    });
+
+    expect(prisma.accountLedger.create).not.toHaveBeenCalled();
+    expect(prisma.accountGroup.create).not.toHaveBeenCalled();
+    expect(JournalService.createJournal).not.toHaveBeenCalled();
+  });
 });
+

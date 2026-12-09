@@ -12,6 +12,7 @@ interface AppLayoutProps {
   setupStatus: SetupStatusResponse | null;
   readiness: DatabaseReadiness | null;
   isHealthLoading: boolean;
+  isPermissionsLoading?: boolean;
   onRefreshHealth: () => void;
   onLogout?: () => void;
   onNavigateToLogin?: () => void;
@@ -26,6 +27,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
   setupStatus,
   readiness,
   isHealthLoading,
+  isPermissionsLoading = false,
   onRefreshHealth,
   onLogout,
   onNavigateToLogin,
@@ -40,6 +42,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         currentUser={currentUser}
         companyProfile={companyProfile}
         isSetupRequired={setupStatus?.isSetupRequired !== false}
+        isPermissionsLoading={isPermissionsLoading}
       />
 
       {/* Main Content Area */}

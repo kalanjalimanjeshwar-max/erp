@@ -509,6 +509,12 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
     });
 
     it('should return 404 when attempting to update or delete another company bank account', async () => {
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          companyBankAccount: prisma.companyBankAccount,
+          paymentVoucher: prisma.paymentVoucher,
+        })
+      );
       vi.spyOn(prisma.companyBankAccount, 'findUnique').mockResolvedValue({
         id: 'acc-company-2',
         companyId: otherCompanyActor.companyId,
@@ -650,7 +656,17 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
   // Requirement 17: Safe deletion
   // --------------------------------------------------------------------------
   describe('Requirement 17: Safe deletion', () => {
+    const stubDeleteTx = () => {
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          companyBankAccount: prisma.companyBankAccount,
+          paymentVoucher: prisma.paymentVoucher,
+        })
+      );
+    };
+
     it('should throw 400 when attempting to delete the default bank account', async () => {
+      stubDeleteTx();
       vi.spyOn(prisma.companyBankAccount, 'findUnique').mockResolvedValue({
         id: 'acc-del-default',
         companyId: mockActor.companyId,
@@ -668,12 +684,14 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
     });
 
     it('should successfully delete non-default account and emit audit log', async () => {
+      stubDeleteTx();
       vi.spyOn(prisma.companyBankAccount, 'findUnique').mockResolvedValue({
         id: 'acc-del-non-default',
         companyId: mockActor.companyId,
         bankName: 'Secondary Bank',
         isDefault: false,
       } as any);
+      vi.spyOn(prisma.paymentVoucher, 'count').mockResolvedValue(0);
 
       const deleteSpy = vi.spyOn(prisma.companyBankAccount, 'delete').mockResolvedValue({} as any);
       const auditSpy = vi.spyOn(AuditService, 'log').mockResolvedValue({} as any);
@@ -686,8 +704,29 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
         expect.objectContaining({
           action: 'COMPANY_BANK_ACCOUNT_DELETE',
           entityId: 'acc-del-non-default',
-        })
+        }),
+        expect.anything()
       );
+    });
+
+    it('should return 409 BANK_ACCOUNT_IN_USE when deleting a bank account referenced by payment vouchers', async () => {
+      stubDeleteTx();
+      vi.spyOn(prisma.companyBankAccount, 'findUnique').mockResolvedValue({
+        id: 'acc-del-in-use',
+        companyId: mockActor.companyId,
+        bankName: 'Used Bank',
+        isDefault: false,
+      } as any);
+      vi.spyOn(prisma.paymentVoucher, 'count').mockResolvedValue(2);
+      const deleteSpy = vi.spyOn(prisma.companyBankAccount, 'delete');
+
+      await expect(
+        CompanyBankAccountService.deleteBankAccount(mockActor, 'acc-del-in-use')
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'BANK_ACCOUNT_IN_USE',
+      });
+      expect(deleteSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -1660,4 +1699,206 @@ describe('Phase 2.3: Company Bank Accounts, AES-256-GCM Encryption & Security', 
       expect(updateCalled).toBe(false); // Database write was NOT executed
     });
   });
+
+  // --------------------------------------------------------------------------
+  // Phase 1 Accounting Integrity (Workstream F): Many-to-One GL Ledger Mapping
+  // --------------------------------------------------------------------------
+  describe('Phase 1 Workstream F: CompanyBankAccount to GL AccountLedger Mapping', () => {
+    it('allows multiple CompanyBankAccount records to map to the same active Cash/Bank ASSET ledger', async () => {
+      const sharedLedgerId = 'ledger-asset-bank-shared';
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue({
+        id: sharedLedgerId,
+        companyId: mockActor.companyId,
+        code: '1020',
+        name: 'Operating Bank Account',
+        isActive: true,
+        group: { rootType: 'ASSET', name: 'Cash & Bank' },
+      } as any);
+      vi.spyOn(AuditService, 'log').mockResolvedValue({} as any);
+
+      let counter = 0;
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          companyBankAccount: {
+            updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+            create: vi.fn().mockImplementation((args: any) => {
+              counter += 1;
+              return {
+                ...args.data,
+                id: `bank-shared-${counter}`,
+                ledger: { id: sharedLedgerId, code: '1020', name: 'Operating Bank Account', isActive: true },
+                createdAt: new Date(),
+                updatedAt: new Date(),
+              };
+            }),
+          },
+        })
+      );
+
+      const first = await CompanyBankAccountService.createBankAccount(mockActor, {
+        bankName: 'HDFC Primary',
+        accountHolderName: 'Core Corp',
+        accountNumber: '111122223333',
+        currency: 'USD',
+        ledgerId: sharedLedgerId,
+      });
+      const second = await CompanyBankAccountService.createBankAccount(mockActor, {
+        bankName: 'HDFC Payroll Sub-Account',
+        accountHolderName: 'Core Corp',
+        accountNumber: '444455556666',
+        currency: 'USD',
+        ledgerId: sharedLedgerId,
+      });
+
+      expect(first.ledgerId).toBe(sharedLedgerId);
+      expect(first.ledgerCode).toBe('1020');
+      expect(first.ledgerName).toBe('Operating Bank Account');
+      expect(second.ledgerId).toBe(sharedLedgerId);
+      expect(second.ledgerName).toBe('Operating Bank Account');
+    });
+
+    it('rejects non-ASSET, inactive, receivable/debtor, or cross-tenant ledgerId with 400', async () => {
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          accountLedger: prisma.accountLedger,
+          companyBankAccount: prisma.companyBankAccount,
+          customer: { findFirst: vi.fn().mockResolvedValue(null) },
+        })
+      );
+      // 1. Not found / cross-tenant
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValueOnce(null as any);
+      await expect(
+        CompanyBankAccountService.createBankAccount(mockActor, {
+          bankName: 'Test Bank',
+          accountHolderName: 'Core Corp',
+          accountNumber: '12345678',
+          currency: 'USD',
+          ledgerId: 'other-tenant-ledger',
+        })
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('not found') });
+
+      // 2. Inactive ledger
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValueOnce({
+        id: 'ledger-inactive',
+        companyId: mockActor.companyId,
+        name: 'Closed Bank Ledger',
+        isActive: false,
+        group: { rootType: 'ASSET', name: 'Bank Accounts' },
+      } as any);
+      await expect(
+        CompanyBankAccountService.createBankAccount(mockActor, {
+          bankName: 'Test Bank',
+          accountHolderName: 'Core Corp',
+          accountNumber: '12345678',
+          currency: 'USD',
+          ledgerId: 'ledger-inactive',
+        })
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('is inactive') });
+
+      // 3. Non-ASSET ledger (EXPENSE)
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValueOnce({
+        id: 'ledger-expense',
+        companyId: mockActor.companyId,
+        name: 'Office Supplies',
+        isActive: true,
+        group: { rootType: 'EXPENSE', name: 'Operating Expenses' },
+      } as any);
+      await expect(
+        CompanyBankAccountService.createBankAccount(mockActor, {
+          bankName: 'Test Bank',
+          accountHolderName: 'Core Corp',
+          accountNumber: '12345678',
+          currency: 'USD',
+          ledgerId: 'ledger-expense',
+        })
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('active ASSET') });
+
+      // 4. Receivable / Debtor ASSET ledger rejected
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValueOnce({
+        id: 'ledger-ar',
+        companyId: mockActor.companyId,
+        name: 'Accounts Receivable',
+        isActive: true,
+        group: { rootType: 'ASSET', name: 'Sundry Debtors' },
+      } as any);
+      await expect(
+        CompanyBankAccountService.createBankAccount(mockActor, {
+          bankName: 'Test Bank',
+          accountHolderName: 'Core Corp',
+          accountNumber: '12345678',
+          currency: 'USD',
+          ledgerId: 'ledger-ar',
+        })
+      ).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('receivable/debtor') });
+    });
+
+    it('updates and clears ledgerId on updateBankAccount with audit metadata', async () => {
+      const existingRecord = {
+        id: 'bank-update-1',
+        companyId: mockActor.companyId,
+        bankName: 'Treasury Bank',
+        accountHolderName: 'Core Corp',
+        accountNumber: EncryptionService.encrypt('9988776655')!,
+        isDefault: false,
+        isActive: true,
+        ledgerId: null,
+        showOnInvoices: true,
+        showOnQuotations: false,
+        currency: 'USD',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      vi.spyOn(prisma.companyBankAccount, 'findUnique').mockResolvedValue(existingRecord as any);
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue({
+        id: 'ledger-bank-new',
+        companyId: mockActor.companyId,
+        code: '1025',
+        name: 'Treasury Checking GL',
+        isActive: true,
+        group: { rootType: 'ASSET', name: 'Bank Accounts' },
+      } as any);
+      const auditSpy = vi.spyOn(AuditService, 'log').mockResolvedValue({} as any);
+
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          accountLedger: prisma.accountLedger,
+          customer: { findFirst: vi.fn().mockResolvedValue(null) },
+          paymentVoucher: { count: vi.fn().mockResolvedValue(0) },
+          companyBankAccount: {
+            findUnique: vi.fn().mockResolvedValue(existingRecord),
+            findMany: vi.fn().mockResolvedValue([]),
+            updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+            update: vi.fn().mockImplementation((args: any) => ({
+              ...existingRecord,
+              ...args.data,
+              ledger: args.data.ledgerId
+                ? { id: args.data.ledgerId, code: '1025', name: 'Treasury Checking GL', isActive: true }
+                : null,
+            })),
+          },
+        })
+      );
+
+      const mapped = await CompanyBankAccountService.updateBankAccount(mockActor, 'bank-update-1', {
+        ledgerId: 'ledger-bank-new',
+      });
+      expect(mapped.ledgerId).toBe('ledger-bank-new');
+      expect(mapped.ledgerCode).toBe('1025');
+      expect(mapped.ledgerName).toBe('Treasury Checking GL');
+      expect(auditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'COMPANY_BANK_ACCOUNT_UPDATE',
+          details: expect.objectContaining({ ledgerId: 'ledger-bank-new' }),
+        }),
+        expect.anything()
+      );
+
+      const cleared = await CompanyBankAccountService.updateBankAccount(mockActor, 'bank-update-1', {
+        ledgerId: null,
+      });
+      expect(cleared.ledgerId).toBeNull();
+      expect(cleared.ledgerName).toBeNull();
+    });
+  });
 });
+

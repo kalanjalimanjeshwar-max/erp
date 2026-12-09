@@ -33,6 +33,13 @@ import {
   toNullablePolicyNumber,
 } from './work-policy.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
+import {
+  executeInPgSavepoint,
+  isPgUniqueViolation,
+  isRetryablePgTransactionError,
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 
 const VALID_EMPLOYEE_STATUSES: EmployeeStatus[] = ['ACTIVE', 'INACTIVE', 'EXITED'];
 
@@ -1156,9 +1163,261 @@ export class EmployeeService {
   }
 
   /**
-   * Links or creates an accounting ledger for an employee
-   * Enforces 1-to-1 company-scoped employee-ledger relationship
-   * CRITICAL: Does NOT create journal entries
+   * Deterministically selects an Employee/Payroll LIABILITY AccountGroup when `createLedger: true`
+   * is called without an explicit `groupId` (RE-AUDIT-5D).
+   * Excludes Tax, Statutory, Loan, Borrowing, Deferred, and Deposit liability groups and
+   * fails closed (returns null -> 400 MISSING_LIABILITY_GROUP) rather than silently attaching
+   * an employee payable subledger to an unrelated liability group.
+   */
+  private static selectDefaultEmployeeLiabilityGroup(
+    candidates: any[],
+    companyId: string
+  ): {
+    id: string;
+    companyId: string;
+    code: string;
+    name: string;
+    rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+  } | null {
+    const employeePayrollGroupPattern =
+      /\b(?:employee(?:s)?|payroll|staff|salar(?:y|ies)|wages?)\b/i;
+    const excludedLiabilityGroupPattern =
+      /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|statutory|loan(?:s)?|borrowing(?:s)?|mortgage|deferred|unearned|deposit(?:s)?|customer)\b/i;
+
+    const sortedValid = (candidates || [])
+      .filter(
+        (g) =>
+          g &&
+          g.rootType === 'LIABILITY' &&
+          (g.companyId === undefined || g.companyId === companyId)
+      )
+      .sort((a, b) => {
+        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+        if (codeCmp !== 0) return codeCmp;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+    const matched = sortedValid.find((g) => {
+      const name = typeof g.name === 'string' ? g.name.trim() : '';
+      return employeePayrollGroupPattern.test(name) && !excludedLiabilityGroupPattern.test(name);
+    });
+
+    return matched || null;
+  }
+
+  /**
+   * Matches shared company-wide control payable / statutory / loan liability ledger names
+   * that must never be exclusively bound to a single employee subledger.
+   */
+  private static readonly SHARED_CONTROL_PAYABLE_LEDGER_NAME_PATTERNS: ReadonlyArray<RegExp> = [
+    /\b(?:accounts?\s+payable|trade\s+payables?|supplier\s+payables?|vendor\s+payables?|purchase\s+payables?)\b/i,
+    /\b(?:employee\s+)?(?:expense\s+)?reimbursements?\s+payable\b/i,
+    /\b(?:payroll|salaries|wages)\s+payables?\b/i,
+    /^(?:company\s+|general\s+|accrued\s+|net\s+)?(?:payroll|salar(?:y|ies)|wages?)\s+payables?(?:\s+(?:control|account|ledger))?$/i,
+    /\b(?:employee|payroll|staff)\s+payables?\s+control\b/i,
+    /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|withholding|statutory|social\s+security|provident\s+fund|pf|esi|loan(?:s)?|borrowing(?:s)?|mortgage|deferred\s+revenue|unearned|customer\s+(?:deposit|advance)s?|security\s+deposit)\b/i,
+  ];
+
+  private static isSharedControlPayableLedgerName(ledgerName: string | null | undefined): boolean {
+    if (!ledgerName) return false;
+    const trimmed = ledgerName.trim();
+    if (!trimmed) return false;
+    return this.SHARED_CONTROL_PAYABLE_LEDGER_NAME_PATTERNS.some((pattern) => pattern.test(trimmed));
+  }
+
+  /**
+   * Validates that an AccountLedger is eligible to be linked as an Employee Payable subledger.
+   */
+  private static validateEmployeePayableLedgerState(
+    ledger: any,
+    companyId: string,
+    employeeId: string,
+    options?: { configuredPayrollPayableLedgerId?: string | null }
+  ): void {
+    if (!ledger || (ledger.companyId !== undefined && ledger.companyId !== companyId)) {
+      const err = new Error('Specified ledger is invalid or belongs to another company.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER';
+      throw err;
+    }
+
+    if (!ledger.isActive) {
+      const err = new Error('Cannot link to an inactive accounting ledger.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INACTIVE_EMPLOYEE_LEDGER';
+      throw err;
+    }
+
+    if (ledger.employeeId && ledger.employeeId !== employeeId) {
+      const err = new Error('This ledger is already linked to another employee.');
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_ALREADY_LINKED';
+      throw err;
+    }
+
+    const ledgerRootType = ledger.group?.rootType;
+    if (ledgerRootType !== 'LIABILITY') {
+      const err = new Error(
+        `Employee payable ledger "${ledger.name}" must belong to a LIABILITY account group (found ${ledgerRootType || 'UNKNOWN'}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER_ROOT_TYPE';
+      throw err;
+    }
+
+    const ledgerClassification = ledger.paymentClassification;
+    if (
+      ledgerClassification !== null &&
+      ledgerClassification !== undefined &&
+      ledgerClassification !== 'EMPLOYEE_PAYABLE'
+    ) {
+      const err = new Error(
+        `Ledger "${ledger.name}" has incompatible payment classification "${ledgerClassification}" and cannot be linked as an employee payable ledger.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'INVALID_EMPLOYEE_LEDGER_CLASSIFICATION';
+      throw err;
+    }
+
+    if (
+      options?.configuredPayrollPayableLedgerId &&
+      ledger.id === options.configuredPayrollPayableLedgerId
+    ) {
+      const err = new Error(
+        `Ledger "${ledger.name}" is configured as the company-wide Payroll Payable control ledger (PAYROLL_PAYABLE_LEDGER_ID) and cannot be linked exclusively to an individual employee.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'SHARED_CONTROL_LEDGER_NOT_ALLOWED';
+      throw err;
+    }
+
+    if (this.isSharedControlPayableLedgerName(ledger.name)) {
+      const err = new Error(
+        `Ledger "${ledger.name}" is a shared control payable ledger and cannot be linked exclusively to an individual employee.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'SHARED_CONTROL_LEDGER_NOT_ALLOWED';
+      throw err;
+    }
+  }
+
+  /**
+   * Transaction-scoped check ensuring the locked target AccountLedger is not:
+   * - Configured as CompanySetting.PAYROLL_PAYABLE_LEDGER_ID
+   * - Referenced by another employee's non-cancelled Expense Claims or Payslips
+   * Runs strictly AFTER `AccountLedger FOR UPDATE` without acquiring additional table locks.
+   */
+  private static async loadConfiguredPayrollPayableLedgerId(
+    tx: any,
+    companyId: string
+  ): Promise<string | null> {
+    if (typeof tx?.companySetting?.findUnique === 'function') {
+      const setting = await tx.companySetting.findUnique({
+        where: {
+          companyId_key: {
+            companyId,
+            key: 'PAYROLL_PAYABLE_LEDGER_ID',
+          },
+        },
+        select: { value: true },
+      });
+      return setting?.value ? String(setting.value).trim() : null;
+    }
+    if (typeof tx?.companySetting?.findFirst === 'function') {
+      const setting = await tx.companySetting.findFirst({
+        where: {
+          companyId,
+          key: 'PAYROLL_PAYABLE_LEDGER_ID',
+        },
+        select: { value: true },
+      });
+      return setting?.value ? String(setting.value).trim() : null;
+    }
+    return null;
+  }
+
+  private static async assertLedgerNotReferencedByOtherEmployees(
+    tx: any,
+    companyId: string,
+    employeeId: string,
+    ledger: { id: string; name?: string }
+  ): Promise<void> {
+    // AUDIT-2: Guard legacy split-brain records where AccountLedger.employeeId is null
+    // but another Employee row in this company already references the ledger via Employee.ledgerId.
+    if (typeof tx?.employee?.findFirst === 'function') {
+      const otherLinkedEmployee = await tx.employee.findFirst({
+        where: {
+          companyId,
+          ledgerId: ledger.id,
+          id: { not: employeeId },
+        },
+        select: { id: true, fullName: true, employeeCode: true },
+      });
+      if (otherLinkedEmployee) {
+        const empLabel = otherLinkedEmployee.employeeCode
+          ? `${otherLinkedEmployee.fullName} (${otherLinkedEmployee.employeeCode})`
+          : otherLinkedEmployee.fullName || otherLinkedEmployee.id;
+        const err = new Error(
+          `Ledger "${ledger.name || ledger.id}" is already linked to another employee (${empLabel}).`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_ALREADY_LINKED';
+        throw err;
+      }
+    }
+
+    if (typeof tx?.expenseClaim?.findFirst === 'function') {
+      const otherEmployeeClaim = await tx.expenseClaim.findFirst({
+        where: {
+          companyId,
+          payableLedgerId: ledger.id,
+          employeeId: { not: employeeId },
+          status: { notIn: ['REJECTED', 'CANCELLED'] },
+        },
+        select: { id: true, claimNumber: true },
+      });
+      if (otherEmployeeClaim) {
+        const err = new Error(
+          `Ledger "${ledger.name || ledger.id}" is referenced by another employee's expense claim (${otherEmployeeClaim.claimNumber || otherEmployeeClaim.id}) and cannot be bound exclusively to this employee.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code =
+          'EMPLOYEE_LEDGER_SHARED_WITH_OTHER_EMPLOYEES';
+        throw err;
+      }
+    }
+
+    if (typeof tx?.payslip?.findFirst === 'function') {
+      const otherEmployeePayslip = await tx.payslip.findFirst({
+        where: {
+          companyId,
+          ledgerId: ledger.id,
+          employeeId: { not: employeeId },
+          status: { not: 'CANCELLED' },
+        },
+        select: { id: true },
+      });
+      if (otherEmployeePayslip) {
+        const err = new Error(
+          `Ledger "${ledger.name || ledger.id}" is referenced by another employee's payslip and cannot be bound exclusively to this employee.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code =
+          'EMPLOYEE_LEDGER_SHARED_WITH_OTHER_EMPLOYEES';
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Links or creates an accounting ledger for an employee atomically inside a single transaction.
+   * Enforces 1-to-1 company-scoped employee-ledger relationship under AccountLedger FOR UPDATE
+   * locking, deterministic Employee/Payroll LIABILITY group selection, shared control ledger
+   * protection, savepoint-safe P2002 recovery, conditional update guards, and in-transaction
+   * AuditService logging (NEW-10 & RE-AUDIT-5).
+   * CRITICAL: Does NOT create journal entries, never mutates existing ledger groupId or
+   * classification, and never silently unlinks an employee's already-linked ledger.
    */
   static async linkEmployeeLedger(
     actor: AuthUser,
@@ -1166,142 +1425,408 @@ export class EmployeeService {
     input: LinkEmployeeLedgerRequest,
     correlationId?: string
   ): Promise<EmployeeItem> {
-    const employee = await prisma.employee.findUnique({
-      where: { id: employeeId },
-      include: { ledger: true },
-    });
-
-    if (!employee || employee.companyId !== actor.companyId) {
-      const err = new Error('Employee not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    let targetLedgerId: string;
-
-    if (input.createLedger) {
-      // Find or require appropriate group
-      let groupId = input.groupId;
-      let resolvedGroup: { id: string; companyId: string; code: string; name: string; rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE' } | null = null;
-      if (!groupId) {
-        // Find existing "Payroll" or "Employees" or "Current Liabilities" group
-        const group = await prisma.accountGroup.findFirst({
-          where: {
-            companyId: actor.companyId,
-            OR: [
-              { name: { contains: 'Employee', mode: 'insensitive' } },
-              { name: { contains: 'Payroll', mode: 'insensitive' } },
-              { rootType: 'LIABILITY' },
-            ],
-          },
-        });
-        if (group) {
-          groupId = group.id;
-          resolvedGroup = group;
-        }
-      } else if (typeof prisma.accountGroup?.findUnique === 'function') {
-        const group = await prisma.accountGroup.findUnique({
-          where: { id: groupId },
-        });
-        if (!group || group.companyId !== actor.companyId) {
-          const err = new Error('Target account group not found in this company.');
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-        resolvedGroup = group;
-      }
-
-      if (!groupId) {
-        const err = new Error(
-          'Missing accounting configuration: Please create or select an Account Group under Liabilities or Expenses before creating an employee ledger.'
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      const ledgerName = `${employee.fullName} (${employee.employeeCode})`;
-      const ledgerCode = `EMP-${employee.employeeCode}`;
-
-      // Check duplicate ledger name or code
-      const duplicate = await prisma.accountLedger.findFirst({
-        where: {
-          companyId: actor.companyId,
-          OR: [{ name: ledgerName }, { code: ledgerCode }],
-        },
-      });
-
-      if (duplicate) {
-        targetLedgerId = duplicate.id;
-      } else {
-        const derivedNature = resolvedGroup ? getDefaultAccountNature(resolvedGroup) : 'CREDIT';
-        const newLedger = await prisma.accountLedger.create({
-          data: {
-            companyId: actor.companyId,
-            groupId,
-            code: ledgerCode,
-            name: ledgerName,
-            description: `Employee ledger for ${employee.fullName} (${employee.employeeCode})`,
-            isActive: true,
-            openingBalance: new Decimal(0),
-            openingBalanceType: derivedNature,
-            employeeId: employee.id,
-          },
-        });
-        targetLedgerId = newLedger.id;
-      }
-    } else if (input.ledgerId) {
-      const ledger = await prisma.accountLedger.findUnique({
-        where: { id: input.ledgerId },
-      });
-
-      if (!ledger || ledger.companyId !== actor.companyId) {
-        const err = new Error('Specified ledger is invalid or belongs to another company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (!ledger.isActive) {
-        const err = new Error('Cannot link to an inactive accounting ledger.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // Check if ledger is already linked to another employee
-      if (ledger.employeeId && ledger.employeeId !== employee.id) {
-        const err = new Error('This ledger is already linked to another employee.');
-        (err as { statusCode?: number }).statusCode = 409;
-        throw err;
-      }
-
-      targetLedgerId = ledger.id;
-    } else {
+    if (!input || (!input.createLedger && !input.ledgerId)) {
       const err = new Error('Please specify a ledgerId or request createLedger: true.');
-      (err as { statusCode?: number }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER_REQUEST';
       throw err;
     }
 
-    // Atomically link both sides
-    await prisma.$transaction(async (tx) => {
-      await tx.employee.update({
-        where: { id: employeeId },
-        data: { ledgerId: targetLedgerId },
-      });
+    if (input.ledgerId !== undefined && input.ledgerId !== null && typeof input.ledgerId !== 'string') {
+      const err = new Error('ledgerId must be a valid ledger ID string.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER';
+      throw err;
+    }
 
-      await tx.accountLedger.update({
-        where: { id: targetLedgerId },
-        data: { employeeId: employee.id },
-      });
-    });
+    if (input.groupId !== undefined && input.groupId !== null && typeof input.groupId !== 'string') {
+      const err = new Error('groupId must be a valid account group ID string.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER_GROUP';
+      throw err;
+    }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId || actor.id,
-      action: 'EMPLOYEE_LEDGER_LINK',
-      entity: 'Employee',
-      entityId: employeeId,
-      correlationId,
-      details: { ledgerId: targetLedgerId },
-    });
+    try {
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          const employeeDelegate =
+            typeof tx?.employee?.findUnique === 'function' ? tx.employee : prisma.employee;
+          const groupDelegate =
+            typeof tx?.accountGroup?.findMany === 'function' ||
+            typeof tx?.accountGroup?.findUnique === 'function' ||
+            typeof tx?.accountGroup?.findFirst === 'function'
+              ? tx.accountGroup
+              : prisma.accountGroup;
+          const ledgerDelegate =
+            typeof tx?.accountLedger?.findFirst === 'function' ||
+            typeof tx?.accountLedger?.findUnique === 'function' ||
+            typeof tx?.accountLedger?.create === 'function'
+              ? tx.accountLedger
+              : prisma.accountLedger;
+
+          // Canonical parent-before-ledger lock order (AUDIT-2):
+          // Level 1: Employee FOR UPDATE -> Level 2: AccountLedger FOR UPDATE
+          await lockAccountingRowForUpdate(tx, 'Employee', actor.companyId, employeeId);
+
+          const employee = await employeeDelegate.findUnique({
+            where: { id: employeeId },
+            include: { ledger: true },
+          });
+
+          if (!employee || employee.companyId !== actor.companyId) {
+            const err = new Error('Employee not found in this company.');
+            (err as { statusCode?: number; code?: string }).statusCode = 404;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_NOT_FOUND';
+            throw err;
+          }
+
+          let targetLedgerId: string;
+          let createdLedger = false;
+
+          if (input.createLedger) {
+            // Deterministic business rule: an already-linked employee cannot be silently
+            // re-linked or assigned a second subledger without an explicit unlink workflow.
+            if (employee.ledgerId) {
+              const err = new Error(
+                `Employee "${employee.fullName}" already has a linked payable ledger (${employee.ledgerId}). Unlinking or re-linking an existing employee ledger is not supported automatically.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
+              throw err;
+            }
+
+            const requestedGroupId =
+              typeof input.groupId === 'string' ? input.groupId.trim() : '';
+            let resolvedGroup: {
+              id: string;
+              companyId: string;
+              code: string;
+              name: string;
+              rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+            } | null = null;
+
+            if (requestedGroupId) {
+              const group =
+                typeof groupDelegate?.findUnique === 'function'
+                  ? await groupDelegate.findUnique({
+                      where: { id: requestedGroupId },
+                    })
+                  : typeof groupDelegate?.findFirst === 'function'
+                    ? await groupDelegate.findFirst({
+                        where: { id: requestedGroupId, companyId: actor.companyId },
+                      })
+                    : null;
+
+              if (!group || group.companyId !== actor.companyId) {
+                const err = new Error('Target account group not found in this company.');
+                (err as { statusCode?: number; code?: string }).statusCode = 400;
+                (err as { statusCode?: number; code?: string }).code =
+                  'INVALID_EMPLOYEE_LEDGER_GROUP';
+                throw err;
+              }
+              if (group.rootType !== 'LIABILITY') {
+                const err = new Error(
+                  `Employee payable ledger must belong to a LIABILITY account group (found ${group.rootType}).`
+                );
+                (err as { statusCode?: number; code?: string }).statusCode = 400;
+                (err as { statusCode?: number; code?: string }).code =
+                  'INVALID_EMPLOYEE_LEDGER_GROUP';
+                throw err;
+              }
+              resolvedGroup = group;
+            } else {
+              // Deterministic Employee/Payroll LIABILITY group lookup (RE-AUDIT-5D)
+              let candidateGroups: any[] = [];
+              if (typeof groupDelegate?.findMany === 'function') {
+                const rows = await groupDelegate.findMany({
+                  where: {
+                    companyId: actor.companyId,
+                    rootType: 'LIABILITY',
+                  },
+                  orderBy: [{ code: 'asc' }, { name: 'asc' }],
+                });
+                if (Array.isArray(rows)) {
+                  candidateGroups = rows;
+                }
+              } else if (typeof groupDelegate?.findFirst === 'function') {
+                const single = await groupDelegate.findFirst({
+                  where: {
+                    companyId: actor.companyId,
+                    rootType: 'LIABILITY',
+                  },
+                });
+                if (single) {
+                  candidateGroups = [single];
+                }
+              }
+
+              resolvedGroup = this.selectDefaultEmployeeLiabilityGroup(
+                candidateGroups,
+                actor.companyId
+              );
+            }
+
+            if (!resolvedGroup || resolvedGroup.rootType !== 'LIABILITY') {
+              const err = new Error(
+                'Missing accounting configuration: No Employee/Payroll LIABILITY Account Group was found. Please create an Employee/Payroll LIABILITY group (e.g. "Employees & Payroll") or explicitly specify a LIABILITY groupId.'
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'MISSING_LIABILITY_GROUP';
+              throw err;
+            }
+
+            const ledgerName = `${employee.fullName} (${employee.employeeCode})`;
+            const ledgerCode = `EMP-${employee.employeeCode}`;
+
+            const duplicate =
+              typeof ledgerDelegate?.findFirst === 'function'
+                ? await ledgerDelegate.findFirst({
+                    where: {
+                      companyId: actor.companyId,
+                      OR: [{ name: ledgerName }, { code: ledgerCode }],
+                    },
+                    include: { group: { select: { rootType: true } } },
+                  })
+                : null;
+
+            if (duplicate) {
+              this.validateEmployeePayableLedgerState(duplicate, actor.companyId, employee.id);
+              targetLedgerId = duplicate.id;
+            } else {
+              const derivedNature = getDefaultAccountNature(resolvedGroup);
+              const baseCurrency = await CompanyService.getBaseCurrency(
+                actor.companyId,
+                typeof tx?.company?.findUnique === 'function' ? tx : prisma
+              );
+              const createWork = () =>
+                ledgerDelegate.create({
+                  data: {
+                    companyId: actor.companyId,
+                    groupId: resolvedGroup!.id,
+                    code: ledgerCode,
+                    name: ledgerName,
+                    description: `Employee ledger for ${employee.fullName} (${employee.employeeCode})`,
+                    currency: baseCurrency,
+                    isActive: true,
+                    openingBalance: new Decimal(0),
+                    openingBalanceType: derivedNature,
+                    paymentClassification: 'EMPLOYEE_PAYABLE',
+                    employeeId: employee.id,
+                  },
+                });
+
+              // AUDIT-1: Always execute createWork via executeInPgSavepoint inside tx so a
+              // transaction client without $executeRawUnsafe returns rolledBack: false and
+              // never issues follow-up queries on a potentially aborted PostgreSQL transaction (25P02).
+              const outcome = await executeInPgSavepoint(
+                tx,
+                'sp_employee_ledger_create',
+                createWork
+              );
+              if (outcome.ok) {
+                targetLedgerId = outcome.value.id;
+                createdLedger = true;
+              } else {
+                if (
+                  isRetryablePgTransactionError(outcome.error) ||
+                  !isPgUniqueViolation(outcome.error) ||
+                  !outcome.rolledBack
+                ) {
+                  throw outcome.error;
+                }
+                const recovered =
+                  typeof ledgerDelegate?.findFirst === 'function'
+                    ? await ledgerDelegate.findFirst({
+                        where: {
+                          companyId: actor.companyId,
+                          OR: [{ name: ledgerName }, { code: ledgerCode }],
+                        },
+                        include: { group: { select: { rootType: true } } },
+                      })
+                    : null;
+                if (!recovered) {
+                  throw outcome.error;
+                }
+                targetLedgerId = recovered.id;
+              }
+            }
+          } else {
+            const trimmedLedgerId = typeof input.ledgerId === 'string' ? input.ledgerId.trim() : '';
+            if (!trimmedLedgerId) {
+              const err = new Error('Please specify a valid ledgerId or request createLedger: true.');
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER';
+              throw err;
+            }
+
+            // Deterministic business rule: reject re-linking an already-linked employee to a different ledger
+            // rather than falling through to AccountLedger @@unique([companyId, employeeId]).
+            if (employee.ledgerId && employee.ledgerId !== trimmedLedgerId) {
+              const err = new Error(
+                `Employee "${employee.fullName}" is already linked to payable ledger (${employee.ledgerId}). Unlinking or re-linking an existing employee ledger is not supported automatically.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
+              throw err;
+            }
+
+            targetLedgerId = trimmedLedgerId;
+          }
+
+          // Canonical row lock on AccountLedger BEFORE authoritative revalidation and linking (RE-AUDIT-5B)
+          await lockAccountingRowForUpdate(tx, 'AccountLedger', actor.companyId, targetLedgerId);
+
+          const lockedLedger =
+            typeof ledgerDelegate?.findFirst === 'function'
+              ? await ledgerDelegate.findFirst({
+                  where: { id: targetLedgerId, companyId: actor.companyId },
+                  include: { group: { select: { rootType: true } } },
+                })
+              : typeof ledgerDelegate?.findUnique === 'function'
+                ? await ledgerDelegate.findUnique({
+                    where: { id: targetLedgerId },
+                    include: { group: { select: { rootType: true } } },
+                  })
+                : null;
+
+          const configuredPayrollPayableLedgerId = await this.loadConfiguredPayrollPayableLedgerId(
+            tx,
+            actor.companyId
+          );
+          this.validateEmployeePayableLedgerState(lockedLedger, actor.companyId, employee.id, {
+            configuredPayrollPayableLedgerId,
+          });
+          await this.assertLedgerNotReferencedByOtherEmployees(
+            tx,
+            actor.companyId,
+            employee.id,
+            lockedLedger
+          );
+
+          // Conditional tenant-scoped update prevents silently overwriting another employee's link
+          if (typeof tx?.accountLedger?.updateMany === 'function') {
+            const ledgerBind = await tx.accountLedger.updateMany({
+              where: {
+                id: targetLedgerId,
+                companyId: actor.companyId,
+                isActive: true,
+                OR: [{ employeeId: null }, { employeeId: employee.id }],
+              },
+              data: { employeeId: employee.id },
+            });
+            if (ledgerBind.count !== 1) {
+              const err = new Error(
+                'Ledger could not be linked because it was modified concurrently or linked to another employee.'
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code =
+                'EMPLOYEE_LEDGER_LINK_CONFLICT';
+              throw err;
+            }
+          } else {
+            await tx.accountLedger.update({
+              where: { id: targetLedgerId },
+              data: { employeeId: employee.id },
+            });
+          }
+
+          if (typeof tx?.employee?.updateMany === 'function') {
+            const empUpdate = await tx.employee.updateMany({
+              where: {
+                id: employeeId,
+                companyId: actor.companyId,
+                OR: [{ ledgerId: null }, { ledgerId: targetLedgerId }],
+              },
+              data: { ledgerId: targetLedgerId },
+            });
+            if (empUpdate.count !== 1) {
+              const latestEmployee = await employeeDelegate.findUnique({
+                where: { id: employeeId },
+                select: { id: true, companyId: true, ledgerId: true },
+              });
+              if (
+                latestEmployee &&
+                latestEmployee.companyId === actor.companyId &&
+                latestEmployee.ledgerId &&
+                latestEmployee.ledgerId !== targetLedgerId
+              ) {
+                const err = new Error(
+                  `Employee "${employee.fullName}" is already linked to another payable ledger (${latestEmployee.ledgerId}). Unlinking or re-linking an existing employee ledger is not supported automatically.`
+                );
+                (err as { statusCode?: number; code?: string }).statusCode = 409;
+                (err as { statusCode?: number; code?: string }).code =
+                  'EMPLOYEE_ALREADY_HAS_LEDGER';
+                throw err;
+              }
+              const err = new Error('Employee not found in this company.');
+              (err as { statusCode?: number; code?: string }).statusCode = 404;
+              (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_NOT_FOUND';
+              throw err;
+            }
+          } else {
+            await tx.employee.update({
+              where: { id: employeeId },
+              data: { ledgerId: targetLedgerId },
+            });
+          }
+
+          // Atomic in-transaction audit log (RE-AUDIT-5A)
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actor.userId || actor.id,
+              action: 'EMPLOYEE_LEDGER_LINK',
+              entity: 'Employee',
+              entityId: employeeId,
+              correlationId,
+              details: { ledgerId: targetLedgerId, createdLedger },
+            },
+            tx
+          );
+        })
+      );
+    } catch (err: any) {
+      if (isRetryablePgTransactionError(err)) {
+        const conflictErr = new Error(
+          'A concurrent transaction modified the employee ledger mapping. Please refresh and retry.'
+        );
+        (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (conflictErr as { statusCode?: number; code?: string }).code =
+          'CONCURRENT_TRANSACTION_CONFLICT';
+        throw conflictErr;
+      }
+      if (isPgUniqueViolation(err)) {
+        const targetMeta = Array.isArray(err?.meta?.target)
+          ? err.meta.target.join(',').toLowerCase()
+          : String(err?.meta?.target || err?.message || '').toLowerCase();
+        if (targetMeta.includes('ledgerid')) {
+          const linkedErr = new Error(
+            'This payable ledger is already linked to another employee.'
+          );
+          (linkedErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (linkedErr as { statusCode?: number; code?: string }).code =
+            'EMPLOYEE_LEDGER_ALREADY_LINKED';
+          throw linkedErr;
+        }
+        if (targetMeta.includes('employeeid')) {
+          const empErr = new Error(
+            'This employee is already linked to a payable ledger.'
+          );
+          (empErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (empErr as { statusCode?: number; code?: string }).code =
+            'EMPLOYEE_ALREADY_HAS_LEDGER';
+          throw empErr;
+        }
+        const conflictErr = new Error(
+          'Employee ledger link conflicted with an existing unique ledger record. Please refresh and retry.'
+        );
+        (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (conflictErr as { statusCode?: number; code?: string }).code =
+          'EMPLOYEE_LEDGER_LINK_CONFLICT';
+        throw conflictErr;
+      }
+      throw err;
+    }
 
     return this.getEmployeeById(actor.companyId, employeeId);
   }

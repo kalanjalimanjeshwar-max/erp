@@ -222,9 +222,16 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
 
     it('should return complete structured verification steps reflecting actual migration count', () => {
       const expectedMigrations = getExpectedPrismaMigrations();
-      expect(expectedMigrations.length).toBe(17);
+      expect(expectedMigrations.length).toBe(23);
       expect(expectedMigrations).toContain('20261011000000_init');
       expect(expectedMigrations).toContain('20261126000000_attendance_auto_checkout_system_generated');
+      expect(expectedMigrations).toContain('20261206000000_phase1_contra_voucher_enum');
+      expect(expectedMigrations).toContain('20261206010000_phase1_contra_sequence_backfill');
+      expect(expectedMigrations).toContain('20261206020000_phase1_bank_account_gl_ledger_mapping');
+      expect(expectedMigrations).toContain('20261206030000_phase1_critical_integrity_safeguards');
+      expect(expectedMigrations).toContain('20261206040000_phase2_payment_voucher_enums');
+      expect(expectedMigrations).toContain('20261206050000_phase2_payment_voucher_schema');
+      expect([...expectedMigrations].sort()).toEqual(expectedMigrations);
 
       const steps = getStagingVerificationSteps();
       expect(steps.length).toBe(6);
@@ -257,19 +264,19 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
       numeric_scale: c.scale,
     }));
 
-    it('should pass when _prisma_migrations matches all 17 repository migrations cleanly', () => {
+    it('should pass when _prisma_migrations matches all repository migrations cleanly', () => {
       const expected = getExpectedPrismaMigrations();
       const rows: AppliedMigrationRecord[] = expected.map((name) => ({
         migration_name: name,
-        finished_at: new Date('2026-11-26T00:00:00Z'),
+        finished_at: new Date('2026-12-06T05:00:00Z'),
         rolled_back_at: null,
         applied_steps_count: 1,
       }));
 
       const result = validateAppliedMigrations(expected, rows);
       expect(result.valid).toBe(true);
-      expect(result.expectedCount).toBe(17);
-      expect(result.appliedCount).toBe(17);
+      expect(result.expectedCount).toBe(expected.length);
+      expect(result.appliedCount).toBe(expected.length);
       expect(result.missingMigrations).toEqual([]);
       expect(result.unexpectedMigrations).toEqual([]);
       expect(result.failedMigrations).toEqual([]);
@@ -277,30 +284,32 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
 
     it('should fail on wrong migration count / missing migrations', () => {
       const expected = getExpectedPrismaMigrations();
-      const partialRows: AppliedMigrationRecord[] = expected.slice(0, 16).map((name) => ({
-        migration_name: name,
-        finished_at: new Date('2026-11-26T00:00:00Z'),
-        rolled_back_at: null,
-      }));
+      const partialRows: AppliedMigrationRecord[] = expected
+        .slice(0, expected.length - 1)
+        .map((name) => ({
+          migration_name: name,
+          finished_at: new Date('2026-12-06T05:00:00Z'),
+          rolled_back_at: null,
+        }));
 
       const result = validateAppliedMigrations(expected, partialRows);
       expect(result.valid).toBe(false);
-      expect(result.missingMigrations).toEqual(['20261126000000_attendance_auto_checkout_system_generated']);
+      expect(result.missingMigrations).toEqual([expected[expected.length - 1]]);
       expect(result.error).toContain('missing migrations (1)');
-      expect(result.error).toContain('expected 17, found 16');
+      expect(result.error).toContain(`expected ${expected.length}, found ${expected.length - 1}`);
     });
 
     it('should fail on failed/incomplete migrations in _prisma_migrations', () => {
       const expected = getExpectedPrismaMigrations();
       const rows: AppliedMigrationRecord[] = expected.map((name, idx) => ({
         migration_name: name,
-        finished_at: idx === expected.length - 1 ? null : new Date('2026-11-26T00:00:00Z'),
+        finished_at: idx === expected.length - 1 ? null : new Date('2026-12-06T05:00:00Z'),
         rolled_back_at: null,
       }));
 
       const result = validateAppliedMigrations(expected, rows);
       expect(result.valid).toBe(false);
-      expect(result.failedMigrations).toEqual(['20261126000000_attendance_auto_checkout_system_generated']);
+      expect(result.failedMigrations).toEqual([expected[expected.length - 1]]);
       expect(result.error).toContain('failed/incomplete migrations');
     });
 
@@ -715,9 +724,9 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
       const expected = getExpectedPrismaMigrations();
       const inspector = createMockInspector(expected, {
         listAppliedMigrations: vi.fn().mockResolvedValue(
-          expected.slice(0, 16).map((name) => ({
+          expected.slice(0, expected.length - 1).map((name) => ({
             migration_name: name,
-            finished_at: new Date('2026-11-26T00:00:00Z'),
+            finished_at: new Date('2026-12-06T05:00:00Z'),
             rolled_back_at: null,
           }))
         ),
@@ -743,7 +752,7 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
       });
 
       expect(result.exitCode).toBe(1);
-      expect(result.error).toContain('expected 17, found 16');
+      expect(result.error).toContain(`expected ${expected.length}, found ${expected.length - 1}`);
       expect(inspector.disconnectMock).toHaveBeenCalledTimes(1);
       expect(startStagingServer).not.toHaveBeenCalled();
     });

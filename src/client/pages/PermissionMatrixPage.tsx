@@ -29,6 +29,7 @@ const MODULES: { id: AppModule; label: string; desc: string }[] = [
   { id: 'CUSTOMER', label: 'Customer Directory', desc: 'Customer accounts, tax details, and contacts' },
   { id: 'INVOICE', label: 'Sales Invoices', desc: 'Customer billing, invoicing, and revenue posting' },
   { id: 'RECEIPT', label: 'Customer Receipts', desc: 'Payment receipt allocation and settlement' },
+  { id: 'PAYMENT_VOUCHER', label: 'Payment Vouchers', desc: 'General outgoing payments, four-eyes approval, and GL posting' },
   { id: 'EMPLOYEE', label: 'Employee Master', desc: 'Staff records, salary revisions, and user linking' },
   { id: 'DEPARTMENT', label: 'Departments', desc: 'Organizational departments and hierarchy' },
   { id: 'DESIGNATION', label: 'Designations', desc: 'Job titles, ranks, and operational levels' },

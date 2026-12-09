@@ -20,6 +20,21 @@ import { JournalService } from './journal.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
+import {
+  executeInPgSavepoint,
+  isPgUniqueViolation,
+  isRetryablePgTransactionError,
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+  SavepointOutcome,
+} from '../db/tx-safety.js';
+import { CompanyBankAccountService } from './company-bank-account.service.js';
+import {
+  checkLedgerProtectedAsPayrollExpense,
+  evaluatePayrollExpenseProtectionFromContext,
+  loadPayrollExpenseProtectionContext,
+  matchesPayrollExpenseAutoDiscoveryName,
+} from '../accounting/payroll-ledger-guard.js';
 
 export const formatIsoDate = (d: any): string => {
   if (!d) return new Date().toISOString().slice(0, 10);
@@ -114,98 +129,900 @@ export class ExpenseClaimService {
   }
 
   /**
-   * Helper to ensure active default liability and expense ledgers exist
+   * Selects a genuinely unused ledger code across all existing company codes (active, inactive,
+   * and all AccountGroup root types), avoiding silent fallback to an already-occupied code.
    */
-  static async getOrCreateDefaultLedgers(companyId: string, actor: AuthUser) {
-    // 1. Find or create Accounts Payable / Reimbursements Payable liability ledger
-    let payableLedger = await prisma.accountLedger.findFirst({
-      where: {
-        companyId,
-        isActive: true,
-        OR: [
-          { name: { contains: 'Reimbursement', mode: 'insensitive' } },
-          { name: { contains: 'Accounts Payable', mode: 'insensitive' } },
-          { group: { rootType: 'LIABILITY' } },
-        ],
-      },
-      include: { group: true },
-    });
-
-    if (!payableLedger) {
-      // Find liability group
-      let liabilityGroup = await prisma.accountGroup.findFirst({
-        where: { companyId, rootType: 'LIABILITY' },
-      });
-
-      if (!liabilityGroup) {
-        liabilityGroup = await prisma.accountGroup.create({
-          data: {
-            companyId,
-            code: '2100',
-            name: 'Current Liabilities',
-            rootType: 'LIABILITY',
-            isSystem: true,
-          },
-        });
+  private static selectUnusedLedgerCode(
+    usedCodes: Set<string>,
+    preferredCodes: readonly string[],
+    numericRangeStart: number,
+    numericRangeEnd: number,
+    fallbackPrefix: string
+  ): string {
+    const normalizedUsed = new Set<string>();
+    for (const code of usedCodes) {
+      const normalized = code.trim().toUpperCase();
+      if (normalized) {
+        normalizedUsed.add(normalized);
       }
-
-      const baseCurrency = await CompanyService.getBaseCurrency(companyId);
-      payableLedger = await prisma.accountLedger.create({
-        data: {
-          companyId,
-          groupId: liabilityGroup.id,
-          code: '2110',
-          name: 'Employee Reimbursements Payable',
-          description: 'Liabilities for approved employee expense claims awaiting payout',
-          isActive: true,
-          currency: baseCurrency,
-          openingBalanceType: getDefaultAccountNature(liabilityGroup),
-        },
-        include: { group: true },
-      });
     }
 
-    // 2. Find or create default Expense ledger
-    let expenseLedger = await prisma.accountLedger.findFirst({
-      where: {
-        companyId,
-        isActive: true,
-        group: { rootType: 'EXPENSE' },
-      },
-      include: { group: true },
+    for (const candidate of preferredCodes) {
+      if (!normalizedUsed.has(candidate.toUpperCase())) {
+        return candidate;
+      }
+    }
+
+    for (let num = numericRangeStart; num <= numericRangeEnd; num += 1) {
+      const candidate = String(num);
+      if (!normalizedUsed.has(candidate)) {
+        return candidate;
+      }
+    }
+
+    let suffix = 1;
+    while (normalizedUsed.has(`${fallbackPrefix}-${suffix}`.toUpperCase())) {
+      suffix += 1;
+    }
+    return `${fallbackPrefix}-${suffix}`;
+  }
+
+  /**
+   * Loads all AccountLedger codes for a company (including inactive and all root types)
+   * merged with any already-fetched candidate rows.
+   */
+  private static async loadAllCompanyLedgerCodes(
+    companyId: string,
+    seedRows: Array<{ code?: string | null }> = [],
+    txClient: any = prisma
+  ): Promise<Set<string>> {
+    const db = txClient || prisma;
+    const usedCodes = new Set<string>();
+    for (const row of seedRows) {
+      if (typeof row?.code === 'string' && row.code.trim()) {
+        usedCodes.add(row.code.trim().toUpperCase());
+      }
+    }
+
+    if (typeof db?.accountLedger?.findMany === 'function') {
+      const allLedgers = await db.accountLedger.findMany({
+        where: { companyId },
+        select: { code: true },
+      });
+      if (Array.isArray(allLedgers)) {
+        for (const row of allLedgers) {
+          if (typeof row?.code === 'string' && row.code.trim()) {
+            usedCodes.add(row.code.trim().toUpperCase());
+          }
+        }
+      }
+    }
+
+    return usedCodes;
+  }
+
+  /**
+   * Deterministically selects a valid default reimbursement payable LIABILITY ledger
+   * while excluding Payroll Payable, Supplier/Purchase/Employee control payables,
+   * Tax/Statutory/Loan/Deferred/Deposit liabilities, individual employee subledgers,
+   * and inactive or cross-tenant rows (RE-AUDIT-4A).
+   */
+  private static selectDefaultPayableLedger(
+    candidates: any[],
+    companyId: string,
+    configuredPayrollPayableLedgerId: string | null
+  ): any | null {
+    const payrollLiabilityPattern = /\b(?:payroll|salar(?:y|ies)|wages?)\b/i;
+    const supplierOrPurchaseNamePattern = /\b(?:supplier|vendor|purchase|trade|creditors?)\b/i;
+    const excludedControlLiabilityPattern =
+      /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|withholding|statutory|social\s+security|provident\s+fund|pf|esi|loan(?:s)?|borrowing(?:s)?|mortgage|credit\s+line|overdraft|deferred\s+revenue|unearned|customer\s+(?:deposit|advance)s?|security\s+deposit|notes?\s+payable|bonds?\s+payable|debentures?|dividends?\s+payable|lease\s+liabilit(?:y|ies)|pension|gratuity)\b/i;
+
+    const validActiveLiabilities = (candidates || [])
+      .filter((c) => {
+        if (!c || !c.isActive) return false;
+        if (c.companyId !== undefined && c.companyId !== companyId) return false;
+        if (c.group?.rootType !== 'LIABILITY') return false;
+        if (c.employeeId) return false;
+        if (configuredPayrollPayableLedgerId && c.id === configuredPayrollPayableLedgerId) {
+          return false;
+        }
+        const name = typeof c.name === 'string' ? c.name.trim() : '';
+        if (excludedControlLiabilityPattern.test(name)) return false;
+        // Never select supplier, purchase, advance, or expense-classified ledgers as reimbursement payable
+        if (
+          c.paymentClassification === 'SUPPLIER_PAYABLE' ||
+          c.paymentClassification === 'PURCHASE_PAYABLE' ||
+          c.paymentClassification === 'EMPLOYEE_ADVANCE' ||
+          c.paymentClassification === 'VENDOR_ADVANCE' ||
+          c.paymentClassification === 'PURCHASE_DIRECT' ||
+          c.paymentClassification === 'OPERATING_EXPENSE'
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+        if (codeCmp !== 0) return codeCmp;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+    if (validActiveLiabilities.length === 0) {
+      return null;
+    }
+
+    // Priority 1: Exact "Employee Reimbursements Payable" or reimbursement-named LIABILITY
+    const exactReimbursement = validActiveLiabilities.find(
+      (c) =>
+        typeof c.name === 'string' &&
+        c.name.trim().toLowerCase() === 'employee reimbursements payable'
+    );
+    if (exactReimbursement) return exactReimbursement;
+
+    const namedReimbursement = validActiveLiabilities.find(
+      (c) =>
+        typeof c.name === 'string' &&
+        /reimbursement/i.test(c.name) &&
+        !supplierOrPurchaseNamePattern.test(c.name) &&
+        c.paymentClassification !== 'SUPPLIER_PAYABLE' &&
+        c.paymentClassification !== 'PURCHASE_PAYABLE'
+    );
+    if (namedReimbursement) return namedReimbursement;
+
+    // Exclude payroll/salary-named liabilities for lower priorities
+    const nonPayrollLiabilities = validActiveLiabilities.filter((c) => {
+      const name = typeof c.name === 'string' ? c.name.trim() : '';
+      return !payrollLiabilityPattern.test(name);
     });
 
-    if (!expenseLedger) {
-      let expenseGroup = await prisma.accountGroup.findFirst({
-        where: { companyId, rootType: 'EXPENSE' },
+    // Priority 2: Generic Accounts Payable — strictly excluding SUPPLIER_PAYABLE,
+    // PURCHASE_PAYABLE, EMPLOYEE_PAYABLE, and supplier/vendor/purchase/trade-named controls.
+    const accountsPayable = nonPayrollLiabilities.find(
+      (c) =>
+        typeof c.name === 'string' &&
+        /\baccounts?\s+payable\b/i.test(c.name) &&
+        !supplierOrPurchaseNamePattern.test(c.name) &&
+        c.paymentClassification !== 'SUPPLIER_PAYABLE' &&
+        c.paymentClassification !== 'PURCHASE_PAYABLE' &&
+        c.paymentClassification !== 'EMPLOYEE_PAYABLE'
+    );
+    if (accountsPayable) return accountsPayable;
+
+    // Priority 3: Deterministic non-excluded, non-supplier/non-purchase/non-employee LIABILITY fallback
+    const generalFallback = nonPayrollLiabilities.find(
+      (c) =>
+        c.paymentClassification !== 'SUPPLIER_PAYABLE' &&
+        c.paymentClassification !== 'PURCHASE_PAYABLE' &&
+        c.paymentClassification !== 'EMPLOYEE_PAYABLE' &&
+        !supplierOrPurchaseNamePattern.test(typeof c.name === 'string' ? c.name : '')
+    );
+    return generalFallback || null;
+  }
+
+  /**
+   * Loads AccountGroup candidates for a given rootType with deterministic code/name ordering.
+   */
+  private static async loadAccountGroupCandidates(
+    db: any,
+    companyId: string,
+    rootType: 'LIABILITY' | 'EXPENSE'
+  ): Promise<any[]> {
+    if (typeof db?.accountGroup?.findMany === 'function') {
+      const rows = await db.accountGroup.findMany({
+        where: { companyId, rootType },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      });
+      if (Array.isArray(rows)) {
+        return rows;
+      }
+    }
+    if (typeof db?.accountGroup?.findFirst === 'function') {
+      const single = await db.accountGroup.findFirst({
+        where: { companyId, rootType },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      });
+      if (single) {
+        return [single];
+      }
+    }
+    return [];
+  }
+
+  /**
+   * Loads all existing AccountGroup codes for a company so default group creation
+   * never collides with already-occupied group codes.
+   */
+  private static async loadAllCompanyGroupCodes(
+    companyId: string,
+    seedRows: Array<{ code?: string | null }> = [],
+    txClient: any = prisma
+  ): Promise<Set<string>> {
+    const db = txClient || prisma;
+    const usedCodes = new Set<string>();
+    for (const row of seedRows) {
+      if (typeof row?.code === 'string' && row.code.trim()) {
+        usedCodes.add(row.code.trim().toUpperCase());
+      }
+    }
+
+    if (typeof db?.accountGroup?.findMany === 'function') {
+      const allGroups = await db.accountGroup.findMany({
+        where: { companyId },
+        select: { code: true },
+      });
+      if (Array.isArray(allGroups)) {
+        for (const row of allGroups) {
+          if (typeof row?.code === 'string' && row.code.trim()) {
+            usedCodes.add(row.code.trim().toUpperCase());
+          }
+        }
+      }
+    }
+
+    return usedCodes;
+  }
+
+  /**
+   * Deterministically selects a suitable LIABILITY AccountGroup for the default
+   * Employee Reimbursements Payable ledger, consistent with EmployeeService principles:
+   * - Deterministic sort by code asc, name asc
+   * - Excludes Tax, Statutory, Loan, Borrowing, Deferred, Deposit, Supplier/Trade, and Payroll groups
+   */
+  private static selectDefaultReimbursementLiabilityGroup(
+    candidates: any[],
+    companyId: string
+  ): any | null {
+    const excludedLiabilityGroupPattern =
+      /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|withholding|statutory|social\s+security|provident\s+fund|pf|esi|loan(?:s)?|borrowing(?:s)?|mortgage|credit\s+line|overdraft|deferred|unearned|deposit(?:s)?|customer|supplier|vendor|purchase|trade|creditors?|long[- ]term|non[- ]current|lease|pension|payroll|salar(?:y|ies)|wages?)\b/i;
+    const preferredReimbursementGroupPattern =
+      /\b(?:reimbursement(?:s)?|current\s+liabilit(?:y|ies)|short[- ]term\s+liabilit(?:y|ies)|accrued|employee(?:s)?|other\s+liabilit(?:y|ies)|payables?)\b/i;
+
+    const sortedValid = (candidates || [])
+      .filter((g) => {
+        if (!g || g.rootType !== 'LIABILITY') return false;
+        if (g.companyId !== undefined && g.companyId !== companyId) return false;
+        const name = typeof g.name === 'string' ? g.name.trim() : '';
+        if (name && excludedLiabilityGroupPattern.test(name)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+        if (codeCmp !== 0) return codeCmp;
+        return String(a.name || '').localeCompare(String(b.name || ''));
       });
 
-      if (!expenseGroup) {
-        expenseGroup = await prisma.accountGroup.create({
-          data: {
+    if (sortedValid.length === 0) return null;
+
+    const preferred = sortedValid.find((g) => {
+      const name = typeof g.name === 'string' ? g.name.trim() : '';
+      return Boolean(name) && preferredReimbursementGroupPattern.test(name);
+    });
+    return preferred || sortedValid[0];
+  }
+
+  /**
+   * Deterministically selects a suitable general operating EXPENSE AccountGroup,
+   * excluding Payroll-specific expense groups as well as COGS, Tax, and Depreciation groups.
+   */
+  private static selectDefaultOperatingExpenseGroup(
+    candidates: any[],
+    companyId: string
+  ): any | null {
+    const excludedExpenseGroupPattern =
+      /\b(?:payroll|salar(?:y|ies)|wages?|staff\s+cost|employee\s+(?:benefit|compensation)s?|cost\s+of\s+(?:goods|sales|revenue)|cogs|direct\s+cost|depreciation|amortization|income\s+tax|tax\s+expense|finance\s+cost|interest\s+expense)\b/i;
+    const preferredOperatingGroupPattern =
+      /\b(?:operating\s+expenses?|general\s+(?:&|and)?\s*(?:admin(?:istrative)?|operating)|travel|indirect\s+expenses?|office\s+expenses?|administrative\s+expenses?)\b/i;
+
+    const sortedValid = (candidates || [])
+      .filter((g) => {
+        if (!g || g.rootType !== 'EXPENSE') return false;
+        if (g.companyId !== undefined && g.companyId !== companyId) return false;
+        const name = typeof g.name === 'string' ? g.name.trim() : '';
+        if (
+          name &&
+          (excludedExpenseGroupPattern.test(name) || matchesPayrollExpenseAutoDiscoveryName(name))
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+        if (codeCmp !== 0) return codeCmp;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+    if (sortedValid.length === 0) return null;
+
+    const preferred = sortedValid.find((g) => {
+      const name = typeof g.name === 'string' ? g.name.trim() : '';
+      return Boolean(name) && preferredOperatingGroupPattern.test(name);
+    });
+    return preferred || sortedValid[0];
+  }
+
+  /**
+   * Executes a single write inside a PostgreSQL SAVEPOINT when running inside a real
+   * transaction so a recoverable unique violation (P2002 / 23505) never aborts the
+   * enclosing transaction (25P02).
+   */
+  private static async runWithOptionalSavepoint<T>(
+    db: any,
+    isInTransaction: boolean,
+    useSavepoint: boolean,
+    savepointName: string,
+    work: () => Promise<T>
+  ): Promise<SavepointOutcome<T>> {
+    if (useSavepoint) {
+      return executeInPgSavepoint(db, savepointName, work);
+    }
+    try {
+      const value = await work();
+      return { ok: true, value, rolledBack: false };
+    } catch (error) {
+      if (isInTransaction) {
+        // Inside an active transaction without SAVEPOINT support, a failed write leaves
+        // PostgreSQL in an aborted-transaction (25P02) state; never claim rolledBack: true.
+        return { ok: false, error, rolledBack: false };
+      }
+      return { ok: false, error, rolledBack: !isRetryablePgTransactionError(error) };
+    }
+  }
+
+  /**
+   * Helper to ensure active default liability and expense ledgers exist (NEW-6 & RE-AUDIT-4).
+   * - Payable lookup deterministically prioritizes reimbursement/AP LIABILITY ledgers and
+   *   excludes Payroll Payable, Tax/Statutory/Loan liabilities, and employee subledgers.
+   * - Fails closed with HTTP 409 if an inactive or conflicting default-named ledger exists
+   *   rather than retrying blindly or silently creating a suffixed replacement.
+   * - Supports running inside an active Prisma transaction (`txClient`) using PostgreSQL
+   *   SAVEPOINTs around `create()` calls so P2002 recovery never leaves the tx aborted (25P02).
+   * - Optional `options` allows callers supplying explicit ledger IDs to skip unnecessary lookups/creation.
+   */
+  static async getOrCreateDefaultLedgers(
+    companyId: string,
+    actor: AuthUser,
+    options?: { needPayable?: boolean; needExpense?: boolean },
+    txClient: any = prisma
+  ) {
+    const db = txClient || prisma;
+    const isInTransaction = Boolean(txClient) && txClient !== prisma;
+    const useSavepoint =
+      isInTransaction && typeof txClient.$executeRawUnsafe === 'function';
+    const needPayable = options?.needPayable ?? true;
+    const needExpense = options?.needExpense ?? true;
+
+    let payrollCtxLoaded = false;
+    let payrollCtx: Awaited<ReturnType<typeof loadPayrollExpenseProtectionContext>> | null = null;
+    const getPayrollContext = async () => {
+      if (payrollCtxLoaded) return payrollCtx;
+      payrollCtxLoaded = true;
+      if (typeof db?.companySetting?.findMany === 'function') {
+        payrollCtx = await loadPayrollExpenseProtectionContext(companyId, db);
+      }
+      return payrollCtx;
+    };
+
+    // 1. Find or create Accounts Payable / Reimbursements Payable LIABILITY ledger
+    let payableLedger: any = null;
+    if (needPayable) {
+      let payableCandidates: any[] = [];
+      let usedPayableFindMany = false;
+      if (typeof db?.accountLedger?.findMany === 'function') {
+        const rows = await db.accountLedger.findMany({
+          where: {
             companyId,
-            code: '5000',
-            name: 'Operating Expenses',
-            rootType: 'EXPENSE',
-            isSystem: true,
+            isActive: true,
+            group: { rootType: 'LIABILITY' },
           },
+          include: { group: true },
+          orderBy: [{ code: 'asc' }, { name: 'asc' }],
         });
+        if (Array.isArray(rows)) {
+          payableCandidates = rows;
+          usedPayableFindMany = true;
+        }
+      }
+      if (!usedPayableFindMany && typeof db?.accountLedger?.findFirst === 'function') {
+        const firstPayable = await db.accountLedger.findFirst({
+          where: {
+            companyId,
+            isActive: true,
+            group: { rootType: 'LIABILITY' },
+          },
+          include: { group: true },
+        });
+        if (firstPayable) {
+          payableCandidates = [firstPayable];
+        }
       }
 
-      const baseCurrency = await CompanyService.getBaseCurrency(companyId);
-      expenseLedger = await prisma.accountLedger.create({
-        data: {
+      if (payableCandidates.length > 0) {
+        const ctx = await getPayrollContext();
+        payableLedger = this.selectDefaultPayableLedger(
+          payableCandidates,
           companyId,
-          groupId: expenseGroup.id,
-          code: '5100',
-          name: 'General Operating & Travel Expenses',
-          description: 'General employee business expenses',
-          isActive: true,
-          currency: baseCurrency,
-          openingBalanceType: getDefaultAccountNature(expenseGroup),
-        },
-        include: { group: true },
-      });
+          ctx?.configuredPayrollPayableLedgerId ?? null
+        );
+      }
+
+      if (!payableLedger) {
+        const defaultPayableName = 'Employee Reimbursements Payable';
+
+        // Fail closed immediately if a ledger with the default name already exists in this company
+        // (inactive or with an incompatible rootType) rather than hitting blind P2002 retries (RE-AUDIT-4C).
+        if (typeof db?.accountLedger?.findFirst === 'function') {
+          const existingByName = await db.accountLedger.findFirst({
+            where: {
+              companyId,
+              name: defaultPayableName,
+            },
+            include: { group: true },
+          });
+          if (
+            existingByName &&
+            (existingByName.companyId === undefined || existingByName.companyId === companyId)
+          ) {
+            if (!existingByName.isActive) {
+              const err = new Error(
+                `Default reimbursement payable ledger "${defaultPayableName}" exists in this company but is inactive. Reactivate it in Chart of Accounts or explicitly specify a payableLedgerId when approving.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code =
+                'DEFAULT_PAYABLE_LEDGER_INACTIVE';
+              throw err;
+            }
+            const err = new Error(
+              `Default reimbursement payable ledger name "${defaultPayableName}" is already occupied by an incompatible ledger (${existingByName.group?.rootType || 'UNKNOWN'}). Explicitly specify a valid LIABILITY payableLedgerId when approving.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'DEFAULT_PAYABLE_LEDGER_NAME_CONFLICT';
+            throw err;
+          }
+        }
+
+        const liabilityGroupCandidates = await this.loadAccountGroupCandidates(
+          db,
+          companyId,
+          'LIABILITY'
+        );
+        let liabilityGroup = this.selectDefaultReimbursementLiabilityGroup(
+          liabilityGroupCandidates,
+          companyId
+        );
+
+        if (!liabilityGroup) {
+          const usedGroupCodes = await this.loadAllCompanyGroupCodes(
+            companyId,
+            liabilityGroupCandidates,
+            db
+          );
+          const groupCode = this.selectUnusedLedgerCode(
+            usedGroupCodes,
+            ['2100', '2110', '2120', '2150', '2190'],
+            2200,
+            2999,
+            'LIAB'
+          );
+          const groupOutcome = await this.runWithOptionalSavepoint(
+            db,
+            isInTransaction,
+            useSavepoint,
+            'sp_exp_default_liab_group',
+            () =>
+              db.accountGroup.create({
+                data: {
+                  companyId,
+                  code: groupCode,
+                  name: 'Current Liabilities',
+                  rootType: 'LIABILITY',
+                  isSystem: true,
+                },
+              })
+          );
+          if (groupOutcome.ok) {
+            liabilityGroup = groupOutcome.value;
+          } else {
+            if (
+              isRetryablePgTransactionError(groupOutcome.error) ||
+              !isPgUniqueViolation(groupOutcome.error) ||
+              !groupOutcome.rolledBack
+            ) {
+              throw groupOutcome.error;
+            }
+            const refreshedLiabilityGroups = await this.loadAccountGroupCandidates(
+              db,
+              companyId,
+              'LIABILITY'
+            );
+            liabilityGroup = this.selectDefaultReimbursementLiabilityGroup(
+              refreshedLiabilityGroups,
+              companyId
+            );
+            if (!liabilityGroup) {
+              throw groupOutcome.error;
+            }
+          }
+        }
+
+        const usedCodes = await this.loadAllCompanyLedgerCodes(companyId, payableCandidates, db);
+        const currencyClient = typeof db?.company?.findUnique === 'function' ? db : prisma;
+        const baseCurrency = await CompanyService.getBaseCurrency(companyId, currencyClient);
+        const maxCreateAttempts = 6;
+
+        for (let attempt = 0; attempt < maxCreateAttempts && !payableLedger; attempt += 1) {
+          const payableCode = this.selectUnusedLedgerCode(
+            usedCodes,
+            ['2110', '2115', '2120', '2150', '2190', '2199'],
+            2200,
+            2999,
+            'AP'
+          );
+          const createOutcome = await this.runWithOptionalSavepoint(
+            db,
+            isInTransaction,
+            useSavepoint,
+            `sp_exp_default_payable_${attempt}`,
+            () =>
+              db.accountLedger.create({
+                data: {
+                  companyId,
+                  groupId: liabilityGroup.id,
+                  code: payableCode,
+                  name: defaultPayableName,
+                  description: 'Liabilities for approved employee expense claims awaiting payout',
+                  isActive: true,
+                  currency: baseCurrency,
+                  openingBalanceType: getDefaultAccountNature(liabilityGroup),
+                },
+                include: { group: true },
+              })
+          );
+
+          if (createOutcome.ok) {
+            payableLedger = createOutcome.value;
+            break;
+          }
+
+          if (
+            isRetryablePgTransactionError(createOutcome.error) ||
+            !isPgUniqueViolation(createOutcome.error) ||
+            !createOutcome.rolledBack
+          ) {
+            throw createOutcome.error;
+          }
+
+          // Re-query WITHOUT isActive filter to distinguish concurrent active creation
+          // vs inactive/incompatible name collision vs genuine code collision (RE-AUDIT-4C).
+          const concurrentPayable =
+            typeof db?.accountLedger?.findFirst === 'function'
+              ? await db.accountLedger.findFirst({
+                  where: {
+                    companyId,
+                    name: defaultPayableName,
+                  },
+                  include: { group: true },
+                })
+              : null;
+
+          if (
+            concurrentPayable &&
+            (concurrentPayable.companyId === undefined || concurrentPayable.companyId === companyId)
+          ) {
+            if (!concurrentPayable.isActive) {
+              const err = new Error(
+                `Default reimbursement payable ledger "${defaultPayableName}" exists in this company but is inactive. Reactivate it in Chart of Accounts or explicitly specify a payableLedgerId when approving.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code =
+                'DEFAULT_PAYABLE_LEDGER_INACTIVE';
+              throw err;
+            }
+            const ctx = await getPayrollContext();
+            const adopted = this.selectDefaultPayableLedger(
+              [concurrentPayable],
+              companyId,
+              ctx?.configuredPayrollPayableLedgerId ?? null
+            );
+            if (adopted) {
+              payableLedger = adopted;
+              break;
+            }
+            const err = new Error(
+              `Default reimbursement payable ledger name "${defaultPayableName}" is occupied by an incompatible ledger (${concurrentPayable.group?.rootType || 'UNKNOWN'}). Explicitly specify a valid LIABILITY payableLedgerId when approving.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'DEFAULT_PAYABLE_LEDGER_NAME_CONFLICT';
+            throw err;
+          }
+
+          usedCodes.add(payableCode.toUpperCase());
+          if (attempt === maxCreateAttempts - 1) {
+            throw createOutcome.error;
+          }
+        }
+      }
+    }
+
+    // 2. Find or create default non-payroll Expense ledger (AUDIT-LOW-1, NEW-6 & RE-AUDIT-4)
+    let expenseLedger: any = null;
+    if (needExpense) {
+      let expenseCandidates: any[] = [];
+      let usedFindMany = false;
+      if (typeof db?.accountLedger?.findMany === 'function') {
+        const rows = await db.accountLedger.findMany({
+          where: {
+            companyId,
+            isActive: true,
+            group: { rootType: 'EXPENSE' },
+          },
+          include: { group: true },
+          orderBy: [{ code: 'asc' }, { name: 'asc' }],
+        });
+        if (Array.isArray(rows)) {
+          expenseCandidates = rows;
+          usedFindMany = true;
+        }
+      }
+      if (!usedFindMany && typeof db?.accountLedger?.findFirst === 'function') {
+        const firstExpense = await db.accountLedger.findFirst({
+          where: {
+            companyId,
+            isActive: true,
+            group: { rootType: 'EXPENSE' },
+          },
+          include: { group: true },
+        });
+        if (firstExpense) {
+          expenseCandidates = [firstExpense];
+        }
+      }
+
+      const nonPayrollExpenseCandidates: any[] = [];
+      if (expenseCandidates.length > 0) {
+        const ctx = await getPayrollContext();
+
+        for (const candidate of expenseCandidates) {
+          if (
+            !candidate ||
+            !candidate.isActive ||
+            (candidate.companyId !== undefined && candidate.companyId !== companyId) ||
+            candidate.group?.rootType !== 'EXPENSE'
+          ) {
+            continue;
+          }
+          const protection = ctx
+            ? evaluatePayrollExpenseProtectionFromContext({
+                ledgerId: candidate.id,
+                ledgerName: candidate.name,
+                rootType: candidate.group?.rootType || 'EXPENSE',
+                context: ctx,
+              })
+            : await checkLedgerProtectedAsPayrollExpense({
+                companyId,
+                ledgerId: candidate.id,
+                ledgerName: candidate.name,
+                rootType: candidate.group?.rootType || 'EXPENSE',
+                txClient: db,
+              });
+          if (!protection.protected) {
+            nonPayrollExpenseCandidates.push(candidate);
+          }
+        }
+      }
+
+      expenseLedger =
+        nonPayrollExpenseCandidates.find(
+          (c) => c.name === 'General Operating & Travel Expenses'
+        ) ||
+        nonPayrollExpenseCandidates.find(
+          (c) => (c as any).paymentClassification === 'OPERATING_EXPENSE'
+        ) ||
+        nonPayrollExpenseCandidates[0] ||
+        null;
+
+      if (!expenseLedger) {
+        const defaultExpenseName = 'General Operating & Travel Expenses';
+
+        // Fail closed immediately if the default expense ledger name exists but is inactive
+        // or occupied by an incompatible/protected ledger (RE-AUDIT-4C).
+        if (typeof db?.accountLedger?.findFirst === 'function') {
+          const existingByName = await db.accountLedger.findFirst({
+            where: {
+              companyId,
+              name: defaultExpenseName,
+            },
+            include: { group: true },
+          });
+          if (
+            existingByName &&
+            (existingByName.companyId === undefined || existingByName.companyId === companyId)
+          ) {
+            if (!existingByName.isActive) {
+              const err = new Error(
+                `Default expense ledger "${defaultExpenseName}" exists in this company but is inactive. Reactivate it in Chart of Accounts or explicitly specify an expenseLedgerId when approving.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code =
+                'DEFAULT_EXPENSE_LEDGER_INACTIVE';
+              throw err;
+            }
+            const err = new Error(
+              `Default expense ledger name "${defaultExpenseName}" is already occupied by an incompatible or protected ledger (${existingByName.group?.rootType || 'UNKNOWN'}). Explicitly specify a valid EXPENSE ledger when approving.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'DEFAULT_EXPENSE_LEDGER_NAME_CONFLICT';
+            throw err;
+          }
+        }
+
+        const expenseGroupCandidates = await this.loadAccountGroupCandidates(
+          db,
+          companyId,
+          'EXPENSE'
+        );
+        let expenseGroup = this.selectDefaultOperatingExpenseGroup(
+          expenseGroupCandidates,
+          companyId
+        );
+
+        if (!expenseGroup) {
+          const usedGroupCodes = await this.loadAllCompanyGroupCodes(
+            companyId,
+            expenseGroupCandidates,
+            db
+          );
+          const groupCode = this.selectUnusedLedgerCode(
+            usedGroupCodes,
+            ['5000', '5010', '5020', '5050', '5090'],
+            5200,
+            5999,
+            'EXPGRP'
+          );
+          const groupOutcome = await this.runWithOptionalSavepoint(
+            db,
+            isInTransaction,
+            useSavepoint,
+            'sp_exp_default_exp_group',
+            () =>
+              db.accountGroup.create({
+                data: {
+                  companyId,
+                  code: groupCode,
+                  name: 'Operating Expenses',
+                  rootType: 'EXPENSE',
+                  isSystem: true,
+                },
+              })
+          );
+          if (groupOutcome.ok) {
+            expenseGroup = groupOutcome.value;
+          } else {
+            if (
+              isRetryablePgTransactionError(groupOutcome.error) ||
+              !isPgUniqueViolation(groupOutcome.error) ||
+              !groupOutcome.rolledBack
+            ) {
+              throw groupOutcome.error;
+            }
+            const refreshedExpenseGroups = await this.loadAccountGroupCandidates(
+              db,
+              companyId,
+              'EXPENSE'
+            );
+            expenseGroup = this.selectDefaultOperatingExpenseGroup(
+              refreshedExpenseGroups,
+              companyId
+            );
+            if (!expenseGroup) {
+              throw groupOutcome.error;
+            }
+          }
+        }
+
+        const usedCodes = await this.loadAllCompanyLedgerCodes(companyId, expenseCandidates, db);
+        const currencyClient = typeof db?.company?.findUnique === 'function' ? db : prisma;
+        const baseCurrency = await CompanyService.getBaseCurrency(companyId, currencyClient);
+        const maxCreateAttempts = 6;
+
+        for (let attempt = 0; attempt < maxCreateAttempts && !expenseLedger; attempt += 1) {
+          const defaultCode = this.selectUnusedLedgerCode(
+            usedCodes,
+            ['5100', '5110', '5120', '5150', '5190', '5199'],
+            5200,
+            5999,
+            'EXP'
+          );
+          const createOutcome = await this.runWithOptionalSavepoint(
+            db,
+            isInTransaction,
+            useSavepoint,
+            `sp_exp_default_expense_${attempt}`,
+            () =>
+              db.accountLedger.create({
+                data: {
+                  companyId,
+                  groupId: expenseGroup.id,
+                  code: defaultCode,
+                  name: defaultExpenseName,
+                  description: 'General employee business expenses',
+                  isActive: true,
+                  currency: baseCurrency,
+                  openingBalanceType: getDefaultAccountNature(expenseGroup),
+                },
+                include: { group: true },
+              })
+          );
+
+          if (createOutcome.ok) {
+            expenseLedger = createOutcome.value;
+            break;
+          }
+
+          if (
+            isRetryablePgTransactionError(createOutcome.error) ||
+            !isPgUniqueViolation(createOutcome.error) ||
+            !createOutcome.rolledBack
+          ) {
+            throw createOutcome.error;
+          }
+
+          // Re-query WITHOUT isActive filter to fail fast on inactive/incompatible default names (RE-AUDIT-4C)
+          const concurrentExpense =
+            typeof db?.accountLedger?.findFirst === 'function'
+              ? await db.accountLedger.findFirst({
+                  where: {
+                    companyId,
+                    name: defaultExpenseName,
+                  },
+                  include: { group: true },
+                })
+              : null;
+
+          if (
+            concurrentExpense &&
+            (concurrentExpense.companyId === undefined || concurrentExpense.companyId === companyId)
+          ) {
+            if (!concurrentExpense.isActive) {
+              const err = new Error(
+                `Default expense ledger "${defaultExpenseName}" exists in this company but is inactive. Reactivate it in Chart of Accounts or explicitly specify an expenseLedgerId when approving.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code =
+                'DEFAULT_EXPENSE_LEDGER_INACTIVE';
+              throw err;
+            }
+            if (concurrentExpense.group?.rootType === 'EXPENSE') {
+              const protection = await checkLedgerProtectedAsPayrollExpense({
+                companyId,
+                ledgerId: concurrentExpense.id,
+                ledgerName: concurrentExpense.name,
+                rootType: concurrentExpense.group?.rootType || 'EXPENSE',
+                txClient: db,
+              });
+              if (!protection.protected) {
+                expenseLedger = concurrentExpense;
+                break;
+              }
+            }
+            const err = new Error(
+              `Default expense ledger name "${defaultExpenseName}" is occupied by an incompatible or protected ledger (${concurrentExpense.group?.rootType || 'UNKNOWN'}). Explicitly specify a valid EXPENSE ledger when approving.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'DEFAULT_EXPENSE_LEDGER_NAME_CONFLICT';
+            throw err;
+          }
+
+          usedCodes.add(defaultCode.toUpperCase());
+          if (attempt === maxCreateAttempts - 1) {
+            throw createOutcome.error;
+          }
+        }
+      }
     }
 
     return { payableLedger, expenseLedger };
@@ -214,7 +1031,11 @@ export class ExpenseClaimService {
   /**
    * Helper to verify if the accounting period covering the original expense date is open
    */
-  static async verifyFiscalPeriodOpen(companyId: string, expenseDate: Date | string) {
+  static async verifyFiscalPeriodOpen(
+    companyId: string,
+    expenseDate: Date | string,
+    dbClient: any = prisma
+  ) {
     const dateObj = new Date(expenseDate);
     if (isNaN(dateObj.getTime())) {
       const err = new Error('Invalid original expense date format.');
@@ -223,7 +1044,9 @@ export class ExpenseClaimService {
     }
 
     // Look for a covering fiscal period in this company
-    const period = await prisma.fiscalPeriod.findFirst({
+    const periodClient =
+      typeof dbClient?.fiscalPeriod?.findFirst === 'function' ? dbClient : prisma;
+    const period = await periodClient.fiscalPeriod.findFirst({
       where: {
         companyId,
         startDate: { lte: dateObj },
@@ -245,21 +1068,17 @@ export class ExpenseClaimService {
   }
 
   /**
-   * Allocates the next concurrency-safe claim number (e.g. EXP-2026-00001)
+   * Allocates the next concurrency-safe claim number (e.g. EXP-2026-00001).
+   * HIGH-C: Never swallows sequence allocation errors or falls back to `count + 1`,
+   * so any sequence failure cleanly aborts the caller transaction (and retryable PG
+   * conflicts propagate to the outer transaction retry boundary).
    */
   static async allocateClaimNumber(companyId: string, date: Date | string, tx?: any): Promise<string> {
-    try {
-      const result = await DocumentSequenceService.allocateNextNumber(companyId, 'EXPENSE_CLAIM', {
-        tx,
-        date,
-      });
-      return result.formattedNumber;
-    } catch {
-      // Fallback if sequence engine encounters unconfigured or missing sequence
-      const year = new Date(date).getFullYear() || new Date().getFullYear();
-      const count = await prisma.expenseClaim.count({ where: { companyId } });
-      return `EXP-${year}-${String(count + 1).padStart(5, '0')}`;
-    }
+    const result = await DocumentSequenceService.allocateNextNumber(companyId, 'EXPENSE_CLAIM', {
+      tx,
+      date,
+    });
+    return result.formattedNumber;
   }
 
   /**
@@ -480,8 +1299,9 @@ export class ExpenseClaimService {
       input.currency?.trim().toUpperCase() ||
       (await CompanyService.getBaseCurrency(actor.companyId));
 
-    const claim = await prisma.$transaction(async (tx) => {
-      // Strictly validate all referenced attachments inside the transaction BEFORE creating claim lines
+    const claim = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // Strictly validate all referenced attachments inside the transaction BEFORE creating claim lines
       const unattachedAttachmentIds = await this.validateAttachmentsForClaimTx(
         tx,
         actor,
@@ -559,7 +1379,8 @@ export class ExpenseClaimService {
       );
 
       return created;
-    });
+      })
+    );
 
     return this.getClaimById(actor, claim.id);
   }
@@ -1143,6 +1964,75 @@ export class ExpenseClaimService {
       throw err;
     }
 
+    const assertLockedClaimFreshForAccountsReview = (
+      lockedClaim: any,
+      conflictMessage: string
+    ) => {
+      if (!lockedClaim || lockedClaim.companyId !== actor.companyId) {
+        const err = new Error('Expense claim not found.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (lockedClaim.status !== 'MANAGER_APPROVED') {
+        const err = new Error(conflictMessage);
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // Re-verify Separation of Duties against locked in-tx record
+      const actorUserId = actor.userId || actor.id;
+      const lockedIsSubmitter =
+        lockedClaim.employee?.userId === actorUserId ||
+        (actorEmployee && actorEmployee.id === lockedClaim.employeeId);
+      if (lockedIsSubmitter) {
+        const err = new Error(
+          'Separation of Duties violation: Submitter cannot perform accounts verification on their own expense claim.'
+        );
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      if (lockedClaim.managerApprovedById && lockedClaim.managerApprovedById === actorUserId) {
+        const err = new Error(
+          'Separation of Duties violation: The manager who approved this claim cannot also perform Accounts approval.'
+        );
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+
+      // AUDIT-5A: Null-aware ABA detection across null -> non-null, non-null -> null, and t1 -> t2
+      const preManagerApprovedMs = (existing as any).managerApprovedAt
+        ? new Date((existing as any).managerApprovedAt).getTime()
+        : null;
+      const txManagerApprovedMs = (lockedClaim as any).managerApprovedAt
+        ? new Date((lockedClaim as any).managerApprovedAt).getTime()
+        : null;
+      const preUpdatedMs = (existing as any).updatedAt
+        ? new Date((existing as any).updatedAt).getTime()
+        : null;
+      const txUpdatedMs = (lockedClaim as any).updatedAt
+        ? new Date((lockedClaim as any).updatedAt).getTime()
+        : null;
+
+      const managerApprovedStale =
+        'managerApprovedAt' in existing &&
+        'managerApprovedAt' in lockedClaim &&
+        preManagerApprovedMs !== txManagerApprovedMs;
+      const updatedAtStale =
+        'updatedAt' in existing &&
+        'updatedAt' in lockedClaim &&
+        preUpdatedMs !== txUpdatedMs;
+
+      if (managerApprovedStale || updatedAtStale) {
+        const err = new Error(
+          'Expense claim was modified or re-approved concurrently. Please review the latest claim details and retry.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'EXPENSE_CLAIM_SNAPSHOT_STALE';
+        throw err;
+      }
+    };
+
     if (input.decision === 'REJECT') {
       if (!input.reason?.trim()) {
         const err = new Error('A rejection reason is mandatory when rejecting an expense claim.');
@@ -1150,42 +2040,61 @@ export class ExpenseClaimService {
         throw err;
       }
 
-      await prisma.$transaction(async (tx) => {
-        const transition = await tx.expenseClaim.updateMany({
-          where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
-          data: { status: 'REJECTED', rejectionReason: input.reason?.trim() },
-        });
-        if (transition.count !== 1) {
-          const err = new Error('Expense claim has already been reviewed or modified concurrently.');
-          (err as { statusCode?: number }).statusCode = 409;
-          throw err;
-        }
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          await lockAccountingRowForUpdate(tx, 'ExpenseClaim', actor.companyId, claimId);
 
-        await tx.expenseClaimEvent.create({
-          data: {
-            companyId: actor.companyId,
-            claimId,
-            action: 'ACCOUNTS_REJECTED',
-            fromStatus: 'MANAGER_APPROVED',
-            toStatus: 'REJECTED',
-            actorUserId: actor.userId || actor.id,
-            notes: input.reason?.trim(),
-          },
-        });
+          const lockedClaim =
+            typeof tx?.expenseClaim?.findUnique === 'function'
+              ? await tx.expenseClaim.findUnique({
+                  where: { id: claimId },
+                  include: { employee: true },
+                })
+              : existing;
 
-        await AuditService.log(
-          {
-            companyId: actor.companyId,
-            userId: actor.userId || actor.id,
-            action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
-            entity: 'ExpenseClaim',
-            entityId: claimId,
-            correlationId,
-            details: { claimNumber: existing.claimNumber, decision: input.decision },
-          },
-          tx
-        );
-      });
+          assertLockedClaimFreshForAccountsReview(
+            lockedClaim,
+            'Expense claim has already been reviewed or modified concurrently.'
+          );
+
+          const transition = await tx.expenseClaim.updateMany({
+            where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
+            data: { status: 'REJECTED', rejectionReason: input.reason?.trim() },
+          });
+          if (transition.count !== 1) {
+            const err = new Error('Expense claim has already been reviewed or modified concurrently.');
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+
+          const lockedClaimNumber = lockedClaim.claimNumber || existing.claimNumber;
+
+          await tx.expenseClaimEvent.create({
+            data: {
+              companyId: actor.companyId,
+              claimId,
+              action: 'ACCOUNTS_REJECTED',
+              fromStatus: 'MANAGER_APPROVED',
+              toStatus: 'REJECTED',
+              actorUserId: actor.userId || actor.id,
+              notes: input.reason?.trim(),
+            },
+          });
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actor.userId || actor.id,
+              action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
+              entity: 'ExpenseClaim',
+              entityId: claimId,
+              correlationId,
+              details: { claimNumber: lockedClaimNumber, decision: input.decision },
+            },
+            tx
+          );
+        })
+      );
     } else if (input.decision === 'RETURN') {
       if (!input.reason?.trim()) {
         const err = new Error('A return reason is mandatory when returning a claim for correction.');
@@ -1193,42 +2102,61 @@ export class ExpenseClaimService {
         throw err;
       }
 
-      await prisma.$transaction(async (tx) => {
-        const transition = await tx.expenseClaim.updateMany({
-          where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
-          data: { status: 'DRAFT', returnReason: input.reason?.trim() },
-        });
-        if (transition.count !== 1) {
-          const err = new Error('Expense claim has already been reviewed or modified concurrently.');
-          (err as { statusCode?: number }).statusCode = 409;
-          throw err;
-        }
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          await lockAccountingRowForUpdate(tx, 'ExpenseClaim', actor.companyId, claimId);
 
-        await tx.expenseClaimEvent.create({
-          data: {
-            companyId: actor.companyId,
-            claimId,
-            action: 'RETURNED_FOR_CORRECTION',
-            fromStatus: 'MANAGER_APPROVED',
-            toStatus: 'DRAFT',
-            actorUserId: actor.userId || actor.id,
-            notes: input.reason?.trim(),
-          },
-        });
+          const lockedClaim =
+            typeof tx?.expenseClaim?.findUnique === 'function'
+              ? await tx.expenseClaim.findUnique({
+                  where: { id: claimId },
+                  include: { employee: true },
+                })
+              : existing;
 
-        await AuditService.log(
-          {
-            companyId: actor.companyId,
-            userId: actor.userId || actor.id,
-            action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
-            entity: 'ExpenseClaim',
-            entityId: claimId,
-            correlationId,
-            details: { claimNumber: existing.claimNumber, decision: input.decision },
-          },
-          tx
-        );
-      });
+          assertLockedClaimFreshForAccountsReview(
+            lockedClaim,
+            'Expense claim has already been reviewed or modified concurrently.'
+          );
+
+          const transition = await tx.expenseClaim.updateMany({
+            where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
+            data: { status: 'DRAFT', returnReason: input.reason?.trim() },
+          });
+          if (transition.count !== 1) {
+            const err = new Error('Expense claim has already been reviewed or modified concurrently.');
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+
+          const lockedClaimNumber = lockedClaim.claimNumber || existing.claimNumber;
+
+          await tx.expenseClaimEvent.create({
+            data: {
+              companyId: actor.companyId,
+              claimId,
+              action: 'RETURNED_FOR_CORRECTION',
+              fromStatus: 'MANAGER_APPROVED',
+              toStatus: 'DRAFT',
+              actorUserId: actor.userId || actor.id,
+              notes: input.reason?.trim(),
+            },
+          });
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actor.userId || actor.id,
+              action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
+              entity: 'ExpenseClaim',
+              entityId: claimId,
+              correlationId,
+              details: { claimNumber: lockedClaimNumber, decision: input.decision },
+            },
+            tx
+          );
+        })
+      );
     } else if (input.decision === 'APPROVE') {
       if (!existing.lines || existing.lines.length === 0) {
         const err = new Error('Cannot approve an expense claim with no itemized lines.');
@@ -1237,13 +2165,10 @@ export class ExpenseClaimService {
       }
 
       // 1. Verify fiscal period covering original expense date is open and not locked
-      const fiscalPeriod = await this.verifyFiscalPeriodOpen(actor.companyId, existing.originalExpenseDate);
+      await this.verifyFiscalPeriodOpen(actor.companyId, existing.originalExpenseDate);
 
-      // 2. Strictly validate explicit ledgers (never silently fall back on invalid/wrong-type explicit IDs)
-      const { payableLedger: defaultPayableLedger, expenseLedger: defaultExpenseLedger } =
-        await this.getOrCreateDefaultLedgers(actor.companyId, actor);
-
-      let payableLedgerId = defaultPayableLedger.id;
+      // 2. Fast-fail validate all explicitly provided ledgers BEFORE opening the transaction (ZERO ledger creation side effects)
+      let explicitPayableLedgerId: string | null = null;
       if (input.payableLedgerId) {
         const explicitPayable = await this.requireValidLedger(
           actor.companyId,
@@ -1251,10 +2176,10 @@ export class ExpenseClaimService {
           'LIABILITY',
           'payableLedgerId'
         );
-        payableLedgerId = explicitPayable.id;
+        explicitPayableLedgerId = explicitPayable.id;
       }
 
-      let fallbackExpenseLedgerId = defaultExpenseLedger.id;
+      let explicitExpenseLedgerId: string | null = null;
       if (input.expenseLedgerId) {
         const explicitExpense = await this.requireValidLedger(
           actor.companyId,
@@ -1262,80 +2187,240 @@ export class ExpenseClaimService {
           'EXPENSE',
           'expenseLedgerId'
         );
-        fallbackExpenseLedgerId = explicitExpense.id;
+        explicitExpenseLedgerId = explicitExpense.id;
       }
-
-      // 3. Prepare double-entry journal lines:
-      // - Debit: Specific Expense Ledger(s)
-      // - Credit: Accounts Payable Liability Ledger
-      const journalLines: Array<{
-        ledgerId: string;
-        debit: string;
-        credit: string;
-        description?: string;
-      }> = [];
-
-      let totalDebit = new Decimal(0);
 
       for (let i = 0; i < existing.lines.length; i++) {
         const line = existing.lines[i];
-        const lineAmount = new Decimal(line.amount);
-        totalDebit = totalDebit.plus(lineAmount);
-
-        let targetExpenseLedgerId = fallbackExpenseLedgerId;
         if (line.expenseLedgerId) {
-          const lineLedger = await this.requireValidLedger(
+          await this.requireValidLedger(
             actor.companyId,
             line.expenseLedgerId,
             'EXPENSE',
             `lines[${i}].expenseLedgerId`
           );
-          targetExpenseLedgerId = lineLedger.id;
         }
-
-        journalLines.push({
-          ledgerId: targetExpenseLedgerId,
-          debit: AccountingMath.format(lineAmount),
-          credit: '0.0000',
-          description: `${line.category}: ${line.description}`,
-        });
       }
 
-      // Credit: Accounts Payable Liability Ledger
-      journalLines.push({
-        ledgerId: payableLedgerId,
-        debit: '0.0000',
-        credit: AccountingMath.format(totalDebit),
-        description: `Payable for ${existing.claimNumber} (${existing.employee.fullName})`,
-      });
+      const needsDefaultPayable = !explicitPayableLedgerId;
 
-      // Atomically claim state transition, post idempotent double-entry journal, and record audit trail
-      await prisma.$transaction(async (tx) => {
-        const transition = await tx.expenseClaim.updateMany({
-          where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
-          data: {
-            status: 'ACCOUNTS_APPROVED',
-            accountsApprovedAt: new Date(),
-            accountsApprovedById: actor.userId || actor.id,
-            payableLedgerId,
-            returnReason: null,
-            rejectionReason: null,
-          },
-        });
+      // Atomically lock ExpenseClaim (Level 1), re-read authoritative claim + lines under lock
+      // to eliminate stale pre-tx ABA snapshots (AUDIT-5), resolve/create any missing default ledgers
+      // INSIDE the transaction (RE-AUDIT-4B), lock ALL referenced AccountLedgers (Level 2, sorted
+      // canonical UUID order), re-verify active rootType and Payroll Salary Expense isolation under lock,
+      // transition claim, post idempotent double-entry accrual journal, and record audit trail.
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          // Level 1 canonical lock: ExpenseClaim FOR UPDATE (before AccountLedger)
+          await lockAccountingRowForUpdate(tx, 'ExpenseClaim', actor.companyId, claimId);
 
-        if (transition.count !== 1) {
-          const err = new Error('Expense claim has already been approved or modified concurrently.');
-          (err as { statusCode?: number }).statusCode = 409;
-          throw err;
-        }
+          // Authoritative in-transaction re-read of claim header, employee, and itemized lines
+          const lockedClaim =
+            typeof tx?.expenseClaim?.findUnique === 'function'
+              ? await tx.expenseClaim.findUnique({
+                  where: { id: claimId },
+                  include: {
+                    employee: true,
+                    lines: {
+                      include: { expenseLedger: true },
+                    },
+                  },
+                })
+              : existing;
 
-        const journal = await JournalService.createJournal(
+          assertLockedClaimFreshForAccountsReview(
+            lockedClaim,
+            'Expense claim has already been approved or modified concurrently.'
+          );
+
+          const txClaimLines = Array.isArray(lockedClaim.lines) ? lockedClaim.lines : existing.lines;
+          if (!txClaimLines || txClaimLines.length === 0) {
+            const err = new Error('Cannot approve an expense claim with no itemized lines.');
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+
+          // Re-verify fiscal period inside the transaction against the locked originalExpenseDate
+          const txOriginalExpenseDate = lockedClaim.originalExpenseDate || existing.originalExpenseDate;
+          const txFiscalPeriod = await this.verifyFiscalPeriodOpen(
+            actor.companyId,
+            txOriginalExpenseDate,
+            tx
+          );
+
+          const txNeedsDefaultExpense =
+            !explicitExpenseLedgerId && txClaimLines.some((line: any) => !line.expenseLedgerId);
+
+          const defaultLedgerDb =
+            typeof tx?.accountLedger?.findMany === 'function' ||
+            typeof tx?.accountLedger?.findFirst === 'function'
+              ? tx
+              : prisma;
+
+          const defaults =
+            needsDefaultPayable || txNeedsDefaultExpense
+              ? await this.getOrCreateDefaultLedgers(
+                  actor.companyId,
+                  actor,
+                  {
+                    needPayable: needsDefaultPayable,
+                    needExpense: txNeedsDefaultExpense,
+                  },
+                  defaultLedgerDb
+                )
+              : { payableLedger: null, expenseLedger: null };
+
+          const payableLedgerId = explicitPayableLedgerId || defaults.payableLedger?.id || '';
+          const fallbackExpenseLedgerId =
+            explicitExpenseLedgerId || defaults.expenseLedger?.id || '';
+
+          // 3. Prepare double-entry journal lines strictly from the locked in-tx claim lines:
+          // - Debit: Specific Expense Ledger(s)
+          // - Credit: Accounts Payable Liability Ledger
+          const journalLines: Array<{
+            ledgerId: string;
+            debit: string;
+            credit: string;
+            description?: string;
+          }> = [];
+
+          let totalDebit = new Decimal(0);
+
+          for (let i = 0; i < txClaimLines.length; i++) {
+            const line = txClaimLines[i];
+            const lineAmount = new Decimal(line.amount);
+            totalDebit = totalDebit.plus(lineAmount);
+
+            const targetExpenseLedgerId = line.expenseLedgerId || fallbackExpenseLedgerId;
+
+            journalLines.push({
+              ledgerId: targetExpenseLedgerId,
+              debit: AccountingMath.format(lineAmount),
+              credit: '0.0000',
+              description: `${line.category}: ${line.description}`,
+            });
+          }
+
+          const lockedClaimNumber = lockedClaim.claimNumber || existing.claimNumber;
+          const lockedClaimTitle = lockedClaim.title || existing.title;
+          const lockedEmployeeFullName =
+            lockedClaim.employee?.fullName || existing.employee.fullName;
+
+          // Credit: Accounts Payable Liability Ledger
+          journalLines.push({
+            ledgerId: payableLedgerId,
+            debit: '0.0000',
+            credit: AccountingMath.format(totalDebit),
+            description: `Payable for ${lockedClaimNumber} (${lockedEmployeeFullName})`,
+          });
+
+          const expenseLedgerIds = Array.from(
+            new Set(
+              journalLines
+                .filter((line) => line.ledgerId !== payableLedgerId)
+                .map((line) => line.ledgerId)
+            )
+          );
+          const allApprovalLedgerIds = Array.from(
+            new Set([payableLedgerId, ...expenseLedgerIds])
+          ).sort();
+
+          // Level 2 canonical lock hierarchy: AccountLedger (sorted UUID)
+          for (const lid of allApprovalLedgerIds) {
+            await lockAccountingRowForUpdate(tx, 'AccountLedger', actor.companyId, lid);
+          }
+
+          if (typeof tx.accountLedger?.findFirst === 'function') {
+            const lockedPayableLedger = await tx.accountLedger.findFirst({
+              where: { id: payableLedgerId, companyId: actor.companyId },
+              include: { group: true },
+            });
+            if (!lockedPayableLedger || !lockedPayableLedger.isActive) {
+              const err = new Error(
+                'Selected payable ledger is inactive or no longer exists in this company.'
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'INACTIVE_PAYABLE_LEDGER';
+              throw err;
+            }
+            if (lockedPayableLedger.group?.rootType && lockedPayableLedger.group.rootType !== 'LIABILITY') {
+              const err = new Error(
+                `Selected payable ledger "${lockedPayableLedger.name}" must belong to a LIABILITY account group (found ${lockedPayableLedger.group.rootType}).`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYABLE_LEDGER';
+              throw err;
+            }
+
+            // Re-fetch and revalidate every locked expense ledger under AccountLedger FOR UPDATE
+            for (const expLedgerId of expenseLedgerIds) {
+              const lockedExpenseLedger = await tx.accountLedger.findFirst({
+                where: { id: expLedgerId, companyId: actor.companyId },
+                include: { group: true },
+              });
+              if (!lockedExpenseLedger || !lockedExpenseLedger.isActive) {
+                const err = new Error(
+                  'Selected expense ledger is inactive or no longer exists in this company.'
+                );
+                (err as { statusCode?: number; code?: string }).statusCode = 400;
+                (err as { statusCode?: number; code?: string }).code = 'INACTIVE_EXPENSE_LEDGER';
+                throw err;
+              }
+              if (
+                lockedExpenseLedger.group?.rootType &&
+                lockedExpenseLedger.group.rootType !== 'EXPENSE'
+              ) {
+                const err = new Error(
+                  `Selected expense ledger "${lockedExpenseLedger.name}" must belong to an EXPENSE account group (found ${lockedExpenseLedger.group.rootType}).`
+                );
+                (err as { statusCode?: number; code?: string }).statusCode = 400;
+                (err as { statusCode?: number; code?: string }).code = 'INVALID_EXPENSE_LEDGER';
+                throw err;
+              }
+
+              const payrollGuard = await checkLedgerProtectedAsPayrollExpense({
+                companyId: actor.companyId,
+                ledgerId: lockedExpenseLedger.id,
+                ledgerName: lockedExpenseLedger.name,
+                rootType: lockedExpenseLedger.group?.rootType || 'EXPENSE',
+                txClient: tx,
+              });
+              if (payrollGuard.protected) {
+                const err = new Error(
+                  `Expense claim cannot debit protected Payroll Salary Expense ledger "${lockedExpenseLedger.name}". Salary expenses must be booked exclusively through Payroll Posting.`
+                );
+                (err as { statusCode?: number; code?: string }).statusCode = 400;
+                (err as { statusCode?: number; code?: string }).code = 'PAYROLL_EXPENSE_LEDGER_PROTECTED';
+                throw err;
+              }
+            }
+          }
+
+          const transition = await tx.expenseClaim.updateMany({
+            where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
+            data: {
+              status: 'ACCOUNTS_APPROVED',
+              accountsApprovedAt: new Date(),
+              accountsApprovedById: actor.userId || actor.id,
+              payableLedgerId,
+              returnReason: null,
+              rejectionReason: null,
+            },
+          });
+
+          if (transition.count !== 1) {
+            const err = new Error('Expense claim has already been approved or modified concurrently.');
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+
+          const journal = await JournalService.createJournal(
           actor,
           {
-            entryDate: existing.originalExpenseDate.toISOString().slice(0, 10),
-            fiscalPeriodId: fiscalPeriod?.id || null,
-            narration: `Approved expense reimbursement claim ${existing.claimNumber}: ${existing.title}`,
-            reference: existing.claimNumber,
+            entryDate: new Date(txOriginalExpenseDate).toISOString().slice(0, 10),
+            fiscalPeriodId: txFiscalPeriod?.id || null,
+            narration: `Approved expense reimbursement claim ${lockedClaimNumber}: ${lockedClaimTitle}`,
+            reference: lockedClaimNumber,
             idempotencyKey: `EXPENSE_AP:${claimId}`,
             lines: journalLines,
             autoPost: true,
@@ -1372,7 +2457,7 @@ export class ExpenseClaimService {
             entityId: claimId,
             correlationId,
             details: {
-              claimNumber: existing.claimNumber,
+              claimNumber: lockedClaimNumber,
               decision: input.decision,
               journalEntryId: journal.id,
               voucherNumber: journal.voucherNumber,
@@ -1380,7 +2465,8 @@ export class ExpenseClaimService {
           },
           tx
         );
-      });
+        })
+      );
     } else {
       const err = new Error(`Unsupported review decision "${input.decision}". Must be APPROVE, REJECT, or RETURN.`);
       (err as { statusCode?: number }).statusCode = 400;
@@ -1441,210 +2527,407 @@ export class ExpenseClaimService {
       throw err;
     }
 
-    // Verify fiscal period covering payment date is open
-    const paymentFiscalPeriod = await this.verifyFiscalPeriodOpen(actor.companyId, paymentDate);
+    // Verify fiscal period covering payment date is open (fast-fail pre-check; re-verified inside tx)
+    await this.verifyFiscalPeriodOpen(actor.companyId, paymentDate);
 
-    // Strictly validate explicit bankAccountId and bankLedgerId (never silently fall back on invalid explicit IDs)
-    let bankAccountNameHint: string | undefined;
-    if (input.bankAccountId) {
-      const bankAccount = await prisma.companyBankAccount.findFirst({
-        where: { id: input.bankAccountId, companyId: actor.companyId },
-      });
-      if (!bankAccount) {
-        const err = new Error('Invalid bankAccountId: company bank account was not found in this company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      if (!bankAccount.isActive) {
-        const err = new Error(`Invalid bankAccountId: bank account "${bankAccount.bankName}" is inactive.`);
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      bankAccountNameHint = bankAccount.bankName;
-    }
-
-    let bankLedgerId: string | undefined;
-    if (input.bankLedgerId) {
-      const explicitBankLedger = await this.requireValidLedger(
-        actor.companyId,
-        input.bankLedgerId,
-        'ASSET',
-        'bankLedgerId'
-      );
-      bankLedgerId = explicitBankLedger.id;
-    } else if (bankAccountNameHint) {
-      const matchingLedger = await prisma.accountLedger.findFirst({
-        where: {
-          companyId: actor.companyId,
-          isActive: true,
-          group: { rootType: 'ASSET' },
-          OR: [
-            { name: { contains: bankAccountNameHint, mode: 'insensitive' } },
-            { name: { contains: 'Bank', mode: 'insensitive' } },
-            { name: { contains: 'Cash', mode: 'insensitive' } },
-          ],
-        },
-      });
-      if (matchingLedger) {
-        bankLedgerId = matchingLedger.id;
-      }
-    }
-
-    if (!bankLedgerId) {
-      const defaultAssetLedger = await prisma.accountLedger.findFirst({
-        where: {
-          companyId: actor.companyId,
-          isActive: true,
-          group: { rootType: 'ASSET' },
-          OR: [
-            { name: { contains: 'Bank', mode: 'insensitive' } },
-            { name: { contains: 'Cash', mode: 'insensitive' } },
-          ],
-        },
-      });
-
-      if (defaultAssetLedger) {
-        bankLedgerId = defaultAssetLedger.id;
-      } else {
-        // Create standard Bank & Cash asset ledger
-        let assetGroup = await prisma.accountGroup.findFirst({
-          where: { companyId: actor.companyId, rootType: 'ASSET' },
-        });
-        if (!assetGroup) {
-          assetGroup = await prisma.accountGroup.create({
-            data: {
-              companyId: actor.companyId,
-              code: '1000',
-              name: 'Current Assets',
-              rootType: 'ASSET',
-              isSystem: true,
-            },
-          });
-        }
-        const baseCurrency = await CompanyService.getBaseCurrency(actor.companyId);
-        const createdLedger = await prisma.accountLedger.create({
-          data: {
-            companyId: actor.companyId,
-            groupId: assetGroup.id,
-            code: '1010',
-            name: 'Main Operating Bank Account',
-            description: 'Default company cash/bank disbursement account',
-            isActive: true,
-            currency: baseCurrency,
-            openingBalanceType: getDefaultAccountNature(assetGroup),
-          },
-        });
-        bankLedgerId = createdLedger.id;
-      }
-    }
-
-    const payableLedgerId = existing.payableLedgerId;
-    if (!payableLedgerId) {
+    const prePayableLedgerId = existing.payableLedgerId;
+    if (!prePayableLedgerId) {
       const err = new Error('Payable ledger reference missing from accounts approved claim.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    const totalAmount = new Decimal(existing.totalAmount || 0);
-    if (totalAmount.lte(0)) {
+    const preTotalAmount = new Decimal(existing.totalAmount || 0);
+    if (preTotalAmount.lte(0)) {
       const err = new Error('Cannot record payout for a zero or negative expense claim amount.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    const formattedAmount = AccountingMath.format(totalAmount);
     const paymentMethod: ExpensePaymentMethod = input.paymentMethod || 'BANK_TRANSFER';
-    const paymentReference = input.paymentReference?.trim() || `REIMB-${existing.claimNumber}`;
 
-    // Atomically claim state transition, post idempotent reimbursement journal voucher, and record audit trail
-    await prisma.$transaction(async (tx) => {
-      const transition = await tx.expenseClaim.updateMany({
-        where: { id: claimId, companyId: actor.companyId, status: 'ACCOUNTS_APPROVED' },
-        data: {
-          status: 'PAID',
-          paidAt: paymentDate,
-          paidById: actor.userId || actor.id,
-          paymentReference,
-          paymentMethod,
-          bankAccountId: input.bankAccountId || null,
-          bankLedgerId,
-        },
-      });
+    // AUDIT-5C: Canonical lock hierarchy:
+    // Level 1: ExpenseClaim FOR UPDATE (BEFORE AccountLedger and CompanyBankAccount to prevent deadlocks)
+    // Level 2: AccountLedger FOR UPDATE (sorted canonical UUID: txPayableLedgerId + candidateBankLedgerId)
+    // Level 3: CompanyBankAccount FOR UPDATE (when bankAccountId is provided)
+    // Re-read authoritative ExpenseClaim under lock, revalidate bank account mapping, bank ledger,
+    // fiscal period, and live payable balance UNDER LOCK.
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Level 1 canonical lock: ExpenseClaim FOR UPDATE first
+        await lockAccountingRowForUpdate(tx, 'ExpenseClaim', actor.companyId, claimId);
 
-      if (transition.count !== 1) {
-        const err = new Error('Expense claim has already been paid or modified concurrently.');
-        (err as { statusCode?: number }).statusCode = 409;
-        throw err;
-      }
+        // Authoritative in-transaction re-read of ExpenseClaim under lock
+        const lockedClaim =
+          typeof tx?.expenseClaim?.findUnique === 'function'
+            ? await tx.expenseClaim.findUnique({
+                where: { id: claimId },
+                include: { employee: true },
+              })
+            : existing;
 
-      // Debit: Accounts Payable Liability Ledger
-      // Credit: Bank / Cash Asset Ledger
-      const journal = await JournalService.createJournal(
-        actor,
-        {
-          entryDate: paymentDate.toISOString().slice(0, 10),
-          fiscalPeriodId: paymentFiscalPeriod?.id || null,
-          narration: `Disbursement payout for expense claim ${existing.claimNumber} (${existing.employee.fullName}) via ${paymentMethod}`,
-          reference: paymentReference,
-          idempotencyKey: `EXPENSE_PAY:${claimId}`,
-          lines: [
-            {
-              ledgerId: payableLedgerId,
-              debit: formattedAmount,
-              credit: '0.0000',
-              description: `Settle payable for ${existing.claimNumber}`,
+        if (!lockedClaim || lockedClaim.companyId !== actor.companyId) {
+          const err = new Error('Expense claim not found.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (lockedClaim.status !== 'ACCOUNTS_APPROVED') {
+          const err = new Error('Expense claim has already been paid or modified concurrently.');
+          (err as { statusCode?: number }).statusCode = 409;
+          throw err;
+        }
+
+        // Re-verify Separation of Duties against locked in-tx record
+        const actorUserId = actor.userId || actor.id;
+        const lockedIsSubmitter =
+          lockedClaim.employee?.userId === actorUserId ||
+          (actorEmployee && actorEmployee.id === lockedClaim.employeeId);
+        if (lockedIsSubmitter) {
+          const err = new Error(
+            'Separation of Duties violation: Submitter cannot disburse or record payout for their own expense claim.'
+          );
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        const txPayableLedgerId = lockedClaim.payableLedgerId;
+        if (!txPayableLedgerId) {
+          const err = new Error('Payable ledger reference missing from accounts approved claim.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        const txTotalAmount = new Decimal(lockedClaim.totalAmount || 0);
+        if (txTotalAmount.lte(0)) {
+          const err = new Error('Cannot record payout for a zero or negative expense claim amount.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        const txFormattedAmount = AccountingMath.format(txTotalAmount);
+        const txClaimNumber = lockedClaim.claimNumber || existing.claimNumber;
+        const txEmployeeFullName =
+          lockedClaim.employee?.fullName || existing.employee.fullName;
+        const txPaymentReference = input.paymentReference?.trim() || `REIMB-${txClaimNumber}`;
+
+        const txPaymentFiscalPeriod = await this.verifyFiscalPeriodOpen(
+          actor.companyId,
+          paymentDate,
+          tx
+        );
+
+        const bankClient = typeof tx.companyBankAccount?.findFirst === 'function' ? tx : prisma;
+        const ledgerClient = typeof tx.accountLedger?.findFirst === 'function' ? tx : prisma;
+
+        // Step 1: Non-locking peek of candidate bank GL ledger ID so ALL AccountLedger rows
+        // (payable + bank GL) are locked in sorted canonical UUID order BEFORE CompanyBankAccount.
+        let candidateBankLedgerId: string | null = null;
+        if (input.bankAccountId) {
+          const peekedBank = await bankClient.companyBankAccount.findFirst({
+            where: { id: input.bankAccountId, companyId: actor.companyId },
+            select: { id: true, ledgerId: true },
+          });
+          candidateBankLedgerId = peekedBank?.ledgerId || null;
+        } else if (input.bankLedgerId) {
+          candidateBankLedgerId = input.bankLedgerId;
+        } else {
+          const peekedDefaultAsset = await ledgerClient.accountLedger.findFirst({
+            where: {
+              companyId: actor.companyId,
+              isActive: true,
+              group: { rootType: 'ASSET' },
+              OR: [
+                { name: { contains: 'Bank', mode: 'insensitive' } },
+                { name: { contains: 'Cash', mode: 'insensitive' } },
+              ],
             },
-            {
-              ledgerId: bankLedgerId!,
-              debit: '0.0000',
-              credit: formattedAmount,
-              description: `Payment to ${existing.employee.fullName} via ${paymentMethod}`,
+            include: { group: true },
+          });
+          candidateBankLedgerId = peekedDefaultAsset?.id || null;
+        }
+
+        // Step 2: Canonical lock hierarchy:
+        // Level 2: AccountLedger (sorted UUID: txPayableLedgerId + candidateBankLedgerId)
+        // Level 3: CompanyBankAccount (when bankAccountId is provided)
+        const ledgerIdsToLock = Array.from(
+          new Set(
+            candidateBankLedgerId ? [txPayableLedgerId, candidateBankLedgerId] : [txPayableLedgerId]
+          )
+        ).sort();
+        for (const lid of ledgerIdsToLock) {
+          await lockAccountingRowForUpdate(tx, 'AccountLedger', actor.companyId, lid);
+        }
+        if (input.bankAccountId) {
+          await lockAccountingRowForUpdate(
+            tx,
+            'CompanyBankAccount',
+            actor.companyId,
+            input.bankAccountId
+          );
+        }
+
+        // Step 3: Re-fetch and revalidate payout GL ledger INSIDE the transaction AFTER acquiring locks.
+        let resolvedBankLedgerId: string;
+
+        if (input.bankAccountId) {
+          const lockedBankAccount = await bankClient.companyBankAccount.findFirst({
+            where: { id: input.bankAccountId, companyId: actor.companyId },
+            include: {
+              ledger: {
+                include: { group: true },
+              },
             },
-          ],
-          autoPost: true,
-        },
-        correlationId,
-        tx
-      );
+          });
+          if (!lockedBankAccount) {
+            const err = new Error(
+              'Invalid bankAccountId: company bank account was not found in this company.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_ACCOUNT_NOT_FOUND';
+            throw err;
+          }
+          if (!lockedBankAccount.isActive) {
+            const err = new Error(
+              `Invalid bankAccountId: bank account "${lockedBankAccount.bankName}" is inactive.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_ACCOUNT_INACTIVE';
+            throw err;
+          }
+          if (!lockedBankAccount.ledgerId) {
+            const err = new Error(
+              `Bank account "${lockedBankAccount.bankName}" is not mapped to a General Ledger account. Map it to an active Cash/Bank ASSET ledger in Company Settings before recording payment.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_ACCOUNT_GL_UNMAPPED';
+            throw err;
+          }
 
-      await tx.expenseClaim.update({
-        where: { id: claimId },
-        data: {
-          paymentJournalEntryId: journal.id,
-        },
-      });
+          if (input.bankLedgerId && input.bankLedgerId !== lockedBankAccount.ledgerId) {
+            const err = new Error(
+              `Conflicting payment bank configuration: provided bankLedgerId does not match the General Ledger mapped to bank account "${lockedBankAccount.bankName}".`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'CONFLICTING_BANK_LEDGER';
+            throw err;
+          }
 
-      await tx.expenseClaimEvent.create({
-        data: {
-          companyId: actor.companyId,
-          claimId,
-          action: 'PAID',
-          fromStatus: 'ACCOUNTS_APPROVED',
-          toStatus: 'PAID',
-          actorUserId: actor.userId || actor.id,
-          notes: `Reimbursement disbursed via ${paymentMethod}. Posted Voucher: ${journal.voucherNumber}. Ref: ${paymentReference}`,
-        },
-      });
+          // If a concurrent transaction remapped bankAccount.ledgerId between peek and lock,
+          // abort and retry cleanly from the outer boundary so the updated AccountLedger is locked
+          // BEFORE CompanyBankAccount (preserving deadlock-free lock order).
+          if (lockedBankAccount.ledgerId !== candidateBankLedgerId) {
+            const retryErr = new Error(
+              'Company bank account GL mapping changed concurrently; retrying payment transaction.'
+            );
+            (retryErr as { code?: string }).code = 'P2034';
+            throw retryErr;
+          }
 
-      await AuditService.log(
-        {
-          companyId: actor.companyId,
-          userId: actor.userId || actor.id,
-          action: 'EXPENSE_CLAIM_PAID',
-          entity: 'ExpenseClaim',
-          entityId: claimId,
-          correlationId,
-          details: {
-            claimNumber: existing.claimNumber,
-            totalAmount: totalAmount.toNumber(),
+          // Revalidate the freshly locked bankAccount.ledgerId under AccountLedger FOR UPDATE
+          const validatedLedgerId = await CompanyBankAccountService.validateBankLedgerMapping(
+            actor.companyId,
+            lockedBankAccount.ledgerId,
+            ledgerClient
+          );
+          if (!validatedLedgerId) {
+            const err = new Error(
+              `Bank account "${lockedBankAccount.bankName}" is not mapped to a valid General Ledger account.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_ACCOUNT_GL_UNMAPPED';
+            throw err;
+          }
+
+          resolvedBankLedgerId = validatedLedgerId;
+        } else if (input.bankLedgerId) {
+          const validatedLedgerId = await CompanyBankAccountService.validateBankLedgerMapping(
+            actor.companyId,
+            input.bankLedgerId,
+            ledgerClient
+          );
+          if (!validatedLedgerId) {
+            const err = new Error('Invalid bankLedgerId: General Ledger account is required.');
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'INVALID_BANK_LEDGER';
+            throw err;
+          }
+          resolvedBankLedgerId = validatedLedgerId;
+        } else {
+          if (!candidateBankLedgerId) {
+            const err = new Error(
+              'No active Bank or Cash ASSET ledger is configured for this company. Select a mapped company bank account or configure an active Bank/Cash General Ledger account before recording payment.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_LEDGER_REQUIRED';
+            throw err;
+          }
+          const validatedLedgerId = await CompanyBankAccountService.validateBankLedgerMapping(
+            actor.companyId,
+            candidateBankLedgerId,
+            ledgerClient
+          );
+          if (!validatedLedgerId) {
+            const err = new Error(
+              'No active Bank or Cash ASSET ledger is configured for this company. Select a mapped company bank account or configure an active Bank/Cash General Ledger account before recording payment.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_LEDGER_REQUIRED';
+            throw err;
+          }
+          resolvedBankLedgerId = validatedLedgerId;
+        }
+
+        // Under lock, verify payable ledger is active + LIABILITY and live GL credit payable balance
+        // is still sufficient to cover the claim
+        if (
+          typeof tx.accountLedger?.findFirst === 'function' &&
+          typeof tx.journalLine?.aggregate === 'function'
+        ) {
+          const payableLedger = await tx.accountLedger.findFirst({
+            where: { id: txPayableLedgerId, companyId: actor.companyId },
+            select: {
+              id: true,
+              name: true,
+              isActive: true,
+              openingBalance: true,
+              openingBalanceType: true,
+              group: { select: { rootType: true } },
+            },
+          });
+          if (payableLedger) {
+            if (payableLedger.isActive === false) {
+              const err = new Error(
+                `Payable ledger "${payableLedger.name}" is inactive and cannot be settled.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'INACTIVE_PAYABLE_LEDGER';
+              throw err;
+            }
+            if (payableLedger.group?.rootType && payableLedger.group.rootType !== 'LIABILITY') {
+              const err = new Error(
+                `Payable ledger "${payableLedger.name}" must belong to a LIABILITY account group (found ${payableLedger.group.rootType}).`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYABLE_LEDGER';
+              throw err;
+            }
+            const agg = await tx.journalLine.aggregate({
+              where: {
+                companyId: actor.companyId,
+                ledgerId: txPayableLedgerId,
+                journal: {
+                  companyId: actor.companyId,
+                  status: { in: ['POSTED', 'REVERSED'] },
+                },
+              },
+              _sum: { debit: true, credit: true },
+            });
+            const opening = AccountingMath.from(payableLedger.openingBalance || 0);
+            const openDr = payableLedger.openingBalanceType === 'DEBIT' ? opening : new Decimal(0);
+            const openCr = payableLedger.openingBalanceType === 'CREDIT' ? opening : new Decimal(0);
+            const sumDr = AccountingMath.from(agg?._sum?.debit || 0);
+            const sumCr = AccountingMath.from(agg?._sum?.credit || 0);
+            const livePayable = openCr.plus(sumCr).minus(openDr.plus(sumDr)).toDecimalPlaces(4);
+            if (livePayable.lt(txTotalAmount.toDecimalPlaces(4))) {
+              const err = new Error(
+                `Insufficient outstanding payable balance on ledger "${payableLedger.name}" to reimburse expense claim ${txClaimNumber}. Available payable balance: ${AccountingMath.format(livePayable.gt(0) ? livePayable : 0)}, claim amount: ${txFormattedAmount}.`
+              );
+              (err as { statusCode?: number; code?: string }).statusCode = 409;
+              (err as { statusCode?: number; code?: string }).code = 'INSUFFICIENT_PAYABLE_BALANCE';
+              throw err;
+            }
+          }
+        }
+
+        const transition = await tx.expenseClaim.updateMany({
+          where: { id: claimId, companyId: actor.companyId, status: 'ACCOUNTS_APPROVED' },
+          data: {
+            status: 'PAID',
+            paidAt: paymentDate,
+            paidById: actor.userId || actor.id,
+            paymentReference: txPaymentReference,
             paymentMethod,
-            paymentReference,
-            voucherNumber: journal.voucherNumber,
+            bankAccountId: input.bankAccountId || null,
+            bankLedgerId: resolvedBankLedgerId,
           },
-        },
-        tx
-      );
-    });
+        });
+
+        if (transition.count !== 1) {
+          const err = new Error('Expense claim has already been paid or modified concurrently.');
+          (err as { statusCode?: number }).statusCode = 409;
+          throw err;
+        }
+
+        // Debit: Accounts Payable Liability Ledger
+        // Credit: Bank / Cash Asset Ledger (using freshly validated ledger under lock)
+        const journal = await JournalService.createJournal(
+          actor,
+          {
+            entryDate: paymentDate.toISOString().slice(0, 10),
+            fiscalPeriodId: txPaymentFiscalPeriod?.id || null,
+            narration: `Disbursement payout for expense claim ${txClaimNumber} (${txEmployeeFullName}) via ${paymentMethod}`,
+            reference: txPaymentReference,
+            idempotencyKey: `EXPENSE_PAY:${claimId}`,
+            lines: [
+              {
+                ledgerId: txPayableLedgerId,
+                debit: txFormattedAmount,
+                credit: '0.0000',
+                description: `Settle payable for ${txClaimNumber}`,
+              },
+              {
+                ledgerId: resolvedBankLedgerId,
+                debit: '0.0000',
+                credit: txFormattedAmount,
+                description: `Payment to ${txEmployeeFullName} via ${paymentMethod}`,
+              },
+            ],
+            autoPost: true,
+          },
+          correlationId,
+          tx
+        );
+
+        await tx.expenseClaim.update({
+          where: { id: claimId },
+          data: {
+            paymentJournalEntryId: journal.id,
+          },
+        });
+
+        await tx.expenseClaimEvent.create({
+          data: {
+            companyId: actor.companyId,
+            claimId,
+            action: 'PAID',
+            fromStatus: 'ACCOUNTS_APPROVED',
+            toStatus: 'PAID',
+            actorUserId: actor.userId || actor.id,
+            notes: `Reimbursement disbursed via ${paymentMethod}. Posted Voucher: ${journal.voucherNumber}. Ref: ${txPaymentReference}`,
+          },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'EXPENSE_CLAIM_PAID',
+            entity: 'ExpenseClaim',
+            entityId: claimId,
+            correlationId,
+            details: {
+              claimNumber: txClaimNumber,
+              totalAmount: txTotalAmount.toNumber(),
+              paymentMethod,
+              paymentReference: txPaymentReference,
+              voucherNumber: journal.voucherNumber,
+            },
+          },
+          tx
+        );
+      })
+    );
 
     return this.getClaimById(actor, claimId);
   }

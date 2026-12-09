@@ -12,18 +12,9 @@ import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
+import { runWithPgTransactionRetry } from '../db/tx-safety.js';
 
 export class QuotationService {
-  /**
-   * Generates sequential quotation number scoped to company and year using DocumentSequenceService
-   */
-  private static async generateQuotationNumber(companyId: string, year: number, tx?: any): Promise<string> {
-    const seq = await DocumentSequenceService.allocateNextNumber(companyId, 'QUOTATION', {
-      fiscalYear: year,
-      tx,
-    });
-    return seq.formattedNumber;
-  }
 
   /**
    * Lists quotations for the company with filtering
@@ -293,55 +284,57 @@ export class QuotationService {
       input.currency?.trim().toUpperCase() ||
       (await CompanyService.getBaseCurrency(actor.companyId));
 
-    const created = await prisma.$transaction(async (tx) => {
-      const seq = await DocumentSequenceService.allocateNextNumber(actor.companyId, 'QUOTATION', {
-        date: qDate,
-        tx,
-      });
-      const quotationNumber = seq.formattedNumber;
+    const created = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        const seq = await DocumentSequenceService.allocateNextNumber(actor.companyId, 'QUOTATION', {
+          date: qDate,
+          tx,
+        });
+        const quotationNumber = seq.formattedNumber;
 
-      const q = await tx.quotation.create({
-        data: {
-          companyId: actor.companyId,
-          quotationNumber,
-          customerId: input.customerId || null,
-          customerName: input.customerName.trim(),
-          customerEmail: input.customerEmail?.trim() || null,
-          customerPhone: input.customerPhone?.trim() || null,
-          customerAddress: input.customerAddress?.trim() || null,
-          quotationDate: qDate,
-          validUntilDate: vDate,
-          status: 'DRAFT',
-          currency,
-          subtotal,
-          discountTotal,
-          taxTotal,
-          total,
-          notes: input.notes?.trim() || null,
-          terms: input.terms?.trim() || null,
-          documentTitle: input.documentTitle?.trim() || null,
-          createdByUserId: actor.userId,
-        },
-      });
-
-      for (const line of parsedLines) {
-        await tx.quotationLine.create({
+        const q = await tx.quotation.create({
           data: {
-            quotationId: q.id,
-            lineNumber: line.lineNumber,
-            itemDescription: line.itemDescription,
-            quantity: line.quantity,
-            unitPrice: line.unitPrice,
-            discountAmount: line.discountAmount,
-            taxRate: line.taxRate,
-            taxAmount: line.taxAmount,
-            lineTotal: line.lineTotal,
+            companyId: actor.companyId,
+            quotationNumber,
+            customerId: input.customerId || null,
+            customerName: input.customerName.trim(),
+            customerEmail: input.customerEmail?.trim() || null,
+            customerPhone: input.customerPhone?.trim() || null,
+            customerAddress: input.customerAddress?.trim() || null,
+            quotationDate: qDate,
+            validUntilDate: vDate,
+            status: 'DRAFT',
+            currency,
+            subtotal,
+            discountTotal,
+            taxTotal,
+            total,
+            notes: input.notes?.trim() || null,
+            terms: input.terms?.trim() || null,
+            documentTitle: input.documentTitle?.trim() || null,
+            createdByUserId: actor.userId,
           },
         });
-      }
 
-      return q;
-    });
+        for (const line of parsedLines) {
+          await tx.quotationLine.create({
+            data: {
+              quotationId: q.id,
+              lineNumber: line.lineNumber,
+              itemDescription: line.itemDescription,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              discountAmount: line.discountAmount,
+              taxRate: line.taxRate,
+              taxAmount: line.taxAmount,
+              lineTotal: line.lineTotal,
+            },
+          });
+        }
+
+        return q;
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { prisma } from '../db/client.js';
+import { executeInPgSavepoint } from '../db/tx-safety.js';
 import {
   AuthUser,
   BrandingAssetMutationResponse,
@@ -1275,11 +1276,11 @@ export class BrandingAssetService {
     }
   ): Promise<CompanyBrandingAssetsState> {
     let current = defaultEmptyAssetsState();
-    try {
-      const existingRow = await tx.companySetting.findUnique({
-        where: { companyId_key: { companyId, key: BRANDING_ASSETS_SETTING_KEY } },
-      });
-      if (existingRow?.value) {
+    const existingRow = await tx.companySetting.findUnique({
+      where: { companyId_key: { companyId, key: BRANDING_ASSETS_SETTING_KEY } },
+    });
+    if (existingRow?.value) {
+      try {
         const parsed = JSON.parse(existingRow.value) as Partial<CompanyBrandingAssetsState>;
         current = {
           version: 1,
@@ -1288,9 +1289,9 @@ export class BrandingAssetService {
           signature: parsed.signature || null,
           paymentQr: parsed.paymentQr || null,
         };
+      } catch {
+        // Malformed legacy JSON; reset cleanly to empty state (never swallow DB errors)
       }
-    } catch {
-      // use empty state
     }
 
     const slot = assetTypeToSlot(payload.assetType);
@@ -1333,8 +1334,11 @@ export class BrandingAssetService {
       });
     }
 
-    // Sync DOCUMENT_PRINT_SETTINGS_V1 default asset URLs and element aspect ratios
-    try {
+    // Sync DOCUMENT_PRINT_SETTINGS_V1 default asset URLs and element aspect ratios.
+    // Isolate this secondary setting sync inside a PostgreSQL SAVEPOINT so a recoverable
+    // SQL failure rolls back cleanly without aborting the outer transaction (SQLSTATE 25P02),
+    // while transaction-aborting errors (40001/40P01/P2034) or unrecoverable failures always propagate.
+    const syncPrintSettings = async (): Promise<void> => {
       const printRow = await tx.companySetting.findUnique({
         where: { companyId_key: { companyId, key: DOCUMENT_PRINT_SETTING_KEY } },
       });
@@ -1393,8 +1397,24 @@ export class BrandingAssetService {
           value: JSON.stringify(settings),
         },
       });
-    } catch {
-      // gracefully tolerate partial mocks
+    };
+
+    const printSyncOutcome = await executeInPgSavepoint(
+      tx,
+      'coreerp_branding_print_sync',
+      syncPrintSettings
+    );
+    if (!printSyncOutcome.ok) {
+      if (printSyncOutcome.rolledBack) {
+        console.warn(
+          `[BrandingAssetService] Non-fatal print settings sync failure rolled back to savepoint for company ${companyId}:`,
+          printSyncOutcome.error instanceof Error
+            ? printSyncOutcome.error.message
+            : printSyncOutcome.error
+        );
+      } else {
+        throw printSyncOutcome.error;
+      }
     }
 
     return nextState;
@@ -1558,13 +1578,27 @@ export class BrandingAssetService {
     tx?: any
   ): Promise<DocumentBrandingSnapshot | null> {
     const db = tx || prisma;
-    try {
-      const snapshotKey = `${DOCUMENT_BRANDING_SNAPSHOT_PREFIX}${docType}:${docId}`;
+    const snapshotKey = `${DOCUMENT_BRANDING_SNAPSHOT_PREFIX}${docType}:${docId}`;
+    const MAX_COMPANY_SETTING_KEY_LENGTH = 128;
+
+    // Guard against VARCHAR(128) key overflow before issuing any SQL inside a transaction
+    if (snapshotKey.length > MAX_COMPANY_SETTING_KEY_LENGTH) {
+      console.warn(
+        `[BrandingAssetService] Skipping document branding snapshot: key length (${snapshotKey.length}) exceeds VARCHAR(${MAX_COMPANY_SETTING_KEY_LENGTH}) limit for ${docType}:${docId}.`
+      );
+      return null;
+    }
+
+    const executeCapture = async (): Promise<DocumentBrandingSnapshot | null> => {
       const existing = await db.companySetting?.findUnique?.({
         where: { companyId_key: { companyId, key: snapshotKey } },
       });
       if (existing?.value) {
-        return JSON.parse(existing.value) as DocumentBrandingSnapshot;
+        try {
+          return JSON.parse(existing.value) as DocumentBrandingSnapshot;
+        } catch {
+          // Malformed legacy JSON; regenerate snapshot cleanly below
+        }
       }
 
       const company = await db.company?.findUnique?.({
@@ -1573,26 +1607,21 @@ export class BrandingAssetService {
       if (!company) return null;
 
       let assets = defaultEmptyAssetsState();
-      try {
-        const assetsRow = await db.companySetting?.findUnique?.({
-          where: { companyId_key: { companyId, key: BRANDING_ASSETS_SETTING_KEY } },
-        });
-        if (assetsRow?.value) {
+      const assetsRow = await db.companySetting?.findUnique?.({
+        where: { companyId_key: { companyId, key: BRANDING_ASSETS_SETTING_KEY } },
+      });
+      if (assetsRow?.value) {
+        try {
           assets = JSON.parse(assetsRow.value) as CompanyBrandingAssetsState;
+        } catch {
+          // Fallback to empty assets on invalid JSON only (never swallow DB errors)
         }
-      } catch {
-        // fallback empty
       }
 
-      let printRaw: unknown = null;
-      try {
-        const printRow = await db.companySetting?.findUnique?.({
-          where: { companyId_key: { companyId, key: DOCUMENT_PRINT_SETTING_KEY } },
-        });
-        printRaw = printRow?.value || null;
-      } catch {
-        // fallback defaults
-      }
+      const printRow = await db.companySetting?.findUnique?.({
+        where: { companyId_key: { companyId, key: DOCUMENT_PRINT_SETTING_KEY } },
+      });
+      const printRaw: unknown = printRow?.value || null;
 
       const printSettings = mergeDocumentPrintSettings(printRaw, {
         defaultDocumentLanguage: company.defaultDocumentLanguage,
@@ -1612,11 +1641,11 @@ export class BrandingAssetService {
       // - layout.showBankDetails === true & unconfigured -> snapshot.bankDetails = null
       let bankDetailsSnapshot: DocumentBrandingSnapshot['bankDetails'] = null;
       if (isAuthoritativeBankDetailsVisible(layout)) {
-        try {
-          const bankRow = await db.companySetting?.findUnique?.({
-            where: { companyId_key: { companyId, key: COMPANY_BANK_DETAILS_SETTING_KEY } },
-          });
-          if (bankRow?.value) {
+        const bankRow = await db.companySetting?.findUnique?.({
+          where: { companyId_key: { companyId, key: COMPANY_BANK_DETAILS_SETTING_KEY } },
+        });
+        if (bankRow?.value) {
+          try {
             const parsedBank = JSON.parse(bankRow.value) as {
               accountHolderName?: string;
               bankName?: string;
@@ -1645,9 +1674,9 @@ export class BrandingAssetService {
                     : null,
               };
             }
+          } catch {
+            bankDetailsSnapshot = null;
           }
-        } catch {
-          bankDetailsSnapshot = null;
         }
       }
 
@@ -1695,7 +1724,40 @@ export class BrandingAssetService {
       });
 
       return this.sanitizeSnapshotBankDetails(snapshot);
-    } catch {
+    };
+
+    // When participating in an active caller transaction `tx`, isolate optional snapshot
+    // persistence inside a PostgreSQL SAVEPOINT so a snapshot SQL failure rolls back cleanly
+    // to the savepoint instead of leaving the outer financial transaction aborted (SQLSTATE 25P02).
+    // If savepoint recovery is unavailable or fails (e.g., 40001/40P01), rethrow so the caller
+    // never continues on an aborted PostgreSQL transaction.
+    if (tx) {
+      const outcome = await executeInPgSavepoint(
+        tx,
+        'coreerp_branding_snapshot',
+        executeCapture
+      );
+      if (outcome.ok) {
+        return outcome.value ?? null;
+      }
+      if (outcome.rolledBack) {
+        console.warn(
+          `[BrandingAssetService] Non-fatal branding snapshot failure rolled back to savepoint for ${docType}:${docId}:`,
+          outcome.error instanceof Error ? outcome.error.message : outcome.error
+        );
+        return null;
+      }
+      throw outcome.error;
+    }
+
+    // Standalone (non-transactional) call: safe to return null on error without poisoning a tx.
+    try {
+      return await executeCapture();
+    } catch (err) {
+      console.warn(
+        `[BrandingAssetService] Failed to capture standalone branding snapshot for ${docType}:${docId}:`,
+        err instanceof Error ? err.message : err
+      );
       return null;
     }
   }

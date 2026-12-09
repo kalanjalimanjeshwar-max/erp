@@ -88,18 +88,45 @@ export class BillingController {
   static async issue(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key'].trim()
+          : '';
+      const bodyIdempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+
+      if (headerIdempotencyKey && bodyIdempotencyKey && headerIdempotencyKey !== bodyIdempotencyKey) {
+        res.status(400).json({
+          error: {
+            code: 'IDEMPOTENCY_KEY_MISMATCH',
+            message: 'Idempotency-Key header and request body idempotencyKey must match.',
+          },
+        });
+        return;
+      }
+
+      const resolvedIdempotencyKey = headerIdempotencyKey || bodyIdempotencyKey || undefined;
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : undefined;
+
       const invoice = await BillingService.issueInvoice(
         actor,
         req.params.id,
-        req.body,
-        req.headers['x-correlation-id'] as string
+        {
+          ...(req.body || {}),
+          ...(resolvedIdempotencyKey ? { idempotencyKey: resolvedIdempotencyKey } : {}),
+        },
+        correlationId
       );
       res.json(invoice);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const code = (err as { code?: string }).code || 'INVOICE_ISSUE_FAILED';
       res.status(status).json({
         error: {
-          code: 'INVOICE_ISSUE_FAILED',
+          code,
           message: (err as Error).message,
         },
       });
@@ -120,18 +147,24 @@ export class BillingController {
         return;
       }
 
+      const correlationId =
+        typeof req.headers['x-correlation-id'] === 'string'
+          ? req.headers['x-correlation-id']
+          : undefined;
+
       const invoice = await BillingService.voidInvoice(
         actor,
         req.params.id,
         reason,
-        req.headers['x-correlation-id'] as string
+        correlationId
       );
       res.json(invoice);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const code = (err as { code?: string }).code || 'INVOICE_VOID_FAILED';
       res.status(status).json({
         error: {
-          code: 'INVOICE_VOID_FAILED',
+          code,
           message: (err as Error).message,
         },
       });

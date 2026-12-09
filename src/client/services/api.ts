@@ -57,6 +57,12 @@ import {
   CustomerReceiptItem,
   ReceiptStatus,
   CreateCustomerReceiptRequest,
+  PaymentVoucherCategory,
+  PaymentVoucherStatus,
+  PaymentVoucherEligibleLedgersResponse,
+  PaymentVoucherItem,
+  CreatePaymentVoucherRequest,
+  UpdatePaymentVoucherRequest,
   DepartmentItem,
   CreateDepartmentRequest,
   UpdateDepartmentRequest,
@@ -128,6 +134,8 @@ import {
   PayExpenseClaimRequest,
   ExpenseSummaryReport,
   CompanyBankAccountItem,
+  CreateCompanyBankAccountRequest,
+  UpdateCompanyBankAccountRequest,
   ExpenseCapabilitiesResponse,
   CustomerDuplicateMatch,
   DocumentPrintLayoutConfig,
@@ -481,6 +489,29 @@ export const api = {
     request<CompanyBankAccountItem[]>(
       `/api/company/bank-accounts${isActive !== undefined ? `?isActive=${isActive}` : ''}`
     ),
+  createCompanyBankAccount: (data: CreateCompanyBankAccountRequest) =>
+    request<CompanyBankAccountItem>('/api/company/bank-accounts', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateCompanyBankAccount: (id: string, data: UpdateCompanyBankAccountRequest) =>
+    request<CompanyBankAccountItem>(`/api/company/bank-accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  setDefaultCompanyBankAccount: (id: string) =>
+    request<CompanyBankAccountItem>(`/api/company/bank-accounts/${encodeURIComponent(id)}/default`, {
+      method: 'POST',
+    }),
+  updateCompanyBankAccountStatus: (id: string, isActive: boolean) =>
+    request<CompanyBankAccountItem>(`/api/company/bank-accounts/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isActive }),
+    }),
+  deleteCompanyBankAccount: (id: string) =>
+    request<{ success: boolean; id: string }>(`/api/company/bank-accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   // Permission Matrix
   getPermissionMatrix: () =>
@@ -837,6 +868,67 @@ export const api = {
     }),
   voidReceipt: (id: string, reason: string) =>
     request<CustomerReceiptItem>(`/api/receipts/${id}/void`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  // General Payment Vouchers (Phase 2)
+  getPaymentVoucherEligibleLedgers: (category: PaymentVoucherCategory) =>
+    request<PaymentVoucherEligibleLedgersResponse>(
+      `/api/payment-vouchers/eligible-ledgers?category=${encodeURIComponent(category)}`
+    ),
+  getPaymentVouchers: (params?: {
+    status?: PaymentVoucherStatus;
+    category?: PaymentVoucherCategory;
+    paidToLedgerId?: string;
+    bankAccountId?: string;
+    fromDate?: string;
+    toDate?: string;
+    search?: string;
+  }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.append('status', params.status);
+    if (params?.category) searchParams.append('category', params.category);
+    if (params?.paidToLedgerId) searchParams.append('paidToLedgerId', params.paidToLedgerId);
+    if (params?.bankAccountId) searchParams.append('bankAccountId', params.bankAccountId);
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    if (params?.search) searchParams.append('search', params.search);
+    const qs = searchParams.toString();
+    return request<PaymentVoucherItem[]>(`/api/payment-vouchers${qs ? `?${qs}` : ''}`);
+  },
+  getPaymentVoucher: (id: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}`),
+  createPaymentVoucher: (data: CreatePaymentVoucherRequest) =>
+    request<PaymentVoucherItem>('/api/payment-vouchers', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updatePaymentVoucher: (id: string, data: UpdatePaymentVoucherRequest) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  approvePaymentVoucher: (id: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    }),
+  returnPaymentVoucherToDraft: (id: string, reason: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}/return-to-draft`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  cancelPaymentVoucher: (id: string, reason: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  postPaymentVoucher: (id: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}/post`, {
+      method: 'POST',
+    }),
+  reversePaymentVoucher: (id: string, reason: string) =>
+    request<PaymentVoucherItem>(`/api/payment-vouchers/${encodeURIComponent(id)}/reverse`, {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),

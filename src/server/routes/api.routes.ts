@@ -14,6 +14,7 @@ import { CustomerController } from '../controllers/customer.controller.js';
 import { QuotationController } from '../controllers/quotation.controller.js';
 import { BillingController } from '../controllers/billing.controller.js';
 import { ReceiptController } from '../controllers/receipt.controller.js';
+import { PaymentVoucherController } from '../controllers/payment-voucher.controller.js';
 import { DepartmentController } from '../controllers/department.controller.js';
 import { DesignationController } from '../controllers/designation.controller.js';
 import { EmployeeController } from '../controllers/employee.controller.js';
@@ -167,6 +168,18 @@ apiRouter.get('/receipts', requireAuth, requirePermission('RECEIPT', 'VIEW'), Re
 apiRouter.get('/receipts/:id', requireAuth, requirePermission('RECEIPT', 'VIEW'), ReceiptController.getById);
 apiRouter.post('/receipts', requireAuth, requirePermission('RECEIPT', 'CREATE'), ReceiptController.create);
 apiRouter.post('/receipts/:id/void', requireAuth, requirePermission('RECEIPT', 'APPROVE'), ReceiptController.void);
+
+// 12b. General Payment Voucher Endpoints (Phase 2 Accounting Hardening)
+apiRouter.get('/payment-vouchers/eligible-ledgers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.getEligibleLedgers);
+apiRouter.get('/payment-vouchers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.list);
+apiRouter.get('/payment-vouchers/:id', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.getById);
+apiRouter.post('/payment-vouchers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'CREATE'), PaymentVoucherController.create);
+apiRouter.patch('/payment-vouchers/:id', requireAuth, requirePermission('PAYMENT_VOUCHER', 'EDIT'), PaymentVoucherController.update);
+apiRouter.post('/payment-vouchers/:id/approve', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.approve);
+apiRouter.post('/payment-vouchers/:id/return-to-draft', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.returnToDraft);
+apiRouter.post('/payment-vouchers/:id/cancel', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.cancel);
+apiRouter.post('/payment-vouchers/:id/post', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.post);
+apiRouter.post('/payment-vouchers/:id/reverse', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.reverse);
 
 // 13. Department Master Endpoints (Phase 6)
 apiRouter.get('/departments', requireAuth, requirePermission('DEPARTMENT', 'VIEW'), DepartmentController.list);

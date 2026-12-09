@@ -23,6 +23,8 @@ vi.mock('../../src/server/db/client.js', () => {
     fiscalPeriod: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
     },
     journalEntry: {
       findUnique: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock('../../src/server/db/client.js', () => {
       count: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     journalLine: {
       findMany: vi.fn(),
@@ -301,19 +304,33 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
     ]);
     journalSeqCounter = 0;
 
+    const seqByType = new Map<string, number>();
     vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockImplementation(
       async (companyId, documentType, opts) => {
-        journalSeqCounter += 1;
-        const fy = String(opts?.fiscalYear ?? '2026');
-        const seq = String(journalSeqCounter).padStart(5, '0');
+        const resolvedFy = String(
+          opts?.fiscalYear ??
+            (opts?.date instanceof Date
+              ? opts.date.getUTCFullYear()
+              : typeof opts?.date === 'string'
+                ? opts.date.slice(0, 4)
+                : '2026')
+        );
+        const key = `${companyId}:${documentType}:${resolvedFy}`;
+        const nextNum = (seqByType.get(key) || 0) + 1;
+        seqByType.set(key, nextNum);
+        journalSeqCounter = nextNum;
+        const fy = resolvedFy;
+        const prefix = opts?.prefix ?? (documentType === 'CONTRA_VOUCHER' ? 'CV' : 'JV');
+        const pad = opts?.paddingZeros ?? 5;
+        const seq = String(nextNum).padStart(pad, '0');
         return {
-          formattedNumber: `JV-${fy}-${seq}`,
-          sequenceNumber: journalSeqCounter,
-          prefix: 'JV',
+          formattedNumber: `${prefix}-${fy}-${seq}`,
+          sequenceNumber: nextNum,
+          prefix,
           fiscalYear: fy,
           documentType,
           companyId,
-          paddingZeros: 5,
+          paddingZeros: pad,
         };
       }
     );
@@ -338,6 +355,8 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
 
     (prisma.fiscalPeriod.findFirst as any).mockResolvedValue(null);
     (prisma.fiscalPeriod.findUnique as any).mockResolvedValue(null);
+    (prisma.fiscalPeriod.findMany as any).mockResolvedValue([]);
+    (prisma.fiscalPeriod.count as any).mockResolvedValue(0);
     (prisma.auditLog.create as any).mockResolvedValue({});
 
     (prisma.journalEntry.count as any).mockImplementation(async ({ where }: any) => {
@@ -402,6 +421,19 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
         ...data,
       };
       return hydrateJournal(journals[idx]);
+    });
+
+    (prisma.journalEntry.updateMany as any).mockImplementation(async ({ where, data }: any) => {
+      let count = 0;
+      for (let i = 0; i < journals.length; i++) {
+        const j = journals[i];
+        if (where?.id && j.id !== where.id) continue;
+        if (where?.companyId && j.companyId !== where.companyId) continue;
+        if (where?.status && j.status !== where.status) continue;
+        journals[i] = { ...j, ...data };
+        count += 1;
+      }
+      return { count };
     });
 
     (prisma.journalLine.findMany as any).mockImplementation(async ({ where }: any) => {
@@ -829,12 +861,13 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
       expect(firstContra.entryDate).toBe('2026-01-01');
       expect(secondContra.voucherNumber).toBe('CV-2026-0002');
       expect(secondContra.entryDate).toBe('2026-01-01');
-      expect(prisma.journalEntry.count).toHaveBeenCalledWith(
+      expect(DocumentSequenceService.allocateNextNumber).toHaveBeenCalledWith(
+        companyAId,
+        'CONTRA_VOUCHER',
         expect.objectContaining({
-          where: expect.objectContaining({
-            companyId: companyAId,
-            voucherNumber: { startsWith: 'CV-2026-' },
-          }),
+          date: new Date('2026-01-01T00:00:00.000Z'),
+          prefix: 'CV',
+          paddingZeros: 4,
         })
       );
       getFullYearSpy.mockRestore();

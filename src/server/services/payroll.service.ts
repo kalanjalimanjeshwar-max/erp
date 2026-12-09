@@ -24,6 +24,8 @@ import {
   validateFullCalendarMonthDates,
   CalendarMonthEndEligibility,
 } from './work-policy.service.js';
+import { isCanonicalUuid, lockAccountingRowForUpdate, runWithPgTransactionRetry } from '../db/tx-safety.js';
+import { findAutoDiscoveredPayrollExpenseLedger } from '../accounting/payroll-ledger-guard.js';
 
 export type PayrollAdvisoryLockFailureReason =
   | 'CONTENDED'
@@ -679,10 +681,8 @@ export class PayrollService {
     } = params;
     const referenceNow = params.referenceNow || new Date();
 
-    // Concurrency lock & atomic state revalidation inside the interactive transaction
-    if (typeof (tx as any).$queryRaw === 'function') {
-      await (tx as any).$queryRaw`SELECT id FROM "PayrollPeriod" WHERE id = ${period.id}::uuid FOR UPDATE`;
-    }
+    // Concurrency lock & atomic state revalidation inside the interactive transaction (NEW-4)
+    await lockAccountingRowForUpdate(tx, 'PayrollPeriod', actor.companyId, period.id);
 
     const currentInTx =
       typeof tx.payrollPeriod?.findUnique === 'function'
@@ -1052,39 +1052,41 @@ export class PayrollService {
     // 4. Re-verify month-end eligibility inside the lock
     // 5. Load fresh active employee snapshot strictly AFTER locks are held
     // 6. Recalculate payslips, update period status, and write atomic AuditLog
-    await prisma.$transaction(async (tx) => {
-      const lockResult = await acquirePayrollPeriodAdvisoryLock(
-        tx,
-        actor.companyId,
-        period.year,
-        period.month
-      );
-      if (!lockResult.acquired) {
-        const err = new Error(
-          lockResult.reason === 'CONTENDED'
-            ? 'This payroll period is currently being processed by another request or the month-end scheduler. Please wait and refresh.'
-            : lockResult.message
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        const lockResult = await acquirePayrollPeriodAdvisoryLock(
+          tx,
+          actor.companyId,
+          period.year,
+          period.month
         );
-        (err as { statusCode?: number; errorCode?: string }).statusCode =
-          lockResult.reason === 'CONTENDED' ? 409 : 503;
-        (err as { statusCode?: number; errorCode?: string }).errorCode =
-          lockResult.reason === 'CONTENDED'
-            ? 'PAYROLL_PERIOD_PROCESSING_IN_PROGRESS'
-            : 'PAYROLL_ADVISORY_LOCK_FAILED';
-        throw err;
-      }
+        if (!lockResult.acquired) {
+          const err = new Error(
+            lockResult.reason === 'CONTENDED'
+              ? 'This payroll period is currently being processed by another request or the month-end scheduler. Please wait and refresh.'
+              : lockResult.message
+          );
+          (err as { statusCode?: number; errorCode?: string }).statusCode =
+            lockResult.reason === 'CONTENDED' ? 409 : 503;
+          (err as { statusCode?: number; errorCode?: string }).errorCode =
+            lockResult.reason === 'CONTENDED'
+              ? 'PAYROLL_PERIOD_PROCESSING_IN_PROGRESS'
+              : 'PAYROLL_ADVISORY_LOCK_FAILED';
+          throw err;
+        }
 
-      await this.executeProcessPeriodInTransaction({
-        tx,
-        actor,
-        period,
-        allowedStatuses: ['DRAFT', 'PROCESSED', 'ACCOUNTS_APPROVED'],
-        expectedInitialStatus: period.status as PayrollStatus,
-        auditUserId: actor.userId || actor.id,
-        triggerSource: 'MANUAL',
-        correlationId,
-      });
-    });
+        await this.executeProcessPeriodInTransaction({
+          tx,
+          actor,
+          period,
+          allowedStatuses: ['DRAFT', 'PROCESSED', 'ACCOUNTS_APPROVED'],
+          expectedInitialStatus: period.status as PayrollStatus,
+          auditUserId: actor.userId || actor.id,
+          triggerSource: 'MANUAL',
+          correlationId,
+        });
+      })
+    );
 
     return this.getPeriodById(actor, period.id);
   }
@@ -1173,6 +1175,162 @@ export class PayrollService {
     return this.mapPayslipToDto(ps);
   }
 
+  private static readonly EXCLUDED_PAYROLL_PAYABLE_NAME_REGEX =
+    /\b(reimburse(?:ment)?s?|expense\s+claims?|claims?|advances?|loans?|borrowings?|taxes?|gst|vat|tds|tcs|withholding|statutory|pf|provident\s+fund|esi|social\s+security|pension|gratuity|suppliers?|vendors?|purchases?|trade\s+payables?|creditors?|customers?|deposits?|deferred|unearned|accrued\s+(?:expenses?|utilities|rent|interest)|benefits?\s+payable)\b/i;
+
+  private static readonly COMPANY_PAYROLL_PAYABLE_TIER1_REGEX =
+    /\b(?:net\s+)?salar(?:y|ies)(?:\s*(?:&|and)\s*wages?)?\s+payable\b/i;
+
+  private static readonly COMPANY_PAYROLL_PAYABLE_TIER2_REGEX =
+    /\b(?:payroll|wages?)\s+payable\b/i;
+
+  private static readonly COMPANY_PAYROLL_PAYABLE_TIER3_REGEX =
+    /\baccrued\s+(?:payroll|salar(?:y|ies)|wages?)\b/i;
+
+  /**
+   * Deterministically selects a company-level Payroll Payable LIABILITY control ledger
+   * from candidate rows (AUDIT-6A). Strictly excludes individual employee subledgers,
+   * incompatible Payment Voucher classifications, and non-payroll liabilities
+   * (reimbursements, claims, advances, loans, taxes, statutory/withholding, supplier AP).
+   * Never matches unrestricted "Employees".
+   */
+  private static selectCompanyPayrollPayableLedger(candidates: any[], companyId: string): any | null {
+    const eligible = candidates
+      .filter((candidate) => {
+        if (!candidate || !candidate.isActive) return false;
+        if (candidate.companyId !== undefined && candidate.companyId !== companyId) return false;
+        if (candidate.group?.rootType && candidate.group.rootType !== 'LIABILITY') return false;
+        if (candidate.employeeId || candidate.employee?.id) return false;
+
+        const cls = candidate.paymentClassification ?? null;
+        if (cls !== null && cls !== 'OTHER_PAYABLE') return false;
+
+        const name = String(candidate.name || '').trim();
+        if (!name || this.EXCLUDED_PAYROLL_PAYABLE_NAME_REGEX.test(name)) return false;
+
+        return (
+          this.COMPANY_PAYROLL_PAYABLE_TIER1_REGEX.test(name) ||
+          this.COMPANY_PAYROLL_PAYABLE_TIER2_REGEX.test(name) ||
+          this.COMPANY_PAYROLL_PAYABLE_TIER3_REGEX.test(name)
+        );
+      })
+      .sort((a, b) => {
+        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+        if (codeCmp !== 0) return codeCmp;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+    if (eligible.length === 0) return null;
+
+    return (
+      eligible.find((c) => this.COMPANY_PAYROLL_PAYABLE_TIER1_REGEX.test(String(c.name || ''))) ||
+      eligible.find((c) => this.COMPANY_PAYROLL_PAYABLE_TIER2_REGEX.test(String(c.name || ''))) ||
+      eligible.find((c) => this.COMPANY_PAYROLL_PAYABLE_TIER3_REGEX.test(String(c.name || ''))) ||
+      null
+    );
+  }
+
+  /**
+   * Validates that a ledger is eligible as the company-level Payroll Payable control ledger
+   * (AUDIT-6B): active, tenant-owned, LIABILITY rootType, not linked to an individual employee
+   * subledger (via either AccountLedger.employeeId or Employee.ledgerId), and free of
+   * incompatible Payment Voucher classifications (e.g., SUPPLIER_PAYABLE, PURCHASE_PAYABLE,
+   * EMPLOYEE_PAYABLE).
+   */
+  private static validateCompanyPayrollPayableLedger(payLedger: any, companyId: string): void {
+    if (!payLedger || payLedger.companyId !== companyId || !payLedger.isActive) {
+      const err = new Error(
+        'Configured Payroll Payable ledger is invalid, inactive, or belongs to another company.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_PAYABLE_LEDGER';
+      throw err;
+    }
+
+    if (payLedger.group?.rootType && payLedger.group.rootType !== 'LIABILITY') {
+      const err = new Error(
+        `Configured Payroll Payable ledger "${payLedger.name}" must belong to a LIABILITY account group (found ${payLedger.group.rootType}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_PAYABLE_LEDGER';
+      throw err;
+    }
+
+    if (payLedger.employeeId || payLedger.employee?.id) {
+      const err = new Error(
+        `Cannot use individual employee subledger "${payLedger.name}" as the company-level Payroll Payable control ledger. Select a company-level Payroll/Salaries Payable LIABILITY ledger.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'PAYROLL_PAYABLE_EMPLOYEE_SUBLEDGER_FORBIDDEN';
+      throw err;
+    }
+
+    const payClassification = payLedger.paymentClassification ?? null;
+    if (payClassification !== null && payClassification !== 'OTHER_PAYABLE') {
+      const err = new Error(
+        `Cannot use ledger "${payLedger.name}" as company-level Payroll Payable because it is classified as "${payClassification}". Use an unclassified or OTHER_PAYABLE LIABILITY control ledger.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'PAYROLL_PAYABLE_CLASSIFICATION_CONFLICT';
+      throw err;
+    }
+  }
+
+  /**
+   * Validates a Payroll Deductions credit ledger (AUDIT-6C): must be active, tenant-owned,
+   * belong to an EXPENSE (contra-expense) or LIABILITY (deductions/withholding liability)
+   * account group, never be an individual employee subledger, and never carry an incompatible
+   * Payment Voucher classification.
+   */
+  private static validatePayrollDeductionsLedger(deductionsLedger: any, companyId: string): void {
+    if (!deductionsLedger || deductionsLedger.companyId !== companyId || !deductionsLedger.isActive) {
+      const err = new Error(
+        'Configured Payroll Deductions ledger is invalid, inactive, or belongs to another company.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_DEDUCTIONS_LEDGER';
+      throw err;
+    }
+
+    const rootType = deductionsLedger.group?.rootType;
+    if (rootType !== 'EXPENSE' && rootType !== 'LIABILITY') {
+      const err = new Error(
+        `Configured Payroll Deductions ledger "${deductionsLedger.name}" must belong to an EXPENSE (contra-expense) or LIABILITY (withholding/deductions) account group (found ${rootType || 'UNKNOWN'}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_DEDUCTIONS_LEDGER';
+      throw err;
+    }
+
+    if (deductionsLedger.employeeId || deductionsLedger.employee?.id) {
+      const err = new Error(
+        `Cannot use individual employee subledger "${deductionsLedger.name}" as the Payroll Deductions ledger.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'PAYROLL_DEDUCTIONS_EMPLOYEE_SUBLEDGER_FORBIDDEN';
+      throw err;
+    }
+
+    const dedClassification = deductionsLedger.paymentClassification ?? null;
+    if (
+      (rootType === 'EXPENSE' && dedClassification !== null) ||
+      (rootType === 'LIABILITY' &&
+        dedClassification !== null &&
+        dedClassification !== 'OTHER_PAYABLE')
+    ) {
+      const err = new Error(
+        `Cannot post payroll deductions to ledger "${deductionsLedger.name}" because it is classified as "${dedClassification}" for Payment Vouchers.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'PAYROLL_DEDUCTIONS_CLASSIFICATION_CONFLICT';
+      throw err;
+    }
+  }
+
   /**
    * Resolves payroll accounting accounts or throws descriptive configuration error
    */
@@ -1183,7 +1341,14 @@ export class PayrollService {
     expenseLedgerId: string;
     payableLedgerId: string;
     deductionsLedgerId?: string;
+    settingSnapshot?: {
+      expenseLedgerId: string | null;
+      payableLedgerId: string | null;
+    };
   }> {
+    let settingExpenseLedgerId: string | null = null;
+    let settingPayableLedgerId: string | null = null;
+
     // 1. Resolve Payroll Expense Ledger (EXPENSE root type)
     let expenseLedgerId = overrides?.payrollExpenseLedgerId;
 
@@ -1191,48 +1356,68 @@ export class PayrollService {
       const setting = await prisma.companySetting.findUnique({
         where: { companyId_key: { companyId, key: 'PAYROLL_EXPENSE_LEDGER_ID' } },
       });
-      if (setting && setting.value) expenseLedgerId = setting.value;
+      settingExpenseLedgerId = setting?.value || null;
+      if (settingExpenseLedgerId) expenseLedgerId = settingExpenseLedgerId;
     }
 
     if (!expenseLedgerId) {
-      const autoExpense = await prisma.accountLedger.findFirst({
-        where: {
-          companyId,
-          isActive: true,
-          group: { rootType: 'EXPENSE' },
-          OR: [
-            { name: { contains: 'Salaries', mode: 'insensitive' } },
-            { name: { contains: 'Payroll', mode: 'insensitive' } },
-            { name: { contains: 'Wages', mode: 'insensitive' } },
-          ],
-        },
-      });
+      const autoExpense = await findAutoDiscoveredPayrollExpenseLedger(companyId, prisma);
       if (autoExpense) expenseLedgerId = autoExpense.id;
     }
 
-    // 2. Resolve Payroll Payable Ledger (LIABILITY root type)
+    // 2. Resolve Company-Level Payroll Payable Ledger (LIABILITY root type, AUDIT-6A)
     let payableLedgerId = overrides?.payrollPayableLedgerId;
 
     if (!payableLedgerId) {
       const setting = await prisma.companySetting.findUnique({
         where: { companyId_key: { companyId, key: 'PAYROLL_PAYABLE_LEDGER_ID' } },
       });
-      if (setting && setting.value) payableLedgerId = setting.value;
+      settingPayableLedgerId = setting?.value || null;
+      if (settingPayableLedgerId) payableLedgerId = settingPayableLedgerId;
     }
 
     if (!payableLedgerId) {
-      const autoPayable = await prisma.accountLedger.findFirst({
-        where: {
-          companyId,
-          isActive: true,
-          group: { rootType: 'LIABILITY' },
-          OR: [
-            { name: { contains: 'Salaries Payable', mode: 'insensitive' } },
-            { name: { contains: 'Payroll Payable', mode: 'insensitive' } },
-            { name: { contains: 'Employees', mode: 'insensitive' } },
-          ],
-        },
-      });
+      let payableCandidates: any[] = [];
+      let usedPayableFindMany = false;
+      if (typeof (prisma as any).accountLedger?.findMany === 'function') {
+        const rows = await prisma.accountLedger.findMany({
+          where: {
+            companyId,
+            isActive: true,
+            employeeId: null,
+            group: { rootType: 'LIABILITY' },
+          },
+          include: {
+            group: { select: { rootType: true } },
+            employee: { select: { id: true, companyId: true } },
+          },
+          orderBy: [{ code: 'asc' }, { name: 'asc' }],
+        });
+        if (Array.isArray(rows)) {
+          payableCandidates = rows;
+          usedPayableFindMany = true;
+        }
+      }
+      if (!usedPayableFindMany && typeof (prisma as any).accountLedger?.findFirst === 'function') {
+        const firstPayable = await prisma.accountLedger.findFirst({
+          where: {
+            companyId,
+            isActive: true,
+            employeeId: null,
+            group: { rootType: 'LIABILITY' },
+          },
+          include: {
+            group: { select: { rootType: true } },
+            employee: { select: { id: true, companyId: true } },
+          },
+          orderBy: [{ code: 'asc' }, { name: 'asc' }],
+        });
+        if (firstPayable) {
+          payableCandidates = [firstPayable];
+        }
+      }
+
+      const autoPayable = this.selectCompanyPayrollPayableLedger(payableCandidates, companyId);
       if (autoPayable) payableLedgerId = autoPayable.id;
     }
 
@@ -1248,10 +1433,29 @@ export class PayrollService {
       throw err;
     }
 
-    // Validate both ledgers belong to company and are active
-    const [expLedger, payLedger] = await Promise.all([
-      prisma.accountLedger.findUnique({ where: { id: expenseLedgerId } }),
-      prisma.accountLedger.findUnique({ where: { id: payableLedgerId } }),
+    // Validate expense, payable, and optional deductions ledgers belong to company, are active,
+    // and respect Payment Voucher + employee subledger isolation (AUDIT-6B & AUDIT-6C).
+    const [expLedger, payLedger, deductionsLedger] = await Promise.all([
+      prisma.accountLedger.findUnique({
+        where: { id: expenseLedgerId },
+        include: { group: { select: { rootType: true } } },
+      }),
+      prisma.accountLedger.findUnique({
+        where: { id: payableLedgerId },
+        include: {
+          group: { select: { rootType: true } },
+          employee: { select: { id: true, companyId: true } },
+        },
+      }),
+      overrides?.deductionsLedgerId
+        ? prisma.accountLedger.findUnique({
+            where: { id: overrides.deductionsLedgerId },
+            include: {
+              group: { select: { rootType: true } },
+              employee: { select: { id: true, companyId: true } },
+            },
+          })
+        : Promise.resolve(null),
     ]);
 
     if (!expLedger || expLedger.companyId !== companyId || !expLedger.isActive) {
@@ -1260,16 +1464,59 @@ export class PayrollService {
       throw err;
     }
 
-    if (!payLedger || payLedger.companyId !== companyId || !payLedger.isActive) {
-      const err = new Error('Configured Payroll Payable ledger is invalid, inactive, or belongs to another company.');
-      (err as { statusCode?: number }).statusCode = 400;
+    if ((expLedger as any).group?.rootType && (expLedger as any).group.rootType !== 'EXPENSE') {
+      const err = new Error(
+        `Configured Payroll Expense ledger "${expLedger.name}" must belong to an EXPENSE account group (found ${(expLedger as any).group.rootType}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_EXPENSE_LEDGER';
       throw err;
+    }
+
+    const expClassification = (expLedger as any).paymentClassification ?? null;
+    if (expClassification !== null) {
+      const err = new Error(
+        `Cannot post payroll expense to ledger "${expLedger.name}" because it is classified as "${expClassification}" for direct Payment Vouchers. Use a dedicated unclassified Payroll Expense ledger to prevent double-expensing.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code =
+        'PAYROLL_EXPENSE_CLASSIFICATION_CONFLICT';
+      throw err;
+    }
+
+    if (typeof (prisma as any).paymentVoucher?.count === 'function') {
+      const pvUsageCount = await (prisma as any).paymentVoucher.count({
+        where: {
+          companyId,
+          paidToLedgerId: expenseLedgerId,
+          status: { in: ['DRAFT', 'APPROVED', 'POSTED'] },
+        },
+      });
+      if (pvUsageCount > 0) {
+        const err = new Error(
+          `Cannot post payroll expense to ledger "${expLedger.name}" because ${pvUsageCount} Payment Voucher(s) already target this ledger. Use a dedicated Payroll Expense ledger.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code =
+          'PAYROLL_EXPENSE_LEDGER_USED_BY_PAYMENT_VOUCHER';
+        throw err;
+      }
+    }
+
+    this.validateCompanyPayrollPayableLedger(payLedger, companyId);
+
+    if (overrides?.deductionsLedgerId) {
+      this.validatePayrollDeductionsLedger(deductionsLedger, companyId);
     }
 
     return {
       expenseLedgerId,
       payableLedgerId,
       deductionsLedgerId: overrides?.deductionsLedgerId,
+      settingSnapshot: {
+        expenseLedgerId: settingExpenseLedgerId,
+        payableLedgerId: settingPayableLedgerId,
+      },
     };
   }
 
@@ -1352,66 +1599,66 @@ export class PayrollService {
     const approverId = actor.userId || actor.id;
     const trimmedNotes = notes ? notes.trim().slice(0, 500) : null;
 
-    // Concurrency & state safety: update atomically inside transaction
-    await prisma.$transaction(async (tx) => {
-      // Row lock on PayrollPeriod (ordered lock acquisition)
-      if (typeof (tx as any).$queryRaw === 'function') {
-        await (tx as any).$queryRaw`SELECT id FROM "PayrollPeriod" WHERE id = ${period.id}::uuid FOR UPDATE`;
-      }
+    // Concurrency & state safety: update atomically inside retry-safe transaction (NEW-4)
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // Canonical company-scoped row lock on PayrollPeriod (AUDIT-LOW-2)
+        await lockAccountingRowForUpdate(tx, 'PayrollPeriod', actor.companyId, period.id);
 
-      const current = typeof tx.payrollPeriod?.findUnique === 'function'
-        ? await tx.payrollPeriod.findUnique({
-            where: { id: period.id },
-            select: { status: true, year: true, month: true },
-          })
-        : period;
+        const current = typeof tx.payrollPeriod?.findUnique === 'function'
+          ? await tx.payrollPeriod.findUnique({
+              where: { id: period.id },
+              select: { status: true, year: true, month: true },
+            })
+          : period;
 
-      if (!current || current.status !== 'PROCESSED') {
-        const err = new Error(
-          `Concurrent conflict: Payroll period is no longer in PROCESSED status (current: '${current?.status}').`
+        if (!current || current.status !== 'PROCESSED') {
+          const err = new Error(
+            `Concurrent conflict: Payroll period is no longer in PROCESSED status (current: '${current?.status}').`
+          );
+          (err as { statusCode?: number }).statusCode = 409;
+          throw err;
+        }
+
+        // In-transaction month-end recheck under FOR UPDATE lock before committing approval
+        const tzClient = typeof (tx as any)?.company?.findUnique === 'function' ? tx : prisma;
+        const txEligibility = await this.assertMonthEndedForPayroll(
+          actor.companyId,
+          current.year ?? period.year,
+          current.month ?? period.month,
+          tzClient
         );
-        (err as { statusCode?: number }).statusCode = 409;
-        throw err;
-      }
 
-      // In-transaction month-end recheck under FOR UPDATE lock before committing approval
-      const tzClient = typeof (tx as any)?.company?.findUnique === 'function' ? tx : prisma;
-      const txEligibility = await this.assertMonthEndedForPayroll(
-        actor.companyId,
-        current.year ?? period.year,
-        current.month ?? period.month,
-        tzClient
-      );
+        await tx.payrollPeriod.update({
+          where: { id: period.id },
+          data: {
+            status: 'ACCOUNTS_APPROVED',
+            accountsApprovedAt: new Date(),
+            accountsApprovedByUserId: approverId,
+            accountsApprovalNotes: trimmedNotes,
+          },
+        });
 
-      await tx.payrollPeriod.update({
-        where: { id: period.id },
-        data: {
-          status: 'ACCOUNTS_APPROVED',
-          accountsApprovedAt: new Date(),
-          accountsApprovedByUserId: approverId,
-          accountsApprovalNotes: trimmedNotes,
-        },
-      });
-
-      // Atomic audit log inside transaction: commits or rolls back together with approval
-      await AuditService.log({
-        companyId: actor.companyId,
-        userId: approverId,
-        action: 'PAYROLL_ACCOUNTS_APPROVED',
-        entity: 'PayrollPeriod',
-        entityId: period.id,
-        correlationId,
-        details: {
-          year: period.year,
-          month: period.month,
-          name: period.name,
-          accountsApprovedByUserId: approverId,
-          notes: trimmedNotes,
-          companyTimezone: txEligibility.companyTimezone,
-          evaluatedLocalDate: txEligibility.asOfDate,
-        },
-      }, tx);
-    });
+        // Atomic audit log inside transaction: commits or rolls back together with approval
+        await AuditService.log({
+          companyId: actor.companyId,
+          userId: approverId,
+          action: 'PAYROLL_ACCOUNTS_APPROVED',
+          entity: 'PayrollPeriod',
+          entityId: period.id,
+          correlationId,
+          details: {
+            year: period.year,
+            month: period.month,
+            name: period.name,
+            accountsApprovedByUserId: approverId,
+            notes: trimmedNotes,
+            companyTimezone: txEligibility.companyTimezone,
+            evaluatedLocalDate: txEligibility.asOfDate,
+          },
+        }, tx);
+      })
+    );
 
     return this.getPeriodById(actor, period.id);
   }
@@ -1517,109 +1764,47 @@ export class PayrollService {
     // Resolve required account mappings
     const mappings = await this.resolveAccountMappings(actor.companyId, accountOverrides);
 
-    // Sum totals using Decimal arithmetic
-    let totalGross = new Decimal(0);
-    let totalNet = new Decimal(0);
-    let totalDeductions = new Decimal(0);
+    // Pre-tx fast-fail double-entry balance check (authoritative lines are built strictly inside tx under lock)
+    let preTotalGross = new Decimal(0);
+    let preTotalNet = new Decimal(0);
+    let preTotalDeductions = new Decimal(0);
 
     for (const ps of period.payslips) {
-      totalGross = totalGross.plus(ps.grossSalary);
-      totalNet = totalNet.plus(ps.netSalary);
-      totalDeductions = totalDeductions.plus(ps.deductions);
+      preTotalGross = preTotalGross.plus(ps.grossSalary);
+      preTotalNet = preTotalNet.plus(ps.netSalary);
+      preTotalDeductions = preTotalDeductions.plus(ps.deductions);
     }
 
-    // Batch query active employee ledgers to eliminate N+1 queries during posting
-    const empLedgerIds = period.payslips
-      .map((ps) => ps.employee.ledgerId)
-      .filter((id): id is string => Boolean(id));
-
-    const activeEmpLedgers = empLedgerIds.length > 0
-      ? await prisma.accountLedger.findMany({
-          where: {
-            id: { in: empLedgerIds },
-            companyId: actor.companyId,
-            isActive: true,
-          },
-          select: { id: true },
-        })
-      : [];
-    const activeLedgerSet = new Set(activeEmpLedgers.map((l) => l.id));
-
-    // Build balanced double-entry lines
-    // Line 1: Debit Gross Salary Expense
-    const lines: Array<{
-      ledgerId: string;
-      debit: Decimal;
-      credit: Decimal;
-      description?: string;
-    }> = [
-      {
-        ledgerId: mappings.expenseLedgerId,
-        debit: totalGross,
-        credit: new Decimal(0),
-        description: `Gross Salaries & Wages Expense for ${period.name || period.year + '-' + period.month}`,
-      },
-    ];
-
-    // Lines 2..N: Credit Net Salaries to Employee Ledgers or General Payroll Payable
-    for (const ps of period.payslips) {
-      if (AccountingMath.gt(ps.netSalary, 0)) {
-        const creditLedgerId =
-          ps.employee.ledgerId && activeLedgerSet.has(ps.employee.ledgerId)
-            ? ps.employee.ledgerId
-            : mappings.payableLedgerId;
-
-        lines.push({
-          ledgerId: creditLedgerId,
-          debit: new Decimal(0),
-          credit: ps.netSalary,
-          description: `Salary payable: ${ps.employee.fullName} (${ps.employee.employeeCode})`,
-        });
-      }
-    }
-
-    // Line N+1: Credit Deductions if any, to keep debits === credits
-    if (AccountingMath.gt(totalDeductions, 0)) {
-      lines.push({
-        ledgerId: mappings.deductionsLedgerId || mappings.expenseLedgerId, // Contra-expense or separate deduction ledger
-        debit: new Decimal(0),
-        credit: totalDeductions,
-        description: `Loss-of-pay and payroll deductions for ${period.name}`,
-      });
-    }
-
-    // Verify double-entry balance: total debits must equal total credits
-    let sumDebit = new Decimal(0);
-    let sumCredit = new Decimal(0);
-    for (const l of lines) {
-      sumDebit = sumDebit.plus(l.debit);
-      sumCredit = sumCredit.plus(l.credit);
-    }
-
-    if (!AccountingMath.isBalanced(sumDebit, sumCredit)) {
+    const preTotalCredits = preTotalNet.plus(preTotalDeductions);
+    if (!AccountingMath.isBalanced(preTotalGross, preTotalCredits)) {
       const err = new Error(
-        `Payroll journal entry is unbalanced. Total Debit (${sumDebit}) does not equal Total Credit (${sumCredit}).`
+        `Payroll journal entry is unbalanced. Total Debit (${preTotalGross}) does not equal Total Credit (${preTotalCredits}).`
       );
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    const entryDate = period.endDate.toISOString().split('T')[0];
     let createdJournalId = '';
     let createdVoucherNumber = '';
 
     // ATOMIC DATABASE TRANSACTION:
     // Row lock, journal creation, period status transition, and audit log execute in a SINGLE database transaction
-    await prisma.$transaction(async (tx) => {
-      // Concurrency lock: acquire exclusive row lock on PayrollPeriod first (ordered lock acquisition)
-      if (typeof (tx as any).$queryRaw === 'function') {
-        await (tx as any).$queryRaw`SELECT id FROM "PayrollPeriod" WHERE id = ${period.id}::uuid FOR UPDATE`;
-      }
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+      // Canonical company-scoped row lock on PayrollPeriod first (AUDIT-LOW-2)
+      await lockAccountingRowForUpdate(tx, 'PayrollPeriod', actor.companyId, period.id);
 
-      // Concurrency check inside transaction: re-verify status and approvers under lock
+      // Concurrency check inside transaction: re-read PayrollPeriod WITH payslips under lock (AUDIT-5)
       const currentInTx = typeof tx.payrollPeriod?.findUnique === 'function'
         ? await tx.payrollPeriod.findUnique({
             where: { id: period.id },
+            include: {
+              payslips: {
+                include: {
+                  employee: { select: { id: true, fullName: true, employeeCode: true, ledgerId: true } },
+                },
+              },
+            },
           })
         : period;
 
@@ -1658,25 +1843,371 @@ export class PayrollService {
         throw err;
       }
 
+      // AUDIT-5A: Null-aware ABA detection across null -> non-null, non-null -> null, and t1 -> t2
+      const preProcessedMs = period.processedAt ? new Date(period.processedAt).getTime() : null;
+      const txProcessedMs = (currentInTx as any).processedAt
+        ? new Date((currentInTx as any).processedAt).getTime()
+        : null;
+      const preApprovedMs = period.accountsApprovedAt
+        ? new Date(period.accountsApprovedAt).getTime()
+        : null;
+      const txApprovedMs = (currentInTx as any).accountsApprovedAt
+        ? new Date((currentInTx as any).accountsApprovedAt).getTime()
+        : null;
+
+      const processedAtStale =
+        'processedAt' in period &&
+        'processedAt' in currentInTx &&
+        preProcessedMs !== txProcessedMs;
+      const approvedAtStale =
+        'accountsApprovedAt' in period &&
+        'accountsApprovedAt' in currentInTx &&
+        preApprovedMs !== txApprovedMs;
+
+      if (processedAtStale || approvedAtStale) {
+        const err = new Error(
+          'Payroll period was re-processed or re-approved concurrently. Please review the latest approved payslips and retry posting.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'PAYROLL_SNAPSHOT_STALE';
+        throw err;
+      }
+
+      // AUDIT-5D: Re-verify CompanySetting payroll mappings inside the transaction under lock
+      // so concurrent changes to PAYROLL_EXPENSE_LEDGER_ID / PAYROLL_PAYABLE_LEDGER_ID fail closed.
+      if (
+        mappings.settingSnapshot &&
+        typeof (tx as any).companySetting?.findUnique === 'function'
+      ) {
+        if (!accountOverrides?.payrollExpenseLedgerId) {
+          const txExpSetting = await (tx as any).companySetting.findUnique({
+            where: {
+              companyId_key: { companyId: actor.companyId, key: 'PAYROLL_EXPENSE_LEDGER_ID' },
+            },
+          });
+          const txExpValue = txExpSetting?.value || null;
+          if (txExpValue !== mappings.settingSnapshot.expenseLedgerId) {
+            const err = new Error(
+              'Payroll Expense ledger mapping changed concurrently in Company Settings. Please retry posting with the latest configuration.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'PAYROLL_MAPPING_CHANGED';
+            throw err;
+          }
+        }
+        if (!accountOverrides?.payrollPayableLedgerId) {
+          const txPaySetting = await (tx as any).companySetting.findUnique({
+            where: {
+              companyId_key: { companyId: actor.companyId, key: 'PAYROLL_PAYABLE_LEDGER_ID' },
+            },
+          });
+          const txPayValue = txPaySetting?.value || null;
+          if (txPayValue !== mappings.settingSnapshot.payableLedgerId) {
+            const err = new Error(
+              'Payroll Payable ledger mapping changed concurrently in Company Settings. Please retry posting with the latest configuration.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'PAYROLL_MAPPING_CHANGED';
+            throw err;
+          }
+        }
+      }
+
+      // Authoritative payslips under PayrollPeriod FOR UPDATE (graceful fallback only for legacy partial mocks)
+      const txPayslips: typeof period.payslips = Array.isArray((currentInTx as any).payslips)
+        ? (currentInTx as any).payslips
+        : period.payslips;
+
+      if (!txPayslips || txPayslips.length === 0) {
+        const err = new Error('Cannot post an empty payroll period with zero payslips.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      for (const ps of txPayslips) {
+        if (AccountingMath.gt(ps.deductions, ps.grossSalary)) {
+          const err = new Error(
+            `Cannot post payroll: Total deductions (${AccountingMath.format(ps.deductions, 2)}) exceed gross salary (${AccountingMath.format(ps.grossSalary, 2)}) for employee ${ps.employee.fullName} (${ps.employee.employeeCode}). Under current company policy, negative net pay and arbitrary deduction truncation are prohibited. Please resolve before posting.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+      }
+
       // In-transaction month-end recheck under FOR UPDATE lock, AFTER POSTED idempotency check and BEFORE journal creation
       const tzClient = typeof (tx as any)?.company?.findUnique === 'function' ? tx : prisma;
+      const txPeriodYear = currentInTx.year ?? period.year;
+      const txPeriodMonth = currentInTx.month ?? period.month;
+      const txPeriodName = currentInTx.name ?? period.name;
+      const txPeriodEndDate = currentInTx.endDate ?? period.endDate;
+
       const txEligibility = await this.assertMonthEndedForPayroll(
         actor.companyId,
-        currentInTx.year ?? period.year,
-        currentInTx.month ?? period.month,
+        txPeriodYear,
+        txPeriodMonth,
         tzClient
       );
+
+      // Canonical lock order (HIGH-2A & MEDIUM-3): PayrollPeriod -> AccountLedger(s) [sorted canonical UUID order].
+      // Lock ALL distinct ledgers referenced by this payroll posting (expense, payable, deductions, and candidate employee payables).
+      const candidateEmpLedgerIds = txPayslips
+        .map((ps) => ps.employee?.ledgerId)
+        .filter((lid): lid is string => typeof lid === 'string' && lid.trim().length > 0);
+
+      const referencedLedgerIds = Array.from(
+        new Set(
+          [
+            mappings.expenseLedgerId,
+            mappings.payableLedgerId,
+            mappings.deductionsLedgerId,
+            ...candidateEmpLedgerIds,
+          ].filter((lid): lid is string => typeof lid === 'string' && lid.trim().length > 0)
+        )
+      ).sort();
+
+      for (const ledgerIdToLock of referencedLedgerIds) {
+        await lockAccountingRowForUpdate(
+          tx,
+          'AccountLedger',
+          actor.companyId,
+          ledgerIdToLock
+        );
+      }
+
+      // Re-fetch EVERY locked ledger AFTER acquiring FOR UPDATE locks (HIGH-2A & AUDIT-6B/6C)
+      const txLedgerMap = new Map<string, any>();
+      const hasTxLedgerRead =
+        typeof (tx as any).accountLedger?.findMany === 'function' ||
+        typeof (tx as any).accountLedger?.findUnique === 'function';
+
+      if (typeof (tx as any).accountLedger?.findMany === 'function') {
+        const fetched = await (tx as any).accountLedger.findMany({
+          where: {
+            id: { in: referencedLedgerIds },
+            companyId: actor.companyId,
+          },
+          include: {
+            group: { select: { rootType: true } },
+            employee: { select: { id: true, companyId: true } },
+          },
+        });
+        for (const ledger of fetched || []) {
+          txLedgerMap.set(ledger.id, ledger);
+        }
+      } else if (typeof (tx as any).accountLedger?.findUnique === 'function') {
+        for (const ledgerIdToFetch of referencedLedgerIds) {
+          const ledger = await (tx as any).accountLedger.findUnique({
+            where: { id: ledgerIdToFetch },
+            include: {
+              group: { select: { rootType: true } },
+              employee: { select: { id: true, companyId: true } },
+            },
+          });
+          if (ledger && ledger.companyId === actor.companyId) {
+            txLedgerMap.set(ledger.id, ledger);
+          }
+        }
+      }
+
+      // AUDIT-5: Rebuild totals and balanced double-entry journal lines strictly from the
+      // locked in-tx payslips and locked AccountLedger rows so journal and payslips always match.
+      let txTotalGross = new Decimal(0);
+      let txTotalNet = new Decimal(0);
+      let txTotalDeductions = new Decimal(0);
+
+      for (const ps of txPayslips) {
+        txTotalGross = txTotalGross.plus(ps.grossSalary);
+        txTotalNet = txTotalNet.plus(ps.netSalary);
+        txTotalDeductions = txTotalDeductions.plus(ps.deductions);
+      }
+
+      const txLines: Array<{
+        ledgerId: string;
+        debit: Decimal;
+        credit: Decimal;
+        description?: string;
+      }> = [
+        {
+          ledgerId: mappings.expenseLedgerId,
+          debit: txTotalGross,
+          credit: new Decimal(0),
+          description: `Gross Salaries & Wages Expense for ${txPeriodName || txPeriodYear + '-' + txPeriodMonth}`,
+        },
+      ];
+
+      for (const ps of txPayslips) {
+        if (AccountingMath.gt(ps.netSalary, 0)) {
+          const empLedgerId = ps.employee?.ledgerId || null;
+          let useEmployeeLedger = false;
+          if (empLedgerId && hasTxLedgerRead) {
+            const lockedEmpLedger = txLedgerMap.get(empLedgerId);
+            useEmployeeLedger = Boolean(
+              lockedEmpLedger &&
+                lockedEmpLedger.companyId === actor.companyId &&
+                lockedEmpLedger.isActive
+            );
+          }
+
+          const creditLedgerId = useEmployeeLedger && empLedgerId
+            ? empLedgerId
+            : mappings.payableLedgerId;
+
+          txLines.push({
+            ledgerId: creditLedgerId,
+            debit: new Decimal(0),
+            credit: ps.netSalary,
+            description: `Salary payable: ${ps.employee.fullName} (${ps.employee.employeeCode})`,
+          });
+        }
+      }
+
+      if (AccountingMath.gt(txTotalDeductions, 0)) {
+        txLines.push({
+          ledgerId: mappings.deductionsLedgerId || mappings.expenseLedgerId,
+          debit: new Decimal(0),
+          credit: txTotalDeductions,
+          description: `Loss-of-pay and payroll deductions for ${txPeriodName}`,
+        });
+      }
+
+      let txSumDebit = new Decimal(0);
+      let txSumCredit = new Decimal(0);
+      for (const l of txLines) {
+        txSumDebit = txSumDebit.plus(l.debit);
+        txSumCredit = txSumCredit.plus(l.credit);
+      }
+
+      if (!AccountingMath.isBalanced(txSumDebit, txSumCredit)) {
+        const err = new Error(
+          `Payroll journal entry is unbalanced. Total Debit (${txSumDebit}) does not equal Total Credit (${txSumCredit}).`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (hasTxLedgerRead) {
+        // 1. Validate Payroll Expense ledger under lock
+        const lockedExpLedger = txLedgerMap.get(mappings.expenseLedgerId);
+        if (
+          !lockedExpLedger ||
+          lockedExpLedger.companyId !== actor.companyId ||
+          !lockedExpLedger.isActive
+        ) {
+          const err = new Error(
+            'Configured Payroll Expense ledger is invalid, inactive, or belongs to another company.'
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_EXPENSE_LEDGER';
+          throw err;
+        }
+        if (
+          lockedExpLedger.group?.rootType &&
+          lockedExpLedger.group.rootType !== 'EXPENSE'
+        ) {
+          const err = new Error(
+            `Configured Payroll Expense ledger "${lockedExpLedger.name}" must belong to an EXPENSE account group.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_EXPENSE_LEDGER';
+          throw err;
+        }
+        if ((lockedExpLedger as any).paymentClassification) {
+          const err = new Error(
+            `Cannot post payroll expense to ledger "${lockedExpLedger.name}" because it is classified as "${(lockedExpLedger as any).paymentClassification}" for Payment Vouchers.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code =
+            'PAYROLL_EXPENSE_CLASSIFICATION_CONFLICT';
+          throw err;
+        }
+
+        // HIGH-2B: Recheck Payment Voucher usage under the AccountLedger FOR UPDATE lock
+        const pvDelegate =
+          typeof (tx as any).paymentVoucher?.count === 'function'
+            ? (tx as any).paymentVoucher
+            : null;
+        if (pvDelegate) {
+          const pvUsageCount = await pvDelegate.count({
+            where: {
+              companyId: actor.companyId,
+              paidToLedgerId: mappings.expenseLedgerId,
+              status: { in: ['DRAFT', 'APPROVED', 'POSTED'] },
+            },
+          });
+          if (pvUsageCount > 0) {
+            const err = new Error(
+              `Cannot post payroll expense to ledger "${lockedExpLedger.name}" because ${pvUsageCount} Payment Voucher(s) already target this ledger. Use a dedicated Payroll Expense ledger.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'PAYROLL_EXPENSE_LEDGER_USED_BY_PAYMENT_VOUCHER';
+            throw err;
+          }
+        }
+
+        // 2a. Validate company-level Payroll Payable control ledger under lock (AUDIT-6B)
+        const lockedCompanyPayLedger = txLedgerMap.get(mappings.payableLedgerId);
+        this.validateCompanyPayrollPayableLedger(lockedCompanyPayLedger, actor.companyId);
+
+        // 2b. Validate all individual employee payable subledgers used by this posting under lock
+        const empPayableLedgerIdsToVerify = new Set<string>();
+        for (const line of txLines) {
+          if (
+            AccountingMath.gt(line.credit, 0) &&
+            line.ledgerId !== mappings.expenseLedgerId &&
+            line.ledgerId !== mappings.deductionsLedgerId &&
+            line.ledgerId !== mappings.payableLedgerId
+          ) {
+            empPayableLedgerIdsToVerify.add(line.ledgerId);
+          }
+        }
+
+        for (const payableId of empPayableLedgerIdsToVerify) {
+          const lockedPayLedger = txLedgerMap.get(payableId);
+          if (
+            !lockedPayLedger ||
+            lockedPayLedger.companyId !== actor.companyId ||
+            !lockedPayLedger.isActive
+          ) {
+            const err = new Error(
+              'Configured Employee Payable ledger is invalid, inactive, or belongs to another company.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_PAYABLE_LEDGER';
+            throw err;
+          }
+          if (
+            lockedPayLedger.group?.rootType &&
+            lockedPayLedger.group.rootType !== 'LIABILITY'
+          ) {
+            const err = new Error(
+              `Employee Payable ledger "${lockedPayLedger.name}" must belong to a LIABILITY account group (found ${lockedPayLedger.group.rootType}).`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYROLL_PAYABLE_LEDGER';
+            throw err;
+          }
+        }
+
+        // 3. Validate Payroll Deductions ledger (if configured) under lock (AUDIT-6C)
+        if (mappings.deductionsLedgerId) {
+          const lockedDeductionsLedger = txLedgerMap.get(mappings.deductionsLedgerId);
+          this.validatePayrollDeductionsLedger(lockedDeductionsLedger, actor.companyId);
+        }
+      }
+
+      const txEntryDate = new Date(txPeriodEndDate).toISOString().split('T')[0];
 
       // 1. Create and post journal passing the active transaction client
       const journal = await JournalService.createJournal(
         actor,
         {
-          entryDate,
-          narration: `Payroll disbursement posting for ${period.name || period.year + '-' + period.month}`,
-          reference: `PAYROLL-${period.year}-${period.month}`,
+          entryDate: txEntryDate,
+          narration: `Payroll disbursement posting for ${txPeriodName || txPeriodYear + '-' + txPeriodMonth}`,
+          reference: `PAYROLL-${txPeriodYear}-${txPeriodMonth}`,
           idempotencyKey: `PAYROLL-${period.id}`,
           autoPost: true,
-          lines: lines.map((l) => ({
+          lines: txLines.map((l) => ({
             ledgerId: l.ledgerId,
             debit: l.debit.toString(),
             credit: l.credit.toString(),
@@ -1706,7 +2237,7 @@ export class PayrollService {
         data: {
           status: 'APPROVED',
           journalEntryId: journal.id,
-          paymentDate: period.endDate,
+          paymentDate: txPeriodEndDate,
         },
       });
 
@@ -1721,21 +2252,24 @@ export class PayrollService {
         details: {
           journalEntryId: createdJournalId,
           voucherNumber: createdVoucherNumber,
-          totalGross: AccountingMath.format(totalGross, 2),
-          totalNet: AccountingMath.format(totalNet, 2),
+          totalGross: AccountingMath.format(txTotalGross, 2),
+          totalNet: AccountingMath.format(txTotalNet, 2),
           accountsApprovedByUserId: currentInTx.accountsApprovedByUserId,
           adminApprovedByUserId: currentUserId,
           companyTimezone: txEligibility.companyTimezone,
           evaluatedLocalDate: txEligibility.asOfDate,
         },
       }, tx);
-    });
+      })
+    );
 
     return this.getPeriodById(actor, period.id);
   }
 
   /**
-   * Cancels a DRAFT or PROCESSED payroll period
+   * Cancels an eligible non-POSTED payroll period atomically under a company-scoped
+   * PayrollPeriod FOR UPDATE row lock (NEW-2).
+   * Prevents concurrent postPeriod() vs cancelPeriod() races from overwriting a POSTED period.
    */
   static async cancelPeriod(
     actor: AuthUser,
@@ -1752,27 +2286,75 @@ export class PayrollService {
       throw err;
     }
 
+    // Fast pre-checks before opening transaction (re-verified authoritatively under FOR UPDATE lock)
     if (period.status === 'POSTED') {
       const err = new Error('Posted payroll period cannot be cancelled.');
-      (err as { statusCode?: number }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_POSTED_IMMUTABLE';
       throw err;
     }
 
-    const updated = await prisma.payrollPeriod.update({
-      where: { id },
-      data: { status: 'CANCELLED' },
-    });
+    if (period.status === 'CANCELLED') {
+      const err = new Error('Payroll period is already cancelled.');
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_ALREADY_CANCELLED';
+      throw err;
+    }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId || actor.id,
-      action: 'PAYROLL_PERIOD_CANCEL',
-      entity: 'PayrollPeriod',
-      entityId: updated.id,
-      correlationId,
-      details: { previousStatus: period.status },
-    });
+    const cancelled = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // Canonical company-scoped row lock on PayrollPeriod (serializes with postPeriod / approveAccounts / processPeriod)
+        await lockAccountingRowForUpdate(tx, 'PayrollPeriod', actor.companyId, id);
 
-    return this.getPeriodById(actor, updated.id);
+        const currentInTx =
+          typeof tx.payrollPeriod?.findUnique === 'function'
+            ? await tx.payrollPeriod.findUnique({ where: { id } })
+            : period;
+
+        if (!currentInTx || currentInTx.companyId !== actor.companyId) {
+          const err = new Error('Payroll period not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (currentInTx.status === 'POSTED') {
+          const err = new Error(
+            'Posted payroll period cannot be cancelled because it was posted concurrently.'
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_ALREADY_POSTED';
+          throw err;
+        }
+
+        if (currentInTx.status === 'CANCELLED') {
+          const err = new Error('Payroll period is already cancelled.');
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_ALREADY_CANCELLED';
+          throw err;
+        }
+
+        const updated = await tx.payrollPeriod.update({
+          where: { id },
+          data: { status: 'CANCELLED' },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'PAYROLL_PERIOD_CANCEL',
+            entity: 'PayrollPeriod',
+            entityId: updated.id,
+            correlationId,
+            details: { previousStatus: currentInTx.status },
+          },
+          tx
+        );
+
+        return updated;
+      })
+    );
+
+    return this.getPeriodById(actor, cancelled.id);
   }
 }

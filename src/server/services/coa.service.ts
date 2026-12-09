@@ -8,6 +8,7 @@ import {
   CreateAccountLedgerRequest,
   UpdateAccountLedgerRequest,
   SuggestedLedgerCodeResponse,
+  PaymentLedgerClassification,
   AuthUser,
 } from '../../shared/types.js';
 import { AccountingMath } from '../accounting/decimal-math.js';
@@ -15,12 +16,22 @@ import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
 import {
+  isClassificationCompatibleWithRootType,
+  isValidPaymentLedgerClassification,
+  PAYMENT_LEDGER_CLASSIFICATION_MAP,
+} from '../../shared/payment-classification.js';
+import {
   AccountGroupCodeRef,
   getAllowedCodeRangeLabel,
   getDefaultRootCodeForType,
   suggestNextLedgerCode,
   validateLedgerCodeForGroup,
 } from '../../shared/account-code.js';
+import {
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
+import { checkLedgerProtectedAsPayrollExpense } from '../accounting/payroll-ledger-guard.js';
 
 const companyLedgerCreationLocks = new Map<string, Promise<unknown>>();
 
@@ -275,8 +286,45 @@ export class CoaService {
       openingBalance: AccountingMath.format(l.openingBalance),
       openingBalanceType: l.openingBalanceType,
       employeeId: l.employeeId,
+      paymentClassification: ((l as any).paymentClassification ?? null) as PaymentLedgerClassification | null,
       createdAt: l.createdAt.toISOString(),
     }));
+  }
+
+  /**
+   * Validates optional explicit PaymentLedgerClassification against the ledger's AccountRootType.
+   */
+  static validatePaymentClassification(
+    rootType: AccountRootType,
+    rawClassification: unknown
+  ): PaymentLedgerClassification | null {
+    if (
+      rawClassification === undefined ||
+      rawClassification === null ||
+      String(rawClassification).trim() === ''
+    ) {
+      return null;
+    }
+
+    const normalized = String(rawClassification).trim().toUpperCase();
+    if (!isValidPaymentLedgerClassification(normalized)) {
+      const err = new Error(
+        `Invalid payment classification "${String(rawClassification)}".`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (!isClassificationCompatibleWithRootType(normalized, rootType)) {
+      const meta = PAYMENT_LEDGER_CLASSIFICATION_MAP[normalized];
+      const err = new Error(
+        `Payment classification "${meta.label}" is only permitted for ${meta.allowedRootTypes.join('/')} ledgers (selected group is ${rootType}).`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    return normalized;
   }
 
   /**
@@ -427,21 +475,32 @@ export class CoaService {
 
     const openingBalance = AccountingMath.from(input.openingBalance || '0');
     const openingBalanceType = this.resolveAndValidateLedgerNature(group, input.openingBalanceType);
+    const paymentClassification = this.validatePaymentClassification(
+      group.rootType,
+      input.paymentClassification
+    );
 
-    // Safeguard: if employeeId is specified, ensure it isn't linked to another ledger
-    if (input.employeeId) {
-      const existingEmployeeLedger = await prisma.accountLedger.findFirst({
-        where: {
-          companyId: actor.companyId,
-          employeeId: input.employeeId,
-        },
-      });
+    await this.assertPaymentClassificationGuardrails({
+      companyId: actor.companyId,
+      ledgerName: name,
+      targetRootType: group.rootType,
+      nextClassification: paymentClassification,
+    });
 
-      if (existingEmployeeLedger) {
-        const err = new Error('This employee is already linked to another accounting ledger.');
-        (err as { statusCode?: number }).statusCode = 409;
-        throw err;
-      }
+    // AUDIT-2: Employee subledgers must be created and linked atomically via
+    // EmployeeService.linkEmployeeLedger (POST /api/employees/:id/ledger) so tenant ownership,
+    // 1-to-1 Employee.ledgerId <-> AccountLedger.employeeId consistency, and LIABILITY invariants hold.
+    if (
+      input.employeeId !== undefined &&
+      input.employeeId !== null &&
+      String(input.employeeId).trim() !== ''
+    ) {
+      const err = new Error(
+        'Employee subledgers cannot be linked directly during general ledger creation. Create the ledger without employeeId or use POST /api/employees/:id/ledger to atomically link an Employee Payable ledger.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'DIRECT_EMPLOYEE_LEDGER_LINK_FORBIDDEN';
+      throw err;
     }
 
     const currency =
@@ -536,7 +595,8 @@ export class CoaService {
               currency,
               openingBalance: openingBalance.toString(),
               openingBalanceType,
-              employeeId: input.employeeId || null,
+              employeeId: null,
+              ...(paymentClassification !== null ? { paymentClassification } : {}),
               isActive: true,
             },
             include: { group: { select: { name: true, rootType: true } } },
@@ -556,6 +616,7 @@ export class CoaService {
               group: ledger.group.name,
               openingBalance: ledger.openingBalance.toString(),
               openingBalanceType: ledger.openingBalanceType,
+              paymentClassification: (ledger as any).paymentClassification ?? null,
             },
           });
 
@@ -573,6 +634,7 @@ export class CoaService {
             openingBalance: AccountingMath.format(ledger.openingBalance),
             openingBalanceType: ledger.openingBalanceType,
             employeeId: ledger.employeeId,
+            paymentClassification: ((ledger as any).paymentClassification ?? null) as PaymentLedgerClassification | null,
             createdAt: ledger.createdAt.toISOString(),
           };
         } catch (err) {
@@ -625,7 +687,26 @@ export class CoaService {
   }
 
   /**
-   * Updates an existing ledger
+   * Executes an AccountLedger mutation inside a retry-safe database transaction when `$transaction`
+   * is available (all real Prisma clients), preserving compatibility with lightweight unit-test mocks
+   * that omit `$transaction`.
+   */
+  private static async runInLedgerMutationTx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+    if (typeof (prisma as any).$transaction === 'function') {
+      return runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => fn(tx))
+      );
+    }
+    if (process.env.NODE_ENV === 'test') {
+      return fn(prisma);
+    }
+    const err = new Error('Transactional database client is unavailable for AccountLedger mutation.');
+    (err as { statusCode?: number }).statusCode = 500;
+    throw err;
+  }
+
+  /**
+   * Updates an existing ledger atomically under an AccountLedger FOR UPDATE row lock (Defect 3C).
    */
   static async updateLedger(
     actor: AuthUser,
@@ -633,150 +714,347 @@ export class CoaService {
     input: UpdateAccountLedgerRequest,
     correlationId?: string
   ): Promise<AccountLedgerItem> {
-    const ledger = await prisma.accountLedger.findUnique({
-      where: { id: ledgerId },
-      include: { group: true },
-    });
+    const updated = await this.runInLedgerMutationTx(async (tx: any) => {
+      await lockAccountingRowForUpdate(tx, 'AccountLedger', actor.companyId, ledgerId);
 
-    if (!ledger || ledger.companyId !== actor.companyId) {
-      const err = new Error('Ledger not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
+      const ledgerClient =
+        typeof tx.accountLedger?.findUnique === 'function' ? tx.accountLedger : prisma.accountLedger;
+      const groupClient =
+        typeof tx.accountGroup?.findUnique === 'function' ? tx.accountGroup : prisma.accountGroup;
+      const journalLineClient =
+        typeof tx.journalLine?.count === 'function' ? tx.journalLine : prisma.journalLine;
 
-    const updates: {
-      name?: string;
-      code?: string | null;
-      description?: string | null;
-      currency?: string;
-      groupId?: string;
-      openingBalance?: string;
-      openingBalanceType?: BalanceType;
-    } = {};
-
-    if (input.name !== undefined) {
-      const trimmedName = input.name.trim();
-      if (!trimmedName) {
-        const err = new Error('Ledger name cannot be empty.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-      if (trimmedName !== ledger.name && typeof prisma.accountLedger?.findFirst === 'function') {
-        const duplicateName = await prisma.accountLedger.findFirst({
-          where: {
-            companyId: actor.companyId,
-            name: trimmedName,
-            id: { not: ledgerId },
-          },
-        });
-        if (duplicateName) {
-          const err = new Error(`A ledger with name "${trimmedName}" already exists in this company.`);
-          (err as { statusCode?: number }).statusCode = 409;
-          throw err;
-        }
-      }
-      updates.name = trimmedName;
-    }
-    if (input.description !== undefined) updates.description = input.description?.trim() || null;
-    if (input.currency) updates.currency = input.currency.trim();
-    if (input.openingBalance !== undefined) {
-      updates.openingBalance = AccountingMath.from(input.openingBalance).toString();
-    }
-
-    let targetGroup = ledger.group;
-    const groupChanged = Boolean(input.groupId && input.groupId !== ledger.groupId);
-    if (groupChanged && input.groupId) {
-      const foundGroup = await prisma.accountGroup.findUnique({
-        where: { id: input.groupId },
+      const ledger = await ledgerClient.findUnique({
+        where: { id: ledgerId },
+        include: { group: true },
       });
-      if (!foundGroup || foundGroup.companyId !== actor.companyId) {
-        const err = new Error('Target group not found.');
-        (err as { statusCode?: number }).statusCode = 400;
+
+      if (!ledger || ledger.companyId !== actor.companyId) {
+        const err = new Error('Ledger not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
         throw err;
       }
-      targetGroup = foundGroup;
-      updates.groupId = input.groupId;
-    }
 
-    // Validate explicitly provided ledger code change without silently renumbering existing ledgers
-    if (input.code !== undefined) {
-      const trimmedCode = input.code ? input.code.trim() : '';
-      if (!trimmedCode) {
-        if (ledger.code) {
-          const err = new Error('Existing ledger code cannot be cleared.');
+      const updates: {
+        name?: string;
+        code?: string | null;
+        description?: string | null;
+        currency?: string;
+        groupId?: string;
+        openingBalance?: string;
+        openingBalanceType?: BalanceType;
+        paymentClassification?: PaymentLedgerClassification | null;
+      } = {};
+
+      if (input.name !== undefined) {
+        const trimmedName = input.name.trim();
+        if (!trimmedName) {
+          const err = new Error('Ledger name cannot be empty.');
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
         }
-      } else if (trimmedCode !== ledger.code) {
-        const { allGroups } = await this.getCompanyCodeContext(actor.companyId, targetGroup);
-        const validation = validateLedgerCodeForGroup({
-          code: trimmedCode,
-          targetGroup,
-          allGroups,
-        });
-        if (!validation.valid) {
-          const err = new Error(validation.error || 'Invalid ledger code for selected Account Group.');
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-        if (typeof prisma.accountLedger?.findFirst === 'function') {
-          const duplicateCode = await prisma.accountLedger.findFirst({
+        const findFirstLedger =
+          typeof tx.accountLedger?.findFirst === 'function'
+            ? tx.accountLedger.findFirst.bind(tx.accountLedger)
+            : typeof prisma.accountLedger?.findFirst === 'function'
+              ? prisma.accountLedger.findFirst.bind(prisma.accountLedger)
+              : null;
+        if (trimmedName !== ledger.name && findFirstLedger) {
+          const duplicateName = await findFirstLedger({
             where: {
               companyId: actor.companyId,
-              code: validation.normalizedCode,
+              name: trimmedName,
               id: { not: ledgerId },
             },
           });
-          if (duplicateCode) {
-            const err = new Error(
-              `Ledger code "${validation.normalizedCode}" already exists in this company.`
-            );
+          if (duplicateName) {
+            const err = new Error(`A ledger with name "${trimmedName}" already exists in this company.`);
             (err as { statusCode?: number }).statusCode = 409;
             throw err;
           }
         }
-        updates.code = validation.normalizedCode;
+        updates.name = trimmedName;
       }
-    }
+      if (input.description !== undefined) updates.description = input.description?.trim() || null;
+      if (input.currency) updates.currency = input.currency.trim();
+      if (input.openingBalance !== undefined) {
+        updates.openingBalance = AccountingMath.from(input.openingBalance).toString();
+      }
 
-    // Validate any client-submitted nature against the effective Account Group default
-    const derivedNature = this.resolveAndValidateLedgerNature(targetGroup, input.openingBalanceType);
-
-    // Only update openingBalanceType when Account Group changes, and never disrupt existing transactions
-    if (groupChanged) {
-      if (
-        derivedNature !== ledger.openingBalanceType &&
-        typeof prisma.journalLine?.count === 'function'
-      ) {
-        const existingTxCount = await prisma.journalLine.count({
-          where: { ledgerId },
+      let targetGroup = ledger.group;
+      const groupChanged = Boolean(input.groupId && input.groupId !== ledger.groupId);
+      if (groupChanged && input.groupId) {
+        const foundGroup = await groupClient.findUnique({
+          where: { id: input.groupId },
         });
-        if (existingTxCount > 0) {
+        if (!foundGroup || foundGroup.companyId !== actor.companyId) {
+          const err = new Error('Target group not found.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        targetGroup = foundGroup;
+        updates.groupId = input.groupId;
+      }
+
+      // Validate explicitly provided ledger code change without silently renumbering existing ledgers
+      if (input.code !== undefined) {
+        const trimmedCode = input.code ? input.code.trim() : '';
+        if (!trimmedCode) {
+          if (ledger.code) {
+            const err = new Error('Existing ledger code cannot be cleared.');
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+        } else if (trimmedCode !== ledger.code) {
+          const { allGroups } = await this.getCompanyCodeContext(actor.companyId, targetGroup);
+          const validation = validateLedgerCodeForGroup({
+            code: trimmedCode,
+            targetGroup,
+            allGroups,
+          });
+          if (!validation.valid) {
+            const err = new Error(validation.error || 'Invalid ledger code for selected Account Group.');
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+          const findFirstLedger =
+            typeof tx.accountLedger?.findFirst === 'function'
+              ? tx.accountLedger.findFirst.bind(tx.accountLedger)
+              : typeof prisma.accountLedger?.findFirst === 'function'
+                ? prisma.accountLedger.findFirst.bind(prisma.accountLedger)
+                : null;
+          if (findFirstLedger) {
+            const duplicateCode = await findFirstLedger({
+              where: {
+                companyId: actor.companyId,
+                code: validation.normalizedCode,
+                id: { not: ledgerId },
+              },
+            });
+            if (duplicateCode) {
+              const err = new Error(
+                `Ledger code "${validation.normalizedCode}" already exists in this company.`
+              );
+              (err as { statusCode?: number }).statusCode = 409;
+              throw err;
+            }
+          }
+          updates.code = validation.normalizedCode;
+        }
+      }
+
+      // Validate any client-submitted nature against the effective Account Group default
+      const derivedNature = this.resolveAndValidateLedgerNature(targetGroup, input.openingBalanceType);
+
+      // Only update openingBalanceType when Account Group changes, and never disrupt existing transactions
+      if (groupChanged) {
+        if (
+          derivedNature !== ledger.openingBalanceType &&
+          typeof journalLineClient?.count === 'function'
+        ) {
+          const existingTxCount = await journalLineClient.count({
+            where: { ledgerId },
+          });
+          if (existingTxCount > 0) {
+            const err = new Error(
+              `Cannot move ledger "${ledger.name}" to account group "${targetGroup.name}" because it has ${existingTxCount} existing accounting transaction(s) and changing nature from ${ledger.openingBalanceType} to ${derivedNature} would alter historical financial records.`
+            );
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+        }
+        updates.openingBalanceType = derivedNature;
+      }
+
+      // Validate paymentClassification when explicitly provided or when Account Group rootType changes
+      const currentClassification =
+        ((ledger as any).paymentClassification as PaymentLedgerClassification | null | undefined) ?? null;
+      const effectiveClassification =
+        input.paymentClassification !== undefined
+          ? this.validatePaymentClassification(targetGroup.rootType, input.paymentClassification)
+          : currentClassification;
+
+      if (input.paymentClassification !== undefined) {
+        updates.paymentClassification = effectiveClassification;
+      } else if (groupChanged && effectiveClassification) {
+        if (!isClassificationCompatibleWithRootType(effectiveClassification, targetGroup.rootType)) {
+          const meta = PAYMENT_LEDGER_CLASSIFICATION_MAP[effectiveClassification];
           const err = new Error(
-            `Cannot move ledger "${ledger.name}" to account group "${targetGroup.name}" because it has ${existingTxCount} existing accounting transaction(s) and changing nature from ${ledger.openingBalanceType} to ${derivedNature} would alter historical financial records.`
+            `Cannot move ledger "${ledger.name}" to group "${targetGroup.name}" (${targetGroup.rootType}) while payment classification is "${meta.label}". Update or clear the payment classification first.`
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
         }
       }
-      updates.openingBalanceType = derivedNature;
-    }
 
-    const updated = await prisma.accountLedger.update({
-      where: { id: ledgerId },
-      data: updates,
-      include: { group: { select: { name: true, rootType: true } } },
-    });
+      const classificationChanged =
+        input.paymentClassification !== undefined && effectiveClassification !== currentClassification;
+      const rootTypeChanged = groupChanged && targetGroup.rootType !== ledger.group.rootType;
+      const effectiveName = updates.name ?? ledger.name;
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: 'ACCOUNT_LEDGER_UPDATED',
-      entity: 'AccountLedger',
-      entityId: ledgerId,
-      severity: 'INFO',
-      correlationId,
-      metadata: { name: updated.name, code: updated.code },
+      // Build unified query client that prefers tx delegates when present and falls back to prisma
+      // for legacy partial unit-test mocks
+      const guardrailClient = {
+        companySetting:
+          typeof tx.companySetting?.findUnique === 'function'
+            ? tx.companySetting
+            : (prisma as any).companySetting,
+        companyBankAccount:
+          typeof tx.companyBankAccount?.findFirst === 'function'
+            ? tx.companyBankAccount
+            : (prisma as any).companyBankAccount,
+        customer:
+          typeof tx.customer?.findFirst === 'function' ? tx.customer : (prisma as any).customer,
+        employee:
+          typeof tx.employee?.findFirst === 'function' ? tx.employee : (prisma as any).employee,
+        paymentVoucher:
+          typeof tx.paymentVoucher?.count === 'function'
+            ? tx.paymentVoucher
+            : (prisma as any).paymentVoucher,
+        journalLine:
+          typeof tx.journalLine?.findFirst === 'function' ||
+          typeof tx.journalLine?.findMany === 'function'
+            ? tx.journalLine
+            : (prisma as any).journalLine,
+        payslip:
+          typeof tx.payslip?.findMany === 'function' ? tx.payslip : (prisma as any).payslip,
+      };
+
+      // AUDIT-MED-2A: Independently protect bank-mapped and Customer AR-mapped ledgers from
+      // moving out of the ASSET rootType, even when paymentClassification is null.
+      if (rootTypeChanged && targetGroup.rootType !== 'ASSET') {
+        if (typeof guardrailClient.companyBankAccount?.findFirst === 'function') {
+          const mappedBank = await guardrailClient.companyBankAccount.findFirst({
+            where: { companyId: actor.companyId, ledgerId },
+            select: { id: true, bankName: true },
+          });
+          if (mappedBank) {
+            const err = new Error(
+              `Cannot move ledger "${ledger.name}" to group "${targetGroup.name}" (${targetGroup.rootType}) because it is mapped to Company Bank/Cash account "${mappedBank.bankName}". Unmap the bank account first.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_LEDGER_ROOT_TYPE_LOCKED';
+            throw err;
+          }
+        }
+
+        if (typeof guardrailClient.customer?.findFirst === 'function') {
+          const mappedCustomer = await guardrailClient.customer.findFirst({
+            where: { companyId: actor.companyId, receivableLedgerId: ledgerId },
+            select: { id: true, name: true },
+          });
+          if (mappedCustomer) {
+            const err = new Error(
+              `Cannot move ledger "${ledger.name}" to group "${targetGroup.name}" (${targetGroup.rootType}) because it is linked as Customer Receivable ledger for "${mappedCustomer.name}".`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'CUSTOMER_AR_ROOT_TYPE_LOCKED';
+            throw err;
+          }
+        }
+      }
+
+      // AUDIT-2: Independently protect employee-linked subledgers under AccountLedger FOR UPDATE:
+      // 1. Block moving out of LIABILITY rootType (EMPLOYEE_LEDGER_ROOT_TYPE_LOCKED).
+      // 2. Block incompatible paymentClassification reclassifications such as SUPPLIER_PAYABLE,
+      //    PURCHASE_PAYABLE, OTHER_PAYABLE, or clearing EMPLOYEE_PAYABLE while linked
+      //    (EMPLOYEE_LEDGER_CLASSIFICATION_LOCKED).
+      // Checks both AccountLedger.employeeId and tenant-scoped Employee.ledgerId.
+      const ledgerEmployeeId = (ledger as any).employeeId as string | null | undefined;
+      const shouldCheckEmployeeLink =
+        (rootTypeChanged && targetGroup.rootType !== 'LIABILITY') ||
+        input.paymentClassification !== undefined ||
+        (effectiveClassification !== null && effectiveClassification !== 'EMPLOYEE_PAYABLE');
+
+      if (shouldCheckEmployeeLink) {
+        let isEmployeeLinked = Boolean(ledgerEmployeeId);
+        let linkedEmployeeLabel: string | null = null;
+
+        if (typeof guardrailClient.employee?.findFirst === 'function') {
+          const mappedEmployee = await guardrailClient.employee.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { ledgerId },
+                ...(ledgerEmployeeId ? [{ id: ledgerEmployeeId }] : []),
+              ],
+            },
+            select: { id: true, fullName: true, employeeCode: true },
+          });
+          if (mappedEmployee) {
+            isEmployeeLinked = true;
+            linkedEmployeeLabel = mappedEmployee.employeeCode
+              ? `${mappedEmployee.fullName} (${mappedEmployee.employeeCode})`
+              : mappedEmployee.fullName;
+          }
+        }
+
+        if (isEmployeeLinked) {
+          const employeeRef = linkedEmployeeLabel
+            ? `employee "${linkedEmployeeLabel}"`
+            : 'an employee subledger';
+
+          if (rootTypeChanged && targetGroup.rootType !== 'LIABILITY') {
+            const err = new Error(
+              `Cannot move ledger "${ledger.name}" to group "${targetGroup.name}" (${targetGroup.rootType}) because it is linked to ${employeeRef}. Employee subledgers must remain under a LIABILITY account group.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_ROOT_TYPE_LOCKED';
+            throw err;
+          }
+
+          if (effectiveClassification !== 'EMPLOYEE_PAYABLE') {
+            const err = new Error(
+              `Cannot assign payment classification "${effectiveClassification ?? 'NONE'}" to ledger "${ledger.name}" because it is linked to ${employeeRef}. Employee subledgers must retain EMPLOYEE_PAYABLE classification.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code =
+              'EMPLOYEE_LEDGER_CLASSIFICATION_LOCKED';
+            throw err;
+          }
+        }
+      }
+
+      await this.assertPaymentClassificationGuardrails({
+        companyId: actor.companyId,
+        ledgerId,
+        ledgerName: effectiveName,
+        targetRootType: targetGroup.rootType,
+        nextClassification: effectiveClassification,
+        checkPendingVouchers: classificationChanged || rootTypeChanged,
+        txClient: guardrailClient,
+      });
+
+      const updateFn =
+        typeof tx.accountLedger?.update === 'function'
+          ? tx.accountLedger.update.bind(tx.accountLedger)
+          : prisma.accountLedger.update.bind(prisma.accountLedger);
+
+      const saved = await updateFn({
+        where: { id: ledgerId },
+        data: updates,
+        include: { group: { select: { name: true, rootType: true } } },
+      });
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.id,
+          action: 'ACCOUNT_LEDGER_UPDATED',
+          entity: 'AccountLedger',
+          entityId: ledgerId,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            name: saved.name,
+            code: saved.code,
+            paymentClassification: (saved as any).paymentClassification ?? null,
+          },
+        },
+        tx
+      );
+
+      return saved;
     });
 
     return {
@@ -793,13 +1071,15 @@ export class CoaService {
       openingBalance: AccountingMath.format(updated.openingBalance),
       openingBalanceType: updated.openingBalanceType,
       employeeId: updated.employeeId,
+      paymentClassification: ((updated as any).paymentClassification ?? null) as PaymentLedgerClassification | null,
       createdAt: updated.createdAt.toISOString(),
     };
   }
 
   /**
-   * Toggles ledger active/inactive status
-   * In-use ledgers may be deactivated (which prevents new postings) while preserving historical reporting
+   * Toggles ledger active/inactive status under an AccountLedger FOR UPDATE lock (Defect 3C).
+   * Deactivation is blocked while unposted DRAFT/APPROVED Payment Vouchers reference the ledger
+   * via paidToLedgerId, advanceLedgerId, or paymentFromLedgerId.
    */
   static async toggleLedgerStatus(
     actor: AuthUser,
@@ -807,30 +1087,254 @@ export class CoaService {
     isActive: boolean,
     correlationId?: string
   ): Promise<void> {
-    const ledger = await prisma.accountLedger.findUnique({
-      where: { id: ledgerId },
-    });
+    await this.runInLedgerMutationTx(async (tx: any) => {
+      await lockAccountingRowForUpdate(tx, 'AccountLedger', actor.companyId, ledgerId);
 
-    if (!ledger || ledger.companyId !== actor.companyId) {
-      const err = new Error('Ledger not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
+      const ledgerClient =
+        typeof tx.accountLedger?.findUnique === 'function' ? tx.accountLedger : prisma.accountLedger;
+
+      const ledger = await ledgerClient.findUnique({
+        where: { id: ledgerId },
+      });
+
+      if (!ledger || ledger.companyId !== actor.companyId) {
+        const err = new Error('Ledger not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (!isActive) {
+        const pvClient = {
+          paymentVoucher:
+            typeof tx.paymentVoucher?.count === 'function'
+              ? tx.paymentVoucher
+              : (prisma as any).paymentVoucher,
+        };
+        await this.assertNoPendingPaymentVouchersForLedger(
+          actor.companyId,
+          ledgerId,
+          ledger.name,
+          'deactivate ledger',
+          pvClient
+        );
+
+        // AUDIT-MED-2B: Block deactivating any ledger mapped to an active Company Bank/Cash account
+        const bankClient =
+          typeof tx.companyBankAccount?.findFirst === 'function'
+            ? tx.companyBankAccount
+            : (prisma as any).companyBankAccount;
+        if (typeof bankClient?.findFirst === 'function') {
+          const activeMappedBank = await bankClient.findFirst({
+            where: {
+              companyId: actor.companyId,
+              ledgerId,
+              isActive: true,
+            },
+            select: { id: true, bankName: true },
+          });
+          if (activeMappedBank) {
+            const err = new Error(
+              `Cannot deactivate ledger "${ledger.name}" while it is mapped to active Company Bank/Cash account "${activeMappedBank.bankName}". Unmap or deactivate the bank account first.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'BANK_LEDGER_IN_USE';
+            throw err;
+          }
+        }
+
+        // AUDIT-2B: Block deactivating any ledger linked to an active Employee (checks both
+        // AccountLedger.employeeId and tenant-scoped legacy Employee.ledgerId references under lock).
+        const ledgerEmployeeId = (ledger as any).employeeId as string | null | undefined;
+        const employeeClient =
+          typeof tx.employee?.findFirst === 'function'
+            ? tx.employee
+            : (prisma as any).employee;
+        if (typeof employeeClient?.findFirst === 'function') {
+          const activeLinkedEmployee = await employeeClient.findFirst({
+            where: {
+              companyId: actor.companyId,
+              status: 'ACTIVE',
+              OR: [
+                { ledgerId },
+                ...(ledgerEmployeeId ? [{ id: ledgerEmployeeId }] : []),
+              ],
+            },
+            select: { id: true, fullName: true, employeeCode: true },
+          });
+          if (activeLinkedEmployee) {
+            const empLabel = activeLinkedEmployee.employeeCode
+              ? `${activeLinkedEmployee.fullName} (${activeLinkedEmployee.employeeCode})`
+              : activeLinkedEmployee.fullName;
+            const err = new Error(
+              `Cannot deactivate ledger "${ledger.name}" while it is linked to active employee "${empLabel}". Deactivate or unlink the employee first.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_IN_USE';
+            throw err;
+          }
+        } else if (ledgerEmployeeId) {
+          const err = new Error(
+            `Cannot deactivate ledger "${ledger.name}" while it is linked to an employee subledger.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_IN_USE';
+          throw err;
+        }
+      }
+
+      const updateFn =
+        typeof tx.accountLedger?.update === 'function'
+          ? tx.accountLedger.update.bind(tx.accountLedger)
+          : prisma.accountLedger.update.bind(prisma.accountLedger);
+
+      await updateFn({
+        where: { id: ledgerId },
+        data: { isActive },
+      });
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.id,
+          action: isActive ? 'ACCOUNT_LEDGER_ACTIVATED' : 'ACCOUNT_LEDGER_DEACTIVATED',
+          entity: 'AccountLedger',
+          entityId: ledgerId,
+          severity: 'WARN',
+          correlationId,
+          metadata: { name: ledger.name, status: isActive ? 'ACTIVE' : 'INACTIVE' },
+        },
+        tx
+      );
+    });
+  }
+
+  /**
+   * Ensures no DRAFT or APPROVED Payment Vouchers reference the target ledger
+   * via `paidToLedgerId`, `advanceLedgerId`, OR `paymentFromLedgerId` (Defect 3C).
+   */
+  public static async assertNoPendingPaymentVouchersForLedger(
+    companyId: string,
+    ledgerId: string,
+    ledgerName: string,
+    actionDescription = 'change payment classification or account group root type for ledger',
+    txClient: any = prisma
+  ): Promise<void> {
+    if (!ledgerId || typeof txClient?.paymentVoucher?.count !== 'function') {
+      return;
     }
 
-    await prisma.accountLedger.update({
-      where: { id: ledgerId },
-      data: { isActive },
+    const pendingCount = await txClient.paymentVoucher.count({
+      where: {
+        companyId,
+        status: { in: ['DRAFT', 'APPROVED'] },
+        OR: [
+          { paidToLedgerId: ledgerId },
+          { advanceLedgerId: ledgerId },
+          { paymentFromLedgerId: ledgerId },
+        ],
+      },
     });
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: isActive ? 'ACCOUNT_LEDGER_ACTIVATED' : 'ACCOUNT_LEDGER_DEACTIVATED',
-      entity: 'AccountLedger',
-      entityId: ledgerId,
-      severity: 'WARN',
-      correlationId,
-      metadata: { name: ledger.name, status: isActive ? 'ACTIVE' : 'INACTIVE' },
-    });
+    if (pendingCount > 0) {
+      const err = new Error(
+        `Cannot ${actionDescription} "${ledgerName}" while ${pendingCount} DRAFT/APPROVED Payment Voucher(s) reference it. Post, return to draft, or cancel those vouchers first.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code =
+        'LEDGER_IN_USE_BY_PENDING_PAYMENT_VOUCHERS';
+      throw err;
+    }
+  }
+
+  /**
+   * Guards Payment Voucher classification integrity (Finding 1 & Defect 3C):
+   * - Rejects assigning Payment Voucher classifications to Payroll Salary Expense
+   *   (configured, historically posted via Payroll journals, or auto-discovery candidate),
+   *   CompanyBankAccount GL, or Customer Receivable control ledgers.
+   * - Allows legitimate vendor/software/service operating expenses (e.g. Payroll Software Subscription).
+   * - Rejects mutating paymentClassification or rootType while unposted (DRAFT / APPROVED)
+   *   Payment Vouchers reference the ledger via paidToLedgerId, advanceLedgerId, or paymentFromLedgerId.
+   */
+  private static async assertPaymentClassificationGuardrails(params: {
+    companyId: string;
+    ledgerId?: string;
+    ledgerName: string;
+    targetRootType: AccountRootType;
+    nextClassification: PaymentLedgerClassification | null;
+    checkPendingVouchers?: boolean;
+    txClient?: any;
+  }): Promise<void> {
+    const {
+      companyId,
+      ledgerId,
+      ledgerName,
+      targetRootType,
+      nextClassification,
+      checkPendingVouchers,
+      txClient = prisma,
+    } = params;
+
+    if (nextClassification !== null) {
+      const payrollGuard = await checkLedgerProtectedAsPayrollExpense({
+        companyId,
+        ledgerId,
+        ledgerName,
+        rootType: targetRootType,
+        txClient,
+      });
+      if (payrollGuard.protected) {
+        const err = new Error(
+          payrollGuard.reason ||
+            `Cannot assign payment classification "${nextClassification}" to Payroll Salary Expense ledger "${ledgerName}".`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'PAYROLL_EXPENSE_LEDGER_PROTECTED';
+        throw err;
+      }
+
+      if (ledgerId) {
+        if (typeof txClient?.companyBankAccount?.findFirst === 'function') {
+          const mappedBank = await txClient.companyBankAccount.findFirst({
+            where: { companyId, ledgerId },
+            select: { id: true, bankName: true },
+          });
+          if (mappedBank) {
+            const err = new Error(
+              `Cannot assign payment classification "${nextClassification}" to ledger "${ledgerName}" because it is mapped to Company Bank/Cash account "${mappedBank.bankName}". Use Contra Voucher for internal Cash/Bank transfers.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code =
+              'BANK_LEDGER_CLASSIFICATION_FORBIDDEN';
+            throw err;
+          }
+        }
+
+        if (typeof txClient?.customer?.findFirst === 'function') {
+          const mappedCustomer = await txClient.customer.findFirst({
+            where: { companyId, receivableLedgerId: ledgerId },
+            select: { id: true, name: true },
+          });
+          if (mappedCustomer) {
+            const err = new Error(
+              `Cannot assign payment classification "${nextClassification}" to Customer Receivable ledger "${ledgerName}" (linked to customer "${mappedCustomer.name}").`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code =
+              'CUSTOMER_AR_CLASSIFICATION_FORBIDDEN';
+            throw err;
+          }
+        }
+      }
+    }
+
+    if (ledgerId && checkPendingVouchers) {
+      await this.assertNoPendingPaymentVouchersForLedger(
+        companyId,
+        ledgerId,
+        ledgerName,
+        'change payment classification or account group root type for ledger',
+        txClient
+      );
+    }
   }
 }

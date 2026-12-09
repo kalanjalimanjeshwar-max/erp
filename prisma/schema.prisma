@@ -155,6 +155,9 @@ model Company {
   notifications      Notification[]
   notificationStates NotificationUserState[]
 
+  // Phase 2: General Payment Vouchers Relations
+  paymentVouchers    PaymentVoucher[]
+
   @@index([code])
 }
 
@@ -221,6 +224,12 @@ model User {
   uploadedExpenseAttachments    ExpenseClaimAttachment[] @relation("ExpenseAttachmentUploadedByUser")
   expenseEvents                 ExpenseClaimEvent[]      @relation("ExpenseEventActorUser")
 
+  // Phase 2: General Payment Vouchers Relations
+  paymentVouchersCreated        PaymentVoucher[]         @relation("PaymentVoucherCreatedByUser")
+  paymentVouchersApproved       PaymentVoucher[]         @relation("PaymentVoucherApprovedByUser")
+  paymentVouchersPosted         PaymentVoucher[]         @relation("PaymentVoucherPostedByUser")
+  paymentVouchersReversed       PaymentVoucher[]         @relation("PaymentVoucherReversedByUser")
+
   @@unique([companyId, email])
   @@unique([id, companyId])
   @@index([companyId])
@@ -280,7 +289,8 @@ model FiscalPeriod {
   createdAt      DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime           @updatedAt @db.Timestamptz(6)
 
-  journals       JournalEntry[]
+  journals        JournalEntry[]
+  paymentVouchers PaymentVoucher[]
 
   @@unique([companyId, fiscalYear, periodNumber])
   @@index([companyId])
@@ -324,11 +334,12 @@ model AccountLedger {
   description        String?         @db.Text
   currency           String          @default("USD") @db.VarChar(3)
   isActive           Boolean         @default(true)
-  openingBalance     Decimal         @default(0.0000) @db.Decimal(18, 4)
-  openingBalanceType BalanceType     @default(DEBIT)
-  employeeId         String?         @db.Uuid // Future employee linkage safeguard
-  createdAt          DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime        @updatedAt @db.Timestamptz(6)
+  openingBalance        Decimal                      @default(0.0000) @db.Decimal(18, 4)
+  openingBalanceType    BalanceType                  @default(DEBIT)
+  employeeId            String?                      @db.Uuid // Future employee linkage safeguard
+  paymentClassification PaymentLedgerClassification?
+  createdAt             DateTime                     @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime                     @updatedAt @db.Timestamptz(6)
 
   journalLines       JournalLine[]
 
@@ -349,12 +360,21 @@ model AccountLedger {
   bankExpenseClaims    ExpenseClaim[]     @relation("ExpenseClaimBankLedger")
   expenseClaimLines    ExpenseClaimLine[] @relation("ExpenseLineLedger")
 
+  // Phase 1 Accounting Integrity: Corporate bank accounts mapped to this GL ledger (many-to-one)
+  companyBankAccounts  CompanyBankAccount[] @relation("CompanyBankAccountLedger")
+
+  // Phase 2: General Payment Vouchers relations
+  paymentVouchersPaidTo   PaymentVoucher[] @relation("PaymentVoucherPaidToLedger")
+  paymentVouchersAdvance  PaymentVoucher[] @relation("PaymentVoucherAdvanceLedger")
+  paymentVouchersPaidFrom PaymentVoucher[] @relation("PaymentVoucherPaymentFromLedger")
+
   @@unique([companyId, name])
   @@unique([companyId, code])
   @@unique([companyId, employeeId])
   @@index([companyId])
   @@index([groupId])
   @@index([isActive])
+  @@index([companyId, paymentClassification])
 }
 
 /// Double-Entry Journal Entry with transaction header and balance validation
@@ -397,6 +417,10 @@ model JournalEntry {
   expenseClaims        ExpenseClaim[]     @relation("ExpenseClaimJournalEntry")
   expensePaymentClaims ExpenseClaim[]     @relation("ExpenseClaimPaymentJournalEntry")
 
+  // Phase 2: General Payment Vouchers relations
+  paymentVouchers         PaymentVoucher[] @relation("PaymentVoucherJournalEntry")
+  paymentVoucherReversals PaymentVoucher[] @relation("PaymentVoucherReversalJournalEntry")
+
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
   @@index([companyId])
@@ -431,7 +455,7 @@ model CompanySetting {
   id        String   @id @default(uuid()) @db.Uuid
   companyId String   @db.Uuid
   company   Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  key       String   @db.VarChar(64)
+  key       String   @db.VarChar(128)
   value     String   @db.Text
   createdAt DateTime @default(now()) @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @db.Timestamptz(6)
@@ -467,9 +491,18 @@ enum DocumentNumberType {
   RECEIPT
   JOURNAL_VOUCHER
   EXPENSE_CLAIM
+  CONTRA_VOUCHER
+  PAYMENT_VOUCHER
 }
 
 /// Phase 2.1: Multiple company bank accounts foundation with active default account designation
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINT MANAGED IN MIGRATION `20261105000000_phase2_1_company_settings_foundations`:
+/// Prisma schema syntax cannot represent PostgreSQL partial unique indexes directly.
+/// The following database constraint exists in PostgreSQL and MUST be preserved in all future migrations:
+///   1. Partial Unique Index `CompanyBankAccount_companyId_default_unique`
+///      ON "CompanyBankAccount"("companyId") WHERE "isDefault" = true AND "isActive" = true
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop this index.
 model CompanyBankAccount {
   id                String   @id @default(uuid()) @db.Uuid
   companyId         String   @db.Uuid
@@ -486,15 +519,19 @@ model CompanyBankAccount {
   currency          String   @default("USD") @db.VarChar(3)
   isDefault         Boolean  @default(false)
   isActive          Boolean  @default(true)
-  showOnInvoices    Boolean  @default(true)
-  showOnQuotations  Boolean  @default(false)
-  createdAt         DateTime @default(now()) @db.Timestamptz(6)
-  updatedAt         DateTime @updatedAt @db.Timestamptz(6)
+  showOnInvoices    Boolean        @default(true)
+  showOnQuotations  Boolean        @default(false)
+  ledgerId          String?        @db.Uuid
+  ledger            AccountLedger? @relation("CompanyBankAccountLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  createdAt         DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
 
   expenseClaims     ExpenseClaim[]
+  paymentVouchers   PaymentVoucher[] @relation("PaymentVoucherBankAccount")
 
   @@index([companyId])
   @@index([companyId, isActive])
+  @@index([companyId, ledgerId])
 }
 
 /// Phase 2.1: Maker-checker company settings change requests and approval audit trail
@@ -1566,3 +1603,111 @@ model ExpenseClaimEvent {
   @@index([companyId])
   @@index([actorUserId])
 }
+
+// ==========================================
+// Phase 2: General Payment Voucher Module
+// ==========================================
+
+/// Explicit ledger payment eligibility classification (eliminates brittle ledger-name substring matching)
+enum PaymentLedgerClassification {
+  EMPLOYEE_PAYABLE
+  EMPLOYEE_ADVANCE
+  SUPPLIER_PAYABLE
+  VENDOR_ADVANCE
+  PURCHASE_PAYABLE
+  PURCHASE_DIRECT
+  OPERATING_EXPENSE
+  OTHER_PAYABLE
+  OTHER_PAYMENT_ELIGIBLE
+}
+
+/// Supported Payment Voucher categories (selected first to filter eligible existing active ledgers)
+enum PaymentVoucherCategory {
+  SALARY_EMPLOYEE
+  PURCHASE_ITEM
+  SUPPLIER_VENDOR
+  EXPENSE_PAYMENT
+  EMPLOYEE_ADVANCE
+  OTHER_LEDGER
+}
+
+/// Lifecycle workflow status for General Payment Vouchers
+enum PaymentVoucherStatus {
+  DRAFT
+  APPROVED
+  POSTED
+  REVERSED
+  CANCELLED
+}
+
+/// General-purpose Payment Voucher (strict 1-to-1 paidToLedgerId, four-eyes approval, atomic journal posting)
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261206050000_phase2_payment_voucher_schema`:
+/// Prisma schema syntax cannot represent PostgreSQL partial unique indexes or CHECK constraints directly.
+/// The following database constraints exist in PostgreSQL and MUST be preserved in all future migrations:
+///   1. Partial Unique Index `PaymentVoucher_journalEntryId_unique_not_null`
+///      ON "PaymentVoucher"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
+///   2. Partial Unique Index `PaymentVoucher_reversalJournalEntryId_unique_not_null`
+///      ON "PaymentVoucher"("reversalJournalEntryId") WHERE "reversalJournalEntryId" IS NOT NULL
+///   3. CHECK constraint `PaymentVoucher_amount_positive_chk` ("amount" > 0)
+///   4. CHECK constraint `PaymentVoucher_settlement_nonneg_chk` ("settlementAmount" IS NULL OR "settlementAmount" >= 0)
+///   5. CHECK constraint `PaymentVoucher_excess_nonneg_chk` ("excessAdvanceAmount" IS NULL OR "excessAdvanceAmount" >= 0)
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
+model PaymentVoucher {
+  id                         String                 @id @default(uuid()) @db.Uuid
+  companyId                  String                 @db.Uuid
+  company                    Company                @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  voucherNumber              String                 @db.VarChar(64)
+  voucherDate                DateTime               @db.Date
+  category                   PaymentVoucherCategory
+  paidToLedgerId             String                 @db.Uuid
+  paidToLedger               AccountLedger          @relation("PaymentVoucherPaidToLedger", fields: [paidToLedgerId], references: [id], onDelete: Restrict)
+  advanceLedgerId            String?                @db.Uuid
+  advanceLedger              AccountLedger?         @relation("PaymentVoucherAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
+  bankAccountId              String                 @db.Uuid
+  bankAccount                CompanyBankAccount     @relation("PaymentVoucherBankAccount", fields: [bankAccountId], references: [id], onDelete: Restrict)
+  paymentFromLedgerId        String                 @db.Uuid
+  paymentFromLedger          AccountLedger          @relation("PaymentVoucherPaymentFromLedger", fields: [paymentFromLedgerId], references: [id], onDelete: Restrict)
+  currency                   String                 @default("USD") @db.VarChar(3)
+  amount                     Decimal                @db.Decimal(18, 4)
+  outstandingBalanceSnapshot Decimal?               @db.Decimal(18, 4)
+  settlementAmount           Decimal?               @db.Decimal(18, 4)
+  excessAdvanceAmount        Decimal?               @db.Decimal(18, 4)
+  paymentMethod              PaymentMethod          @default(BANK_TRANSFER)
+  referenceNumber            String?                @db.VarChar(128)
+  narration                  String                 @db.Text
+  status                     PaymentVoucherStatus   @default(DRAFT)
+  idempotencyKey             String?                @db.VarChar(64)
+  fiscalPeriodId             String?                @db.Uuid
+  fiscalPeriod               FiscalPeriod?          @relation(fields: [fiscalPeriodId], references: [id], onDelete: Restrict)
+  journalEntryId             String?                @db.Uuid
+  journalEntry               JournalEntry?          @relation("PaymentVoucherJournalEntry", fields: [journalEntryId], references: [id], onDelete: Restrict)
+  reversalJournalEntryId     String?                @db.Uuid
+  reversalJournalEntry       JournalEntry?          @relation("PaymentVoucherReversalJournalEntry", fields: [reversalJournalEntryId], references: [id], onDelete: Restrict)
+  createdByUserId            String                 @db.Uuid
+  createdByUser              User                   @relation("PaymentVoucherCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  approvedByUserId           String?                @db.Uuid
+  approvedByUser             User?                  @relation("PaymentVoucherApprovedByUser", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  approvedAt                 DateTime?              @db.Timestamptz(6)
+  postedByUserId             String?                @db.Uuid
+  postedByUser               User?                  @relation("PaymentVoucherPostedByUser", fields: [postedByUserId], references: [id], onDelete: SetNull)
+  postedAt                   DateTime?              @db.Timestamptz(6)
+  reversedByUserId           String?                @db.Uuid
+  reversedByUser             User?                  @relation("PaymentVoucherReversedByUser", fields: [reversedByUserId], references: [id], onDelete: SetNull)
+  reversedAt                 DateTime?              @db.Timestamptz(6)
+  reversalReason             String?                @db.Text
+  createdAt                  DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime               @updatedAt @db.Timestamptz(6)
+
+  @@unique([companyId, voucherNumber])
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId])
+  @@index([companyId, status])
+  @@index([companyId, category])
+  @@index([companyId, voucherDate])
+  @@index([paidToLedgerId])
+  @@index([bankAccountId])
+  @@index([paymentFromLedgerId])
+  @@index([journalEntryId])
+}
+

@@ -577,15 +577,18 @@ describe('CoreERP Chart of Accounts: Ledger Code Generation & Group Management',
         return { ...adminActor, company: { isActive: true } };
       });
 
+      const assetGroupUuid = '11111111-1111-4111-8111-111111111000';
+      dbState.groups[0].id = assetGroupUuid;
+
       // USER without ACCOUNTING:CREATE cannot request code suggestion or create ledgers
       const forbiddenSuggest = await request(app)
-        .get('/api/accounting/ledgers/suggest-code?groupId=grp-1000')
+        .get(`/api/accounting/ledgers/suggest-code?groupId=${assetGroupUuid}`)
         .set('Authorization', `Bearer ${viewerToken}`);
       expect(forbiddenSuggest.status).toBe(403);
 
       // ADMIN gets suggested code 1001
       const okSuggest = await request(app)
-        .get('/api/accounting/ledgers/suggest-code?groupId=grp-1000')
+        .get(`/api/accounting/ledgers/suggest-code?groupId=${assetGroupUuid}`)
         .set('Authorization', `Bearer ${adminToken}`);
       expect(okSuggest.status).toBe(200);
       expect(okSuggest.body.suggestedCode).toBe('1001');
@@ -594,14 +597,14 @@ describe('CoreERP Chart of Accounts: Ledger Code Generation & Group Management',
       const createRes = await request(app)
         .post('/api/accounting/ledgers')
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ groupId: 'grp-1000', name: 'Bank Current Account' });
+        .send({ groupId: assetGroupUuid, name: 'Bank Current Account' });
       expect(createRes.status).toBe(201);
       expect(createRes.body.code).toBe('1001');
       expect(createRes.body.openingBalanceType).toBe('DEBIT');
 
       // Next suggestion immediately advances to 1002
       const nextSuggest = await request(app)
-        .get('/api/accounting/ledgers/suggest-code?groupId=grp-1000')
+        .get(`/api/accounting/ledgers/suggest-code?groupId=${assetGroupUuid}`)
         .set('Authorization', `Bearer ${adminToken}`);
       expect(nextSuggest.status).toBe(200);
       expect(nextSuggest.body.suggestedCode).toBe('1002');
@@ -610,7 +613,7 @@ describe('CoreERP Chart of Accounts: Ledger Code Generation & Group Management',
       const dupRes = await request(app)
         .post('/api/accounting/ledgers')
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ groupId: 'grp-1000', code: '1001', codeSource: 'MANUAL', name: 'Second Bank' });
+        .send({ groupId: assetGroupUuid, code: '1001', codeSource: 'MANUAL', name: 'Second Bank' });
       expect(dupRes.status).toBe(409);
     });
   });

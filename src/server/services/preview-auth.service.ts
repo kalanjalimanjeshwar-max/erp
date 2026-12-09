@@ -57,6 +57,7 @@ export class PreviewAuthService {
           INVOICE: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
           QUOTATION: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
           RECEIPT: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
+          PAYMENT_VOUCHER: { VIEW: true, CREATE: true, EDIT: true, APPROVE: true, DEACTIVATE: true, DELETE: true },
         },
       },
       company: {

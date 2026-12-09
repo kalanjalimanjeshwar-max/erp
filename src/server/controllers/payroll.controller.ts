@@ -1,10 +1,61 @@
-import { Request, Response } from 'express';
+import { NextFunction, Request, Response } from 'express';
 import { PayrollService } from '../services/payroll.service.js';
 import { defaultPayrollMonthEndScheduler } from '../services/payroll-month-end.scheduler.js';
 import { AuthUser, PayrollStatus, PayslipStatus } from '../../shared/types.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
+
+function rejectInvalidIdentifier(res: Response, message: string): void {
+  res.status(400).json({
+    error: {
+      code: 'INVALID_IDENTIFIER',
+      message,
+    },
+  });
+}
+
+function handlePayrollControllerError(
+  err: unknown,
+  res: Response,
+  next: NextFunction | undefined,
+  fallbackCode: string
+): void {
+  const typedErr = err as {
+    statusCode?: number;
+    code?: string;
+    errorCode?: string;
+    message?: string;
+  };
+  const status = typedErr?.statusCode;
+
+  if (typeof status === 'number' && status >= 400 && status < 500) {
+    const resolvedCode =
+      typedErr.code ||
+      typedErr.errorCode ||
+      (status === 403 ? 'FORBIDDEN' : fallbackCode);
+    res.status(status).json({
+      error: {
+        code: resolvedCode,
+        message: typedErr.message || 'Payroll request failed.',
+      },
+    });
+    return;
+  }
+
+  if (typeof next === 'function') {
+    next(err);
+    return;
+  }
+
+  res.status(500).json({
+    error: {
+      code: 'INTERNAL_ERROR',
+      message: 'Internal server error.',
+    },
+  });
+}
 
 export class PayrollController {
-  static async listPeriods(req: Request, res: Response): Promise<void> {
+  static async listPeriods(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const { year, status } = req.query;
@@ -16,71 +67,61 @@ export class PayrollController {
 
       res.json(periods);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 403 ? 'FORBIDDEN' : 'PAYROLL_PERIOD_LIST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYROLL_PERIOD_LIST_FAILED');
     }
   }
 
-  static async getPeriodById(req: Request, res: Response): Promise<void> {
+  static async getPeriodById(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
       const period = await PayrollService.getPeriodById(actor, req.params.id);
       res.json(period);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 403 ? 'FORBIDDEN' : 'PAYROLL_PERIOD_NOT_FOUND',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYROLL_PERIOD_NOT_FOUND');
     }
   }
 
-  static async createPeriod(req: Request, res: Response): Promise<void> {
+  static async createPeriod(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const created = await PayrollService.createPeriod(actor, req.body, req.correlationId);
       res.status(201).json(created);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
-      res.status(status).json({
-        error: {
-          code:
-            customCode ||
-            (status === 409 ? 'PAYROLL_PERIOD_CONFLICT' : 'PAYROLL_PERIOD_CREATE_FAILED'),
-          message: (err as Error).message,
-        },
-      });
+      const status = (err as { statusCode?: number })?.statusCode;
+      handlePayrollControllerError(
+        err,
+        res,
+        next,
+        status === 409 ? 'PAYROLL_PERIOD_CONFLICT' : 'PAYROLL_PERIOD_CREATE_FAILED'
+      );
     }
   }
 
-  static async processPeriod(req: Request, res: Response): Promise<void> {
+  static async processPeriod(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
       const processed = await PayrollService.processPeriod(actor, req.params.id, req.correlationId);
       res.json(processed);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
-      res.status(status).json({
-        error: {
-          code: customCode || 'PAYROLL_PROCESS_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYROLL_PROCESS_FAILED');
     }
   }
 
-  static async approveAccounts(req: Request, res: Response): Promise<void> {
+  static async approveAccounts(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
       const { notes } = req.body || {};
       const approved = await PayrollService.approveAccounts(
         actor,
@@ -90,61 +131,69 @@ export class PayrollController {
       );
       res.json(approved);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
-      res.status(status).json({
-        error: {
-          code:
-            customCode ||
-            (status === 403
-              ? 'FORBIDDEN'
-              : status === 404
-              ? 'PAYROLL_PERIOD_NOT_FOUND'
-              : 'PAYROLL_ACCOUNTS_APPROVAL_FAILED'),
-          message: (err as Error).message,
-        },
-      });
+      const status = (err as { statusCode?: number })?.statusCode;
+      handlePayrollControllerError(
+        err,
+        res,
+        next,
+        status === 404 ? 'PAYROLL_PERIOD_NOT_FOUND' : 'PAYROLL_ACCOUNTS_APPROVAL_FAILED'
+      );
     }
   }
 
-  static async postPeriod(req: Request, res: Response): Promise<void> {
+  static async postPeriod(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const posted = await PayrollService.postPeriod(actor, req.params.id, req.body, req.correlationId);
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
+      const body = req.body || {};
+      for (const field of [
+        'payrollExpenseLedgerId',
+        'payrollPayableLedgerId',
+        'deductionsLedgerId',
+      ] as const) {
+        if (body[field] !== undefined && body[field] !== null && body[field] !== '') {
+          if (!isCanonicalUuid(body[field])) {
+            rejectInvalidIdentifier(res, `Valid UUID is required for ${field}.`);
+            return;
+          }
+        }
+      }
+      const posted = await PayrollService.postPeriod(actor, req.params.id, body, req.correlationId);
       res.json(posted);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
-      res.status(status).json({
-        error: {
-          code: customCode || 'PAYROLL_POST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYROLL_POST_FAILED');
     }
   }
 
-  static async cancelPeriod(req: Request, res: Response): Promise<void> {
+  static async cancelPeriod(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
       const cancelled = await PayrollService.cancelPeriod(actor, req.params.id, req.correlationId);
       res.json(cancelled);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
-      res.status(status).json({
-        error: {
-          code: customCode || 'PAYROLL_CANCEL_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYROLL_CANCEL_FAILED');
     }
   }
 
-  static async listPayslips(req: Request, res: Response): Promise<void> {
+  static async listPayslips(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payroll Period ID (UUID) is required.');
+        return;
+      }
       const { employeeId, status } = req.query;
+      if (typeof employeeId === 'string' && employeeId.trim() && !isCanonicalUuid(employeeId.trim())) {
+        rejectInvalidIdentifier(res, 'Valid employeeId (UUID) is required.');
+        return;
+      }
 
       const payslips = await PayrollService.listPayslips(actor, req.params.id, {
         employeeId: typeof employeeId === 'string' ? employeeId : undefined,
@@ -153,17 +202,11 @@ export class PayrollController {
 
       res.json(payslips);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'PAYSLIP_LIST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYSLIP_LIST_FAILED');
     }
   }
 
-  static async listMyPayslips(req: Request, res: Response): Promise<void> {
+  static async listMyPayslips(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const { year } = req.query;
@@ -174,29 +217,27 @@ export class PayrollController {
 
       res.json(payslips);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 404 ? 'EMPLOYEE_NOT_FOUND' : 'MY_PAYSLIPS_LIST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      const status = (err as { statusCode?: number })?.statusCode;
+      handlePayrollControllerError(
+        err,
+        res,
+        next,
+        status === 404 ? 'EMPLOYEE_NOT_FOUND' : 'MY_PAYSLIPS_LIST_FAILED'
+      );
     }
   }
 
-  static async getPayslipById(req: Request, res: Response): Promise<void> {
+  static async getPayslipById(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!isCanonicalUuid(req.params.id)) {
+        rejectInvalidIdentifier(res, 'Valid Payslip ID (UUID) is required.');
+        return;
+      }
       const payslip = await PayrollService.getPayslipById(actor, req.params.id);
       res.json(payslip);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 403 ? 'FORBIDDEN' : 'PAYSLIP_NOT_FOUND',
-          message: (err as Error).message,
-        },
-      });
+      handlePayrollControllerError(err, res, next, 'PAYSLIP_NOT_FOUND');
     }
   }
 

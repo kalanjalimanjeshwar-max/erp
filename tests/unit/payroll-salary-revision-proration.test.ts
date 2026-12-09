@@ -93,6 +93,8 @@ const toUtcDateOnly = (d: Date | string): Date => {
 describe('PayrollService — Salary Revision, Proration, Historical Protection & Access Isolation', () => {
   const companyA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const companyB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const EXP_LEDGER_ID = '44444444-4444-4444-8444-444444444501';
+  const PAY_LEDGER_ID = '44444444-4444-4444-8444-444444444502';
 
   const payrollAdminA: AuthUser = {
     id: 'user-payroll-admin-a',
@@ -209,7 +211,7 @@ describe('PayrollService — Salary Revision, Proration, Historical Protection &
     status?: string;
   }): MockPayrollPeriod => {
     const p: MockPayrollPeriod = {
-      id: overrides.id ?? `pp-${overrides.year}-${String(overrides.month).padStart(2, '0')}-${++seq}`,
+      id: overrides.id ?? `55555555-5555-4555-8555-${String(++seq).padStart(12, '0')}`,
       companyId: overrides.companyId ?? companyA,
       year: overrides.year,
       month: overrides.month,
@@ -273,11 +275,26 @@ describe('PayrollService — Salary Revision, Proration, Historical Protection &
     vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => ({
       id: args.where.id,
       companyId: companyA,
-      code: args.where.id === 'ldr-exp' ? '5010' : '2120',
-      name: args.where.id === 'ldr-exp' ? 'Salaries Expense' : 'Salaries Payable',
+      code: args.where.id === EXP_LEDGER_ID ? '5010' : '2120',
+      name: args.where.id === EXP_LEDGER_ID ? 'Salaries Expense' : 'Salaries Payable',
       isActive: true,
+      paymentClassification: null,
+      group: { rootType: args.where.id === EXP_LEDGER_ID ? 'EXPENSE' : 'LIABILITY' },
     })) as any);
-    vi.spyOn(prisma.accountLedger, 'findMany').mockResolvedValue([] as any);
+    vi.spyOn(prisma.accountLedger, 'findMany').mockImplementation((async (args: any) => {
+      const ids: string[] | undefined = args?.where?.id?.in;
+      if (!Array.isArray(ids)) return [];
+      return ids.map((id) => ({
+        id,
+        companyId: companyA,
+        code: id === EXP_LEDGER_ID ? '5010' : '2120',
+        name: id === EXP_LEDGER_ID ? 'Salaries Expense' : 'Salaries Payable',
+        isActive: true,
+        paymentClassification: null,
+        group: { rootType: id === EXP_LEDGER_ID ? 'EXPENSE' : 'LIABILITY' },
+      }));
+    }) as any);
+    vi.spyOn(prisma.paymentVoucher, 'count').mockResolvedValue(0 as any);
 
     // Employee mocks
     vi.spyOn(prisma.employee, 'findMany').mockImplementation((async (args: any) => {
@@ -440,7 +457,7 @@ describe('PayrollService — Salary Revision, Proration, Historical Protection &
     vi.spyOn(prisma.payrollPeriod, 'create').mockImplementation((async (args: any) => {
       const d = args.data;
       const created: MockPayrollPeriod = {
-        id: `pp-${d.year}-${String(d.month).padStart(2, '0')}-${++seq}`,
+        id: `99999999-9999-4999-8999-${String(++seq).padStart(12, '0')}`,
         companyId: d.companyId,
         month: d.month,
         year: d.year,
@@ -782,8 +799,8 @@ describe('PayrollService — Salary Revision, Proration, Historical Protection &
 
       await PayrollService.approveAccounts(accountsApproverA, mayPeriod.id, 'May reconciled');
       const postedMay = await PayrollService.postPeriod(payrollAdminA, mayPeriod.id, {
-        payrollExpenseLedgerId: 'ldr-exp',
-        payrollPayableLedgerId: 'ldr-pay',
+        payrollExpenseLedgerId: EXP_LEDGER_ID,
+        payrollPayableLedgerId: PAY_LEDGER_ID,
       });
       expect(postedMay.status).toBe('POSTED');
 

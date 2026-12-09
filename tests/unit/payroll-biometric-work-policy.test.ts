@@ -15,8 +15,8 @@ vi.mock('../../src/server/services/audit.service.js', () => ({
 }));
 
 describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', () => {
-  const companyId = 'comp-stage5-1';
-  const periodId = 'pp-stage5-nov';
+  const companyId = '11111111-1111-4111-8111-111111111155';
+  const periodId = '22222222-2222-4222-8222-222222222255';
   const empId = 'emp-stage5-1';
 
   const adminActor: AuthUser = {
@@ -453,7 +453,7 @@ describe('Step 2 Stage 5: PayrollService & BiometricService Integration Tests', 
     try {
     vi.setSystemTime(new Date('2027-01-02T00:00:00.000Z'));
     const createdPayslips: any[] = [];
-    const rt5PeriodId = 'pp-rt5-dec';
+    const rt5PeriodId = '22222222-2222-4222-8222-222222222256';
 
     const draftPeriod = {
       id: rt5PeriodId,

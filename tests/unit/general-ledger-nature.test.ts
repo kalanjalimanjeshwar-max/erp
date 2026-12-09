@@ -47,7 +47,12 @@ vi.mock('../../src/server/db/client.js', () => {
       $transaction: vi.fn(async (fn: any) => fn({
         accountGroup: { create: vi.fn() },
         employee: { update: vi.fn() },
-        accountLedger: { update: vi.fn() },
+        accountLedger: {
+          update: (...args: any[]) => (prisma.accountLedger.update as any)(...args),
+        },
+        auditLog: {
+          create: (...args: any[]) => (prisma.auditLog.create as any)(...args),
+        },
       })),
     },
   };
@@ -441,7 +446,7 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
         capturedNature = data.openingBalanceType;
         return { id: 'emp-led-1', ...data };
       });
-      (prisma.$transaction as any).mockImplementation(async (fn: any) =>
+      (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
         fn({
           employee: { update: vi.fn() },
           accountLedger: { update: vi.fn() },
@@ -551,8 +556,9 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
     });
 
     it('PATCH /api/accounting/ledgers/:id updates nature automatically on group change and rejects tampered nature', async () => {
+      const patchLedgerId = '44444444-4444-4444-8444-444444444455';
       (prisma.accountLedger.findUnique as any).mockResolvedValue({
-        id: 'led-patch-1',
+        id: patchLedgerId,
         companyId,
         groupId: 'grp-1000',
         code: '1095',
@@ -575,7 +581,7 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
       });
       (prisma.journalLine.count as any).mockResolvedValue(0);
       (prisma.accountLedger.update as any).mockImplementation(async ({ data }: any) => ({
-        id: 'led-patch-1',
+        id: patchLedgerId,
         companyId,
         groupId: data.groupId,
         code: '1095',
@@ -591,7 +597,7 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
       }));
 
       const okPatch = await request(app)
-        .patch('/api/accounting/ledgers/led-patch-1')
+        .patch(`/api/accounting/ledgers/${patchLedgerId}`)
         .set('Authorization', `Bearer ${authToken}`)
         .send({ groupId: 'grp-4000' });
 
@@ -599,7 +605,7 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
       expect(okPatch.body.openingBalanceType).toBe('CREDIT');
 
       const badPatch = await request(app)
-        .patch('/api/accounting/ledgers/led-patch-1')
+        .patch(`/api/accounting/ledgers/${patchLedgerId}`)
         .set('Authorization', `Bearer ${authToken}`)
         .send({ groupId: 'grp-4000', openingBalanceType: 'DEBIT' });
 

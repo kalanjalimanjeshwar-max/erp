@@ -10,14 +10,311 @@ import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { AuditService } from './audit.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
+import {
+  isCanonicalUuid,
+  isPgUniqueViolation,
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 
 export class JournalService {
+  static isValidUuid(id: string): boolean {
+    return isCanonicalUuid(id);
+  }
+
   /**
-   * Generates a sequential voucher number (e.g., JV-2026-00001) scoped to the company using DocumentSequenceService
+   * Acquires a fail-closed PostgreSQL FOR UPDATE row lock on a JournalEntry scoped to companyId.
    */
-  private static async generateVoucherNumber(companyId: string, year: number, tx?: any): Promise<string> {
+  static async lockJournalRowForUpdate(tx: any, companyId: string, journalId: string): Promise<void> {
+    await lockAccountingRowForUpdate(tx, 'JournalEntry', companyId, journalId);
+  }
+
+  private static normalizeOptionalText(value?: string | null): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  /**
+   * Read-only canonical fiscal period resolution for idempotent replay verification.
+   * Does not reject closed/locked periods (so legitimate replays after a period closes still
+   * resolve to the same canonical period ID), while detecting mismatches when fiscalPeriodId
+   * is omitted on replay or resolves to a different covering period.
+   */
+  static async resolveCanonicalFiscalPeriodIdForReplay(
+    companyId: string,
+    entryDate: Date,
+    explicitFiscalPeriodId?: string | null,
+    txClient?: any
+  ): Promise<{ fiscalPeriodId: string | null; ambiguous: boolean }> {
+    const explicit = this.normalizeOptionalText(explicitFiscalPeriodId);
+    if (explicit) {
+      return { fiscalPeriodId: explicit, ambiguous: false };
+    }
+
+    const client = (txClient || prisma) as any;
+    let coveringPeriods: Array<{ id: string }> = [];
+
+    if (typeof client?.fiscalPeriod?.findMany === 'function') {
+      coveringPeriods = await client.fiscalPeriod.findMany({
+        where: {
+          companyId,
+          startDate: { lte: entryDate },
+          endDate: { gte: entryDate },
+        },
+        select: { id: true },
+      });
+    } else if (typeof client?.fiscalPeriod?.findFirst === 'function') {
+      const single = await client.fiscalPeriod.findFirst({
+        where: {
+          companyId,
+          startDate: { lte: entryDate },
+          endDate: { gte: entryDate },
+        },
+        select: { id: true },
+      });
+      if (single) coveringPeriods = [single];
+    }
+
+    if (coveringPeriods.length > 1) {
+      return { fiscalPeriodId: null, ambiguous: true };
+    }
+
+    return {
+      fiscalPeriodId: coveringPeriods.length === 1 ? coveringPeriods[0].id : null,
+      ambiguous: false,
+    };
+  }
+
+  /**
+   * Verifies that an existing journal returned for an idempotency key matches the canonical
+   * accounting payload of the incoming request (entryDate, canonical fiscalPeriodId, autoPost
+   * posting status, narration, reference, totals, and posting lines including descriptions).
+   * Throws HTTP 409 IDEMPOTENCY_KEY_CONFLICT if the same key is reused with different data.
+   */
+  static assertJournalIdempotentPayloadMatches(
+    existing: JournalEntryItem,
+    expected: {
+      entryDateStr: string;
+      fiscalPeriodId?: string | null;
+      ambiguousFiscalPeriod?: boolean;
+      autoPost: boolean;
+      narration: string;
+      reference?: string | null;
+      totalDebit: Decimal;
+      totalCredit: Decimal;
+      lines: Array<{
+        ledgerId: string;
+        debit: Decimal;
+        credit: Decimal;
+        description?: string | null;
+      }>;
+    }
+  ): void {
+    const normalizeLines = (
+      items: Array<{
+        ledgerId: string;
+        debit: Decimal | string;
+        credit: Decimal | string;
+        description?: string | null;
+      }>
+    ) =>
+      items
+        .map(
+          (l) =>
+            `${l.ledgerId}|${AccountingMath.format(AccountingMath.from(l.debit))}|${AccountingMath.format(AccountingMath.from(l.credit))}|${this.normalizeOptionalText(l.description) ?? ''}`
+        )
+        .sort();
+
+    const existingDateStr = String(existing.entryDate || '').slice(0, 10);
+    const sameDate = existingDateStr === expected.entryDateStr;
+    const samePeriod =
+      !expected.ambiguousFiscalPeriod &&
+      (existing.fiscalPeriodId ?? null) === (expected.fiscalPeriodId ?? null);
+    const samePostingIntent = expected.autoPost
+      ? existing.status !== 'DRAFT'
+      : existing.status === 'DRAFT';
+    const sameNarration =
+      this.normalizeOptionalText(existing.narration) ===
+      this.normalizeOptionalText(expected.narration);
+    const sameReference =
+      this.normalizeOptionalText(existing.reference) ===
+      this.normalizeOptionalText(expected.reference);
+    const sameDebit = AccountingMath.equals(
+      AccountingMath.from(existing.totalDebit),
+      expected.totalDebit
+    );
+    const sameCredit = AccountingMath.equals(
+      AccountingMath.from(existing.totalCredit),
+      expected.totalCredit
+    );
+
+    const existingLinesNorm = normalizeLines(existing.lines || []);
+    const expectedLinesNorm = normalizeLines(expected.lines);
+    const sameLines =
+      existingLinesNorm.length === expectedLinesNorm.length &&
+      existingLinesNorm.every((v, idx) => v === expectedLinesNorm[idx]);
+
+    if (
+      !sameDate ||
+      !samePeriod ||
+      !samePostingIntent ||
+      !sameNarration ||
+      !sameReference ||
+      !sameDebit ||
+      !sameCredit ||
+      !sameLines
+    ) {
+      const err = new Error(
+        'Idempotency key has already been used with a different journal payload.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'IDEMPOTENCY_KEY_CONFLICT';
+      throw err;
+    }
+  }
+
+  /**
+   * Centralized Fiscal Period Validation for all Journal and Contra postings/reversals.
+   *
+   * Rules enforced:
+   * 1. If explicitFiscalPeriodId is supplied, it must exist in companyId, be OPEN and unlocked,
+   *    cover entryDate, and must not overlap with another fiscal period covering entryDate.
+   * 2. If overlapping fiscal periods cover entryDate (> 1 match), REJECT with HTTP 400.
+   * 3. If a single fiscal period covers entryDate, it must be OPEN and unlocked (else HTTP 400).
+   * 4. If NO fiscal period covers entryDate:
+   *    - If the company has configured FiscalPeriod rows (count > 0), REJECT with HTTP 400.
+   *    - If the company has zero FiscalPeriod rows configured (unconfigured/legacy tenant),
+   *      allow posting and return null.
+   */
+  static async validateFiscalPeriodForDate(
+    companyId: string,
+    entryDate: Date,
+    explicitFiscalPeriodId?: string | null,
+    txClient?: any
+  ): Promise<string | null> {
+    const client = (txClient || prisma) as any;
+    const entryDateStr = entryDate.toISOString().split('T')[0];
+
+    const hasFindMany = typeof client.fiscalPeriod?.findMany === 'function';
+    const hasCount = typeof client.fiscalPeriod?.count === 'function';
+
+    let coveringPeriods: Array<{
+      id: string;
+      companyId: string;
+      periodName: string;
+      startDate: Date;
+      endDate: Date;
+      status: string;
+      isLocked: boolean;
+    }> = [];
+
+    if (hasFindMany) {
+      coveringPeriods = await client.fiscalPeriod.findMany({
+        where: {
+          companyId,
+          startDate: { lte: entryDate },
+          endDate: { gte: entryDate },
+        },
+      });
+    } else if (typeof client.fiscalPeriod?.findFirst === 'function') {
+      const single = await client.fiscalPeriod.findFirst({
+        where: {
+          companyId,
+          startDate: { lte: entryDate },
+          endDate: { gte: entryDate },
+        },
+      });
+      if (single) coveringPeriods = [single];
+    }
+
+    if (coveringPeriods.length > 1) {
+      const err = new Error(
+        `Overlapping fiscal periods detected for entry date ${entryDateStr}. Resolve overlapping periods before posting.`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (explicitFiscalPeriodId) {
+      const period = await client.fiscalPeriod.findUnique({
+        where: { id: explicitFiscalPeriodId },
+      });
+
+      if (!period || period.companyId !== companyId) {
+        const err = new Error('Linked fiscal period not found in this company.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (period.status !== 'OPEN' || period.isLocked) {
+        const err = new Error(
+          `Cannot post into ${period.status.toLowerCase()} fiscal period "${period.periodName}".`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (
+        period.startDate &&
+        period.endDate &&
+        (entryDate.getTime() < new Date(period.startDate).getTime() ||
+          entryDate.getTime() > new Date(period.endDate).getTime())
+      ) {
+        const err = new Error(
+          `Entry date ${entryDateStr} falls outside linked fiscal period "${period.periodName}".`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (coveringPeriods.length === 1 && coveringPeriods[0].id !== period.id) {
+        const err = new Error(
+          `Overlapping or mismatched fiscal period detected for entry date ${entryDateStr}.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      return period.id;
+    }
+
+    if (coveringPeriods.length === 1) {
+      const period = coveringPeriods[0];
+      if (period.status !== 'OPEN' || period.isLocked) {
+        const err = new Error(
+          `Cannot post into ${period.status.toLowerCase()} fiscal period "${period.periodName}".`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      return period.id;
+    }
+
+    // coveringPeriods.length === 0: reject if the company has configured fiscal periods
+    if (hasCount) {
+      const configuredPeriodCount = await client.fiscalPeriod.count({
+        where: { companyId },
+      });
+      if (configuredPeriodCount > 0) {
+        const err = new Error(
+          `No fiscal period covers entry date ${entryDateStr}. Configure an open fiscal period before posting.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Generates a sequential voucher number (e.g., JV-2026-00001) scoped to the company
+   * and its configured fiscalYearStartMonth using DocumentSequenceService.
+   */
+  private static async generateVoucherNumber(companyId: string, date: Date, tx?: any): Promise<string> {
     const seq = await DocumentSequenceService.allocateNextNumber(companyId, 'JOURNAL_VOUCHER', {
-      fiscalYear: year,
+      date,
       tx,
     });
     return seq.formattedNumber;
@@ -177,7 +474,7 @@ export class JournalService {
 
   /**
    * Creates a journal entry (Draft or Auto-Posted) in one atomic transaction
-   * Strictly enforces double-entry balance, ledger activity, and period checks
+   * Strictly enforces double-entry balance, ledger activity, and fiscal period checks
    */
   static async createJournal(
     actor: AuthUser,
@@ -185,35 +482,27 @@ export class JournalService {
     correlationId?: string,
     txClient?: any
   ): Promise<JournalEntryItem> {
-    const client = (txClient || prisma) as typeof prisma;
+    const actorUserId = actor.id || actor.userId;
 
-    // 1. Idempotency protection check
-    if (input.idempotencyKey) {
-      const existing = await client.journalEntry.findUnique({
-        where: {
-          companyId_idempotencyKey: {
-            companyId: actor.companyId,
-            idempotencyKey: input.idempotencyKey,
-          },
-        },
-      });
-
-      if (existing) {
-        return this.getJournalById(actor.companyId, existing.id, txClient);
-      }
-    }
-
-    // 2. Line count validation
+    // 1. Validate line count & strict entryDate before starting DB work
     if (!input.lines || input.lines.length < 2) {
       const err = new Error('Double-entry journals must contain at least two posting lines.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    // 3. Exact decimal calculation and balance verification
+    const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
+    const entryDate = parsedEntryDate.startOfDayUtc;
+    const entryDateStr = parsedEntryDate.dateStr;
+    const shouldAutoPost = Boolean(input.autoPost);
+    const now = new Date();
+    const idempotencyKey =
+      typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+
+    // Pre-parse and validate numeric line structure & double-entry balance so incoming payload
+    // is always ready for idempotency verification before any DB lookup or P2002 recovery.
     let sumDebit = new Decimal(0);
     let sumCredit = new Decimal(0);
-
     const parsedLines: Array<{
       ledgerId: string;
       debit: Decimal;
@@ -222,49 +511,19 @@ export class JournalService {
       lineNumber: number;
     }> = [];
 
-    const ledgerIds = input.lines.map((l) => l.ledgerId);
-
-    // 4. Validate ledgers exist, belong to this company, and are ACTIVE
-    const ledgers = await client.accountLedger.findMany({
-      where: {
-        id: { in: ledgerIds },
-        companyId: actor.companyId,
-      },
-    });
-
-    const ledgerMap = new Map(ledgers.map((l) => [l.id, l]));
-
     for (let i = 0; i < input.lines.length; i++) {
       const line = input.lines[i];
-      const ledger = ledgerMap.get(line.ledgerId);
-
-      if (!ledger) {
-        const err = new Error(
-          `Posting line ${i + 1} references invalid or cross-company ledger (ID: ${line.ledgerId}).`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (!ledger.isActive) {
-        const err = new Error(
-          `Posting line ${i + 1} references inactive ledger "${ledger.name}". Inactive accounts cannot accept new postings.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
       const debit = AccountingMath.from(line.debit || 0);
       const credit = AccountingMath.from(line.credit || 0);
 
-      // Amounts must be positive
       if (AccountingMath.lt(debit, 0) || AccountingMath.lt(credit, 0)) {
-        const err = new Error(`Posting line ${i + 1} contains negative amounts. All amounts must be non-negative.`);
+        const err = new Error(
+          `Posting line ${i + 1} contains negative amounts. All amounts must be non-negative.`
+        );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
 
-      // Each line must have either debit OR credit > 0, not both or neither
       const hasDebit = AccountingMath.gt(debit, 0);
       const hasCredit = AccountingMath.gt(credit, 0);
 
@@ -288,14 +547,12 @@ export class JournalService {
       });
     }
 
-    // 5. Total must be greater than zero
     if (!AccountingMath.gt(sumDebit, 0)) {
       const err = new Error('Journal total must be greater than zero.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
 
-    // 6. Strict Double-Entry equality validation: Total Debit == Total Credit
     if (!AccountingMath.equals(sumDebit, sumCredit)) {
       const diff = AccountingMath.abs(sumDebit.minus(sumCredit));
       const err = new Error(
@@ -305,50 +562,122 @@ export class JournalService {
       throw err;
     }
 
-    // 7. Fiscal period validation (if linked)
-    if (input.fiscalPeriodId) {
-      const period = await client.fiscalPeriod.findUnique({
-        where: { id: input.fiscalPeriodId },
+    const expectedIdempotentPayload = {
+      entryDateStr,
+      fiscalPeriodId: input.fiscalPeriodId ?? null,
+      autoPost: shouldAutoPost,
+      narration: input.narration.trim(),
+      reference: input.reference?.trim() || null,
+      totalDebit: sumDebit,
+      totalCredit: sumCredit,
+      lines: parsedLines,
+    };
+
+    // 2. Atomic Database Transaction (or participate in provided txClient)
+    const executeTx = async (tx: any): Promise<JournalEntryItem> => {
+      // Idempotency protection check inside transaction
+      if (idempotencyKey) {
+        const existing = await tx.journalEntry.findUnique({
+          where: {
+            companyId_idempotencyKey: {
+              companyId: actor.companyId,
+              idempotencyKey,
+            },
+          },
+        });
+
+        if (existing) {
+          // CRITICAL-2: When participating in a caller-owned financial transaction (`txClient`),
+          // NEVER silently reuse an already-committed journal from a concurrent transaction, as the
+          // caller would proceed to create a duplicate parent document (e.g. duplicate CustomerReceipt
+          // and double invoice allocation). Abort this transaction so the caller rolls back cleanly
+          // and runs its own idempotent recovery path outside the aborted transaction.
+          if (txClient) {
+            const err = new Error(
+              `Journal entry with idempotency key "${idempotencyKey}" already exists in this company.`
+            );
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).code =
+              'IDEMPOTENCY_JOURNAL_EXISTS';
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).existingJournalId =
+              existing.id;
+            throw err;
+          }
+
+          // Standalone JournalService.createJournal replay: verify canonical payload equivalence (HIGH-1 / MEDIUM-A)
+          const existingJournal = await this.getJournalById(actor.companyId, existing.id, tx);
+          const canonicalPeriod = await this.resolveCanonicalFiscalPeriodIdForReplay(
+            actor.companyId,
+            entryDate,
+            input.fiscalPeriodId,
+            tx
+          );
+          this.assertJournalIdempotentPayloadMatches(existingJournal, {
+            ...expectedIdempotentPayload,
+            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+          });
+          return existingJournal;
+        }
+      }
+
+      // Ledger existence & active-status validation inside transaction
+      const ledgerIds = parsedLines.map((l) => l.ledgerId);
+      const ledgers = await tx.accountLedger.findMany({
+        where: {
+          id: { in: ledgerIds },
+          companyId: actor.companyId,
+        },
       });
 
-      if (!period || period.companyId !== actor.companyId) {
-        const err = new Error('Linked fiscal period not found in this company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
+      const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
+
+      for (let i = 0; i < parsedLines.length; i++) {
+        const line = parsedLines[i];
+        const ledger = ledgerMap.get(line.ledgerId);
+
+        if (!ledger) {
+          const err = new Error(
+            `Posting line ${i + 1} references invalid or cross-company ledger (ID: ${line.ledgerId}).`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        if (!ledger.isActive) {
+          const err = new Error(
+            `Posting line ${i + 1} references inactive ledger "${ledger.name}". Inactive accounts cannot accept new postings.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
       }
 
-      if (period.status !== 'OPEN' || period.isLocked) {
-        const err = new Error(`Cannot post into ${period.status.toLowerCase()} fiscal period "${period.periodName}".`);
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    }
+      // Fiscal period validation (by explicit ID AND by entryDate coverage/overlaps/locks)
+      const resolvedFiscalPeriodId = await this.validateFiscalPeriodForDate(
+        actor.companyId,
+        entryDate,
+        input.fiscalPeriodId,
+        tx
+      );
 
-    const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
-    const entryDate = parsedEntryDate.startOfDayUtc;
-    const year = parsedEntryDate.year;
-    const shouldAutoPost = Boolean(input.autoPost);
-    const now = new Date();
-
-    // 8. Atomic Database Transaction (or participate in provided txClient)
-    const executeTx = async (tx: any) => {
-      const voucherNumber = await this.generateVoucherNumber(actor.companyId, year, tx);
+      const voucherNumber = await this.generateVoucherNumber(actor.companyId, entryDate, tx);
 
       const journal = await tx.journalEntry.create({
         data: {
           companyId: actor.companyId,
           voucherNumber,
-          idempotencyKey: input.idempotencyKey || null,
+          idempotencyKey: idempotencyKey || null,
           entryDate,
-          fiscalPeriodId: input.fiscalPeriodId || null,
+          fiscalPeriodId: resolvedFiscalPeriodId,
           narration: input.narration.trim(),
           reference: input.reference?.trim() || null,
           status: shouldAutoPost ? 'POSTED' : 'DRAFT',
           totalDebit: sumDebit.toString(),
           totalCredit: sumCredit.toString(),
-          createdByUserId: actor.id,
+          createdByUserId: actorUserId,
           postedAt: shouldAutoPost ? now : null,
-          postedByUserId: shouldAutoPost ? actor.id : null,
+          postedByUserId: shouldAutoPost ? actorUserId : null,
           lines: {
             create: parsedLines.map((l) => ({
               companyId: actor.companyId,
@@ -362,149 +691,496 @@ export class JournalService {
         },
       });
 
-      return journal;
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: shouldAutoPost ? 'JOURNAL_POSTED' : 'JOURNAL_DRAFT_CREATED',
+          entity: 'JournalEntry',
+          entityId: journal.id,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            voucherNumber: journal.voucherNumber,
+            totalDebit: AccountingMath.format(sumDebit),
+            totalCredit: AccountingMath.format(sumCredit),
+            status: journal.status,
+          },
+        },
+        tx
+      );
+
+      return this.getJournalById(actor.companyId, journal.id, tx);
     };
 
-    const createdJournal = txClient
-      ? await executeTx(txClient)
-      : await prisma.$transaction(executeTx);
+    if (txClient) {
+      return executeTx(txClient);
+    }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: shouldAutoPost ? 'JOURNAL_POSTED' : 'JOURNAL_DRAFT_CREATED',
-      entity: 'JournalEntry',
-      entityId: createdJournal.id,
-      severity: 'INFO',
-      correlationId,
-      metadata: {
-        voucherNumber: createdJournal.voucherNumber,
-        totalDebit: AccountingMath.format(sumDebit),
-        totalCredit: AccountingMath.format(sumCredit),
-        status: createdJournal.status,
-      },
-    });
-
-    return this.getJournalById(actor.companyId, createdJournal.id, txClient);
+    try {
+      return await runWithPgTransactionRetry(() => prisma.$transaction(executeTx));
+    } catch (err: any) {
+      if (isPgUniqueViolation(err) && idempotencyKey) {
+        const existing = await prisma.journalEntry.findUnique({
+          where: {
+            companyId_idempotencyKey: {
+              companyId: actor.companyId,
+              idempotencyKey,
+            },
+          },
+        });
+        if (existing) {
+          const existingJournal = await this.getJournalById(actor.companyId, existing.id);
+          const canonicalPeriod = await this.resolveCanonicalFiscalPeriodIdForReplay(
+            actor.companyId,
+            entryDate,
+            input.fiscalPeriodId,
+            prisma
+          );
+          this.assertJournalIdempotentPayloadMatches(existingJournal, {
+            ...expectedIdempotentPayload,
+            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+          });
+          return existingJournal;
+        }
+      }
+      throw err;
+    }
   }
 
   /**
-   * Posts an existing draft journal
+   * Posts an existing draft journal atomically with row lock, line re-summation,
+   * ledger re-validation, fiscal period validation, conditional DRAFT -> POSTED update,
+   * and transactional audit logging.
    */
   static async postJournal(
     actor: AuthUser,
     journalId: string,
-    correlationId?: string
+    correlationId?: string,
+    txClient?: any
   ): Promise<JournalEntryItem> {
-    const journal = await prisma.journalEntry.findUnique({
-      where: { id: journalId },
-      include: { lines: true },
-    });
+    const actorUserId = actor.id || actor.userId;
 
-    if (!journal || journal.companyId !== actor.companyId) {
-      const err = new Error('Journal not found.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
+    const executeTx = async (tx: any): Promise<JournalEntryItem> => {
+      const now = new Date();
+      // 1. Lock the target journal row to serialize concurrent post attempts
+      await this.lockJournalRowForUpdate(tx, actor.companyId, journalId);
 
-    if (journal.status !== 'DRAFT') {
-      const err = new Error(`Only draft journals can be posted. Current status: ${journal.status}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+      const journal = await tx.journalEntry.findUnique({
+        where: { id: journalId },
+        include: { lines: true },
+      });
 
-    // Verify balance
-    if (!AccountingMath.equals(journal.totalDebit, journal.totalCredit)) {
-      const err = new Error('Cannot post unbalanced journal.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+      if (!journal || journal.companyId !== actor.companyId) {
+        const err = new Error('Journal not found.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
 
-    const updated = await prisma.journalEntry.update({
-      where: { id: journalId },
-      data: {
+      if (journal.status !== 'DRAFT') {
+        const err = new Error(`Only draft journals can be posted. Current status: ${journal.status}.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 2. Re-sum actual posting lines and verify strict double-entry balance
+      if (!journal.lines || journal.lines.length < 2) {
+        const err = new Error('Cannot post journal with fewer than two posting lines.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      let sumDebit = new Decimal(0);
+      let sumCredit = new Decimal(0);
+
+      for (const line of journal.lines) {
+        const debit = AccountingMath.from(line.debit);
+        const credit = AccountingMath.from(line.credit);
+        if (AccountingMath.lt(debit, 0) || AccountingMath.lt(credit, 0)) {
+          const err = new Error('Cannot post journal containing negative line amounts.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        const hasDebit = AccountingMath.gt(debit, 0);
+        const hasCredit = AccountingMath.gt(credit, 0);
+        if ((hasDebit && hasCredit) || (!hasDebit && !hasCredit)) {
+          const err = new Error('Cannot post journal with invalid debit/credit line.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        sumDebit = sumDebit.plus(debit);
+        sumCredit = sumCredit.plus(credit);
+      }
+
+      if (
+        !AccountingMath.gt(sumDebit, 0) ||
+        !AccountingMath.equals(sumDebit, sumCredit) ||
+        !AccountingMath.equals(sumDebit, journal.totalDebit) ||
+        !AccountingMath.equals(sumCredit, journal.totalCredit)
+      ) {
+        const err = new Error('Cannot post unbalanced journal.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 3. Revalidate all referenced ledgers belong to this company and remain ACTIVE
+      const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
+      const ledgers = await tx.accountLedger.findMany({
+        where: {
+          id: { in: uniqueLedgerIds },
+          companyId: actor.companyId,
+        },
+      });
+      const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
+
+      for (const line of journal.lines) {
+        const ledger = ledgerMap.get(line.ledgerId);
+        if (!ledger) {
+          const err = new Error(
+            `Journal line ${line.lineNumber} references missing or cross-company ledger (${line.ledgerId}).`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        if (!ledger.isActive) {
+          const err = new Error(
+            `Cannot post journal: ledger "${ledger.name}" is inactive.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+      }
+
+      // 4. Validate fiscal period by explicit ID and entryDate coverage/locks/overlaps
+      const resolvedFiscalPeriodId = await this.validateFiscalPeriodForDate(
+        actor.companyId,
+        journal.entryDate,
+        journal.fiscalPeriodId,
+        tx
+      );
+
+      // 5. Conditional atomic DRAFT -> POSTED transition
+      const updateData: any = {
         status: 'POSTED',
-        postedAt: new Date(),
-        postedByUserId: actor.id,
-      },
-    });
+        postedAt: now,
+        postedByUserId: actorUserId,
+      };
+      if (resolvedFiscalPeriodId && !journal.fiscalPeriodId) {
+        updateData.fiscalPeriodId = resolvedFiscalPeriodId;
+      }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: 'JOURNAL_POSTED',
-      entity: 'JournalEntry',
-      entityId: journalId,
-      severity: 'INFO',
-      correlationId,
-      metadata: { voucherNumber: updated.voucherNumber },
-    });
+      const updated = await tx.journalEntry.updateMany({
+        where: {
+          id: journalId,
+          companyId: actor.companyId,
+          status: 'DRAFT',
+        },
+        data: updateData,
+      });
 
-    return this.getJournalById(actor.companyId, journalId);
+      if (updated.count !== 1) {
+        const err = new Error('Journal entry was already posted or modified by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // 6. Atomic audit logging inside the same transaction
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'JOURNAL_POSTED',
+          entity: 'JournalEntry',
+          entityId: journalId,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            voucherNumber: journal.voucherNumber,
+            totalDebit: AccountingMath.format(sumDebit),
+            totalCredit: AccountingMath.format(sumCredit),
+          },
+        },
+        tx
+      );
+
+      return this.getJournalById(actor.companyId, journalId, tx);
+    };
+
+    if (txClient) {
+      return executeTx(txClient);
+    }
+
+    return runWithPgTransactionRetry(() => prisma.$transaction(executeTx));
   }
 
   /**
-   * Reverses a posted journal by generating an inverse reversal journal and marking original as REVERSED
+   * Reverses a posted journal by generating an inverse reversal journal and marking original as REVERSED.
+   * Supports optional txClient to participate atomically inside outer void transactions (e.g. voidReceipt / voidInvoice).
    * Section 3 & 9 Reversal Model
    */
   static async reverseJournal(
     actor: AuthUser,
     journalId: string,
     reason: string,
-    correlationId?: string
+    correlationId?: string,
+    txClient?: any
   ): Promise<{ original: JournalEntryItem; reversal: JournalEntryItem }> {
-    const original = await prisma.journalEntry.findUnique({
-      where: { id: journalId },
-      include: { lines: true },
-    });
-
-    if (!original || original.companyId !== actor.companyId) {
-      const err = new Error('Journal entry not found.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    if (original.status !== 'POSTED') {
-      const err = new Error(`Only posted journals can be reversed. Current status: ${original.status}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
+    const actorUserId = actor.id || actor.userId;
     const now = new Date();
 
-    const result = await prisma.$transaction(async (tx) => {
-      // Resolve reversal accounting calendar date in the company's configured timezone
-      // while preserving exact UTC timestamps in postedAt / reversedAt.
+    const executeTx = async (tx: any): Promise<{ original: JournalEntryItem; reversal: JournalEntryItem }> => {
+      // 1. Lock the original journal row to serialize concurrent reversal attempts
+      await this.lockJournalRowForUpdate(tx, actor.companyId, journalId);
+
+      const original = await tx.journalEntry.findUnique({
+        where: { id: journalId },
+        include: { lines: true },
+      });
+
+      if (!original || original.companyId !== actor.companyId) {
+        const err = new Error('Journal entry not found.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (original.status !== 'POSTED') {
+        const err = new Error(`Only posted journals can be reversed. Current status: ${original.status}.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const idemKey = typeof original.idempotencyKey === 'string' ? original.idempotencyKey : '';
+      const voucherNo = typeof original.voucherNumber === 'string' ? original.voucherNumber : '';
+
+      // 1a. AUDIT-HIGH-1: Unconditionally prevent reversing a reversal journal (including
+      //     voided Invoice / Customer Receipt / Payment Voucher / Contra / manual reversals)
+      //     regardless of whether called directly or with an internal transaction client.
+      if (original.reversalOfId || idemKey.startsWith('JOURNAL_REV:')) {
+        const err = new Error(
+          `Journal ${original.voucherNumber} is a reversal entry and cannot be reversed again. Create a new transaction instead.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'REVERSAL_JOURNAL_CANNOT_BE_REVERSED';
+        throw err;
+      }
+
+      // 1b. HIGH-4 & AUDIT-HIGH-1: Block direct reversal of subledger-owned and Contra journals
+      //     when invoked outside an owning module's workflow transaction
+      //     (e.g. POST /api/accounting/journals/:id/reverse).
+      if (!txClient) {
+        const throwSubledgerReversalError = (moduleLabel: string, refLabel: string, workflowHint: string): never => {
+          const err = new Error(
+            `Journal ${original.voucherNumber} is owned by ${moduleLabel} (${refLabel}) and cannot be reversed directly. ${workflowHint}`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_JOURNAL_REVERSAL_FORBIDDEN';
+          throw err;
+        };
+
+        // Block direct reversal of Contra vouchers through the general journal endpoint
+        if (voucherNo.startsWith('CV-') || idemKey.startsWith('CONTRA:')) {
+          throwSubledgerReversalError(
+            'Contra Voucher',
+            original.voucherNumber,
+            'Reverse it through the Contra Vouchers module workflow.'
+          );
+        }
+
+        if (typeof tx.paymentVoucher?.findFirst === 'function') {
+          const owningPv = await tx.paymentVoucher.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { journalEntryId: original.id },
+                { reversalJournalEntryId: original.id },
+              ],
+            },
+            select: { id: true, voucherNumber: true },
+          });
+          if (owningPv) {
+            throwSubledgerReversalError(
+              'Payment Voucher',
+              owningPv.voucherNumber,
+              'Reverse it through the Payment Vouchers module workflow.'
+            );
+          }
+        }
+
+        if (typeof tx.expenseClaim?.findFirst === 'function') {
+          const owningClaim = await tx.expenseClaim.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { journalEntryId: original.id },
+                { paymentJournalEntryId: original.id },
+              ],
+            },
+            select: { id: true, claimNumber: true },
+          });
+          if (owningClaim) {
+            throwSubledgerReversalError(
+              'Expense Claim',
+              owningClaim.claimNumber,
+              'Manage reversals through the Expense Claims workflow to protect payable reservations.'
+            );
+          }
+        }
+
+        if (typeof tx.invoice?.findFirst === 'function') {
+          const owningInvoice = await tx.invoice.findFirst({
+            where: {
+              companyId: actor.companyId,
+              journalEntryId: original.id,
+            },
+            select: { id: true, invoiceNumber: true },
+          });
+          if (owningInvoice) {
+            throwSubledgerReversalError(
+              'Invoice',
+              owningInvoice.invoiceNumber,
+              'Void the invoice through the Billing / Invoices module workflow.'
+            );
+          }
+        }
+
+        if (typeof tx.customerReceipt?.findFirst === 'function') {
+          const owningReceipt = await tx.customerReceipt.findFirst({
+            where: {
+              companyId: actor.companyId,
+              journalEntryId: original.id,
+            },
+            select: { id: true, receiptNumber: true },
+          });
+          if (owningReceipt) {
+            throwSubledgerReversalError(
+              'Customer Receipt',
+              owningReceipt.receiptNumber,
+              'Void the receipt through the Customer Receipts module workflow.'
+            );
+          }
+        }
+
+        if (typeof tx.payslip?.findFirst === 'function') {
+          const owningPayslip = await tx.payslip.findFirst({
+            where: {
+              companyId: actor.companyId,
+              journalEntryId: original.id,
+            },
+            select: { id: true },
+          });
+          if (owningPayslip) {
+            throwSubledgerReversalError(
+              'Payroll',
+              original.reference || original.voucherNumber,
+              'Payroll postings cannot be reversed directly through manual journal reversal.'
+            );
+          }
+        }
+
+        // Defense-in-depth: deterministic subledger idempotency keys
+        if (idemKey.startsWith('PV_POST:')) {
+          throwSubledgerReversalError(
+            'Payment Voucher',
+            original.reference || original.voucherNumber,
+            'Reverse it through the Payment Vouchers module workflow.'
+          );
+        }
+        if (idemKey.startsWith('EXPENSE_AP:') || idemKey.startsWith('EXPENSE_PAY:')) {
+          throwSubledgerReversalError(
+            'Expense Claim',
+            original.reference || original.voucherNumber,
+            'Manage reversals through the Expense Claims workflow to protect payable reservations.'
+          );
+        }
+        if (idemKey.startsWith('INVOICE_ISSUE:')) {
+          throwSubledgerReversalError(
+            'Invoice',
+            original.reference || original.voucherNumber,
+            'Void the invoice through the Billing / Invoices module workflow.'
+          );
+        }
+        if (idemKey.startsWith('RECEIPT:') || idemKey.startsWith('RECEIPT_ID:')) {
+          throwSubledgerReversalError(
+            'Customer Receipt',
+            original.reference || original.voucherNumber,
+            'Void the receipt through the Customer Receipts module workflow.'
+          );
+        }
+        if (idemKey.startsWith('PAYROLL-')) {
+          throwSubledgerReversalError(
+            'Payroll',
+            original.reference || original.voucherNumber,
+            'Payroll postings cannot be reversed directly through manual journal reversal.'
+          );
+        }
+      }
+
+      // 2. Resolve reversal accounting calendar date in the company's configured timezone
+      //    while preserving exact UTC timestamps in postedAt / reversedAt.
       const companyTimezone = await WorkPolicyService.resolveCompanyTimezone(actor.companyId, tx);
       const reversalDate = parseCalendarDate(
         getLocalCalendarDateStr(companyTimezone, now),
         'entryDate'
       );
 
-      // 1. Generate voucher for reversal entry
-      const reversalVoucher = await this.generateVoucherNumber(
+      // 3. Validate fiscal period for the reversal date (rejects closed/locked/overlapping/missing periods)
+      const reversalFiscalPeriodId = await this.validateFiscalPeriodForDate(
         actor.companyId,
-        reversalDate.year,
+        reversalDate.startOfDayUtc,
+        null,
         tx
       );
 
-      // 2. Create the inverse posting lines (swapping debits and credits)
+      // 4. Conditional atomic transition POSTED -> REVERSED on original journal
+      const updatedOriginal = await tx.journalEntry.updateMany({
+        where: {
+          id: original.id,
+          companyId: actor.companyId,
+          status: 'POSTED',
+        },
+        data: {
+          status: 'REVERSED',
+          reversedAt: now,
+          reversedByUserId: actorUserId,
+        },
+      });
+
+      if (updatedOriginal.count !== 1) {
+        const err = new Error('Journal entry was already reversed by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // 5. Generate voucher for reversal entry inside the same transaction
+      const reversalVoucher = await this.generateVoucherNumber(
+        actor.companyId,
+        reversalDate.startOfDayUtc,
+        tx
+      );
+
+      // Deterministic idempotency key guarantees at most one reversal per original journal
+      const reversalIdempotencyKey = `JOURNAL_REV:${original.id}`;
+
+      // 6. Create the inverse posting lines (swapping debits and credits)
       const reversalJournal = await tx.journalEntry.create({
         data: {
           companyId: actor.companyId,
           voucherNumber: reversalVoucher,
+          idempotencyKey: reversalIdempotencyKey,
           entryDate: reversalDate.startOfDayUtc,
+          fiscalPeriodId: reversalFiscalPeriodId,
           narration: `Reversal of ${original.voucherNumber}: ${reason.trim()}`,
           reference: `REV-${original.voucherNumber}`,
           status: 'POSTED',
           totalDebit: original.totalCredit.toString(), // Swapped
           totalCredit: original.totalDebit.toString(),  // Swapped
           postedAt: now,
-          postedByUserId: actor.id,
+          postedByUserId: actorUserId,
           reversalOfId: original.id,
-          createdByUserId: actor.id,
+          createdByUserId: actorUserId,
           lines: {
-            create: original.lines.map((l) => ({
+            create: original.lines.map((l: any) => ({
               companyId: actor.companyId,
               ledgerId: l.ledgerId,
               lineNumber: l.lineNumber,
@@ -516,39 +1192,37 @@ export class JournalService {
         },
       });
 
-      // 3. Mark original journal as REVERSED
-      await tx.journalEntry.update({
-        where: { id: original.id },
-        data: {
-          status: 'REVERSED',
-          reversedAt: now,
-          reversedByUserId: actor.id,
+      // 7. Atomic audit log inside the same transaction
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'JOURNAL_REVERSED',
+          entity: 'JournalEntry',
+          entityId: original.id,
+          severity: 'WARN',
+          correlationId,
+          metadata: {
+            originalVoucher: original.voucherNumber,
+            reversalVoucher: reversalJournal.voucherNumber,
+            reason: reason.trim(),
+          },
         },
-      });
+        tx
+      );
 
-      return reversalJournal;
-    });
+      const [originalItem, reversalItem] = await Promise.all([
+        this.getJournalById(actor.companyId, original.id, tx),
+        this.getJournalById(actor.companyId, reversalJournal.id, tx),
+      ]);
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: 'JOURNAL_REVERSED',
-      entity: 'JournalEntry',
-      entityId: original.id,
-      severity: 'WARN',
-      correlationId,
-      metadata: {
-        originalVoucher: original.voucherNumber,
-        reversalVoucher: result.voucherNumber,
-        reason,
-      },
-    });
+      return { original: originalItem, reversal: reversalItem };
+    };
 
-    const [updatedOriginal, reversalItem] = await Promise.all([
-      this.getJournalById(actor.companyId, original.id),
-      this.getJournalById(actor.companyId, result.id),
-    ]);
+    if (txClient) {
+      return executeTx(txClient);
+    }
 
-    return { original: updatedOriginal, reversal: reversalItem };
+    return runWithPgTransactionRetry(() => prisma.$transaction(executeTx));
   }
 }

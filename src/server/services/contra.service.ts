@@ -9,24 +9,24 @@ import {
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { AuditService } from './audit.service.js';
+import { JournalService } from './journal.service.js';
+import { DocumentSequenceService } from './document-sequence.service.js';
 import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
+import { isPgUniqueViolation, runWithPgTransactionRetry } from '../db/tx-safety.js';
 
 export class ContraService {
   /**
-   * Generates a sequential contra voucher number (e.g. CV-2026-0001) scoped to the company and year
+   * Generates a concurrency-safe sequential contra voucher number (e.g. CV-2026-0001)
+   * scoped to the company and its configured fiscalYearStartMonth via DocumentSequenceService.
    */
-  static async generateVoucherNumber(companyId: string, year: number, tx?: any): Promise<string> {
-    const client = tx || prisma;
-    const prefix = `CV-${year}-`;
-    const count = await client.journalEntry.count({
-      where: {
-        companyId,
-        voucherNumber: { startsWith: prefix },
-      },
+  static async generateVoucherNumber(companyId: string, date: Date, tx?: any): Promise<string> {
+    const seq = await DocumentSequenceService.allocateNextNumber(companyId, 'CONTRA_VOUCHER', {
+      date,
+      prefix: 'CV',
+      paddingZeros: 4,
+      tx,
     });
-
-    const nextSeq = (count + 1).toString().padStart(4, '0');
-    return `${prefix}${nextSeq}`;
+    return seq.formattedNumber;
   }
 
   /**
@@ -92,8 +92,14 @@ export class ContraService {
     const destinationLedgerName = debitLine?.ledger?.name || 'Unknown Destination';
     const destinationLedgerCode = debitLine?.ledger?.code || null;
 
-    const sourceType = this.classifyAccountType(sourceLedgerName);
-    const destType = this.classifyAccountType(destinationLedgerName);
+    const sourceType = this.classifyAccountType(
+      sourceLedgerName,
+      creditLine?.ledger?.group?.name
+    );
+    const destType = this.classifyAccountType(
+      destinationLedgerName,
+      debitLine?.ledger?.group?.name
+    );
     const contraType = this.determineContraType(sourceType, destType);
 
     const amount = debitLine
@@ -235,6 +241,101 @@ export class ContraService {
     return this.mapToContraItem(j);
   }
 
+  private static normalizeOptionalText(value?: string | null): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  /**
+   * Verifies that an existing journal returned for a Contra idempotency key is a Contra Voucher
+   * whose canonical accounting payload (entryDate, source/destination ledgers, amount, canonical
+   * fiscalPeriodId, autoPost posting status, reference, and narration) matches the incoming request.
+   * Throws HTTP 409 IDEMPOTENCY_KEY_CONFLICT on mismatch.
+   */
+  private static assertContraIdempotentPayloadMatches(
+    existing: any,
+    expected: {
+      entryDateStr: string;
+      sourceLedgerId: string;
+      destinationLedgerId: string;
+      amount: Decimal;
+      fiscalPeriodId?: string | null;
+      ambiguousFiscalPeriod?: boolean;
+      autoPost: boolean;
+      reference?: string | null;
+      narration?: string | null;
+    }
+  ): void {
+    const isContra =
+      typeof existing?.voucherNumber === 'string' && existing.voucherNumber.startsWith('CV-');
+    const existingDateStr =
+      existing?.entryDate instanceof Date
+        ? existing.entryDate.toISOString().split('T')[0]
+        : String(existing?.entryDate || '').slice(0, 10);
+    const sameDate = existingDateStr === expected.entryDateStr;
+    const samePeriod =
+      !expected.ambiguousFiscalPeriod &&
+      (existing?.fiscalPeriodId ?? null) === (expected.fiscalPeriodId ?? null);
+    const samePostingIntent = expected.autoPost
+      ? existing?.status !== 'DRAFT'
+      : existing?.status === 'DRAFT';
+
+    const lines = Array.isArray(existing?.lines) ? existing.lines : [];
+    const debitLine = lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.debit || 0), 0));
+    const creditLine = lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.credit || 0), 0));
+
+    const sameLedgers =
+      lines.length === 2 &&
+      debitLine?.ledgerId === expected.destinationLedgerId &&
+      creditLine?.ledgerId === expected.sourceLedgerId;
+    const sameAmount =
+      AccountingMath.equals(AccountingMath.from(existing?.totalDebit || 0), expected.amount) &&
+      AccountingMath.equals(AccountingMath.from(existing?.totalCredit || 0), expected.amount);
+
+    const sameReference =
+      this.normalizeOptionalText(existing?.reference) ===
+      this.normalizeOptionalText(expected.reference);
+
+    const existingNarration = this.normalizeOptionalText(existing?.narration);
+    const expectedNarration = this.normalizeOptionalText(expected.narration);
+    let sameNarration: boolean;
+    if (expectedNarration !== null) {
+      sameNarration = existingNarration === expectedNarration;
+    } else if (existingNarration === null) {
+      sameNarration = true;
+    } else {
+      const sourceName = creditLine?.ledger?.name || '';
+      const sourceGroupName = creditLine?.ledger?.group?.name;
+      const destName = debitLine?.ledger?.name || '';
+      const destGroupName = debitLine?.ledger?.group?.name;
+      const contraType = this.determineContraType(
+        this.classifyAccountType(sourceName, sourceGroupName),
+        this.classifyAccountType(destName, destGroupName)
+      );
+      const canonicalDefaultNarration = `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceName} to ${destName}`;
+      sameNarration = existingNarration === canonicalDefaultNarration;
+    }
+
+    if (
+      !isContra ||
+      !sameDate ||
+      !samePeriod ||
+      !samePostingIntent ||
+      !sameLedgers ||
+      !sameAmount ||
+      !sameReference ||
+      !sameNarration
+    ) {
+      const err = new Error(
+        'Idempotency key has already been used with a different contra voucher payload.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'IDEMPOTENCY_KEY_CONFLICT';
+      throw err;
+    }
+  }
+
   /**
    * Creates a new Contra Entry (Draft or Auto-Posted)
    * Validates accounts, positive amount, different accounts, period status, and atomicity
@@ -245,34 +346,10 @@ export class ContraService {
     correlationId?: string,
     txClient?: any
   ): Promise<ContraEntryItem> {
-    const client = (txClient || prisma) as typeof prisma;
+    const idempotencyKey =
+      typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
 
-    // 1. Idempotency protection check
-    if (input.idempotencyKey) {
-      const existing = await client.journalEntry.findUnique({
-        where: {
-          companyId_idempotencyKey: {
-            companyId: actor.companyId,
-            idempotencyKey: input.idempotencyKey,
-          },
-        },
-        include: {
-          createdByUser: { select: { fullName: true } },
-          postedByUser: { select: { fullName: true } },
-          reversedByUser: { select: { fullName: true } },
-          lines: {
-            include: { ledger: { select: { code: true, name: true } } },
-            orderBy: { lineNumber: 'asc' },
-          },
-        },
-      });
-
-      if (existing) {
-        return this.mapToContraItem(existing);
-      }
-    }
-
-    // 2. Validate accounts are different
+    // 1. Validate accounts are different (pure input checks before DB transaction)
     if (!input.sourceLedgerId || !input.destinationLedgerId) {
       const err = new Error('Both source and destination accounts are required.');
       (err as { statusCode?: number }).statusCode = 400;
@@ -285,7 +362,7 @@ export class ContraService {
       throw err;
     }
 
-    // 3. Validate positive decimal amount
+    // 2. Validate positive decimal amount
     const transferAmount = AccountingMath.from(input.amount || '0');
     if (!AccountingMath.gt(transferAmount, 0)) {
       const err = new Error('Transfer amount must be strictly greater than zero.');
@@ -293,139 +370,183 @@ export class ContraService {
       throw err;
     }
 
-    // 4. Validate entry date
+    // 3. Validate entry date
     const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
     const entryDate = parsedEntryDate.startOfDayUtc;
+    const entryDateStr = parsedEntryDate.dateStr;
 
-    // 5. Query and validate both ledgers belong to company, are active, and are ASSET ledgers
-    const [sourceLedger, destLedger] = await Promise.all([
-      client.accountLedger.findUnique({
-        where: { id: input.sourceLedgerId },
-        include: { group: true },
-      }),
-      client.accountLedger.findUnique({
-        where: { id: input.destinationLedgerId },
-        include: { group: true },
-      }),
-    ]);
-
-    if (!sourceLedger || sourceLedger.companyId !== actor.companyId) {
-      const err = new Error('Source account ledger not found in this company.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (!destLedger || destLedger.companyId !== actor.companyId) {
-      const err = new Error('Destination account ledger not found in this company.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (!sourceLedger.isActive) {
-      const err = new Error(
-        `Source account "${sourceLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (!destLedger.isActive) {
-      const err = new Error(
-        `Destination account "${destLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // 6. Enforce rootType ASSET (Cash and Bank accounts only)
-    if (sourceLedger.group.rootType !== 'ASSET') {
-      const err = new Error(
-        `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${sourceLedger.name}" is a ${sourceLedger.group.rootType} account.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (destLedger.group.rootType !== 'ASSET') {
-      const err = new Error(
-        `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${destLedger.name}" is a ${destLedger.group.rootType} account.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // 7. Verify not a non-cash/bank asset (e.g. Accounts Receivable, Inventory, Fixed Assets)
-    const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name);
-    const destType = this.classifyAccountType(destLedger.name, destLedger.group.name);
-
-    if (sourceType === 'OTHER_ASSET') {
-      const err = new Error(
-        `Source account "${sourceLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (destType === 'OTHER_ASSET') {
-      const err = new Error(
-        `Destination account "${destLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // 8. Fiscal period validation (if linked or in date range)
-    if (input.fiscalPeriodId) {
-      const period = await client.fiscalPeriod.findUnique({
-        where: { id: input.fiscalPeriodId },
-      });
-
-      if (!period || period.companyId !== actor.companyId) {
-        const err = new Error('Linked fiscal period not found in this company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (period.status !== 'OPEN' || period.isLocked) {
-        const err = new Error(
-          `Cannot record contra entry in ${period.status.toLowerCase()} fiscal period "${period.periodName}".`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    } else {
-      // Check if any existing period contains entryDate and is locked/closed
-      const activePeriod = await client.fiscalPeriod.findFirst({
-        where: {
-          companyId: actor.companyId,
-          startDate: { lte: entryDate },
-          endDate: { gte: entryDate },
-        },
-      });
-
-      if (activePeriod && (activePeriod.status !== 'OPEN' || activePeriod.isLocked)) {
-        const err = new Error(
-          `Cannot record contra entry in ${activePeriod.status.toLowerCase()} fiscal period "${activePeriod.periodName}".`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    }
-
-    const year = parsedEntryDate.year;
+    const actorUserId = actor.id || actor.userId;
     const shouldAutoPost = Boolean(input.autoPost);
     const now = new Date();
     const amountStr = AccountingMath.format(transferAmount);
 
-    // Compute default narration if not provided
-    const contraType = this.determineContraType(sourceType, destType);
-    const defaultNarration =
-      input.narration?.trim() ||
-      `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceLedger.name} to ${destLedger.name}`;
+    const expectedIdempotentPayload = {
+      entryDateStr,
+      sourceLedgerId: input.sourceLedgerId,
+      destinationLedgerId: input.destinationLedgerId,
+      amount: transferAmount,
+      fiscalPeriodId: input.fiscalPeriodId ?? null,
+      autoPost: shouldAutoPost,
+      reference: input.reference?.trim() || null,
+      narration: input.narration?.trim() || null,
+    };
 
-    // 9. Atomic Double-Entry Transaction
+    const contraInclude = {
+      createdByUser: { select: { fullName: true } },
+      postedByUser: { select: { fullName: true } },
+      reversedByUser: { select: { fullName: true } },
+      lines: {
+        include: {
+          ledger: {
+            select: {
+              code: true,
+              name: true,
+              group: { select: { name: true } },
+            },
+          },
+        },
+        orderBy: { lineNumber: 'asc' as const },
+      },
+    };
+
+    // 4. Atomic Double-Entry Transaction (idempotency check + ledger validation + sequence + insert)
     const executeTx = async (tx: any) => {
-      const voucherNumber = await this.generateVoucherNumber(actor.companyId, year, tx);
+      // 4a. Idempotency check INSIDE the transaction with strict payload verification
+      if (idempotencyKey) {
+        const existing = await tx.journalEntry.findUnique({
+          where: {
+            companyId_idempotencyKey: {
+              companyId: actor.companyId,
+              idempotencyKey,
+            },
+          },
+          include: contraInclude,
+        });
+
+        if (existing) {
+          // MEDIUM-B: Parity with JournalService.createJournal — when participating in a
+          // caller-owned financial transaction (`txClient`), NEVER silently reuse an
+          // already-committed Contra record from a concurrent transaction. Abort so the
+          // caller rolls back cleanly and handles idempotent recovery outside the aborted tx.
+          if (txClient) {
+            const err = new Error(
+              `Contra voucher with idempotency key "${idempotencyKey}" already exists in this company.`
+            );
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).code =
+              'IDEMPOTENCY_JOURNAL_EXISTS';
+            (err as { statusCode?: number; code?: string; existingJournalId?: string }).existingJournalId =
+              existing.id;
+            throw err;
+          }
+
+          const canonicalPeriod = await JournalService.resolveCanonicalFiscalPeriodIdForReplay(
+            actor.companyId,
+            entryDate,
+            input.fiscalPeriodId,
+            tx
+          );
+          this.assertContraIdempotentPayloadMatches(existing, {
+            ...expectedIdempotentPayload,
+            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+          });
+          return existing;
+        }
+      }
+
+      // 4b. Query and validate both ledgers INSIDE the transaction (eliminates TOCTOU)
+      const [sourceLedger, destLedger] = await Promise.all([
+        tx.accountLedger.findUnique({
+          where: { id: input.sourceLedgerId },
+          include: { group: true },
+        }),
+        tx.accountLedger.findUnique({
+          where: { id: input.destinationLedgerId },
+          include: { group: true },
+        }),
+      ]);
+
+      if (!sourceLedger || sourceLedger.companyId !== actor.companyId) {
+        const err = new Error('Source account ledger not found in this company.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!destLedger || destLedger.companyId !== actor.companyId) {
+        const err = new Error('Destination account ledger not found in this company.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!sourceLedger.isActive) {
+        const err = new Error(
+          `Source account "${sourceLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!destLedger.isActive) {
+        const err = new Error(
+          `Destination account "${destLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 4c. Enforce rootType ASSET (Cash and Bank accounts only)
+      if (sourceLedger.group.rootType !== 'ASSET') {
+        const err = new Error(
+          `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${sourceLedger.name}" is a ${sourceLedger.group.rootType} account.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (destLedger.group.rootType !== 'ASSET') {
+        const err = new Error(
+          `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${destLedger.name}" is a ${destLedger.group.rootType} account.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 4d. Verify not a non-cash/bank asset (e.g. Accounts Receivable, Inventory, Fixed Assets)
+      const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name);
+      const destType = this.classifyAccountType(destLedger.name, destLedger.group.name);
+
+      if (sourceType === 'OTHER_ASSET') {
+        const err = new Error(
+          `Source account "${sourceLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (destType === 'OTHER_ASSET') {
+        const err = new Error(
+          `Destination account "${destLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 4e. Compute default narration if not provided
+      const contraType = this.determineContraType(sourceType, destType);
+      const defaultNarration =
+        input.narration?.trim() ||
+        `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceLedger.name} to ${destLedger.name}`;
+
+      // 4f. Fiscal period validation (by explicit ID and by entryDate coverage/locks/overlaps)
+      const resolvedFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+        actor.companyId,
+        entryDate,
+        input.fiscalPeriodId,
+        tx
+      );
+
+      const voucherNumber = await this.generateVoucherNumber(actor.companyId, entryDate, tx);
 
       // Debit Destination Account (cash/bank receiving funds)
       // Credit Source Account (cash/bank releasing funds)
@@ -433,17 +554,17 @@ export class ContraService {
         data: {
           companyId: actor.companyId,
           voucherNumber,
-          idempotencyKey: input.idempotencyKey || null,
+          idempotencyKey: idempotencyKey || null,
           entryDate,
-          fiscalPeriodId: input.fiscalPeriodId || null,
+          fiscalPeriodId: resolvedFiscalPeriodId,
           narration: defaultNarration,
           reference: input.reference?.trim() || null,
           status: shouldAutoPost ? 'POSTED' : 'DRAFT',
           totalDebit: amountStr,
           totalCredit: amountStr,
-          createdByUserId: actor.id,
+          createdByUserId: actorUserId,
           postedAt: shouldAutoPost ? now : null,
-          postedByUserId: shouldAutoPost ? actor.id : null,
+          postedByUserId: shouldAutoPost ? actorUserId : null,
           lines: {
             create: [
               {
@@ -465,132 +586,262 @@ export class ContraService {
             ],
           },
         },
-        include: {
-          createdByUser: { select: { fullName: true } },
-          postedByUser: { select: { fullName: true } },
-          reversedByUser: { select: { fullName: true } },
-          lines: {
-            include: { ledger: { select: { code: true, name: true } } },
-            orderBy: { lineNumber: 'asc' },
+        include: contraInclude,
+      });
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: shouldAutoPost ? 'CONTRA_VOUCHER_POSTED' : 'CONTRA_VOUCHER_DRAFT_CREATED',
+          entity: 'JournalEntry',
+          entityId: journal.id,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            voucherNumber: journal.voucherNumber,
+            amount: amountStr,
+            sourceLedger: sourceLedger.name,
+            destinationLedger: destLedger.name,
+            status: journal.status,
           },
         },
-      });
+        tx
+      );
 
       return journal;
     };
 
-    const createdJournal = txClient
-      ? await executeTx(txClient)
-      : await prisma.$transaction(executeTx);
+    if (txClient) {
+      const createdJournal = await executeTx(txClient);
+      return this.mapToContraItem(createdJournal);
+    }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: shouldAutoPost ? 'CONTRA_VOUCHER_POSTED' : 'CONTRA_VOUCHER_DRAFT_CREATED',
-      entity: 'JournalEntry',
-      entityId: createdJournal.id,
-      severity: 'INFO',
-      correlationId,
-      metadata: {
-        voucherNumber: createdJournal.voucherNumber,
-        amount: amountStr,
-        sourceLedger: sourceLedger.name,
-        destinationLedger: destLedger.name,
-        status: createdJournal.status,
-      },
-    });
-
-    return this.mapToContraItem(createdJournal);
+    try {
+      const createdJournal = await runWithPgTransactionRetry(() =>
+        prisma.$transaction(executeTx)
+      );
+      return this.mapToContraItem(createdJournal);
+    } catch (err: any) {
+      if (isPgUniqueViolation(err) && idempotencyKey) {
+        const existing = await prisma.journalEntry.findUnique({
+          where: {
+            companyId_idempotencyKey: {
+              companyId: actor.companyId,
+              idempotencyKey,
+            },
+          },
+          include: contraInclude,
+        });
+        if (existing) {
+          const canonicalPeriod = await JournalService.resolveCanonicalFiscalPeriodIdForReplay(
+            actor.companyId,
+            entryDate,
+            input.fiscalPeriodId,
+            prisma
+          );
+          this.assertContraIdempotentPayloadMatches(existing, {
+            ...expectedIdempotentPayload,
+            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+          });
+          return this.mapToContraItem(existing);
+        }
+      }
+      throw err;
+    }
   }
 
   /**
-   * Posts an existing draft Contra Entry
+   * Posts an existing draft Contra Entry atomically with row lock, line re-summation,
+   * active liquid ASSET ledger revalidation, fiscal period validation, conditional update,
+   * and transactional audit logging.
    */
   static async postContraEntry(
     actor: AuthUser,
     id: string,
-    correlationId?: string
+    correlationId?: string,
+    txClient?: any
   ): Promise<ContraEntryItem> {
-    const journal = await prisma.journalEntry.findUnique({
-      where: { id },
-      include: {
-        lines: {
-          include: { ledger: { select: { code: true, name: true } } },
+    const actorUserId = actor.id || actor.userId;
+
+    const executeTx = async (tx: any): Promise<ContraEntryItem> => {
+      const now = new Date();
+      await JournalService.lockJournalRowForUpdate(tx, actor.companyId, id);
+
+      const journal = await tx.journalEntry.findUnique({
+        where: { id },
+        include: {
+          lines: {
+            include: { ledger: { select: { code: true, name: true } } },
+          },
         },
-      },
-    });
-
-    if (!journal || journal.companyId !== actor.companyId) {
-      const err = new Error('Contra voucher not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    if (!journal.voucherNumber.startsWith('CV-')) {
-      const err = new Error('The specified voucher is not a contra entry.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (journal.status !== 'DRAFT') {
-      const err = new Error(`Only draft contra entries can be posted. Current status: ${journal.status}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // Verify balance
-    if (!AccountingMath.equals(journal.totalDebit, journal.totalCredit)) {
-      const err = new Error('Cannot post unbalanced contra entry.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // Check fiscal period
-    if (journal.fiscalPeriodId) {
-      const period = await prisma.fiscalPeriod.findUnique({
-        where: { id: journal.fiscalPeriodId },
       });
-      if (period && (period.status !== 'OPEN' || period.isLocked)) {
-        const err = new Error(`Cannot post into ${period.status.toLowerCase()} fiscal period "${period.periodName}".`);
+
+      if (!journal || journal.companyId !== actor.companyId) {
+        const err = new Error('Contra voucher not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (!journal.voucherNumber.startsWith('CV-')) {
+        const err = new Error('The specified voucher is not a contra entry.');
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
+
+      if (journal.status !== 'DRAFT') {
+        const err = new Error(`Only draft contra entries can be posted. Current status: ${journal.status}.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Re-sum lines and verify balance
+      if (!journal.lines || journal.lines.length < 2) {
+        const err = new Error('Cannot post contra entry with fewer than two posting lines.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      let sumDebit = new Decimal(0);
+      let sumCredit = new Decimal(0);
+      for (const line of journal.lines) {
+        const debit = AccountingMath.from(line.debit);
+        const credit = AccountingMath.from(line.credit);
+        if (AccountingMath.lt(debit, 0) || AccountingMath.lt(credit, 0)) {
+          const err = new Error('Cannot post contra entry with negative line amounts.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        const hasDebit = AccountingMath.gt(debit, 0);
+        const hasCredit = AccountingMath.gt(credit, 0);
+        if ((hasDebit && hasCredit) || (!hasDebit && !hasCredit)) {
+          const err = new Error('Cannot post contra entry with invalid debit/credit line.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        sumDebit = sumDebit.plus(debit);
+        sumCredit = sumCredit.plus(credit);
+      }
+
+      if (
+        !AccountingMath.gt(sumDebit, 0) ||
+        !AccountingMath.equals(sumDebit, sumCredit) ||
+        !AccountingMath.equals(sumDebit, journal.totalDebit) ||
+        !AccountingMath.equals(sumCredit, journal.totalCredit)
+      ) {
+        const err = new Error('Cannot post unbalanced contra entry.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Revalidate referenced ledgers belong to this company, remain ACTIVE, and remain eligible Cash/Bank ASSET accounts
+      const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
+      const ledgers = await tx.accountLedger.findMany({
+        where: {
+          id: { in: uniqueLedgerIds },
+          companyId: actor.companyId,
+        },
+        include: { group: true },
+      });
+      const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
+
+      for (const line of journal.lines) {
+        const ledger = ledgerMap.get(line.ledgerId);
+        if (!ledger) {
+          const err = new Error(
+            `Contra line ${line.lineNumber} references missing or cross-company ledger (${line.ledgerId}).`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        if (!ledger.isActive) {
+          const err = new Error(
+            `Cannot post contra entry: account "${ledger.name}" is inactive.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        if (ledger.group?.rootType !== 'ASSET') {
+          const err = new Error(
+            `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${ledger.name}" is a ${ledger.group?.rootType || 'non-ASSET'} account.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        const acctType = this.classifyAccountType(ledger.name, ledger.group?.name);
+        if (acctType === 'OTHER_ASSET') {
+          const err = new Error(
+            `Account "${ledger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+      }
+
+      // Validate fiscal period by explicit ID and entryDate coverage/locks/overlaps
+      const resolvedFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+        actor.companyId,
+        journal.entryDate,
+        journal.fiscalPeriodId,
+        tx
+      );
+
+      const updateData: any = {
+        status: 'POSTED',
+        postedAt: now,
+        postedByUserId: actorUserId,
+      };
+      if (resolvedFiscalPeriodId && !journal.fiscalPeriodId) {
+        updateData.fiscalPeriodId = resolvedFiscalPeriodId;
+      }
+
+      const updated = await tx.journalEntry.updateMany({
+        where: {
+          id,
+          companyId: actor.companyId,
+          status: 'DRAFT',
+        },
+        data: updateData,
+      });
+
+      if (updated.count !== 1) {
+        const err = new Error('Contra voucher was already posted or modified by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'CONTRA_VOUCHER_POSTED',
+          entity: 'JournalEntry',
+          entityId: id,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            voucherNumber: journal.voucherNumber,
+            totalDebit: AccountingMath.format(sumDebit),
+            totalCredit: AccountingMath.format(sumCredit),
+          },
+        },
+        tx
+      );
+
+      return this.getContraEntryById(actor.companyId, id, tx);
+    };
+
+    if (txClient) {
+      return executeTx(txClient);
     }
 
-    const updated = await prisma.journalEntry.update({
-      where: { id },
-      data: {
-        status: 'POSTED',
-        postedAt: new Date(),
-        postedByUserId: actor.id,
-      },
-      include: {
-        createdByUser: { select: { fullName: true } },
-        postedByUser: { select: { fullName: true } },
-        reversedByUser: { select: { fullName: true } },
-        lines: {
-          include: { ledger: { select: { code: true, name: true } } },
-          orderBy: { lineNumber: 'asc' },
-        },
-      },
-    });
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: 'CONTRA_VOUCHER_POSTED',
-      entity: 'JournalEntry',
-      entityId: id,
-      severity: 'INFO',
-      correlationId,
-      metadata: { voucherNumber: updated.voucherNumber },
-    });
-
-    return this.mapToContraItem(updated);
+    return runWithPgTransactionRetry(() => prisma.$transaction(executeTx));
   }
 
   /**
-   * Reverses a posted Contra Entry by generating an inverse contra entry and marking original as REVERSED
+   * Reverses a posted Contra Entry atomically with row lock, reversal fiscal period validation,
+   * deterministic idempotency key, conditional POSTED -> REVERSED update, and transactional audit logging.
    */
   static async reverseContraEntry(
     actor: AuthUser,
@@ -598,56 +849,98 @@ export class ContraService {
     reason: string,
     correlationId?: string
   ): Promise<{ original: ContraEntryItem; reversal: ContraEntryItem }> {
-    const original = await prisma.journalEntry.findUnique({
-      where: { id },
-      include: {
-        lines: {
-          include: { ledger: { select: { code: true, name: true } } },
-          orderBy: { lineNumber: 'asc' },
-        },
-      },
-    });
-
-    if (!original || original.companyId !== actor.companyId) {
-      const err = new Error('Contra voucher not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    if (!original.voucherNumber.startsWith('CV-')) {
-      const err = new Error('The specified voucher is not a contra entry.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    if (original.status !== 'POSTED') {
-      const err = new Error(
-        `Only posted contra entries can be reversed. Current status: ${original.status}.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
+    const actorUserId = actor.id || actor.userId;
     const now = new Date();
 
-    const result = await prisma.$transaction(async (tx) => {
-      // Resolve reversal accounting calendar date in the company's configured timezone
-      // while preserving exact UTC timestamps in postedAt / reversedAt.
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // 1. Lock original journal row
+      await JournalService.lockJournalRowForUpdate(tx, actor.companyId, id);
+
+      const original = await tx.journalEntry.findUnique({
+        where: { id },
+        include: {
+          lines: {
+            include: { ledger: { select: { code: true, name: true } } },
+            orderBy: { lineNumber: 'asc' },
+          },
+        },
+      });
+
+      if (!original || original.companyId !== actor.companyId) {
+        const err = new Error('Contra voucher not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (!original.voucherNumber.startsWith('CV-')) {
+        const err = new Error('The specified voucher is not a contra entry.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (original.status !== 'POSTED') {
+        const err = new Error(
+          `Only posted contra entries can be reversed. Current status: ${original.status}.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const idemKey = typeof original.idempotencyKey === 'string' ? original.idempotencyKey : '';
+      if (original.reversalOfId || idemKey.startsWith('JOURNAL_REV:')) {
+        const err = new Error(
+          `Contra voucher ${original.voucherNumber} is a reversal entry and cannot be reversed again. Create a new contra transfer instead.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'REVERSAL_JOURNAL_CANNOT_BE_REVERSED';
+        throw err;
+      }
+
+      // 2. Resolve reversal accounting calendar date in company timezone
       const companyTimezone = await WorkPolicyService.resolveCompanyTimezone(actor.companyId, tx);
       const reversalDate = parseCalendarDate(
         getLocalCalendarDateStr(companyTimezone, now),
         'entryDate'
       );
 
-      // Generate reversal voucher number
-      const reversalVoucherNumber = await this.generateVoucherNumber(
+      // 3. Validate fiscal period for the reversal date
+      const reversalFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
         actor.companyId,
-        reversalDate.year,
+        reversalDate.startOfDayUtc,
+        null,
         tx
       );
 
-      // Invert lines: original debit becomes credit; original credit becomes debit
-      const reversalLines = original.lines.map((line, idx) => ({
+      // 4. Conditional atomic POSTED -> REVERSED transition
+      const updated = await tx.journalEntry.updateMany({
+        where: {
+          id: original.id,
+          companyId: actor.companyId,
+          status: 'POSTED',
+        },
+        data: {
+          status: 'REVERSED',
+          reversedAt: now,
+          reversedByUserId: actorUserId,
+        },
+      });
+
+      if (updated.count !== 1) {
+        const err = new Error('Contra voucher was already reversed by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // 5. Generate reversal voucher number
+      const reversalVoucherNumber = await this.generateVoucherNumber(
+        actor.companyId,
+        reversalDate.startOfDayUtc,
+        tx
+      );
+
+      // 6. Invert lines: original debit becomes credit; original credit becomes debit
+      const reversalLines = original.lines.map((line: any, idx: number) => ({
         companyId: actor.companyId,
         ledgerId: line.ledgerId,
         lineNumber: idx + 1,
@@ -656,21 +949,22 @@ export class ContraService {
         description: `Reversal of ${original.voucherNumber} line ${line.lineNumber}: ${line.description || ''}`,
       }));
 
-      // Create reversing journal entry
+      // 7. Create reversing journal entry with deterministic idempotency key
       const reversalJournal = await tx.journalEntry.create({
         data: {
           companyId: actor.companyId,
           voucherNumber: reversalVoucherNumber,
+          idempotencyKey: `JOURNAL_REV:${original.id}`,
           entryDate: reversalDate.startOfDayUtc,
-          fiscalPeriodId: original.fiscalPeriodId,
+          fiscalPeriodId: reversalFiscalPeriodId,
           narration: `Reversal of Contra Voucher ${original.voucherNumber}. Reason: ${reason}`,
           reference: `REV-${original.voucherNumber}`,
           status: 'POSTED',
           totalDebit: original.totalCredit.toString(),
           totalCredit: original.totalDebit.toString(),
-          createdByUserId: actor.id,
+          createdByUserId: actorUserId,
           postedAt: now,
-          postedByUserId: actor.id,
+          postedByUserId: actorUserId,
           reversalOfId: original.id,
           lines: {
             create: reversalLines,
@@ -687,49 +981,32 @@ export class ContraService {
         },
       });
 
-      // Mark original as REVERSED
-      const updatedOriginal = await tx.journalEntry.update({
-        where: { id: original.id },
-        data: {
-          status: 'REVERSED',
-          reversedAt: now,
-          reversedByUserId: actor.id,
-        },
-        include: {
-          createdByUser: { select: { fullName: true } },
-          postedByUser: { select: { fullName: true } },
-          reversedByUser: { select: { fullName: true } },
-          lines: {
-            include: { ledger: { select: { code: true, name: true } } },
-            orderBy: { lineNumber: 'asc' },
+      // 8. Atomic audit logging inside the same transaction
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'CONTRA_VOUCHER_REVERSED',
+          entity: 'JournalEntry',
+          entityId: original.id,
+          severity: 'WARN',
+          correlationId,
+          metadata: {
+            originalVoucherNumber: original.voucherNumber,
+            reversalVoucherNumber: reversalJournal.voucherNumber,
+            reason,
           },
         },
-      });
+        tx
+      );
+
+      const originalItem = await this.getContraEntryById(actor.companyId, original.id, tx);
 
       return {
-        original: updatedOriginal,
-        reversal: reversalJournal,
+        original: originalItem,
+        reversal: this.mapToContraItem(reversalJournal),
       };
-    });
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.id,
-      action: 'CONTRA_VOUCHER_REVERSED',
-      entity: 'JournalEntry',
-      entityId: original.id,
-      severity: 'WARN',
-      correlationId,
-      metadata: {
-        originalVoucherNumber: original.voucherNumber,
-        reversalVoucherNumber: result.reversal.voucherNumber,
-        reason,
-      },
-    });
-
-    return {
-      original: this.mapToContraItem(result.original),
-      reversal: this.mapToContraItem(result.reversal),
-    };
+      })
+    );
   }
 }

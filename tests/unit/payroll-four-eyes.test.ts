@@ -10,8 +10,10 @@ import { JournalService } from '../../src/server/services/journal.service.js';
 import { AuthUser } from '../../src/shared/types.js';
 
 describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
-  const companyA = 'company-alpha-1111-1111-1111-111111111111';
-  const companyB = 'company-beta-2222-2222-2222-222222222222';
+  const companyA = '11111111-1111-4111-8111-111111111111';
+  const companyB = '22222222-2222-4222-8222-222222222222';
+  const expLedgerUuid = '44444444-4444-4444-8444-444444444411';
+  const payLedgerUuid = '44444444-4444-4444-8444-444444444412';
 
   // Accounts Approver (Option A: has ACCOUNTING:APPROVE)
   const accountsUser: AuthUser = {
@@ -129,6 +131,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
       isActive: true,
       companyId: companyA,
     } as any);
+    vi.spyOn(prisma.paymentVoucher, 'count').mockResolvedValue(0);
   });
 
   // --------------------------------------------------------------------------
@@ -424,7 +427,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
   // --------------------------------------------------------------------------
   describe('9: Recalculation Invalidation of Prior Approvals', () => {
     it('should invalidate existing Accounts approval and reset status to PROCESSED when processPeriod is run', async () => {
-      const periodId = 'period-recalc-target';
+      const periodId = '55555555-5555-4555-8555-555555555501';
       const accountsApprovedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -616,7 +619,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
   // --------------------------------------------------------------------------
   describe('13: Concurrency Protection — Recalculation vs Posting (SEC-11-03 Fix A)', () => {
     it('1. should reject processPeriod if period becomes POSTED before transaction acquires lock and preserve existing payslips', async () => {
-      const periodId = 'period-recalc-race';
+      const periodId = '55555555-5555-4555-8555-555555555502';
       const initialPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -666,7 +669,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('2. should prevent processPeriod from overwriting POSTED status inside transaction', async () => {
-      const periodId = 'period-recalc-race-2';
+      const periodId = '55555555-5555-4555-8555-555555555503';
       const initialPeriod = createMockPeriod({
         id: periodId,
         status: 'PROCESSED',
@@ -708,7 +711,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('3. should ensure processPeriod never calls payslip.deleteMany when in-transaction status is POSTED', async () => {
-      const periodId = 'period-recalc-race-3';
+      const periodId = '55555555-5555-4555-8555-555555555504';
       const initialPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -749,7 +752,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('4. should safely invalidate ACCOUNTS_APPROVED approval fields and transition to PROCESSED when recalculation is permitted', async () => {
-      const periodId = 'period-recalc-allowed';
+      const periodId = '55555555-5555-4555-8555-555555555505';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -838,7 +841,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
   // --------------------------------------------------------------------------
   describe('14: Concurrency Protection — Posting Race & Idempotency (SEC-11-03 Fix A)', () => {
     it('6. should reject postPeriod inside transaction if period status was reverted or invalidated', async () => {
-      const periodId = 'period-post-reverted';
+      const periodId = '55555555-5555-4555-8555-555555555506';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -864,8 +867,8 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       await expect(
         PayrollService.postPeriod(adminPosterUser, periodId, {
-          payrollExpenseLedgerId: 'ldr-exp',
-          payrollPayableLedgerId: 'ldr-pay',
+          payrollExpenseLedgerId: expLedgerUuid,
+          payrollPayableLedgerId: payLedgerUuid,
         })
       ).rejects.toMatchObject({
         statusCode: 400,
@@ -876,7 +879,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('7. should prevent duplicate JournalEntries and duplicate posting when two concurrent post requests execute', async () => {
-      const periodId = 'period-concurrent-post';
+      const periodId = '55555555-5555-4555-8555-555555555507';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -914,8 +917,8 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
       });
 
       const result = await PayrollService.postPeriod(adminPosterUser, periodId, {
-        payrollExpenseLedgerId: 'ldr-exp',
-        payrollPayableLedgerId: 'ldr-pay',
+        payrollExpenseLedgerId: expLedgerUuid,
+        payrollPayableLedgerId: payLedgerUuid,
       });
 
       expect(result.status).toBe('POSTED');
@@ -924,7 +927,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('8. should abort and roll back transaction if JournalService.createJournal fails', async () => {
-      const periodId = 'period-journal-failure';
+      const periodId = '55555555-5555-4555-8555-555555555508';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -947,6 +950,17 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
             findUnique: vi.fn().mockResolvedValue(approvedPeriod),
             update: updatePeriodSpy,
           },
+          accountLedger: {
+            findFirst: vi.fn().mockImplementation(async ({ where }: any) => ({
+              id: where.id,
+              companyId: companyA,
+              name: where.id === expLedgerUuid ? 'Salaries Expense' : 'Payroll Payable',
+              isActive: true,
+              paymentClassification: null,
+              group: { rootType: where.id === expLedgerUuid ? 'EXPENSE' : 'LIABILITY' },
+            })),
+          },
+          paymentVoucher: { count: vi.fn().mockResolvedValue(0) },
           payslip: {
             updateMany: updatePayslipSpy,
           },
@@ -956,8 +970,8 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       await expect(
         PayrollService.postPeriod(adminPosterUser, periodId, {
-          payrollExpenseLedgerId: 'ldr-exp',
-          payrollPayableLedgerId: 'ldr-pay',
+          payrollExpenseLedgerId: expLedgerUuid,
+          payrollPayableLedgerId: payLedgerUuid,
         })
       ).rejects.toThrow('Account period closed');
 
@@ -972,7 +986,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
   // --------------------------------------------------------------------------
   describe('15: Atomic Audit Logging — Transactional Commit and Rollback (SEC-11-03 Fix B)', () => {
     it('9. should abort and roll back Accounts approval if audit write fails inside transaction', async () => {
-      const periodId = 'period-audit-accounts-fail';
+      const periodId = '55555555-5555-4555-8555-555555555509';
       const existingPeriod = createMockPeriod({
         id: periodId,
         status: 'PROCESSED',
@@ -1002,7 +1016,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('10. should abort and roll back payroll posting if audit write fails inside transaction', async () => {
-      const periodId = 'period-audit-post-fail';
+      const periodId = '55555555-5555-4555-8555-555555555510';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -1028,6 +1042,17 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
             findUnique: vi.fn().mockResolvedValue(approvedPeriod),
             update: vi.fn(),
           },
+          accountLedger: {
+            findFirst: vi.fn().mockImplementation(async ({ where }: any) => ({
+              id: where.id,
+              companyId: companyA,
+              name: where.id === expLedgerUuid ? 'Salaries Expense' : 'Payroll Payable',
+              isActive: true,
+              paymentClassification: null,
+              group: { rootType: where.id === expLedgerUuid ? 'EXPENSE' : 'LIABILITY' },
+            })),
+          },
+          paymentVoucher: { count: vi.fn().mockResolvedValue(0) },
           payslip: {
             updateMany: vi.fn(),
           },
@@ -1037,14 +1062,14 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
 
       await expect(
         PayrollService.postPeriod(adminPosterUser, periodId, {
-          payrollExpenseLedgerId: 'ldr-exp',
-          payrollPayableLedgerId: 'ldr-pay',
+          payrollExpenseLedgerId: expLedgerUuid,
+          payrollPayableLedgerId: payLedgerUuid,
         })
       ).rejects.toThrow('Audit write timed out');
     });
 
     it('11. should write exactly one PAYROLL_ACCOUNTS_APPROVED audit entry with the transaction client on successful approval', async () => {
-      const periodId = 'period-audit-accounts-success';
+      const periodId = '55555555-5555-4555-8555-555555555511';
       const existingPeriod = createMockPeriod({
         id: periodId,
         status: 'PROCESSED',
@@ -1089,7 +1114,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
     });
 
     it('12. should write exactly one PAYROLL_PERIOD_POST audit entry with the transaction client on successful posting', async () => {
-      const periodId = 'period-audit-post-success';
+      const periodId = '55555555-5555-4555-8555-555555555512';
       const approvedPeriod = createMockPeriod({
         id: periodId,
         status: 'ACCOUNTS_APPROVED',
@@ -1121,6 +1146,17 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
             findUnique: vi.fn().mockResolvedValue(approvedPeriod),
             update: vi.fn().mockResolvedValue(postedPeriod),
           },
+          accountLedger: {
+            findFirst: vi.fn().mockImplementation(async ({ where }: any) => ({
+              id: where.id,
+              companyId: companyA,
+              name: where.id === expLedgerUuid ? 'Salaries Expense' : 'Payroll Payable',
+              isActive: true,
+              paymentClassification: null,
+              group: { rootType: where.id === expLedgerUuid ? 'EXPENSE' : 'LIABILITY' },
+            })),
+          },
+          paymentVoucher: { count: vi.fn().mockResolvedValue(0) },
           payslip: {
             updateMany: vi.fn().mockResolvedValue({ count: 1 }),
           },
@@ -1130,8 +1166,8 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
       });
 
       await PayrollService.postPeriod(adminPosterUser, periodId, {
-        payrollExpenseLedgerId: 'ldr-exp',
-        payrollPayableLedgerId: 'ldr-pay',
+        payrollExpenseLedgerId: expLedgerUuid,
+        payrollPayableLedgerId: payLedgerUuid,
       });
 
       expect(auditLogSpy).toHaveBeenCalledTimes(1);

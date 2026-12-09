@@ -57,6 +57,7 @@ export type AppModule =
   | 'CUSTOMER'
   | 'INVOICE'
   | 'RECEIPT'
+  | 'PAYMENT_VOUCHER'
   | 'EMPLOYEE'
   | 'DEPARTMENT'
   | 'DESIGNATION'
@@ -543,6 +544,17 @@ export interface CreateAccountGroupRequest {
   parentGroupId?: string | null;
 }
 
+export type PaymentLedgerClassification =
+  | 'EMPLOYEE_PAYABLE'
+  | 'EMPLOYEE_ADVANCE'
+  | 'SUPPLIER_PAYABLE'
+  | 'VENDOR_ADVANCE'
+  | 'PURCHASE_PAYABLE'
+  | 'PURCHASE_DIRECT'
+  | 'OPERATING_EXPENSE'
+  | 'OTHER_PAYABLE'
+  | 'OTHER_PAYMENT_ELIGIBLE';
+
 export interface AccountLedgerItem {
   id: string;
   companyId: string;
@@ -557,6 +569,7 @@ export interface AccountLedgerItem {
   openingBalance: string;
   openingBalanceType: BalanceType;
   employeeId?: string | null;
+  paymentClassification?: PaymentLedgerClassification | null;
   currentBalance?: string;
   currentBalanceType?: BalanceType;
   createdAt: string;
@@ -572,6 +585,7 @@ export interface CreateAccountLedgerRequest {
   openingBalance?: string;
   openingBalanceType?: BalanceType;
   employeeId?: string | null;
+  paymentClassification?: PaymentLedgerClassification | null;
 }
 
 export interface SuggestedLedgerCodeResponse {
@@ -590,6 +604,7 @@ export interface UpdateAccountLedgerRequest {
   currency?: string;
   openingBalance?: string;
   openingBalanceType?: BalanceType;
+  paymentClassification?: PaymentLedgerClassification | null;
 }
 
 export interface JournalLineItem {
@@ -2483,6 +2498,9 @@ export interface CompanyBankAccountItem {
   isActive: boolean;
   showOnInvoices: boolean;
   showOnQuotations: boolean;
+  ledgerId?: string | null;
+  ledgerCode?: string | null;
+  ledgerName?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -2501,6 +2519,7 @@ export interface CreateCompanyBankAccountRequest {
   isDefault?: boolean;
   showOnInvoices?: boolean;
   showOnQuotations?: boolean;
+  ledgerId?: string | null;
 }
 
 export interface UpdateCompanyBankAccountRequest {
@@ -2517,6 +2536,7 @@ export interface UpdateCompanyBankAccountRequest {
   isDefault?: boolean;
   showOnInvoices?: boolean;
   showOnQuotations?: boolean;
+  ledgerId?: string | null;
 }
 
 // ============================================================================
@@ -2695,5 +2715,144 @@ export interface ExpenseCapabilitiesResponse {
   canViewEmployees: boolean;
   currentEmployeeId: string | null;
 }
+
+// ==========================================
+// Phase 2: General Payment Voucher Types
+// ==========================================
+
+export type PaymentVoucherCategory =
+  | 'SALARY_EMPLOYEE'
+  | 'PURCHASE_ITEM'
+  | 'SUPPLIER_VENDOR'
+  | 'EXPENSE_PAYMENT'
+  | 'EMPLOYEE_ADVANCE'
+  | 'OTHER_LEDGER';
+
+export type PaymentVoucherStatus =
+  | 'DRAFT'
+  | 'APPROVED'
+  | 'POSTED'
+  | 'REVERSED'
+  | 'CANCELLED';
+
+export interface PaymentVoucherEligibleLedgerItem {
+  id: string;
+  code?: string | null;
+  name: string;
+  groupId: string;
+  groupName: string;
+  rootType: AccountRootType;
+  currency: string;
+  employeeId?: string | null;
+  paymentClassification?: PaymentLedgerClassification | null;
+  supportsOutstandingBalance: boolean;
+  outstandingBalance: string | null;
+  outstandingBalanceLabel: string;
+  reservedExpenseClaimAmount?: string | null;
+}
+
+export interface PaymentVoucherEligibleLedgersResponse {
+  category: PaymentVoucherCategory;
+  ledgers: PaymentVoucherEligibleLedgerItem[];
+  advanceLedgers: Array<{
+    id: string;
+    code?: string | null;
+    name: string;
+    groupName: string;
+    paymentClassification?: PaymentLedgerClassification | null;
+  }>;
+}
+
+export interface PaymentVoucherItem {
+  id: string;
+  companyId: string;
+  voucherNumber: string;
+  voucherDate: string;
+  category: PaymentVoucherCategory;
+  paidToLedgerId: string;
+  paidToLedgerCode?: string | null;
+  paidToLedgerName: string;
+  paidToLedgerRootType?: AccountRootType;
+  paidToLedgerClassification?: PaymentLedgerClassification | null;
+  advanceLedgerId?: string | null;
+  advanceLedgerCode?: string | null;
+  advanceLedgerName?: string | null;
+  bankAccountId: string;
+  bankAccountName: string;
+  bankAccountMaskedNumber?: string | null;
+  paymentFromLedgerId: string;
+  paymentFromLedgerCode?: string | null;
+  paymentFromLedgerName: string;
+  currency: string;
+  amount: string;
+  supportsOutstandingBalance: boolean;
+  outstandingBalanceSnapshot?: string | null;
+  currentOutstandingBalance?: string | null;
+  settlementAmount?: string | null;
+  excessAdvanceAmount?: string | null;
+  paymentMethod: PaymentMethod;
+  referenceNumber?: string | null;
+  narration: string;
+  status: PaymentVoucherStatus;
+  idempotencyKey?: string | null;
+  fiscalPeriodId?: string | null;
+  journalEntryId?: string | null;
+  journalVoucherNumber?: string | null;
+  reversalJournalEntryId?: string | null;
+  reversalJournalVoucherNumber?: string | null;
+  createdByUserId: string;
+  createdByUserName?: string | null;
+  approvedByUserId?: string | null;
+  approvedByUserName?: string | null;
+  approvedAt?: string | null;
+  postedByUserId?: string | null;
+  postedByUserName?: string | null;
+  postedAt?: string | null;
+  reversedByUserId?: string | null;
+  reversedByUserName?: string | null;
+  reversedAt?: string | null;
+  reversalReason?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePaymentVoucherRequest {
+  voucherDate: string;
+  category: PaymentVoucherCategory;
+  paidToLedgerId: string;
+  advanceLedgerId?: string | null;
+  bankAccountId: string;
+  amount: string | number;
+  paymentMethod: PaymentMethod;
+  referenceNumber?: string | null;
+  narration: string;
+  idempotencyKey?: string | null;
+}
+
+export interface UpdatePaymentVoucherRequest {
+  voucherDate?: string;
+  category?: PaymentVoucherCategory;
+  paidToLedgerId?: string;
+  advanceLedgerId?: string | null;
+  bankAccountId?: string;
+  amount?: string | number;
+  paymentMethod?: PaymentMethod;
+  referenceNumber?: string | null;
+  narration?: string;
+}
+
+export interface ReversePaymentVoucherRequest {
+  reason: string;
+}
+
+export interface ReturnPaymentVoucherToDraftRequest {
+  reason: string;
+}
+
+export interface CancelPaymentVoucherRequest {
+  reason: string;
+}
+
+
 
 

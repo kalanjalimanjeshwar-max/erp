@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+import { NextFunction, Request, Response } from 'express';
 import { EmployeeService } from '../services/employee.service.js';
 import { BiometricMappingService } from '../services/biometric-mapping.service.js';
 import { CompanyService } from '../services/company.service.js';
@@ -320,8 +320,59 @@ async function enforceNonEmployeeViewPermission(actor: AuthUser, res: Response):
   return true;
 }
 
+interface EmployeeControllerErrorLike {
+  statusCode?: number;
+  code?: string;
+  details?: unknown;
+  message?: string;
+}
+
+function handleEmployeeControllerError(
+  err: unknown,
+  res: Response,
+  next: NextFunction | undefined,
+  resolveCode: (status: number, typedErr: EmployeeControllerErrorLike) => string,
+  options?: {
+    includeForbiddenTimestamp?: boolean;
+    defaultMessage?: string;
+  }
+): void {
+  const typedErr = (err || {}) as EmployeeControllerErrorLike;
+  if (
+    typeof typedErr.statusCode === 'number' &&
+    typedErr.statusCode >= 400 &&
+    typedErr.statusCode < 500
+  ) {
+    const status = typedErr.statusCode;
+    const code = resolveCode(status, typedErr);
+    res.status(status).json({
+      error: {
+        code,
+        message: typedErr.message || options?.defaultMessage || 'Request failed.',
+        ...(typedErr.details !== undefined ? { details: typedErr.details } : {}),
+        ...(options?.includeForbiddenTimestamp && code === 'FORBIDDEN_PERMISSION_DENIED'
+          ? { timestamp: new Date().toISOString() }
+          : {}),
+      },
+    });
+    return;
+  }
+
+  if (typeof next === 'function') {
+    next(err);
+    return;
+  }
+
+  res.status(500).json({
+    error: {
+      code: 'INTERNAL_ERROR',
+      message: 'Internal server error.',
+    },
+  });
+}
+
 export class EmployeeController {
-  static async list(req: Request, res: Response): Promise<void> {
+  static async list(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
 
@@ -366,17 +417,13 @@ export class EmployeeController {
 
       res.json(result);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_LIST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_LIST_FAILED'
+      );
     }
   }
 
-  static async getBiometricOptions(req: Request, res: Response): Promise<void> {
+  static async getBiometricOptions(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
 
@@ -394,17 +441,13 @@ export class EmployeeController {
       const options = await BiometricMappingService.getEnrollmentOptionsForCompany(actor.companyId);
       res.json(options);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_BIOMETRIC_OPTIONS_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_BIOMETRIC_OPTIONS_FAILED'
+      );
     }
   }
 
-  static async getById(req: Request, res: Response): Promise<void> {
+  static async getById(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       // If EMPLOYEE role, check if they are requesting themselves
@@ -430,36 +473,28 @@ export class EmployeeController {
       const employee = await EmployeeService.getEmployeeById(actor.companyId, req.params.id);
       res.json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_NOT_FOUND',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_NOT_FOUND'
+      );
     }
   }
 
   /**
    * Self-service profile endpoint: derives identity exclusively from authenticated session
    */
-  static async getSelf(req: Request, res: Response): Promise<void> {
+  static async getSelf(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const profile = await EmployeeService.getEmployeeForSelf(actor.companyId, actor.userId || actor.id);
       res.json(profile);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_SELF_NOT_FOUND',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_SELF_NOT_FOUND'
+      );
     }
   }
 
-  static async create(req: Request, res: Response): Promise<void> {
+  static async create(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       if (actor.role === 'EMPLOYEE') {
@@ -485,17 +520,13 @@ export class EmployeeController {
       );
       res.status(201).json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: mapErrorCode(status, 'EMPLOYEE_CREATE_FAILED'),
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code || mapErrorCode(status, 'EMPLOYEE_CREATE_FAILED')
+      );
     }
   }
 
-  static async update(req: Request, res: Response): Promise<void> {
+  static async update(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       if (actor.role === 'EMPLOYEE') {
@@ -527,23 +558,20 @@ export class EmployeeController {
       );
       res.json(employee);
     } catch (err: unknown) {
-      const typedErr = err as { statusCode?: number; code?: string; message?: string };
-      const status = typedErr.statusCode || 500;
-      const code =
-        typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
-          ? 'FORBIDDEN_PERMISSION_DENIED'
-          : mapErrorCode(status, 'EMPLOYEE_UPDATE_FAILED');
-      res.status(status).json({
-        error: {
-          code,
-          message: typedErr.message || (err as Error).message,
-          ...(code === 'FORBIDDEN_PERMISSION_DENIED' ? { timestamp: new Date().toISOString() } : {}),
-        },
-      });
+      handleEmployeeControllerError(
+        err,
+        res,
+        next,
+        (status, typedErr) =>
+          typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
+            ? 'FORBIDDEN_PERMISSION_DENIED'
+            : typedErr.code || mapErrorCode(status, 'EMPLOYEE_UPDATE_FAILED'),
+        { includeForbiddenTimestamp: true }
+      );
     }
   }
 
-  static async activate(req: Request, res: Response): Promise<void> {
+  static async activate(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const employee = await EmployeeService.activateEmployee(
@@ -553,17 +581,13 @@ export class EmployeeController {
       );
       res.json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_ACTIVATE_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_ACTIVATE_FAILED'
+      );
     }
   }
 
-  static async updateBiometricMappings(req: Request, res: Response): Promise<void> {
+  static async updateBiometricMappings(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const mappings = Array.isArray(req.body) ? req.body : req.body?.mappings;
@@ -575,17 +599,14 @@ export class EmployeeController {
       );
       res.json(result);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 409 ? 'BIOMETRIC_MAPPING_CONFLICT' : 'EMPLOYEE_BIOMETRIC_MAPPING_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code ||
+        (status === 409 ? 'BIOMETRIC_MAPPING_CONFLICT' : 'EMPLOYEE_BIOMETRIC_MAPPING_FAILED')
+      );
     }
   }
 
-  static async deactivate(req: Request, res: Response): Promise<void> {
+  static async deactivate(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const employee = await EmployeeService.deactivateEmployee(
@@ -595,23 +616,20 @@ export class EmployeeController {
       );
       res.json(employee);
     } catch (err: unknown) {
-      const typedErr = err as { statusCode?: number; code?: string; message?: string };
-      const status = typedErr.statusCode || 500;
-      const code =
-        typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
-          ? 'FORBIDDEN_PERMISSION_DENIED'
-          : 'EMPLOYEE_DEACTIVATE_FAILED';
-      res.status(status).json({
-        error: {
-          code,
-          message: typedErr.message || (err as Error).message,
-          ...(code === 'FORBIDDEN_PERMISSION_DENIED' ? { timestamp: new Date().toISOString() } : {}),
-        },
-      });
+      handleEmployeeControllerError(
+        err,
+        res,
+        next,
+        (_status, typedErr) =>
+          typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
+            ? 'FORBIDDEN_PERMISSION_DENIED'
+            : typedErr.code || 'EMPLOYEE_DEACTIVATE_FAILED',
+        { includeForbiddenTimestamp: true }
+      );
     }
   }
 
-  static async createLogin(req: Request, res: Response): Promise<void> {
+  static async createLogin(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const employee = await EmployeeService.createEmployeeLogin(
@@ -622,17 +640,13 @@ export class EmployeeController {
       );
       res.status(201).json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_LOGIN_CREATE_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_LOGIN_CREATE_FAILED'
+      );
     }
   }
 
-  static async toggleLogin(req: Request, res: Response): Promise<void> {
+  static async toggleLogin(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const isActive = req.body.isActive === true;
@@ -644,17 +658,13 @@ export class EmployeeController {
       );
       res.json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_LOGIN_TOGGLE_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_LOGIN_TOGGLE_FAILED'
+      );
     }
   }
 
-  static async linkLedger(req: Request, res: Response): Promise<void> {
+  static async linkLedger(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const employee = await EmployeeService.linkEmployeeLedger(
@@ -665,17 +675,17 @@ export class EmployeeController {
       );
       res.json(employee);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'EMPLOYEE_LEDGER_LINK_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(
+        err,
+        res,
+        next,
+        (_status, typedErr) => typedErr.code || 'EMPLOYEE_LEDGER_LINK_FAILED',
+        { defaultMessage: 'Unable to link employee ledger.' }
+      );
     }
   }
 
-  static async listSalaries(req: Request, res: Response): Promise<void> {
+  static async listSalaries(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
 
@@ -698,17 +708,13 @@ export class EmployeeController {
       const salaries = await EmployeeService.listSalaryRevisions(actor.companyId, req.params.id);
       res.json(salaries);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'SALARY_LIST_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'SALARY_LIST_FAILED'
+      );
     }
   }
 
-  static async createSalaryRevision(req: Request, res: Response): Promise<void> {
+  static async createSalaryRevision(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
 
@@ -731,17 +737,13 @@ export class EmployeeController {
       );
       res.status(201).json(rev);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: 'SALARY_REVISION_CREATE_FAILED',
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'SALARY_REVISION_CREATE_FAILED'
+      );
     }
   }
 
-  static async listWorkPolicies(req: Request, res: Response): Promise<void> {
+  static async listWorkPolicies(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
       const employeeId = req.params.id;
@@ -770,17 +772,13 @@ export class EmployeeController {
       const revisions = await EmployeeService.listWorkPolicyRevisions(actor, employeeId.trim());
       res.json(revisions);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: mapErrorCode(status, 'WORK_POLICY_LIST_FAILED'),
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code || mapErrorCode(status, 'WORK_POLICY_LIST_FAILED')
+      );
     }
   }
 
-  static async createWorkPolicyRevision(req: Request, res: Response): Promise<void> {
+  static async createWorkPolicyRevision(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;
 
@@ -814,13 +812,12 @@ export class EmployeeController {
       );
       res.status(201).json(result);
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode || 500;
-      res.status(status).json({
-        error: {
-          code: status === 409 ? 'WORK_POLICY_CONFLICT' : mapErrorCode(status, 'WORK_POLICY_REVISION_CREATE_FAILED'),
-          message: (err as Error).message,
-        },
-      });
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code ||
+        (status === 409
+          ? 'WORK_POLICY_CONFLICT'
+          : mapErrorCode(status, 'WORK_POLICY_REVISION_CREATE_FAILED'))
+      );
     }
   }
 }

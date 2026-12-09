@@ -297,27 +297,30 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
 
     const ledgers = [
       {
-        id: 'ldr-expense-travel',
+        id: '33333333-3333-4333-8333-333333333401',
         companyId,
         code: '5100',
         name: 'General Operating & Travel Expenses',
         isActive: true,
+        openingBalance: new Decimal(0),
         group: { id: 'grp-exp', rootType: 'EXPENSE' },
       },
       {
-        id: 'ldr-payable-reimb',
+        id: '33333333-3333-4333-8333-333333333402',
         companyId,
         code: '2110',
         name: 'Employee Reimbursements Payable',
         isActive: true,
+        openingBalance: new Decimal(0),
         group: { id: 'grp-liab', rootType: 'LIABILITY' },
       },
       {
-        id: 'ldr-bank-main',
+        id: '33333333-3333-4333-8333-333333333403',
         companyId,
         code: '1010',
         name: 'Main Operating Bank Account',
         isActive: true,
+        openingBalance: new Decimal(0),
         group: { id: 'grp-asset', rootType: 'ASSET' },
       },
     ];
@@ -371,6 +374,34 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
         return ledgers.find((l) => l.group.rootType === 'ASSET') ?? null;
       }
       return ledgers[0];
+    }) as any);
+
+    vi.spyOn(prisma.accountLedger, 'findMany').mockImplementation((async (args: any) => {
+      const where = args?.where ?? {};
+      return ledgers.filter((l) => {
+        if (where.companyId && l.companyId !== where.companyId) return false;
+        if (where.isActive !== undefined && l.isActive !== where.isActive) return false;
+        if (where.group?.rootType && l.group.rootType !== where.group.rootType) return false;
+        return true;
+      });
+    }) as any);
+    vi.spyOn(prisma.companySetting, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.payslip, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.journalLine, 'findMany').mockResolvedValue([]);
+
+    vi.spyOn(prisma.journalLine, 'aggregate').mockImplementation((async (args: any) => {
+      const ledgerId = args?.where?.ledgerId;
+      let debit = new Decimal(0);
+      let credit = new Decimal(0);
+      for (const j of journals) {
+        for (const line of j.lines) {
+          if (line.ledgerId === ledgerId) {
+            debit = debit.plus(new Decimal(line.debit ?? 0));
+            credit = credit.plus(new Decimal(line.credit ?? 0));
+          }
+        }
+      }
+      return { _sum: { debit, credit } };
     }) as any);
 
     // Employee mocks
@@ -520,6 +551,10 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
       return hydrateClaim(created);
     }) as any);
 
+    vi.spyOn(prisma.journalLine, 'findFirst').mockResolvedValue(null as any);
+    vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null as any);
+    vi.spyOn(prisma.customer, 'findFirst').mockResolvedValue(null as any);
+
     expenseClaimFindUniqueSpy = vi.spyOn(prisma.expenseClaim, 'findUnique').mockImplementation((async (args: any) => {
       const found = expenseClaims.find((c) => c.id === args?.where?.id);
       return found ? hydrateClaim(found) : null;
@@ -606,7 +641,7 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
     vi.spyOn(prisma.payrollPeriod, 'create').mockImplementation((async (args: any) => {
       const d = args.data;
       const created: SharedPayrollPeriod = {
-        id: `pp-${d.year}-${String(d.month).padStart(2, '0')}-${++seq}`,
+        id: `55555555-5555-4555-8555-${String(++seq).padStart(12, '0')}`,
         companyId: d.companyId,
         month: d.month,
         year: d.year,

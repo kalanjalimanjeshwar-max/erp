@@ -18,6 +18,7 @@ import {
   PaymentQrSize,
 } from '../print-settings.ts';
 import { getDocumentLabel } from '../print-translations.ts';
+import { formatDateTimeInTimezone } from '../timezone.ts';
 import {
   ALL_VISUAL_ELEMENT_KEYS,
   BrandingMarginsMm,
@@ -2001,6 +2002,478 @@ export function resolveDocumentEffectiveBranding(
   };
 }
 
+export interface VoidReceiptNoticeDetail {
+  label: string;
+  value: string;
+}
+
+export interface VoidReceiptNoticeData {
+  bannerTitle: string;
+  subtitle: string;
+  details: VoidReceiptNoticeDetail[];
+}
+
+/**
+ * Builds authoritative VOID notice metadata for cancelled receipts across PDF, DOCX, and print preview.
+ * Returns null for non-receipt documents or non-VOID receipts, and never invents missing metadata.
+ */
+export function buildVoidReceiptNotice(
+  doc: ExportableDocumentPayload,
+  timezone?: string
+): VoidReceiptNoticeData | null {
+  if (doc.type !== 'RECEIPT' || doc.data.status !== 'VOID') {
+    return null;
+  }
+
+  const details: VoidReceiptNoticeDetail[] = [];
+
+  if (typeof doc.data.voidReason === 'string' && doc.data.voidReason.trim()) {
+    details.push({
+      label: 'Void Reason',
+      value: doc.data.voidReason.trim(),
+    });
+  }
+
+  if (typeof doc.data.voidedAt === 'string' && doc.data.voidedAt.trim()) {
+    const rawVoidedAt = doc.data.voidedAt.trim();
+    const formattedVoidedAt = formatDateTimeInTimezone(rawVoidedAt, timezone, {
+      includeZoneAbbr: true,
+      fallback: '',
+    });
+    if (formattedVoidedAt) {
+      details.push({
+        label: 'Voided On',
+        value: formattedVoidedAt,
+      });
+    }
+  }
+
+  if (typeof doc.data.voidedByUserName === 'string' && doc.data.voidedByUserName.trim()) {
+    details.push({
+      label: 'Voided By',
+      value: doc.data.voidedByUserName.trim(),
+    });
+  }
+
+  return {
+    bannerTitle: 'VOID RECEIPT — CANCELLED / NOT VALID',
+    subtitle: 'This receipt has been voided and is no longer valid as proof of payment.',
+    details,
+  };
+}
+
+export interface ResolvedVisualReceiptBodyGeometry {
+  usedFallback: boolean;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  offsetXFromContentLeftMm: number;
+  offsetYFromContentTopMm: number;
+  xPt: number;
+  yPt: number;
+  widthPt: number;
+  widthTwips: number;
+  offsetXFromContentLeftTwips: number;
+}
+
+const VISUAL_RECEIPT_HEADER_ANCHOR_KEYS: readonly VisualElementKey[] = [
+  'logo',
+  'companyName',
+  'companyHeader',
+  'documentTitle',
+  'documentNumber',
+  'customerDetails',
+  'dates',
+];
+
+/**
+ * Resolves guaranteed-finite geometry for rendering a receipt body (including VOID banners
+ * and invoice allocations) in visual layout mode.
+ * - Preserves exact saved tableHeadings coordinates when tableHeadings is validly configured.
+ * - Falls back to finite content-area geometry below configured header/party/dates elements
+ *   when tableHeadings is unconfigured or contains non-finite coordinates.
+ */
+export function resolveVisualReceiptBodyGeometry(
+  docGeo: ResolvedDocumentVisualGeometry,
+  fallbackStartYMm?: number
+): ResolvedVisualReceiptBodyGeometry {
+  const safeContentLeftMm =
+    Number.isFinite(docGeo.contentLeftMm) && docGeo.contentLeftMm >= 0
+      ? docGeo.contentLeftMm
+      : 14;
+  const safeContentTopMm =
+    Number.isFinite(docGeo.contentTopMm) && docGeo.contentTopMm >= 0
+      ? docGeo.contentTopMm
+      : 14;
+  const safeContentWidthMm =
+    Number.isFinite(docGeo.contentWidthMm) && docGeo.contentWidthMm > 0
+      ? docGeo.contentWidthMm
+      : 182;
+
+  const tableGeo = docGeo.elements?.tableHeadings;
+  const hasValidTableGeo = Boolean(
+    tableGeo &&
+      tableGeo.configured &&
+      Number.isFinite(tableGeo.xMm) &&
+      Number.isFinite(tableGeo.yMm) &&
+      Number.isFinite(tableGeo.widthMm) &&
+      tableGeo.widthMm > 0
+  );
+
+  if (hasValidTableGeo) {
+    const xMm = tableGeo.xMm;
+    const yMm = tableGeo.yMm;
+    const widthMm = tableGeo.widthMm;
+    const offsetXFromContentLeftMm = Number.isFinite(tableGeo.offsetXFromContentLeftMm)
+      ? tableGeo.offsetXFromContentLeftMm
+      : roundMm2(xMm - safeContentLeftMm);
+    const offsetYFromContentTopMm = Number.isFinite(tableGeo.offsetYFromContentTopMm)
+      ? tableGeo.offsetYFromContentTopMm
+      : roundMm2(yMm - safeContentTopMm);
+    return {
+      usedFallback: false,
+      xMm,
+      yMm,
+      widthMm,
+      offsetXFromContentLeftMm,
+      offsetYFromContentTopMm,
+      xPt: Number.isFinite(tableGeo.xPt) ? tableGeo.xPt : mmToPt(xMm),
+      yPt: Number.isFinite(tableGeo.yPt) ? tableGeo.yPt : mmToPt(yMm),
+      widthPt:
+        Number.isFinite(tableGeo.widthPt) && tableGeo.widthPt > 0
+          ? tableGeo.widthPt
+          : mmToPt(widthMm),
+      widthTwips:
+        Number.isFinite(tableGeo.widthTwips) && tableGeo.widthTwips > 0
+          ? tableGeo.widthTwips
+          : Math.max(240, mmToTwips(widthMm)),
+      offsetXFromContentLeftTwips: Number.isFinite(tableGeo.offsetXFromContentLeftTwips)
+        ? Math.max(0, tableGeo.offsetXFromContentLeftTwips)
+        : Math.max(0, mmToTwips(offsetXFromContentLeftMm)),
+    };
+  }
+
+  let maxHeaderBottomMm = safeContentTopMm;
+  for (const key of VISUAL_RECEIPT_HEADER_ANCHOR_KEYS) {
+    const el = docGeo.elements?.[key];
+    if (
+      el &&
+      el.configured &&
+      el.visible &&
+      Number.isFinite(el.yMm) &&
+      Number.isFinite(el.heightMm) &&
+      el.heightMm > 0
+    ) {
+      const elBottom = el.yMm + el.heightMm;
+      if (elBottom > maxHeaderBottomMm) {
+        maxHeaderBottomMm = elBottom;
+      }
+    }
+  }
+
+  let startYMm = maxHeaderBottomMm > safeContentTopMm ? roundMm2(maxHeaderBottomMm + 4) : safeContentTopMm;
+  if (typeof fallbackStartYMm === 'number' && Number.isFinite(fallbackStartYMm)) {
+    startYMm = roundMm2(Math.max(startYMm, fallbackStartYMm));
+  }
+  startYMm = roundMm2(Math.max(safeContentTopMm, startYMm));
+
+  const xMm = safeContentLeftMm;
+  const widthMm = safeContentWidthMm;
+  const offsetYFromContentTopMm = roundMm2(startYMm - safeContentTopMm);
+
+  return {
+    usedFallback: true,
+    xMm,
+    yMm: startYMm,
+    widthMm,
+    offsetXFromContentLeftMm: 0,
+    offsetYFromContentTopMm,
+    xPt: mmToPt(xMm),
+    yPt: mmToPt(startYMm),
+    widthPt: mmToPt(widthMm),
+    widthTwips: Math.max(240, mmToTwips(widthMm)),
+    offsetXFromContentLeftTwips: 0,
+  };
+}
+
+/**
+ * Estimates wrapped line count for a string given an approximate characters-per-line budget.
+ */
+function estimateWrappedTextLines(text: string, charsPerLine: number): number {
+  const safeCpl = Math.max(12, Math.floor(charsPerLine));
+  const normalized = typeof text === 'string' ? text.trim() : '';
+  if (!normalized) return 1;
+  return normalized
+    .split(/\r?\n/)
+    .reduce(
+      (sum, segment) => sum + Math.max(1, Math.ceil(Math.max(1, segment.trim().length) / safeCpl)),
+      0
+    );
+}
+
+/**
+ * Shared estimated height in millimeters for the VOID receipt notice banner
+ * across DOCX and Print Preview visual pagination, accounting for wrapped
+ * title, subtitle, and detail rows (including long voidReason values).
+ */
+export function estimateVoidReceiptBannerHeightMm(
+  notice: VoidReceiptNoticeData | null | undefined,
+  boxWidthMm = 180
+): number {
+  if (!notice) return 0;
+  const safeBoxWidthMm = Number.isFinite(boxWidthMm) && boxWidthMm > 0 ? boxWidthMm : 180;
+  // Horizontal box padding (~4mm per side across Print Preview & DOCX cells)
+  const innerWidthMm = Math.max(30, safeBoxWidthMm - 8);
+  // Calibrated against ~10pt bold uppercase title (~2.1mm/char) and ~8pt body text (~1.55mm/char)
+  const titleCharsPerLine = Math.max(14, Math.floor(innerWidthMm / 2.1));
+  const bodyCharsPerLine = Math.max(18, Math.floor(innerWidthMm / 1.55));
+
+  const titleLines = estimateWrappedTextLines(notice.bannerTitle, titleCharsPerLine);
+  const subtitleLines = estimateWrappedTextLines(notice.subtitle, bodyCharsPerLine);
+  const details = Array.isArray(notice.details) ? notice.details : [];
+  const detailLines = details.reduce(
+    (sum, detail) =>
+      sum + estimateWrappedTextLines(`${detail.label}: ${detail.value}`, bodyCharsPerLine),
+    0
+  );
+
+  // Base vertical padding + inter-section gaps:
+  // ~6mm top/bottom padding, 4.4mm per title line, 3.8mm per subtitle/detail line,
+  // plus divider + row spacing when detail rows are present.
+  const detailsHeightMm =
+    details.length > 0 ? 2.0 + detailLines * 3.8 + details.length * 0.7 : 0;
+  const totalHeightMm = 6.0 + titleLines * 4.4 + subtitleLines * 3.8 + detailsHeightMm;
+  return roundMm2(Math.max(0, totalHeightMm));
+}
+
+/**
+ * Resolves vertical collisions between a fallback VOID receipt body (rendered when
+ * tableHeadings is unconfigured) and configured post-table visual blocks using
+ * horizontal-band collision push-down.
+ *
+ * - Preserves horizontal sibling alignment for side-by-side blocks (e.g. bankDetails +
+ *   financialTotals, or seal + signature).
+ * - Pushes down only bands that actually collide with the receipt body or with a
+ *   previously shifted overlapping block.
+ * - Leaves distant non-colliding blocks (e.g. bottom signatoryLabels) at their exact
+ *   saved Y coordinate instead of applying a uniform page-wide delta.
+ * - Flags `overflowedPage1` only when the receipt body itself exceeds `footerTopLimitMm`
+ *   or when a shifted block is pushed past `footerTopLimitMm`.
+ */
+export function adjustPostTableBlocksForFallbackReceipt<
+  T extends { xMm?: number; yMm: number; widthMm?: number; heightMm: number }
+>(
+  blocks: T[],
+  receiptBottomMm: number,
+  footerTopLimitMm: number
+): { blocks: T[]; overflowedPage1: boolean } {
+  if (!Number.isFinite(receiptBottomMm)) {
+    return { blocks, overflowedPage1: false };
+  }
+  const hasFooterLimit = Number.isFinite(footerTopLimitMm);
+  const receiptOverflowed = hasFooterLimit && receiptBottomMm > footerTopLimitMm + 0.5;
+  if (blocks.length === 0) {
+    return { blocks, overflowedPage1: receiptOverflowed };
+  }
+
+  const minGapMm = 3;
+  const receiptFloorYMm = roundMm2(receiptBottomMm + minGapMm);
+
+  interface IndexedBlock {
+    origIdx: number;
+    block: T;
+    savedYMm: number;
+    wasNonFiniteY: boolean;
+    heightMm: number;
+    hasHorizontalBounds: boolean;
+    xMm: number;
+    widthMm: number;
+  }
+
+  const indexed: IndexedBlock[] = blocks.map((block, origIdx) => {
+    const wasNonFiniteY = !Number.isFinite(block.yMm);
+    const savedYMm = wasNonFiniteY ? receiptFloorYMm : roundMm2(block.yMm);
+    const heightMm =
+      Number.isFinite(block.heightMm) && block.heightMm > 0 ? roundMm2(block.heightMm) : 0;
+    const hasHorizontalBounds =
+      typeof block.xMm === 'number' &&
+      Number.isFinite(block.xMm) &&
+      typeof block.widthMm === 'number' &&
+      Number.isFinite(block.widthMm) &&
+      block.widthMm > 0;
+    return {
+      origIdx,
+      block,
+      savedYMm,
+      wasNonFiniteY,
+      heightMm,
+      hasHorizontalBounds,
+      xMm: hasHorizontalBounds ? (block.xMm as number) : 0,
+      widthMm: hasHorizontalBounds ? (block.widthMm as number) : 0,
+    };
+  });
+
+  const horizontallyDistinct = (a: IndexedBlock, b: IndexedBlock): boolean => {
+    if (!a.hasHorizontalBounds || !b.hasHorizontalBounds) return false;
+    return a.xMm + a.widthMm <= b.xMm + 0.5 || b.xMm + b.widthMm <= a.xMm + 0.5;
+  };
+
+  // Sort top-to-bottom (left-to-right tie-breaker) to form horizontal bands
+  const sorted = [...indexed].sort((a, b) =>
+    a.savedYMm !== b.savedYMm
+      ? a.savedYMm - b.savedYMm
+      : a.xMm !== b.xMm
+      ? a.xMm - b.xMm
+      : a.origIdx - b.origIdx
+  );
+
+  interface HorizontalBand {
+    minSavedYMm: number;
+    members: IndexedBlock[];
+  }
+
+  const used = new Set<number>();
+  const bands: HorizontalBand[] = [];
+
+  for (const entry of sorted) {
+    if (used.has(entry.origIdx)) continue;
+    const members: IndexedBlock[] = [entry];
+    used.add(entry.origIdx);
+
+    let bandMinY = entry.savedYMm;
+    let bandMaxBottom = entry.savedYMm + Math.max(0.1, entry.heightMm);
+
+    for (const candidate of sorted) {
+      if (used.has(candidate.origIdx)) continue;
+      const candTop = candidate.savedYMm;
+      const candBottom = candidate.savedYMm + Math.max(0.1, candidate.heightMm);
+      const overlapsBandY = candTop < bandMaxBottom - 0.1 && candBottom > bandMinY + 0.1;
+      if (!overlapsBandY) continue;
+      // Only merge into the same horizontal band when horizontally distinct from ALL current members
+      if (members.every((member) => horizontallyDistinct(member, candidate))) {
+        members.push(candidate);
+        used.add(candidate.origIdx);
+        bandMinY = Math.min(bandMinY, candTop);
+        bandMaxBottom = Math.max(bandMaxBottom, candBottom);
+      }
+    }
+
+    bands.push({
+      minSavedYMm: Math.min(...members.map((m) => m.savedYMm)),
+      members,
+    });
+  }
+
+  bands.sort((a, b) => a.minSavedYMm - b.minSavedYMm);
+
+  interface PlacedBlockRecord {
+    entry: IndexedBlock;
+    placedYMm: number;
+    shifted: boolean;
+  }
+
+  const placedRecords: PlacedBlockRecord[] = [];
+  const placedByOrigIdx = new Map<number, number>();
+  let anyShiftedOverflowed = false;
+
+  for (const band of bands) {
+    let requiredShiftMm = 0;
+
+    for (const member of band.members) {
+      // 1. Must clear the fallback receipt body
+      if (member.savedYMm < receiptFloorYMm) {
+        requiredShiftMm = Math.max(requiredShiftMm, roundMm2(receiptFloorYMm - member.savedYMm));
+      }
+
+      // 2. Must clear any previously shifted block whose horizontal span overlaps this member
+      for (const prev of placedRecords) {
+        if (!prev.shifted) continue;
+        if (horizontallyDistinct(prev.entry, member)) continue;
+        const prevFloorYMm = roundMm2(prev.placedYMm + prev.entry.heightMm + minGapMm);
+        if (member.savedYMm < prevFloorYMm) {
+          requiredShiftMm = Math.max(requiredShiftMm, roundMm2(prevFloorYMm - member.savedYMm));
+        }
+      }
+    }
+
+    const bandShifted = requiredShiftMm > 0.05;
+    for (const member of band.members) {
+      const placedYMm = bandShifted
+        ? roundMm2(member.savedYMm + requiredShiftMm)
+        : member.savedYMm;
+      const memberShifted = bandShifted || member.wasNonFiniteY;
+      placedByOrigIdx.set(member.origIdx, placedYMm);
+      placedRecords.push({
+        entry: member,
+        placedYMm,
+        shifted: memberShifted,
+      });
+      if (memberShifted && hasFooterLimit && placedYMm + member.heightMm > footerTopLimitMm + 0.5) {
+        anyShiftedOverflowed = true;
+      }
+    }
+  }
+
+  const adjusted = blocks.map((block, origIdx) => {
+    const placedYMm = placedByOrigIdx.get(origIdx);
+    if (placedYMm === undefined || (Number.isFinite(block.yMm) && Math.abs(placedYMm - block.yMm) <= 0.001)) {
+      return block;
+    }
+    return {
+      ...block,
+      yMm: placedYMm,
+    };
+  });
+
+  return {
+    blocks: adjusted,
+    overflowedPage1: receiptOverflowed || anyShiftedOverflowed,
+  };
+}
+
+/**
+ * Defensively formats a payment method enum value for display without crashing on missing values.
+ */
+export function formatPaymentMethodLabel(method: unknown): string {
+  if (typeof method !== 'string') {
+    return '—';
+  }
+  const trimmed = method.trim();
+  if (!trimmed) {
+    return '—';
+  }
+  return trimmed.replace(/_/g, ' ');
+}
+
+/**
+ * Resolves display decimals for receipt monetary values so persisted 4-decimal sub-cent amounts
+ * are never silently rounded away, while standard 2-decimal amounts preserve company precision.
+ */
+export function resolveReceiptDisplayDecimals(
+  amount: string | number | null | undefined,
+  basePrecision = 2
+): number {
+  const safeBase =
+    typeof basePrecision === 'number' && Number.isFinite(basePrecision)
+      ? Math.max(0, Math.min(4, Math.floor(basePrecision)))
+      : 2;
+
+  if (amount === null || amount === undefined) {
+    return safeBase;
+  }
+
+  const raw = typeof amount === 'number' ? (Number.isFinite(amount) ? String(amount) : '') : String(amount);
+  const cleaned = raw.replace(/,/g, '').trim();
+  const dotIdx = cleaned.indexOf('.');
+  if (dotIdx === -1) {
+    return safeBase;
+  }
+
+  const fractionalPart = cleaned.slice(dotIdx + 1).replace(/[^0-9].*$/, '').replace(/0+$/, '');
+  const significantDigits = Math.min(4, fractionalPart.length);
+  return Math.max(safeBase, significantDigits);
+}
+
 export function buildExportFileName(
   doc: ExportableDocumentPayload,
   extension: 'pdf' | 'docx' | 'xlsx' | 'jpg' | 'png' | 'zip',
@@ -2018,7 +2491,8 @@ export function buildExportFileName(
     .replace(/[^a-zA-Z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
   const effectiveDraft = isEffectiveDraftPreview(doc, isDraftPreview);
-  const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : '';
+  const isVoidReceipt = !effectiveDraft && doc.type === 'RECEIPT' && doc.data.status === 'VOID';
+  const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : isVoidReceipt ? '-VOID' : '';
   return `${safeBase || fallback}${suffix}.${extension}`;
 }
 

@@ -260,6 +260,12 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261112000000_employee_expense_claims_reimbursement',
       '20261119000000_employee_work_policy_and_multi_pair_attendance',
       '20261126000000_attendance_auto_checkout_system_generated',
+      '20261206000000_phase1_contra_voucher_enum',
+      '20261206010000_phase1_contra_sequence_backfill',
+      '20261206020000_phase1_bank_account_gl_ledger_mapping',
+      '20261206030000_phase1_critical_integrity_safeguards',
+      '20261206040000_phase2_payment_voucher_enums',
+      '20261206050000_phase2_payment_voucher_schema',
     ]);
   });
 
@@ -288,8 +294,11 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(content).toContain('CREATE TABLE IF NOT EXISTS "CompanySettingsChangeRequest"');
     expect(content).toContain('CREATE TABLE IF NOT EXISTS "DocumentNumberSequence"');
 
-    // 4. Default bank account uniqueness
+    // 4. Default bank account uniqueness + Prisma schema DRIFT GUARD comment (AUDIT-LOW-3)
     expect(content).toContain('"CompanyBankAccount_companyId_default_unique"');
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('CompanyBankAccount_companyId_default_unique');
   });
 
   it('should include version-controlled Phase 2.2 migration (20261105120000_phase2_2_document_sequence_padding)', () => {
@@ -419,6 +428,125 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
     expect(content).not.toMatch(/^\s*(UPDATE|DELETE|DROP|TRUNCATE)\b/im);
   });
+
+  it('should include separate Phase 1 Contra Voucher enum DDL migration (20261206000000_phase1_contra_voucher_enum)', () => {
+    const dir = path.join(migrationsDir, '20261206000000_phase1_contra_voucher_enum');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain(`ALTER TYPE "DocumentNumberType" ADD VALUE IF NOT EXISTS 'CONTRA_VOUCHER';`);
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include idempotent Phase 1 Contra Voucher sequence backfill migration (20261206010000_phase1_contra_sequence_backfill)', () => {
+    const dir = path.join(migrationsDir, '20261206010000_phase1_contra_sequence_backfill');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain('INSERT INTO "DocumentNumberSequence"');
+    expect(content).toContain("'CONTRA_VOUCHER'::\"DocumentNumberType\"");
+    expect(content).toContain('GREATEST("DocumentNumberSequence"."lastNumber", EXCLUDED."lastNumber")');
+    expect(content).toContain('4,');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include additive many-to-one CompanyBankAccount GL ledger mapping migration (20261206020000_phase1_bank_account_gl_ledger_mapping)', () => {
+    const dir = path.join(migrationsDir, '20261206020000_phase1_bank_account_gl_ledger_mapping');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).toContain('ALTER TABLE "CompanyBankAccount"');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "ledgerId" UUID;');
+    expect(content).toContain('CompanyBankAccount_ledgerId_fkey');
+    expect(content).toContain('REFERENCES "AccountLedger"("id")');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).toContain('CREATE INDEX IF NOT EXISTS "CompanyBankAccount_companyId_ledgerId_idx"');
+    expect(content).not.toContain('CREATE UNIQUE INDEX');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include additive Phase 1 critical integrity safeguards migration (20261206030000_phase1_critical_integrity_safeguards)', () => {
+    const dir = path.join(migrationsDir, '20261206030000_phase1_critical_integrity_safeguards');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).toContain('ALTER TABLE "CompanySetting"');
+    expect(content).toContain('ALTER COLUMN "key" TYPE VARCHAR(128);');
+    expect(content).toContain(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "CustomerReceipt_journalEntryId_unique_not_null"'
+    );
+    expect(content).toContain('ON "CustomerReceipt"("journalEntryId")');
+    expect(content).toContain(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "Invoice_journalEntryId_unique_not_null"'
+    );
+    expect(content).toContain('ON "Invoice"("journalEntryId")');
+    expect(content).toContain('WHERE "journalEntryId" IS NOT NULL;');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include additive Phase 2 Payment Voucher enum migration (20261206040000_phase2_payment_voucher_enums)', () => {
+    const dir = path.join(migrationsDir, '20261206040000_phase2_payment_voucher_enums');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("ALTER TYPE \"DocumentNumberType\" ADD VALUE IF NOT EXISTS 'PAYMENT_VOUCHER';");
+    expect(content).toContain('"PaymentLedgerClassification"');
+    expect(content).toContain('"PaymentVoucherCategory"');
+    expect(content).toContain('"PaymentVoucherStatus"');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include additive Phase 2 Payment Voucher schema migration (20261206050000_phase2_payment_voucher_schema)', () => {
+    const dir = path.join(migrationsDir, '20261206050000_phase2_payment_voucher_schema');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "paymentClassification" "PaymentLedgerClassification";');
+    expect(content).toContain('CREATE TABLE IF NOT EXISTS "PaymentVoucher"');
+    expect(content).toContain('PaymentVoucher_journalEntryId_unique_not_null');
+    expect(content).toContain('PaymentVoucher_reversalJournalEntryId_unique_not_null');
+    expect(content).toContain('PaymentVoucher_amount_positive_chk');
+    expect(content).toContain('PaymentVoucher_settlement_nonneg_chk');
+    expect(content).toContain('PaymentVoucher_excess_nonneg_chk');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(DELETE|DROP|TRUNCATE)\b/im);
+
+    // Ensure prisma/schema.prisma DRIFT GUARD comments document the exact same SQL constraint names
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('PaymentVoucher_amount_positive_chk');
+    expect(schemaContent).toContain('PaymentVoucher_settlement_nonneg_chk');
+    expect(schemaContent).toContain('PaymentVoucher_excess_nonneg_chk');
+  });
 });
+
 
 

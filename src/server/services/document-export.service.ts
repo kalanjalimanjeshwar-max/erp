@@ -9,9 +9,12 @@ import {
   AuthUser,
   CompanyBankAccountItem,
   CompanyProfile,
+  CustomerReceiptItem,
   DocumentCopyLabel,
   DocumentPrintLayoutConfig,
   DocumentPrintType,
+  PaymentMethod,
+  ReceiptStatus,
   VisualElementKey,
   VisualTextFontFamily,
   VisualTextFontWeight,
@@ -43,6 +46,9 @@ import {
   shouldDisplayPaymentQr,
 } from '../../shared/export/docx-builder.js';
 import {
+  adjustPostTableBlocksForFallbackReceipt,
+  buildVoidReceiptNotice,
+  formatPaymentMethodLabel,
   hasFrozenHistoricalSnapshot,
   isAuthoritativeBankDetailsVisible,
   isAuthoritativePaymentQrVisible,
@@ -55,7 +61,9 @@ import {
   resolveIndependentColumnRowYMm,
   resolveInvoiceTableColumnValues,
   resolvePostTableVisualPlacement,
+  resolveReceiptDisplayDecimals,
   resolveTableColumnDataText,
+  resolveVisualReceiptBodyGeometry,
 } from '../../shared/export/document-branding.js';
 import { DocumentBrandingSnapshot } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
@@ -63,7 +71,94 @@ import { CompanyService } from './company.service.js';
 import { CompanyBankAccountService } from './company-bank-account.service.js';
 import { PermissionService } from './permission.service.js';
 import { AuditService } from './audit.service.js';
+import { Decimal } from '../accounting/decimal-math.js';
 import { prisma } from '../db/client.js';
+
+type PersistedDecimalValue = Decimal | string | number | { toString(): string };
+
+function createIncompleteReceiptExportError(): Error {
+  const err = new Error('Persisted receipt record is incomplete and cannot be exported.');
+  (err as { statusCode?: number }).statusCode = 500;
+  return err;
+}
+
+function formatRequiredPersistedReceiptDecimal(
+  value: PersistedDecimalValue | null | undefined
+): string {
+  if (value === null || value === undefined) {
+    throw createIncompleteReceiptExportError();
+  }
+  const raw =
+    typeof value === 'string'
+      ? value.trim()
+      : typeof value === 'number'
+      ? Number.isFinite(value)
+        ? String(value)
+        : ''
+      : value instanceof Decimal
+      ? value.toString()
+      : typeof value.toString === 'function'
+      ? value.toString().trim()
+      : '';
+  if (!raw) {
+    throw createIncompleteReceiptExportError();
+  }
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(raw);
+  } catch {
+    throw createIncompleteReceiptExportError();
+  }
+  if (!parsed.isFinite()) {
+    throw createIncompleteReceiptExportError();
+  }
+  return parsed.toFixed(4);
+}
+
+const PERMITTED_RECEIPT_EXPORT_STATUSES: ReadonlySet<string> = new Set<ReceiptStatus>([
+  'POSTED',
+  'VOID',
+]);
+
+interface PersistedReceiptAllocationRow {
+  id: string;
+  receiptId: string;
+  invoiceId: string;
+  allocatedAmount: PersistedDecimalValue;
+  invoice?: {
+    invoiceNumber?: string | null;
+    total?: PersistedDecimalValue | null;
+  } | null;
+}
+
+interface PersistedReceiptRecord {
+  id: string;
+  companyId: string;
+  receiptNumber?: string | null;
+  receiptDate?: Date | string | null;
+  customerId?: string | null;
+  amount?: PersistedDecimalValue | null;
+  allocatedTotal?: PersistedDecimalValue | null;
+  unallocatedAmount?: PersistedDecimalValue | null;
+  paymentMethod?: PaymentMethod | null;
+  referenceNumber?: string | null;
+  receivingLedgerId?: string | null;
+  receivableLedgerId?: string | null;
+  journalEntryId?: string | null;
+  status?: string | null;
+  notes?: string | null;
+  voidedAt?: Date | string | null;
+  voidReason?: string | null;
+  createdAt?: Date | string | null;
+  company?: { currency?: string | null } | null;
+  customer?: { name?: string | null } | null;
+  receivingLedger?: { name?: string | null } | null;
+  receivableLedger?: { name?: string | null } | null;
+  createdByUser?: { fullName?: string | null } | null;
+  voidedByUser?: { fullName?: string | null } | null;
+  journalEntry?: { voucherNumber?: string | null } | null;
+  allocations?: PersistedReceiptAllocationRow[] | null;
+}
 
 export interface ExportDocumentRequest {
   document: ExportableDocumentPayload;
@@ -309,8 +404,123 @@ export class DocumentExportService {
   }
 
   /**
+   * Builds a strictly server-authoritative CustomerReceiptItem exclusively from a persisted
+   * Prisma CustomerReceipt record (ignoring all untrusted client-supplied receipt fields).
+   */
+  private static hydrateAuthoritativeReceipt(
+    record: PersistedReceiptRecord
+  ): CustomerReceiptItem {
+    const receiptDateStr =
+      record.receiptDate instanceof Date
+        ? record.receiptDate.toISOString().split('T')[0]
+        : typeof record.receiptDate === 'string' && record.receiptDate.trim()
+        ? record.receiptDate.trim().split('T')[0]
+        : '';
+
+    const customerName =
+      typeof record.customer?.name === 'string' ? record.customer.name.trim() : '';
+
+    if (
+      !record.id ||
+      !record.companyId ||
+      !record.receiptNumber ||
+      !receiptDateStr ||
+      !record.customerId ||
+      !customerName ||
+      !record.paymentMethod ||
+      !record.receivingLedgerId ||
+      !record.receivableLedgerId ||
+      !record.status
+    ) {
+      throw createIncompleteReceiptExportError();
+    }
+
+    const amount = formatRequiredPersistedReceiptDecimal(record.amount);
+    const allocatedTotal = formatRequiredPersistedReceiptDecimal(record.allocatedTotal);
+    const unallocatedAmount = formatRequiredPersistedReceiptDecimal(record.unallocatedAmount);
+
+    const createdAtStr =
+      record.createdAt instanceof Date
+        ? Number.isNaN(record.createdAt.getTime())
+          ? ''
+          : record.createdAt.toISOString()
+        : typeof record.createdAt === 'string'
+        ? record.createdAt
+        : '';
+
+    const voidedAtStr =
+      record.voidedAt instanceof Date
+        ? Number.isNaN(record.voidedAt.getTime())
+          ? null
+          : record.voidedAt.toISOString()
+        : typeof record.voidedAt === 'string'
+        ? record.voidedAt
+        : null;
+
+    if (record.allocations !== undefined && !Array.isArray(record.allocations)) {
+      throw createIncompleteReceiptExportError();
+    }
+
+    const allocations = Array.isArray(record.allocations)
+      ? record.allocations.map((a) => {
+          const invoiceNumber =
+            typeof a.invoice?.invoiceNumber === 'string' ? a.invoice.invoiceNumber.trim() : '';
+          const allocId = typeof a.id === 'string' ? a.id.trim() : '';
+          const invoiceId = typeof a.invoiceId === 'string' ? a.invoiceId.trim() : '';
+          if (!allocId || !invoiceId || !invoiceNumber) {
+            throw createIncompleteReceiptExportError();
+          }
+          return {
+            id: allocId,
+            receiptId:
+              typeof a.receiptId === 'string' && a.receiptId.trim() ? a.receiptId.trim() : record.id,
+            invoiceId,
+            invoiceNumber,
+            invoiceTotal: formatRequiredPersistedReceiptDecimal(a.invoice?.total),
+            allocatedAmount: formatRequiredPersistedReceiptDecimal(a.allocatedAmount),
+          };
+        })
+      : [];
+
+    const persistedCurrency =
+      typeof record.company?.currency === 'string' && record.company.currency.trim()
+        ? record.company.currency.trim().toUpperCase()
+        : undefined;
+
+    return {
+      id: record.id,
+      companyId: record.companyId,
+      receiptNumber: record.receiptNumber,
+      receiptDate: receiptDateStr,
+      customerId: record.customerId,
+      customerName,
+      currency: persistedCurrency,
+      amount,
+      allocatedTotal,
+      unallocatedAmount,
+      paymentMethod: record.paymentMethod,
+      referenceNumber: record.referenceNumber ?? null,
+      receivingLedgerId: record.receivingLedgerId,
+      receivingLedgerName: record.receivingLedger?.name ?? null,
+      receivableLedgerId: record.receivableLedgerId,
+      receivableLedgerName: record.receivableLedger?.name ?? null,
+      journalEntryId: record.journalEntryId ?? null,
+      journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
+      status: record.status as ReceiptStatus,
+      notes: record.notes ?? null,
+      voidedAt: voidedAtStr,
+      voidedByUserName: record.voidedByUser?.fullName ?? null,
+      voidReason: record.voidReason ?? null,
+      createdByUserName: record.createdByUser?.fullName ?? null,
+      createdAt: createdAtStr,
+      allocations,
+    };
+  }
+
+  /**
    * Resolves authoritative document existence, tenant ownership, status, invoice balanceDue,
-   * and historical branding snapshot strictly from server-side records scoped to `actor.companyId`.
+   * full persisted CustomerReceipt payload (for RECEIPT), and historical branding snapshot
+   * strictly from server-side records scoped to `actor.companyId`.
    *
    * Security invariants (B1 + Round 6/7 M1, M3, D1-2, D2-1, D2-2, D2-3):
    * - Strictly validates boolean flags (`isDesignerSample`, `isDraftPreview`) and raw document ID
@@ -320,6 +530,9 @@ export class DocumentExportService {
    * - Never allows `isDraftPreview === true` alone to authorize a no-ID export.
    * - Enforces `[docType]:VIEW` on all persisted document exports (COMPANY:EDIT alone never
    *   grants access to persisted documents).
+   * - For RECEIPT, loads the complete persisted CustomerReceipt + relations from Prisma, validates
+   *   existence (404), tenant ownership (403 without leaking cross-tenant fields), and permitted
+   *   status, and discards all untrusted client-supplied financial and identity fields.
    * - Loads authoritative `status` and (for INVOICE) exact Decimal `balanceDue` from Prisma in
    *   BOTH production and test mode; never falls back to client `balanceDue` when DB omits it.
    * - Rejects cross-tenant document requests (403) and nonexistent document IDs (404).
@@ -334,6 +547,7 @@ export class DocumentExportService {
     effectiveIsDraftPreview: boolean;
     authoritativeStatus: string;
     authoritativeBalanceDue?: string | null;
+    authoritativeReceiptData?: CustomerReceiptItem;
     snapshot: DocumentBrandingSnapshot | null;
   }> {
     const rawData = docPayload.data as {
@@ -415,67 +629,118 @@ export class DocumentExportService {
     // Persisted document exports always enforce document-specific VIEW permission (D2-3).
     await this.assertCanExportDocument(actor, docPayload.type);
 
-    if (!isTestEnv && rawData.companyId && rawData.companyId !== actor.companyId) {
+    if (
+      docPayload.type !== 'RECEIPT' &&
+      !isTestEnv &&
+      rawData.companyId &&
+      rawData.companyId !== actor.companyId
+    ) {
       const err = new Error('Access denied: Document belongs to another company.');
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
 
-    const modelDelegate =
-      docPayload.type === 'INVOICE'
-        ? prisma?.invoice
-        : docPayload.type === 'QUOTATION'
-        ? prisma?.quotation
-        : prisma?.customerReceipt;
-    const findUniqueFn = modelDelegate?.findUnique;
-    const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
-
     let authoritativeStatus: string = rawData.status || (docPayload.type === 'RECEIPT' ? 'POSTED' : 'ISSUED');
     let authoritativeBalanceDue: string | null | undefined = undefined;
+    let authoritativeReceiptData: CustomerReceiptItem | undefined = undefined;
     // Persisted documents with non-DRAFT status must never gain draft-preview privileges.
     let effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
 
-    if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
-      const selectFields =
-        docPayload.type === 'INVOICE'
-          ? { id: true, companyId: true, status: true, balanceDue: true }
-          : { id: true, companyId: true, status: true };
+    if (docPayload.type === 'RECEIPT') {
+      if (typeof prisma?.customerReceipt?.findUnique !== 'function') {
+        const err = new Error('Receipt data store is unavailable.');
+        (err as { statusCode?: number }).statusCode = 500;
+        throw err;
+      }
 
-      const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
-        id: string;
-        companyId: string;
-        status: string;
-        balanceDue?: unknown;
-      } | null>)({
+      const dbReceipt = (await prisma.customerReceipt.findUnique({
         where: { id: docId },
-        select: selectFields,
-      })) as { id: string; companyId: string; status: string; balanceDue?: unknown } | null;
+        include: {
+          company: { select: { currency: true } },
+          customer: { select: { name: true } },
+          receivingLedger: { select: { name: true } },
+          receivableLedger: { select: { name: true } },
+          createdByUser: { select: { fullName: true } },
+          voidedByUser: { select: { fullName: true } },
+          journalEntry: { select: { voucherNumber: true } },
+          allocations: {
+            orderBy: { createdAt: 'asc' },
+            include: {
+              invoice: { select: { invoiceNumber: true, total: true } },
+            },
+          },
+        },
+      })) as PersistedReceiptRecord | null;
 
-      if (dbRecord === null || (!isTestEnv && !dbRecord)) {
-        const err = new Error(`${docPayload.type} document not found.`);
+      if (!dbReceipt) {
+        const err = new Error('RECEIPT document not found.');
         (err as { statusCode?: number }).statusCode = 404;
         throw err;
       }
-      if (dbRecord) {
-        if (dbRecord.companyId !== actor.companyId) {
-          const err = new Error('Access denied: Document belongs to another company.');
-          (err as { statusCode?: number }).statusCode = 403;
+
+      if (dbReceipt.companyId !== actor.companyId) {
+        const err = new Error('Access denied: Document belongs to another company.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+
+      if (!dbReceipt.status || !PERMITTED_RECEIPT_EXPORT_STATUSES.has(dbReceipt.status)) {
+        const err = new Error('Receipt status is not permitted for document export.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      authoritativeReceiptData = this.hydrateAuthoritativeReceipt(dbReceipt);
+      authoritativeStatus = authoritativeReceiptData.status;
+      effectiveIsDraftPreview = false;
+    } else {
+      const modelDelegate =
+        docPayload.type === 'INVOICE' ? prisma?.invoice : prisma?.quotation;
+      const findUniqueFn = modelDelegate?.findUnique;
+      const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
+
+      if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
+        const selectFields =
+          docPayload.type === 'INVOICE'
+            ? { id: true, companyId: true, status: true, balanceDue: true }
+            : { id: true, companyId: true, status: true };
+
+        const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
+          id: string;
+          companyId: string;
+          status: string;
+          balanceDue?: unknown;
+        } | null>)({
+          where: { id: docId },
+          select: selectFields,
+        })) as { id: string; companyId: string; status: string; balanceDue?: unknown } | null;
+
+        if (dbRecord === null || (!isTestEnv && !dbRecord)) {
+          const err = new Error(`${docPayload.type} document not found.`);
+          (err as { statusCode?: number }).statusCode = 404;
           throw err;
         }
+        if (dbRecord) {
+          if (dbRecord.companyId !== actor.companyId) {
+            const err = new Error('Access denied: Document belongs to another company.');
+            (err as { statusCode?: number }).statusCode = 403;
+            throw err;
+          }
 
-        authoritativeStatus = dbRecord.status;
-        // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
-        effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+          authoritativeStatus = dbRecord.status;
+          // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
+          effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
 
-        // M1 + M3-A: Always overwrite persisted invoice balanceDue with exact authoritative DB
-        // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
-        // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
-        // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
-        if (docPayload.type === 'INVOICE') {
-          authoritativeBalanceDue =
-            dbRecord.balanceDue !== undefined
-              ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
-              : null;
+          // M1 + M3-A: Always overwrite persisted invoice balanceDue with exact authoritative DB
+          // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
+          // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
+          // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
+          if (docPayload.type === 'INVOICE') {
+            authoritativeBalanceDue =
+              dbRecord.balanceDue !== undefined
+                ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
+                : null;
+          }
         }
       }
     }
@@ -555,6 +820,7 @@ export class DocumentExportService {
       effectiveIsDraftPreview,
       authoritativeStatus,
       authoritativeBalanceDue,
+      authoritativeReceiptData,
       snapshot: serverSnapshot,
     };
   }
@@ -600,6 +866,7 @@ export class DocumentExportService {
       effectiveIsDraftPreview,
       authoritativeStatus,
       authoritativeBalanceDue,
+      authoritativeReceiptData,
       snapshot,
     } = await this.resolveAuthoritativeDocumentState(
       actor,
@@ -617,21 +884,78 @@ export class DocumentExportService {
         docPayload.type
       );
 
+    let resolvedReceiptData = authoritativeReceiptData;
+    if (docPayload.type === 'RECEIPT' && resolvedReceiptData) {
+      const resolvedReceiptCurrency =
+        resolvedReceiptData.currency?.trim() ||
+        companyProfile?.currency?.trim() ||
+        rawCompanyProfile?.currency?.trim() ||
+        '';
+      if (!resolvedReceiptCurrency) {
+        throw createIncompleteReceiptExportError();
+      }
+      resolvedReceiptData = {
+        ...resolvedReceiptData,
+        currency: resolvedReceiptCurrency.toUpperCase(),
+      };
+    }
+
     const authoritativeLayout = resolveEffectivePrintLayout(
       docPayload.type,
       companyProfile,
       undefined
     );
     const allowDesignerBankOverride = request.isDesignerSample === true && !snapshot;
+    const isPersistedReceiptExport =
+      docPayload.type === 'RECEIPT' && Boolean(resolvedReceiptData);
 
-    // W5 + Audit Round 4 Fix 1:
+    const safeReceiptPresentationOverride = request.layoutOverride
+      ? {
+          ...(typeof request.layoutOverride.paperSize === 'string' &&
+          Object.prototype.hasOwnProperty.call(
+            PAPER_DIMENSIONS_MM,
+            request.layoutOverride.paperSize
+          )
+            ? { paperSize: request.layoutOverride.paperSize }
+            : {}),
+          ...(request.layoutOverride.orientation === 'portrait' ||
+          request.layoutOverride.orientation === 'landscape'
+            ? { orientation: request.layoutOverride.orientation }
+            : {}),
+          ...(request.layoutOverride.language === 'EN' ||
+          request.layoutOverride.language === 'KN' ||
+          request.layoutOverride.language === 'EN_KN'
+            ? { language: request.layoutOverride.language }
+            : {}),
+        }
+      : {};
+
+    // W5 + Audit Round 4 Fix 1 + Phase 1 F-04:
+    // - Persisted RECEIPT exports always use server-authoritative layout (snapshot or company print
+    //   settings), allowing only validated presentation overrides (paperSize, orientation, language)
+    //   while preventing client spoofing of titles/headers/footers/terms/signatory/elements/totals.
     // - Issued document snapshots freeze historical bank details settings against layoutOverride.
     // - When no persisted snapshot exists (legacy issued docs or drafts), bank-details visibility,
     //   label, and position MUST be derived from authoritative server-side company print settings.
     // - Only the explicit, authorized Print Settings designer sample flow (`isDesignerSample === true`,
     //   verified as SUPER_ADMIN or COMPANY:EDIT with no docId and no client bank snapshot) may preview
     //   uncommitted bank-details layout overrides.
-    const baseLayout: DocumentPrintLayoutConfig = snapshotLayout
+    const trustedReceiptLayout = snapshotLayout ?? authoritativeLayout;
+    const baseLayout: DocumentPrintLayoutConfig = isPersistedReceiptExport
+      ? {
+          ...trustedReceiptLayout,
+          ...safeReceiptPresentationOverride,
+          showTotalsSummary: trustedReceiptLayout.showTotalsSummary,
+          showBankDetails: trustedReceiptLayout.showBankDetails,
+          bankDetailsLabel: trustedReceiptLayout.bankDetailsLabel,
+          bankDetailsPosition: trustedReceiptLayout.bankDetailsPosition,
+          showPaymentQr: trustedReceiptLayout.showPaymentQr,
+          paymentQrLabel: trustedReceiptLayout.paymentQrLabel,
+          paymentQrSize: trustedReceiptLayout.paymentQrSize,
+          paymentQrPosition: trustedReceiptLayout.paymentQrPosition,
+          elements: trustedReceiptLayout.elements,
+        }
+      : snapshotLayout
       ? {
           ...snapshotLayout,
           ...(request.layoutOverride
@@ -735,20 +1059,32 @@ export class DocumentExportService {
       paymentQrUrl: authoritativePaymentQrUrl || '',
     };
 
-    // Strip any untrusted client brandingSnapshot and attach ONLY server-authoritative id, status,
-    // exact Decimal balanceDue (for persisted invoices), and snapshot.
-    const sanitizedDocPayload: ExportableDocumentPayload = {
-      ...docPayload,
-      data: {
-        ...docPayload.data,
-        id: normalizedDocId,
-        status: authoritativeStatus,
-        ...(docPayload.type === 'INVOICE' && authoritativeBalanceDue !== undefined
-          ? { balanceDue: authoritativeBalanceDue }
-          : {}),
-        brandingSnapshot: snapshot ?? undefined,
-      },
-    } as ExportableDocumentPayload;
+    // Strip any untrusted client brandingSnapshot and attach ONLY server-authoritative data:
+    // - For persisted RECEIPT exports, rebuild the payload strictly from the persisted Prisma record,
+    //   ignoring all untrusted client-supplied financial and identity fields.
+    // - For INVOICE and QUOTATION exports, preserve existing behavior with server-authoritative id,
+    //   status, exact Decimal balanceDue (for persisted invoices), and snapshot.
+    const sanitizedDocPayload: ExportableDocumentPayload =
+      docPayload.type === 'RECEIPT' && resolvedReceiptData
+        ? {
+            type: 'RECEIPT',
+            data: {
+              ...resolvedReceiptData,
+              brandingSnapshot: snapshot ?? undefined,
+            },
+          }
+        : ({
+            ...docPayload,
+            data: {
+              ...docPayload.data,
+              id: normalizedDocId,
+              status: authoritativeStatus,
+              ...(docPayload.type === 'INVOICE' && authoritativeBalanceDue !== undefined
+                ? { balanceDue: authoritativeBalanceDue }
+                : {}),
+              brandingSnapshot: snapshot ?? undefined,
+            },
+          } as ExportableDocumentPayload);
 
     // Authoritative Payment QR gate (Round 3 Fix D + Round 5 Fix D1/D2):
     // - Never let request.includePaymentQr=true bypass authoritative showPaymentQr=false,
@@ -838,11 +1174,11 @@ export class DocumentExportService {
 
     const docId = normalizedDocId || 'unsaved-preview';
     const docNumber =
-      docPayload.type === 'QUOTATION'
-        ? docPayload.data.quotationNumber
-        : docPayload.type === 'INVOICE'
-        ? docPayload.data.invoiceNumber
-        : docPayload.data.receiptNumber;
+      sanitizedDocPayload.type === 'QUOTATION'
+        ? sanitizedDocPayload.data.quotationNumber
+        : sanitizedDocPayload.type === 'INVOICE'
+        ? sanitizedDocPayload.data.invoiceNumber
+        : sanitizedDocPayload.data.receiptNumber;
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -1084,9 +1420,14 @@ export class DocumentExportService {
       companyProfile?.currency || 'INR'
     );
 
+    const voidReceiptNotice = buildVoidReceiptNotice(docPayload, timezone);
+
     const fmt = (amount: string | number | null | undefined) =>
       formatMoney(amount, documentCurrency, {
-        decimals: roundingPrecision,
+        decimals:
+          docType === 'RECEIPT'
+            ? resolveReceiptDisplayDecimals(amount, roundingPrecision)
+            : roundingPrecision,
         displayMode: layout.currencyDisplayMode,
       });
 
@@ -1230,16 +1571,18 @@ export class DocumentExportService {
 
     const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
 
-    // Optional top header bar (or explicit ORIGINAL / DUPLICATE copy label)
-    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
+    // Optional top header bar (or explicit ORIGINAL / DUPLICATE copy label / VOID RECEIPT notice)
+    if (layout.headerText || effectiveDraftPreview || voidReceiptNotice || resolvedCopyLabel) {
       const topParts = [
         layout.headerText || null,
         effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+        voidReceiptNotice ? 'VOID RECEIPT' : null,
         resolvedCopyLabel ||
-          (layout.headerText || effectiveDraftPreview
+          (layout.headerText || effectiveDraftPreview || voidReceiptNotice
             ? getDocumentLabel('originalForRecipient', layout.language).primary
             : null),
       ].filter(Boolean);
+      const topStripColor = voidReceiptNotice ? '#b91c1c' : '#64748b';
       if (useVisual) {
         // Render in the top margin strip so Page-1 Designer yMm coordinates are never distorted
         const stripY = Math.max(4, margins.top - 12);
@@ -1248,20 +1591,22 @@ export class DocumentExportService {
         writeMixedText(topParts.join('  |  '), contentLeft, stripY, {
           width: contentWidth,
           fontSize: 7.5,
-          color: '#64748b',
+          bold: Boolean(voidReceiptNotice),
+          color: topStripColor,
         });
         doc.page.margins.top = savedTop;
       } else {
         cursorY = writeMixedText(topParts.join('  |  '), contentLeft, cursorY, {
           width: contentWidth,
           fontSize: 7.5,
-          color: '#64748b',
+          bold: Boolean(voidReceiptNotice),
+          color: topStripColor,
         });
         cursorY += 3;
         doc
           .moveTo(contentLeft, cursorY)
           .lineTo(contentRight, cursorY)
-          .strokeColor('#cbd5e1')
+          .strokeColor(voidReceiptNotice ? '#fca5a5' : '#cbd5e1')
           .lineWidth(0.5)
           .stroke();
         cursorY += 6;
@@ -1512,7 +1857,11 @@ export class DocumentExportService {
       }
     }
 
-    const headerBottomPt = Math.max(logoBottomY, nameBottomY, leftY, rightY, docNumBottomY);
+    const headerBottomCandidates = [logoBottomY, nameBottomY, leftY, rightY, docNumBottomY].filter(
+      (v) => Number.isFinite(v)
+    );
+    const headerBottomPt =
+      headerBottomCandidates.length > 0 ? Math.max(...headerBottomCandidates) : margins.top;
     if (!useVisual) {
       cursorY = headerBottomPt + 5;
       doc
@@ -1611,7 +1960,7 @@ export class DocumentExportService {
         ? docPayload.data.invoiceDate
         : docPayload.data.receiptDate;
 
-    const metaRows: Array<{ label: string; value: string }> = [];
+    const metaRows: Array<{ label: string; value: string; valueColor?: string }> = [];
     if (layout.numberPlacement === 'meta-grid' && docNumVisible) {
       metaRows.push({
         label: formatLabelText(docNumberLabelKey, layout.language),
@@ -1632,7 +1981,7 @@ export class DocumentExportService {
     } else {
       metaRows.push({
         label: formatLabelText('paymentMethod', layout.language),
-        value: docPayload.data.paymentMethod.replace(/_/g, ' '),
+        value: formatPaymentMethodLabel(docPayload.data.paymentMethod),
       });
       if (docPayload.data.referenceNumber) {
         metaRows.push({
@@ -1643,7 +1992,11 @@ export class DocumentExportService {
     }
     metaRows.push(
       { label: formatLabelText('currency', layout.language), value: documentCurrency },
-      { label: formatLabelText('status', layout.language), value: docPayload.data.status }
+      {
+        label: formatLabelText('status', layout.language),
+        value: docPayload.data.status,
+        valueColor: voidReceiptNotice ? '#b91c1c' : undefined,
+      }
     );
 
     const innerPad = 7;
@@ -1716,11 +2069,11 @@ export class DocumentExportService {
             width: Math.max(24, datesBoxW - innerPad * 2),
             align: 'center',
             fontSize: datesTypo.fontSizePt,
-            bold: datesTypo.bold,
+            bold: datesTypo.bold || Boolean(row.valueColor),
             fontFamily: datesTypo.fontFamily,
             lineGap: datesTypo.lineGap,
             characterSpacing: datesTypo.letterSpacing,
-            color: '#0f172a',
+            color: row.valueColor || '#0f172a',
           });
         } else {
           writeMixedText(`${row.label}:`, datesBoxX + innerPad, my, {
@@ -1741,7 +2094,7 @@ export class DocumentExportService {
             fontFamily: datesTypo.fontFamily,
             lineGap: datesTypo.lineGap,
             characterSpacing: datesTypo.letterSpacing,
-            color: '#0f172a',
+            color: row.valueColor || '#0f172a',
           });
         }
         my += metaRowStep;
@@ -1752,13 +2105,39 @@ export class DocumentExportService {
     // Line Items Table (Quotation / Invoice) or Receipt Summary
     const thTypo = typoFor('tableHeadings');
     const tableConfigured = !useVisual || tableHeadingsGeo.configured;
+    const useReceiptVisualFallback =
+      useVisual && docPayload.type === 'RECEIPT' && !tableConfigured && Boolean(voidReceiptNotice);
     const tableHeadingsVisible = !useVisual || (tableHeadingsGeo.configured && tableHeadingsGeo.visible);
-    const tableX = useVisual ? tableHeadingsGeo.xPt : contentLeft;
-    const tableW = useVisual ? tableHeadingsGeo.widthPt : contentWidth;
+    const measuredVisualPreTableBottomPt = Math.max(
+      Number.isFinite(headerBottomPt) ? headerBottomPt : margins.top,
+      customerVisible && Number.isFinite(customerEndY) ? customerEndY : 0,
+      datesVisible && Number.isFinite(datesEndY) ? datesEndY : 0
+    );
+    const receiptVisualBodyGeo =
+      useVisual && docPayload.type === 'RECEIPT'
+        ? resolveVisualReceiptBodyGeometry(
+            docGeo,
+            measuredVisualPreTableBottomPt / MM_TO_PT + 3
+          )
+        : null;
+    const tableX = useVisual
+      ? useReceiptVisualFallback && receiptVisualBodyGeo
+        ? receiptVisualBodyGeo.xPt
+        : tableHeadingsGeo.xPt
+      : contentLeft;
+    const tableW = useVisual
+      ? useReceiptVisualFallback && receiptVisualBodyGeo
+        ? receiptVisualBodyGeo.widthPt
+        : tableHeadingsGeo.widthPt
+      : contentWidth;
 
     if (useVisual) {
       // ZERO AUTOMATIC REPOSITIONING: Table starts at exact saved tableHeadings.yPt
-      cursorY = tableConfigured ? tableHeadingsGeo.yPt : headerBottomPt + 6;
+      cursorY = tableConfigured
+        ? tableHeadingsGeo.yPt
+        : useReceiptVisualFallback && receiptVisualBodyGeo
+        ? receiptVisualBodyGeo.yPt
+        : measuredVisualPreTableBottomPt + 6;
     } else {
       cursorY = boxStartY + legacyBoxH + (legacyBoxH > 0 ? 10 : 4);
     }
@@ -1966,23 +2345,228 @@ export class DocumentExportService {
 
         cursorY += rowH;
       });
-    } else if (tableConfigured && docPayload.type === 'RECEIPT') {
-      // Receipt Amount Banner
-      doc.roundedRect(tableX, cursorY, tableW, 32, 4).fillAndStroke('#f8fafc', '#cbd5e1');
-      writeMixedText(formatLabelText('amountReceived', layout.language), tableX + 10, cursorY + 10, {
-        width: tableW * 0.5,
+    } else if (docPayload.type === 'RECEIPT' && (tableConfigured || Boolean(voidReceiptNotice))) {
+      // 1. Prominent VOID RECEIPT banner when status is VOID
+      if (voidReceiptNotice) {
+        const bannerPadX = 10;
+        const bannerPadY = 7;
+        const innerBannerW = Math.max(40, tableW - bannerPadX * 2);
+        const titleH = measureMixedHeight(voidReceiptNotice.bannerTitle, innerBannerW, 10.5, true);
+        const subH = measureMixedHeight(voidReceiptNotice.subtitle, innerBannerW, 8, false);
+        const detailLines = voidReceiptNotice.details.map((d) => `${d.label}: ${d.value}`);
+        let detailsH = 0;
+        for (const dl of detailLines) {
+          detailsH += measureMixedHeight(dl, innerBannerW, 8, false) + 2;
+        }
+        const bannerH =
+          bannerPadY * 2 + titleH + 3 + subH + (detailsH > 0 ? 4 + detailsH : 0);
+
+        if (cursorY + bannerH > bottomLimit) {
+          cursorY = startContinuationPage();
+        }
+
+        doc
+          .roundedRect(tableX, cursorY, tableW, bannerH, 4)
+          .fillAndStroke('#fef2f2', '#dc2626');
+
+        let by = cursorY + bannerPadY;
+        by = writeMixedText(voidReceiptNotice.bannerTitle, tableX + bannerPadX, by, {
+          width: innerBannerW,
+          fontSize: 10.5,
+          bold: true,
+          color: '#991b1b',
+        });
+        by += 2;
+        by = writeMixedText(voidReceiptNotice.subtitle, tableX + bannerPadX, by, {
+          width: innerBannerW,
+          fontSize: 8,
+          color: '#7f1d1d',
+        });
+        if (detailLines.length > 0) {
+          by += 3;
+          for (const dl of detailLines) {
+            by = writeMixedText(dl, tableX + bannerPadX, by, {
+              width: innerBannerW,
+              fontSize: 8,
+              color: '#7f1d1d',
+            });
+            by += 1.5;
+          }
+        }
+        cursorY += bannerH + 8;
+      }
+
+      // 2. Receipt Amount Banner (includes authoritative receivingLedgerName when present)
+      const ledgerLabel =
+        typeof docPayload.data.receivingLedgerName === 'string' &&
+        docPayload.data.receivingLedgerName.trim()
+          ? docPayload.data.receivingLedgerName.trim()
+          : '';
+      const amountBannerH = ledgerLabel ? 42 : 32;
+      if (cursorY + amountBannerH > bottomLimit) {
+        cursorY = startContinuationPage();
+      }
+      doc
+        .roundedRect(tableX, cursorY, tableW, amountBannerH, 4)
+        .fillAndStroke(
+          voidReceiptNotice ? '#fff1f2' : '#f8fafc',
+          voidReceiptNotice ? '#fca5a5' : '#cbd5e1'
+        );
+
+      const amountHeading = voidReceiptNotice
+        ? `${formatLabelText('amountReceived', layout.language)} (VOID)`
+        : formatLabelText('amountReceived', layout.language);
+      writeMixedText(amountHeading, tableX + 10, cursorY + 8, {
+        width: tableW * 0.56,
         fontSize: 9.5,
         bold: true,
-        color: '#475569',
+        color: voidReceiptNotice ? '#991b1b' : '#475569',
       });
-      writeMixedText(fmt(docPayload.data.amount), tableX + tableW * 0.5, cursorY + 9, {
-        width: tableW * 0.5 - 10,
-        align: 'right',
-        fontSize: 12,
-        bold: true,
-        color: '#0f172a',
-      });
-      cursorY += 38;
+      if (ledgerLabel) {
+        writeMixedText(ledgerLabel, tableX + 10, cursorY + 23, {
+          width: tableW * 0.56,
+          fontSize: 8.5,
+          color: voidReceiptNotice ? '#7f1d1d' : '#64748b',
+        });
+      }
+      writeMixedText(
+        fmt(docPayload.data.amount),
+        tableX + tableW * 0.56,
+        cursorY + (ledgerLabel ? 13 : 9),
+        {
+          width: tableW * 0.44 - 10,
+          align: 'right',
+          fontSize: 12,
+          bold: true,
+          color: voidReceiptNotice ? '#991b1b' : '#0f172a',
+        }
+      );
+      cursorY += amountBannerH + 8;
+
+      // 3. Invoice Allocations Table (authoritative persisted allocations)
+      const allocations = Array.isArray(docPayload.data.allocations)
+        ? docPayload.data.allocations
+        : [];
+      if (allocations.length > 0) {
+        const allocHeading = formatLabelText('invoiceAllocations', layout.language).toUpperCase();
+        const headingH = measureMixedHeight(allocHeading, tableW, 8.5, true);
+        if (cursorY + headingH + 22 > bottomLimit) {
+          cursorY = startContinuationPage();
+        }
+        cursorY = writeMixedText(allocHeading, tableX, cursorY, {
+          width: tableW,
+          fontSize: 8.5,
+          bold: true,
+          color: '#475569',
+        });
+        cursorY += 4;
+
+        const allocCols: Array<{
+          key: 'invoiceNumber' | 'invoiceTotal' | 'allocatedAmount';
+          label: string;
+          align: 'left' | 'right';
+          widthPt: number;
+        }> = [
+          {
+            key: 'invoiceNumber',
+            label: formatLabelText('invoiceNumber', layout.language),
+            align: 'left',
+            widthPt: tableW * 0.46,
+          },
+          {
+            key: 'invoiceTotal',
+            label: formatLabelText('grandTotal', layout.language),
+            align: 'right',
+            widthPt: tableW * 0.27,
+          },
+          {
+            key: 'allocatedAmount',
+            label: formatLabelText('amountPaid', layout.language),
+            align: 'right',
+            widthPt: tableW * 0.27,
+          },
+        ];
+
+        const drawAllocHeader = (y: number): number => {
+          if (!tableHeadingsVisible && !useReceiptVisualFallback) return y;
+          let headerH = 18;
+          for (const col of allocCols) {
+            headerH = Math.max(
+              headerH,
+              measureMixedHeight(
+                col.label,
+                Math.max(12, col.widthPt - 10),
+                thTypo.fontSizePt,
+                true
+              ) + 8
+            );
+          }
+          doc.rect(tableX, y, tableW, headerH).fill('#0f172a');
+          let cx = tableX;
+          for (const col of allocCols) {
+            writeMixedText(col.label, cx + 5, y + 4, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: thTypo.fontSizePt,
+              bold: true,
+              color: '#ffffff',
+            });
+            cx += col.widthPt;
+          }
+          return y + headerH;
+        };
+
+        cursorY = drawAllocHeader(cursorY);
+
+        allocations.forEach((alloc, idx) => {
+          const rowValues: Record<'invoiceNumber' | 'invoiceTotal' | 'allocatedAmount', string> = {
+            invoiceNumber: alloc.invoiceNumber,
+            invoiceTotal: fmt(alloc.invoiceTotal),
+            allocatedAmount: fmt(alloc.allocatedAmount),
+          };
+          const rowPadY = 5;
+          let rowH = 19;
+          for (const col of allocCols) {
+            const h =
+              measureMixedHeight(
+                rowValues[col.key],
+                Math.max(12, col.widthPt - 10),
+                8.5,
+                col.key !== 'invoiceTotal'
+              ) +
+              rowPadY * 2;
+            if (h > rowH) rowH = h;
+          }
+
+          if (cursorY + rowH > bottomLimit) {
+            cursorY = startContinuationPage();
+            cursorY = drawAllocHeader(cursorY);
+          }
+
+          if (idx % 2 === 1) {
+            doc.rect(tableX, cursorY, tableW, rowH).fill('#f8fafc');
+          }
+          doc
+            .rect(tableX, cursorY, tableW, rowH)
+            .strokeColor('#e2e8f0')
+            .lineWidth(0.5)
+            .stroke();
+
+          let cx = tableX;
+          for (const col of allocCols) {
+            writeMixedText(rowValues[col.key], cx + 5, cursorY + rowPadY, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: 8.5,
+              bold: col.key === 'invoiceNumber' || col.key === 'allocatedAmount',
+              color: col.key === 'invoiceTotal' ? '#334155' : '#0f172a',
+            });
+            cx += col.widthPt;
+          }
+          cursorY += rowH;
+        });
+        cursorY += 8;
+      }
     }
 
     // Shared Post-Table Data Resolution (Totals, Bank Details, Payment QR, Notes/Terms, Seal, Signature, Signatory Labels)
@@ -2718,15 +3302,47 @@ export class DocumentExportService {
 
       const isStillPageOne = doc.bufferedPageRange().count === 1;
       if (isStillPageOne) {
-        const placement = computeVisualPlacement(cursorY, false);
-        let maxEndY = cursorY;
-        for (const b of placement.blocks) {
-          const el = docGeo.elements[b.key];
-          const endY = renderVisualPostBlock(b.key, el.xPt, el.yPt, el.widthPt);
-          if (endY > maxEndY) maxEndY = endY;
+        if (useReceiptVisualFallback) {
+          const adjustedFallback = adjustPostTableBlocksForFallbackReceipt(
+            visualBlocks,
+            cursorY / MM_TO_PT,
+            bottomLimit / MM_TO_PT
+          );
+          if (adjustedFallback.overflowedPage1) {
+            const startYOnCont = startContinuationPage();
+            const placement = resolvePostTableVisualPlacement({
+              blocks: adjustedFallback.blocks,
+              tableBottomMm: cursorY / MM_TO_PT,
+              footerTopLimitMm: bottomLimit / MM_TO_PT,
+              continuationStartYMm: startYOnCont / MM_TO_PT,
+              tableSpilledToContinuationPage: true,
+            });
+            renderContinuationBlocks(placement.continuationBlocks, startYOnCont);
+          } else {
+            let maxEndY = cursorY;
+            for (const b of adjustedFallback.blocks) {
+              const endY = renderVisualPostBlock(
+                b.key,
+                mmToPt(b.xMm),
+                mmToPt(b.yMm),
+                mmToPt(b.widthMm)
+              );
+              if (endY > maxEndY) maxEndY = endY;
+            }
+            cursorY = maxEndY + 6;
+            doc.y = cursorY;
+          }
+        } else {
+          const placement = computeVisualPlacement(cursorY, false);
+          let maxEndY = cursorY;
+          for (const b of placement.blocks) {
+            const el = docGeo.elements[b.key];
+            const endY = renderVisualPostBlock(b.key, el.xPt, el.yPt, el.widthPt);
+            if (endY > maxEndY) maxEndY = endY;
+          }
+          cursorY = maxEndY + 6;
+          doc.y = cursorY;
         }
-        cursorY = maxEndY + 6;
-        doc.y = cursorY;
       } else {
         // Items table already overflowed to Page 2+: NEVER apply raw Page-1 yMm!
         const startYOnCont = cursorY + 8;

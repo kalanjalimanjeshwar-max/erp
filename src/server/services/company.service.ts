@@ -496,9 +496,9 @@ export class CompanyService {
   /**
    * Resolves the company's configured base currency code cleanly.
    */
-  static async getBaseCurrency(companyId: string): Promise<string> {
+  static async getBaseCurrency(companyId: string, txClient: any = prisma): Promise<string> {
     try {
-      const company = await prisma.company.findUnique({
+      const company = await txClient.company.findUnique({
         where: { id: companyId },
         select: { currency: true },
       });

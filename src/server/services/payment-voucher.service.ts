@@ -1,0 +1,2680 @@
+/**
+ * CoreERP Phase 2: General Payment Voucher Service
+ *
+ * Implements enterprise-grade, general-purpose outgoing Payment Vouchers with:
+ * - Strict 1-to-1 Paid To Ledger (exactly ONE paidToLedgerId per voucher)
+ * - Category-first explicit ledger classification (ZERO ledger-name substring matching)
+ * - Zero automatic ledger creation; reuses existing active tenant-scoped ledgers
+ * - Mandatory Bank/Cash GL mapping validation (blocks unmapped bank accounts; no fallback)
+ * - Authoritative outstanding balance computation from posted/reversed journal lines
+ * - Explicit Excess Payment policy (excess over payable outstanding recorded as Advance / On Account)
+ * - Controlled lifecycle: DRAFT -> APPROVED -> POSTED (-> REVERSED via JournalService.reverseJournal)
+ * - Four-eyes approval enforcement (creator cannot approve their own voucher)
+ * - Centralized DocumentSequenceService numbering (PV-YYYY-00001) respecting fiscalYearStartMonth
+ * - Atomic PostgreSQL transactions, fail-closed FOR UPDATE row locks, conditional status updates,
+ *   idempotency verification, FiscalPeriod lock enforcement, and tamper-evident AuditService logs.
+ */
+
+import { prisma } from '../db/client.js';
+import {
+  AccountRootType,
+  AuthUser,
+  CreatePaymentVoucherRequest,
+  PaymentLedgerClassification,
+  PaymentMethod,
+  PaymentVoucherCategory,
+  PaymentVoucherEligibleLedgerItem,
+  PaymentVoucherEligibleLedgersResponse,
+  PaymentVoucherItem,
+  PaymentVoucherStatus,
+  UpdatePaymentVoucherRequest,
+} from '../../shared/types.js';
+import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
+import { parseCalendarDate } from '../accounting/calendar-date.js';
+import { AuditService } from './audit.service.js';
+import { CompanyBankAccountService } from './company-bank-account.service.js';
+import { CompanyService } from './company.service.js';
+import { DocumentSequenceService } from './document-sequence.service.js';
+import { JournalService } from './journal.service.js';
+import { EncryptionService } from '../security/encryption.service.js';
+import {
+  isCanonicalUuid,
+  isPgUniqueViolation,
+  lockAccountingRowForShare,
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
+import {
+  evaluatePayrollExpenseProtectionFromContext,
+  loadPayrollExpenseProtectionContext,
+  matchesPayrollExpenseAutoDiscoveryName,
+} from '../accounting/payroll-ledger-guard.js';
+import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../../shared/payment-classification.js';
+
+const VALID_CATEGORIES = new Set<PaymentVoucherCategory>([
+  'SALARY_EMPLOYEE',
+  'PURCHASE_ITEM',
+  'SUPPLIER_VENDOR',
+  'EXPENSE_PAYMENT',
+  'EMPLOYEE_ADVANCE',
+  'OTHER_LEDGER',
+]);
+
+const VALID_PAYMENT_METHODS = new Set<PaymentMethod>([
+  'CASH',
+  'BANK_TRANSFER',
+  'CHEQUE',
+  'CREDIT_CARD',
+  'OTHER',
+]);
+
+const VALID_STATUSES = new Set<PaymentVoucherStatus>([
+  'DRAFT',
+  'APPROVED',
+  'POSTED',
+  'REVERSED',
+  'CANCELLED',
+]);
+
+const PAYMENT_VOUCHER_INCLUDE = {
+  paidToLedger: {
+    include: {
+      group: { select: { name: true, rootType: true } },
+    },
+  },
+  advanceLedger: {
+    include: {
+      group: { select: { name: true, rootType: true } },
+    },
+  },
+  bankAccount: {
+    select: {
+      id: true,
+      bankName: true,
+      accountHolderName: true,
+      accountNumber: true,
+      currency: true,
+      isActive: true,
+      ledgerId: true,
+    },
+  },
+  paymentFromLedger: {
+    select: {
+      id: true,
+      code: true,
+      name: true,
+      isActive: true,
+    },
+  },
+  journalEntry: {
+    select: {
+      id: true,
+      voucherNumber: true,
+      status: true,
+    },
+  },
+  reversalJournalEntry: {
+    select: {
+      id: true,
+      voucherNumber: true,
+      status: true,
+    },
+  },
+  createdByUser: { select: { fullName: true } },
+  approvedByUser: { select: { fullName: true } },
+  postedByUser: { select: { fullName: true } },
+  reversedByUser: { select: { fullName: true } },
+} as const;
+
+interface EligibilityContext {
+  companyId: string;
+  payrollPayableLedgerId: string | null;
+  payrollExpenseLedgerId: string | null;
+  postedPayrollExpenseLedgerIds: Set<string>;
+  bankMappedLedgerIds: Set<string>;
+  customerReceivableLedgerIds: Set<string>;
+}
+
+interface CandidateLedgerRecord {
+  id: string;
+  companyId: string;
+  groupId: string;
+  code: string | null;
+  name: string;
+  currency: string;
+  isActive: boolean;
+  openingBalance: any;
+  openingBalanceType: 'DEBIT' | 'CREDIT';
+  employeeId: string | null;
+  paymentClassification?: PaymentLedgerClassification | null;
+  group: {
+    name: string;
+    rootType: AccountRootType;
+  };
+}
+
+function createHttpError(message: string, statusCode: number, code?: string): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number; code?: string }).statusCode = statusCode;
+  if (code) {
+    (err as { statusCode?: number; code?: string }).code = code;
+  }
+  return err;
+}
+
+export class PaymentVoucherService {
+  private static normalizeOptionalText(value?: string | null): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  private static safeMaskBankAccountNumber(rawAccountNumber?: string | null): string | null {
+    if (!rawAccountNumber) return null;
+    try {
+      const plain = EncryptionService.decrypt(rawAccountNumber);
+      return EncryptionService.maskAccountNumber(plain);
+    } catch {
+      return EncryptionService.maskAccountNumber(rawAccountNumber);
+    }
+  }
+
+  /**
+   * Validates that caller did not attempt to pass multiple Paid To Ledgers or line allocations.
+   * Enforces strict 1-to-1 Paid To Ledger per Payment Voucher.
+   */
+  private static assertSinglePaidToLedgerPayload(rawInput: unknown): void {
+    if (!rawInput || typeof rawInput !== 'object') {
+      throw createHttpError('Invalid payment voucher payload.', 400, 'VALIDATION_ERROR');
+    }
+    const body = rawInput as Record<string, unknown>;
+    if (
+      body.paidToLedgerIds !== undefined ||
+      body.allocations !== undefined ||
+      body.lines !== undefined ||
+      Array.isArray(body.paidToLedgerId)
+    ) {
+      throw createHttpError(
+        'Each Payment Voucher must target exactly ONE Paid To Ledger. Multiple ledger allocations in a single voucher are not permitted.',
+        400,
+        'SINGLE_LEDGER_REQUIRED'
+      );
+    }
+  }
+
+  private static validateCategory(category: unknown): PaymentVoucherCategory {
+    if (typeof category !== 'string' || !VALID_CATEGORIES.has(category as PaymentVoucherCategory)) {
+      throw createHttpError(
+        `Invalid payment category "${String(category)}". Must be one of: ${Array.from(VALID_CATEGORIES).join(', ')}.`,
+        400,
+        'INVALID_PAYMENT_CATEGORY'
+      );
+    }
+    return category as PaymentVoucherCategory;
+  }
+
+  private static validatePaymentMethod(method: unknown): PaymentMethod {
+    if (typeof method !== 'string' || !VALID_PAYMENT_METHODS.has(method as PaymentMethod)) {
+      throw createHttpError(
+        `Invalid payment method "${String(method)}". Must be one of: ${Array.from(VALID_PAYMENT_METHODS).join(', ')}.`,
+        400,
+        'INVALID_PAYMENT_METHOD'
+      );
+    }
+    return method as PaymentMethod;
+  }
+
+  private static validateStatus(status: unknown): PaymentVoucherStatus {
+    if (typeof status !== 'string' || !VALID_STATUSES.has(status as PaymentVoucherStatus)) {
+      throw createHttpError(
+        `Invalid payment voucher status "${String(status)}". Must be one of: ${Array.from(VALID_STATUSES).join(', ')}.`,
+        400,
+        'INVALID_PAYMENT_STATUS'
+      );
+    }
+    return status as PaymentVoucherStatus;
+  }
+
+  private static assertValidVoucherId(id: unknown): string {
+    if (!isCanonicalUuid(id)) {
+      throw createHttpError('Valid Payment Voucher ID (UUID) is required.', 400, 'INVALID_VOUCHER_ID');
+    }
+    return id;
+  }
+
+  public static isAutoDiscoveredPayrollExpenseLedger(
+    rootType: AccountRootType | undefined,
+    ledgerName: string | undefined | null
+  ): boolean {
+    return rootType === 'EXPENSE' && matchesPayrollExpenseAutoDiscoveryName(ledgerName);
+  }
+
+  /**
+   * Loads tenant-scoped authoritative payroll expense protection context (CompanySetting +
+   * posted payroll journal debit history) and linked bank/customer ledgers.
+   */
+  private static async loadEligibilityContext(
+    companyId: string,
+    txClient: any = prisma
+  ): Promise<EligibilityContext> {
+    const [payrollCtx, bankAccounts, customers] = await Promise.all([
+      loadPayrollExpenseProtectionContext(companyId, txClient),
+      typeof txClient.companyBankAccount?.findMany === 'function'
+        ? txClient.companyBankAccount.findMany({
+            where: { companyId, ledgerId: { not: null } },
+            select: { ledgerId: true },
+          })
+        : Promise.resolve([]),
+      typeof txClient.customer?.findMany === 'function'
+        ? txClient.customer.findMany({
+            where: { companyId, receivableLedgerId: { not: null } },
+            select: { receivableLedgerId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const bankMappedLedgerIds = new Set<string>(
+      (bankAccounts || [])
+        .map((b: any) => b.ledgerId)
+        .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+    );
+
+    const customerReceivableLedgerIds = new Set<string>(
+      (customers || [])
+        .map((c: any) => c.receivableLedgerId)
+        .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+    );
+
+    return {
+      companyId,
+      payrollPayableLedgerId: payrollCtx.configuredPayrollPayableLedgerId,
+      payrollExpenseLedgerId: payrollCtx.configuredPayrollExpenseLedgerId,
+      postedPayrollExpenseLedgerIds: payrollCtx.postedPayrollExpenseLedgerIds,
+      bankMappedLedgerIds,
+      customerReceivableLedgerIds,
+    };
+  }
+
+  /**
+   * Determines whether a ledger supports an authoritative payable outstanding balance
+   * under the selected Payment Voucher category.
+   */
+  public static supportsOutstandingBalance(
+    category: PaymentVoucherCategory,
+    rootType: AccountRootType,
+    classification?: PaymentLedgerClassification | null
+  ): boolean {
+    if (rootType !== 'LIABILITY') {
+      return false;
+    }
+    switch (category) {
+      case 'SALARY_EMPLOYEE':
+      case 'SUPPLIER_VENDOR':
+        return true;
+      case 'PURCHASE_ITEM':
+        return classification === 'PURCHASE_PAYABLE';
+      case 'OTHER_LEDGER':
+        return classification === 'OTHER_PAYABLE';
+      case 'EXPENSE_PAYMENT':
+      case 'EMPLOYEE_ADVANCE':
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Explicit, deterministic eligibility evaluator (ZERO ledger-name substring matching).
+   * Uses only explicit schema attributes: `isActive`, `companyId`, `group.rootType`,
+   * `employeeId`, `paymentClassification`, `CompanySetting` payroll ledger links,
+   * `CompanyBankAccount.ledgerId`, and `Customer.receivableLedgerId`.
+   */
+  public static evaluateLedgerEligibility(
+    ledger: CandidateLedgerRecord,
+    category: PaymentVoucherCategory,
+    ctx: EligibilityContext
+  ): { eligible: boolean; reason?: string } {
+    if (!ledger || ledger.companyId !== ctx.companyId) {
+      return { eligible: false, reason: 'Ledger does not belong to the active company.' };
+    }
+    if (!ledger.isActive) {
+      return { eligible: false, reason: `Ledger "${ledger.name}" is inactive.` };
+    }
+    if (ctx.bankMappedLedgerIds.has(ledger.id)) {
+      return {
+        eligible: false,
+        reason: `Ledger "${ledger.name}" is mapped as a Company Bank/Cash account. Use Contra Voucher for internal cash/bank transfers.`,
+      };
+    }
+    if (ctx.customerReceivableLedgerIds.has(ledger.id)) {
+      return {
+        eligible: false,
+        reason: `Ledger "${ledger.name}" is a Customer Receivable ledger and cannot be selected as a Payment Voucher destination.`,
+      };
+    }
+    const payrollProtection = evaluatePayrollExpenseProtectionFromContext({
+      ledgerId: ledger.id,
+      ledgerName: ledger.name,
+      rootType: ledger.group?.rootType,
+      context: {
+        configuredPayrollExpenseLedgerId: ctx.payrollExpenseLedgerId,
+        configuredPayrollPayableLedgerId: ctx.payrollPayableLedgerId,
+        postedPayrollExpenseLedgerIds: ctx.postedPayrollExpenseLedgerIds,
+      },
+    });
+    if (payrollProtection.protected) {
+      return {
+        eligible: false,
+        reason:
+          payrollProtection.reason ||
+          `Ledger "${ledger.name}" is a Payroll Salary Expense ledger and must never be debited directly in a Payment Voucher. Pay the Employee Payable liability ledger instead.`,
+      };
+    }
+
+    const rootType = ledger.group?.rootType;
+    const classification = ledger.paymentClassification ?? null;
+
+    switch (category) {
+      case 'SALARY_EMPLOYEE': {
+        if (rootType !== 'LIABILITY') {
+          return {
+            eligible: false,
+            reason: `Salary / Employee Payment requires an active Employee Payable LIABILITY ledger (selected ledger "${ledger.name}" is ${rootType}). Do not debit Expense ledgers for salary payments.`,
+          };
+        }
+        const isEmployeePayable =
+          Boolean(ledger.employeeId) ||
+          classification === 'EMPLOYEE_PAYABLE' ||
+          (ctx.payrollPayableLedgerId !== null && ledger.id === ctx.payrollPayableLedgerId);
+        if (!isEmployeePayable) {
+          return {
+            eligible: false,
+            reason: `Ledger "${ledger.name}" is not linked to an employee or classified as EMPLOYEE_PAYABLE in Chart of Accounts.`,
+          };
+        }
+        return { eligible: true };
+      }
+
+      case 'SUPPLIER_VENDOR': {
+        if (rootType !== 'LIABILITY' || classification !== 'SUPPLIER_PAYABLE') {
+          return {
+            eligible: false,
+            reason: `Supplier / Vendor Payment requires an active LIABILITY ledger classified as SUPPLIER_PAYABLE in Chart of Accounts.`,
+          };
+        }
+        return { eligible: true };
+      }
+
+      case 'PURCHASE_ITEM': {
+        const isPurchasePayable =
+          rootType === 'LIABILITY' && classification === 'PURCHASE_PAYABLE';
+        const isPurchaseDirect =
+          (rootType === 'ASSET' || rootType === 'EXPENSE') &&
+          classification === 'PURCHASE_DIRECT';
+        if (!isPurchasePayable && !isPurchaseDirect) {
+          return {
+            eligible: false,
+            reason: `Purchase / Item Payment requires an active ledger explicitly classified as PURCHASE_PAYABLE (Liability) or PURCHASE_DIRECT (Asset/Expense) in Chart of Accounts.`,
+          };
+        }
+        return { eligible: true };
+      }
+
+      case 'EXPENSE_PAYMENT': {
+        if (rootType !== 'EXPENSE') {
+          return {
+            eligible: false,
+            reason: `Expense Payment requires an active EXPENSE ledger (selected ledger "${ledger.name}" is ${rootType}).`,
+          };
+        }
+        if (classification !== 'OPERATING_EXPENSE') {
+          return {
+            eligible: false,
+            reason: `Direct Expense Payment requires an active EXPENSE ledger explicitly classified as OPERATING_EXPENSE in Chart of Accounts (selected ledger "${ledger.name}" has classification "${classification || 'Unclassified'}").`,
+          };
+        }
+        return { eligible: true };
+      }
+
+      case 'EMPLOYEE_ADVANCE': {
+        if (rootType !== 'ASSET' || classification !== 'EMPLOYEE_ADVANCE') {
+          return {
+            eligible: false,
+            reason: `Employee Advance requires a separate active ASSET ledger classified as EMPLOYEE_ADVANCE in Chart of Accounts.`,
+          };
+        }
+        return { eligible: true };
+      }
+
+      case 'OTHER_LEDGER': {
+        if (rootType === 'INCOME') {
+          return {
+            eligible: false,
+            reason: `Income ledgers are not permitted as Payment Voucher destinations.`,
+          };
+        }
+        const isOtherPayable =
+          rootType === 'LIABILITY' && classification === 'OTHER_PAYABLE';
+        const isOtherEligible = classification === 'OTHER_PAYMENT_ELIGIBLE';
+        if (!isOtherPayable && !isOtherEligible) {
+          return {
+            eligible: false,
+            reason: `Other Ledger Payment requires an active ledger explicitly classified as OTHER_PAYABLE or OTHER_PAYMENT_ELIGIBLE in Chart of Accounts.`,
+          };
+        }
+        return { eligible: true };
+      }
+    }
+  }
+
+  /**
+   * Evaluates whether an active ASSET ledger is eligible to record Excess Payment
+   * as Advance / On Account for the given payable category.
+   */
+  public static evaluateAdvanceLedgerEligibility(
+    ledger: CandidateLedgerRecord,
+    category: PaymentVoucherCategory,
+    ctx: EligibilityContext,
+    paymentFromLedgerId?: string
+  ): { eligible: boolean; reason?: string } {
+    if (!ledger || ledger.companyId !== ctx.companyId) {
+      return { eligible: false, reason: 'Advance / On Account ledger not found in this company.' };
+    }
+    if (!ledger.isActive) {
+      return { eligible: false, reason: `Advance ledger "${ledger.name}" is inactive.` };
+    }
+    if (ledger.group?.rootType !== 'ASSET') {
+      return {
+        eligible: false,
+        reason: `Advance / On Account ledger "${ledger.name}" must be an active ASSET ledger (found ${ledger.group?.rootType || 'UNKNOWN'}).`,
+      };
+    }
+    if (ctx.bankMappedLedgerIds.has(ledger.id) || (paymentFromLedgerId && ledger.id === paymentFromLedgerId)) {
+      return {
+        eligible: false,
+        reason: `Bank/Cash ledger "${ledger.name}" cannot be used as an Advance / On Account ledger.`,
+      };
+    }
+    if (ctx.customerReceivableLedgerIds.has(ledger.id)) {
+      return {
+        eligible: false,
+        reason: `Customer Receivable ledger "${ledger.name}" cannot be used as an Advance / On Account ledger.`,
+      };
+    }
+
+    const classification = ledger.paymentClassification ?? null;
+    if (category === 'SALARY_EMPLOYEE') {
+      if (classification !== 'EMPLOYEE_ADVANCE') {
+        return {
+          eligible: false,
+          reason: `Excess Salary / Employee payment must be recorded to an active ASSET ledger classified as EMPLOYEE_ADVANCE.`,
+        };
+      }
+      return { eligible: true };
+    }
+
+    if (classification !== 'VENDOR_ADVANCE' && classification !== 'OTHER_PAYMENT_ELIGIBLE') {
+      return {
+        eligible: false,
+        reason: `Excess payable payment must be recorded to an active ASSET ledger classified as VENDOR_ADVANCE (or OTHER_PAYMENT_ELIGIBLE Asset).`,
+      };
+    }
+    return { eligible: true };
+  }
+
+  /**
+   * Computes authoritative payable outstanding balance (LIABILITY credit balance) for a ledger
+   * strictly from openingBalance + POSTED/REVERSED journal lines (matches AccountingReportService).
+   * Never mutates balances outside posted accounting entries.
+   */
+  public static async getLedgerOutstandingBalance(
+    companyId: string,
+    ledgerId: string,
+    txClient: any = prisma
+  ): Promise<Decimal> {
+    const ledger = await txClient.accountLedger.findFirst({
+      where: { id: ledgerId, companyId },
+      include: { group: { select: { rootType: true } } },
+    });
+
+    if (!ledger) {
+      throw createHttpError('Target ledger not found in this company.', 404, 'LEDGER_NOT_FOUND');
+    }
+
+    let openingDebit = new Decimal(0);
+    let openingCredit = new Decimal(0);
+    const openingAmt = AccountingMath.from(ledger.openingBalance || 0);
+    if (ledger.openingBalanceType === 'DEBIT') {
+      openingDebit = openingAmt;
+    } else {
+      openingCredit = openingAmt;
+    }
+
+    let sumDebit = new Decimal(0);
+    let sumCredit = new Decimal(0);
+
+    if (typeof txClient.journalLine?.aggregate === 'function') {
+      const agg = await txClient.journalLine.aggregate({
+        where: {
+          companyId,
+          ledgerId,
+          journal: {
+            companyId,
+            status: { in: ['POSTED', 'REVERSED'] },
+          },
+        },
+        _sum: {
+          debit: true,
+          credit: true,
+        },
+      });
+      sumDebit = AccountingMath.from(agg?._sum?.debit || 0);
+      sumCredit = AccountingMath.from(agg?._sum?.credit || 0);
+    } else if (typeof txClient.journalLine?.findMany === 'function') {
+      const lines = await txClient.journalLine.findMany({
+        where: {
+          companyId,
+          ledgerId,
+          journal: {
+            companyId,
+            status: { in: ['POSTED', 'REVERSED'] },
+          },
+        },
+        select: { debit: true, credit: true },
+      });
+      for (const line of lines || []) {
+        sumDebit = sumDebit.plus(AccountingMath.from(line.debit || 0));
+        sumCredit = sumCredit.plus(AccountingMath.from(line.credit || 0));
+      }
+    }
+
+    // For LIABILITY (normal CREDIT): net credit payable = (openingCredit + totalCredit) - (openingDebit + totalDebit)
+    const netCredit = openingCredit.plus(sumCredit).minus(openingDebit.plus(sumDebit));
+    if (AccountingMath.lte(netCredit, 0)) {
+      return new Decimal(0);
+    }
+    return netCredit.toDecimalPlaces(4);
+  }
+
+  /**
+   * Computes authoritative outstanding payable balances for a batch of ledger IDs in one aggregate query.
+   */
+  private static async getBatchPayableBalances(
+    companyId: string,
+    ledgers: CandidateLedgerRecord[],
+    txClient: any = prisma
+  ): Promise<Map<string, Decimal>> {
+    const result = new Map<string, Decimal>();
+    if (ledgers.length === 0) return result;
+
+    const ledgerIds = ledgers.map((l) => l.id);
+    const debitMap = new Map<string, Decimal>();
+    const creditMap = new Map<string, Decimal>();
+
+    if (typeof txClient.journalLine?.groupBy === 'function') {
+      const grouped = await txClient.journalLine.groupBy({
+        by: ['ledgerId'],
+        where: {
+          companyId,
+          ledgerId: { in: ledgerIds },
+          journal: {
+            companyId,
+            status: { in: ['POSTED', 'REVERSED'] },
+          },
+        },
+        _sum: {
+          debit: true,
+          credit: true,
+        },
+      });
+      for (const row of grouped || []) {
+        debitMap.set(row.ledgerId, AccountingMath.from(row._sum?.debit || 0));
+        creditMap.set(row.ledgerId, AccountingMath.from(row._sum?.credit || 0));
+      }
+    } else if (typeof txClient.journalLine?.findMany === 'function') {
+      const lines = await txClient.journalLine.findMany({
+        where: {
+          companyId,
+          ledgerId: { in: ledgerIds },
+          journal: {
+            companyId,
+            status: { in: ['POSTED', 'REVERSED'] },
+          },
+        },
+        select: { ledgerId: true, debit: true, credit: true },
+      });
+      for (const line of lines || []) {
+        debitMap.set(
+          line.ledgerId,
+          (debitMap.get(line.ledgerId) || new Decimal(0)).plus(AccountingMath.from(line.debit || 0))
+        );
+        creditMap.set(
+          line.ledgerId,
+          (creditMap.get(line.ledgerId) || new Decimal(0)).plus(AccountingMath.from(line.credit || 0))
+        );
+      }
+    }
+
+    for (const l of ledgers) {
+      const opening = AccountingMath.from(l.openingBalance || 0);
+      const openDr = l.openingBalanceType === 'DEBIT' ? opening : new Decimal(0);
+      const openCr = l.openingBalanceType === 'CREDIT' ? opening : new Decimal(0);
+      const dr = debitMap.get(l.id) || new Decimal(0);
+      const cr = creditMap.get(l.id) || new Decimal(0);
+      const netCredit = openCr.plus(cr).minus(openDr.plus(dr));
+      result.set(l.id, AccountingMath.lte(netCredit, 0) ? new Decimal(0) : netCredit.toDecimalPlaces(4));
+    }
+
+    return result;
+  }
+
+  /**
+   * Computes the total unpaid liability currently reserved by open ACCOUNTS_APPROVED Expense Claims
+   * on a given payable ledger. Those claims MUST be reimbursed via ExpenseClaimService.recordPayment()
+   * so the same employee reimbursement payable cannot be paid twice.
+   */
+  public static async getOpenExpenseClaimReservedAmount(
+    companyId: string,
+    ledgerId: string,
+    txClient: any = prisma
+  ): Promise<{ reservedAmount: Decimal; openClaimCount: number }> {
+    if (typeof txClient.expenseClaim?.aggregate === 'function') {
+      const agg = await txClient.expenseClaim.aggregate({
+        where: {
+          companyId,
+          payableLedgerId: ledgerId,
+          status: 'ACCOUNTS_APPROVED',
+        },
+        _sum: { totalAmount: true },
+        _count: { _all: true },
+      });
+      const reservedAmount = AccountingMath.from(agg?._sum?.totalAmount || 0).toDecimalPlaces(4);
+      const openClaimCount = Number(agg?._count?._all || 0);
+      return {
+        reservedAmount: AccountingMath.gt(reservedAmount, 0) ? reservedAmount : new Decimal(0),
+        openClaimCount,
+      };
+    }
+
+    if (typeof txClient.expenseClaim?.findMany === 'function') {
+      const claims = await txClient.expenseClaim.findMany({
+        where: {
+          companyId,
+          payableLedgerId: ledgerId,
+          status: 'ACCOUNTS_APPROVED',
+        },
+        select: { totalAmount: true },
+      });
+      let sum = new Decimal(0);
+      for (const claim of claims || []) {
+        sum = sum.plus(AccountingMath.from(claim.totalAmount || 0));
+      }
+      return {
+        reservedAmount: AccountingMath.gt(sum, 0) ? sum.toDecimalPlaces(4) : new Decimal(0),
+        openClaimCount: (claims || []).length,
+      };
+    }
+
+    return { reservedAmount: new Decimal(0), openClaimCount: 0 };
+  }
+
+  /**
+   * Batch computes open ACCOUNTS_APPROVED Expense Claim reservations across candidate payable ledgers.
+   */
+  private static async getBatchOpenExpenseClaimReservedAmounts(
+    companyId: string,
+    ledgerIds: string[],
+    txClient: any = prisma
+  ): Promise<Map<string, Decimal>> {
+    const result = new Map<string, Decimal>();
+    if (ledgerIds.length === 0) return result;
+
+    if (typeof txClient.expenseClaim?.groupBy === 'function') {
+      const grouped = await txClient.expenseClaim.groupBy({
+        by: ['payableLedgerId'],
+        where: {
+          companyId,
+          payableLedgerId: { in: ledgerIds },
+          status: 'ACCOUNTS_APPROVED',
+        },
+        _sum: { totalAmount: true },
+      });
+      for (const row of grouped || []) {
+        if (row.payableLedgerId) {
+          const sum = AccountingMath.from(row._sum?.totalAmount || 0).toDecimalPlaces(4);
+          if (AccountingMath.gt(sum, 0)) {
+            result.set(row.payableLedgerId, sum);
+          }
+        }
+      }
+      return result;
+    }
+
+    if (typeof txClient.expenseClaim?.findMany === 'function') {
+      const claims = await txClient.expenseClaim.findMany({
+        where: {
+          companyId,
+          payableLedgerId: { in: ledgerIds },
+          status: 'ACCOUNTS_APPROVED',
+        },
+        select: { payableLedgerId: true, totalAmount: true },
+      });
+      for (const claim of claims || []) {
+        if (!claim.payableLedgerId) continue;
+        const next = (result.get(claim.payableLedgerId) || new Decimal(0))
+          .plus(AccountingMath.from(claim.totalAmount || 0))
+          .toDecimalPlaces(4);
+        result.set(claim.payableLedgerId, next);
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Lists eligible existing active ledgers for a selected Payment Voucher category,
+   * along with authoritative outstanding balances (where applicable) and eligible
+   * Advance / On Account asset ledgers for excess payment handling.
+   */
+  public static async getEligibleLedgers(
+    companyId: string,
+    rawCategory: PaymentVoucherCategory
+  ): Promise<PaymentVoucherEligibleLedgersResponse> {
+    const category = this.validateCategory(rawCategory);
+    const ctx = await this.loadEligibilityContext(companyId, prisma);
+
+    const allActiveLedgers = (await prisma.accountLedger.findMany({
+      where: { companyId, isActive: true },
+      include: { group: { select: { name: true, rootType: true } } },
+      orderBy: [{ code: 'asc' }, { name: 'asc' }],
+    })) as CandidateLedgerRecord[];
+
+    const eligibleLedgers = allActiveLedgers.filter(
+      (l) => this.evaluateLedgerEligibility(l, category, ctx).eligible
+    );
+
+    const payableLedgers = eligibleLedgers.filter((l) =>
+      this.supportsOutstandingBalance(category, l.group.rootType, l.paymentClassification ?? null)
+    );
+    const [balanceMap, reservedClaimMap] = await Promise.all([
+      this.getBatchPayableBalances(companyId, payableLedgers, prisma),
+      this.getBatchOpenExpenseClaimReservedAmounts(
+        companyId,
+        payableLedgers.map((l) => l.id),
+        prisma
+      ),
+    ]);
+
+    const ledgers: PaymentVoucherEligibleLedgerItem[] = eligibleLedgers.map((l) => {
+      const supportsOutstanding = this.supportsOutstandingBalance(
+        category,
+        l.group.rootType,
+        l.paymentClassification ?? null
+      );
+      const glBal = supportsOutstanding ? balanceMap.get(l.id) ?? new Decimal(0) : null;
+      const reserved = supportsOutstanding ? reservedClaimMap.get(l.id) ?? new Decimal(0) : new Decimal(0);
+      const availableBal =
+        glBal !== null
+          ? AccountingMath.gt(glBal, reserved)
+            ? glBal.minus(reserved).toDecimalPlaces(4)
+            : new Decimal(0)
+          : null;
+      return {
+        id: l.id,
+        code: l.code,
+        name: l.name,
+        groupId: l.groupId,
+        groupName: l.group.name,
+        rootType: l.group.rootType,
+        currency: l.currency,
+        employeeId: l.employeeId,
+        paymentClassification: l.paymentClassification ?? null,
+        supportsOutstandingBalance: supportsOutstanding,
+        outstandingBalance: availableBal !== null ? AccountingMath.format(availableBal) : null,
+        outstandingBalanceLabel:
+          availableBal !== null ? AccountingMath.format(availableBal) : 'Not Applicable',
+        reservedExpenseClaimAmount: AccountingMath.gt(reserved, 0)
+          ? AccountingMath.format(reserved)
+          : null,
+      };
+    });
+
+    const advanceLedgers = allActiveLedgers
+      .filter((l) => this.evaluateAdvanceLedgerEligibility(l, category, ctx).eligible)
+      .map((l) => ({
+        id: l.id,
+        code: l.code,
+        name: l.name,
+        groupName: l.group.name,
+        paymentClassification: l.paymentClassification ?? null,
+      }));
+
+    return {
+      category,
+      ledgers,
+      advanceLedgers,
+    };
+  }
+
+  /**
+   * Resolves and validates the CompanyBankAccount and its mandatory mapped active Cash/Bank GL ledger.
+   * NEVER falls back to another ledger and NEVER auto-creates a ledger.
+   */
+  private static async resolveValidatedBankAccount(
+    companyId: string,
+    bankAccountId: string,
+    paidToLedgerId: string,
+    txClient: any
+  ): Promise<{
+    bankAccount: any;
+    paymentFromLedgerId: string;
+  }> {
+    if (!isCanonicalUuid(bankAccountId)) {
+      throw createHttpError('Valid bankAccountId (UUID) is required.', 400, 'INVALID_BANK_ACCOUNT_ID');
+    }
+
+    const bankAccount = await txClient.companyBankAccount.findFirst({
+      where: { id: bankAccountId, companyId },
+      include: {
+        ledger: {
+          include: { group: { select: { name: true, rootType: true } } },
+        },
+      },
+    });
+
+    if (!bankAccount) {
+      throw createHttpError(
+        'Selected Payment From Bank/Cash account was not found in this company.',
+        404,
+        'BANK_ACCOUNT_NOT_FOUND'
+      );
+    }
+
+    if (!bankAccount.isActive) {
+      throw createHttpError(
+        `Bank/Cash account "${bankAccount.bankName}" is inactive and cannot be used for payments.`,
+        400,
+        'BANK_ACCOUNT_INACTIVE'
+      );
+    }
+
+    if (!bankAccount.ledgerId) {
+      throw createHttpError(
+        `Bank/Cash account "${bankAccount.bankName}" is not mapped to an active General Ledger account. Map it to an active Cash/Bank GL ledger in Company Settings before recording payments.`,
+        400,
+        'BANK_ACCOUNT_GL_UNMAPPED'
+      );
+    }
+
+    // Reuse Phase 1 bank-to-GL eligibility validator (active, tenant-owned, ASSET, non-receivable)
+    const validatedLedgerId = await CompanyBankAccountService.validateBankLedgerMapping(
+      companyId,
+      bankAccount.ledgerId,
+      txClient
+    );
+
+    if (!validatedLedgerId) {
+      throw createHttpError(
+        `Bank/Cash account "${bankAccount.bankName}" has no valid mapped General Ledger account.`,
+        400,
+        'BANK_ACCOUNT_GL_UNMAPPED'
+      );
+    }
+
+    if (validatedLedgerId === paidToLedgerId) {
+      throw createHttpError(
+        'Payment From Bank/Cash GL ledger cannot be the same as the Paid To Ledger. Use Contra Voucher for internal Cash/Bank transfers.',
+        400,
+        'SELF_PAYMENT_NOT_ALLOWED'
+      );
+    }
+
+    return { bankAccount, paymentFromLedgerId: validatedLedgerId };
+  }
+
+  /**
+   * Acquires canonical deadlock-free FOR SHARE locks on referenced AccountLedger rows
+   * (strict ascending UUID order) BEFORE locking CompanyBankAccount FOR SHARE (AUDIT-MED-3).
+   *
+   * Conflict semantics under PostgreSQL READ COMMITTED:
+   * - Strictly conflicts with `FOR UPDATE` in CompanyBankAccountService (bank remap/deactivate/delete),
+   *   CoaService (reclassification/rootType/deactivation), and PayrollService.postPeriod(), eliminating
+   *   phantom-insert races while allowing concurrent non-mutating voucher creations on the same bank account.
+   * - Preserves the exact global lock DAG:
+   *   [PaymentVoucher FOR UPDATE (if existing)] -> AccountLedger (sorted UUID) -> CompanyBankAccount.
+   */
+  private static async acquireCanonicalReferenceShareLocks(params: {
+    tx: any;
+    companyId: string;
+    paidToLedgerId: string;
+    advanceLedgerId?: string | null;
+    bankAccountId: string;
+    knownPaymentFromLedgerId?: string | null;
+  }): Promise<{ lockedLedgerIds: string[] }> {
+    const {
+      tx,
+      companyId,
+      paidToLedgerId,
+      advanceLedgerId,
+      bankAccountId,
+      knownPaymentFromLedgerId,
+    } = params;
+
+    // Non-locking peek of bankAccount.ledgerId so ALL AccountLedger rows can be locked
+    // in strict sorted canonical UUID order BEFORE CompanyBankAccount.
+    let candidateBankLedgerId: string | null = null;
+    if (isCanonicalUuid(bankAccountId) && typeof tx.companyBankAccount?.findFirst === 'function') {
+      const peekedBank = await tx.companyBankAccount.findFirst({
+        where: { id: bankAccountId, companyId },
+        select: { id: true, ledgerId: true },
+      });
+      candidateBankLedgerId = peekedBank?.ledgerId || null;
+    }
+
+    const ledgerIdsToLock = Array.from(
+      new Set(
+        [
+          paidToLedgerId,
+          advanceLedgerId,
+          candidateBankLedgerId,
+          knownPaymentFromLedgerId,
+        ].filter((lid): lid is string => isCanonicalUuid(lid))
+      )
+    ).sort();
+
+    for (const lid of ledgerIdsToLock) {
+      await lockAccountingRowForShare(tx, 'AccountLedger', companyId, lid);
+    }
+
+    if (isCanonicalUuid(bankAccountId)) {
+      await lockAccountingRowForShare(tx, 'CompanyBankAccount', companyId, bankAccountId);
+    }
+
+    return { lockedLedgerIds: ledgerIdsToLock };
+  }
+
+  /**
+   * Computes payable settlement vs excess advance split and validates advanceLedgerId when excess > 0.
+   */
+  private static async computePaymentSplit(params: {
+    companyId: string;
+    category: PaymentVoucherCategory;
+    paidToLedger: CandidateLedgerRecord;
+    paymentFromLedgerId: string;
+    amount: Decimal;
+    advanceLedgerId?: string | null;
+    ctx: EligibilityContext;
+    txClient: any;
+  }): Promise<{
+    supportsOutstanding: boolean;
+    outstandingBalance: Decimal | null;
+    settlementAmount: Decimal;
+    excessAdvanceAmount: Decimal;
+    validatedAdvanceLedgerId: string | null;
+  }> {
+    const {
+      companyId,
+      category,
+      paidToLedger,
+      paymentFromLedgerId,
+      amount,
+      advanceLedgerId,
+      ctx,
+      txClient,
+    } = params;
+
+    const supportsOutstanding = this.supportsOutstandingBalance(
+      category,
+      paidToLedger.group.rootType,
+      paidToLedger.paymentClassification ?? null
+    );
+
+    if (!supportsOutstanding) {
+      if (advanceLedgerId) {
+        throw createHttpError(
+          `Advance / On Account split ledger is only applicable to payable categories with an outstanding balance.`,
+          400,
+          'ADVANCE_LEDGER_NOT_APPLICABLE'
+        );
+      }
+      return {
+        supportsOutstanding: false,
+        outstandingBalance: null,
+        settlementAmount: amount,
+        excessAdvanceAmount: new Decimal(0),
+        validatedAdvanceLedgerId: null,
+      };
+    }
+
+    const glOutstandingBalance = await this.getLedgerOutstandingBalance(
+      companyId,
+      paidToLedger.id,
+      txClient
+    );
+
+    // Cross-module safeguard (HIGH-2):
+    // Open ACCOUNTS_APPROVED Expense Claims accrued to this payable ledger MUST be settled
+    // through ExpenseClaimService.recordPayment() so reimbursement payables can never be paid twice.
+    const { reservedAmount: reservedExpenseClaimAmount, openClaimCount } =
+      await this.getOpenExpenseClaimReservedAmount(companyId, paidToLedger.id, txClient);
+
+    const outstandingBalance = AccountingMath.gt(glOutstandingBalance, reservedExpenseClaimAmount)
+      ? glOutstandingBalance.minus(reservedExpenseClaimAmount).toDecimalPlaces(4)
+      : new Decimal(0);
+
+    let settlementAmount = amount;
+    let excessAdvanceAmount = new Decimal(0);
+
+    // Cap payable settlement at available unreserved payable balance so open ACCOUNTS_APPROVED
+    // Expense Claims are NEVER consumed by a Payment Voucher (Defect 2B).
+    if (AccountingMath.gt(amount, outstandingBalance)) {
+      settlementAmount = outstandingBalance;
+      excessAdvanceAmount = amount.minus(outstandingBalance).toDecimalPlaces(4);
+    }
+
+    let validatedAdvanceLedgerId: string | null = null;
+    const normalizedAdvanceId = this.normalizeOptionalText(advanceLedgerId);
+
+    if (AccountingMath.gt(excessAdvanceAmount, 0)) {
+      if (!normalizedAdvanceId) {
+        if (AccountingMath.gt(reservedExpenseClaimAmount, 0)) {
+          throw createHttpError(
+            `Ledger "${paidToLedger.name}" has ${AccountingMath.format(reservedExpenseClaimAmount)} reserved across ${openClaimCount || 1} open ACCOUNTS_APPROVED Expense Claim(s). Settle approved Expense Claims through Expense Claims → Record Payment, or select an eligible Advance / On Account Asset ledger to route the excess (${AccountingMath.format(excessAdvanceAmount)}) without consuming reserved claim funds. Available non-claim payable balance: ${AccountingMath.format(outstandingBalance)}.`,
+            409,
+            'EXPENSE_CLAIM_PAYABLE_RESERVED'
+          );
+        }
+        throw createHttpError(
+          `Payment amount (${AccountingMath.format(amount)}) exceeds the current outstanding payable balance (${AccountingMath.format(outstandingBalance)}) by ${AccountingMath.format(excessAdvanceAmount)}. Select an active Advance / On Account Asset ledger to record the excess.`,
+          400,
+          'EXCESS_PAYMENT_ADVANCE_LEDGER_REQUIRED'
+        );
+      }
+      if (!isCanonicalUuid(normalizedAdvanceId)) {
+        throw createHttpError(
+          'Valid advanceLedgerId (UUID) is required for excess payment.',
+          400,
+          'INVALID_ADVANCE_LEDGER_ID'
+        );
+      }
+      if (normalizedAdvanceId === paidToLedger.id) {
+        throw createHttpError(
+          'Advance / On Account ledger must be a separate Asset ledger and cannot be the same as the Paid To Payable ledger.',
+          400,
+          'INVALID_ADVANCE_LEDGER'
+        );
+      }
+
+      const advanceLedger = (await txClient.accountLedger.findFirst({
+        where: { id: normalizedAdvanceId, companyId },
+        include: { group: { select: { name: true, rootType: true } } },
+      })) as CandidateLedgerRecord | null;
+
+      if (!advanceLedger) {
+        throw createHttpError(
+          'Selected Advance / On Account ledger was not found in this company.',
+          404,
+          'ADVANCE_LEDGER_NOT_FOUND'
+        );
+      }
+
+      const advCheck = this.evaluateAdvanceLedgerEligibility(
+        advanceLedger,
+        category,
+        ctx,
+        paymentFromLedgerId
+      );
+      if (!advCheck.eligible) {
+        throw createHttpError(
+          advCheck.reason || 'Selected Advance / On Account ledger is not eligible.',
+          400,
+          'INELIGIBLE_ADVANCE_LEDGER'
+        );
+      }
+      validatedAdvanceLedgerId = advanceLedger.id;
+    } else if (normalizedAdvanceId) {
+      // Allow pre-attaching a valid advance ledger on draft (in case outstanding changes before posting)
+      if (!isCanonicalUuid(normalizedAdvanceId)) {
+        throw createHttpError(
+          'Valid advanceLedgerId (UUID) is required when provided.',
+          400,
+          'INVALID_ADVANCE_LEDGER_ID'
+        );
+      }
+      const advanceLedger = (await txClient.accountLedger.findFirst({
+        where: { id: normalizedAdvanceId, companyId },
+        include: { group: { select: { name: true, rootType: true } } },
+      })) as CandidateLedgerRecord | null;
+
+      if (!advanceLedger) {
+        throw createHttpError(
+          'Selected Advance / On Account ledger was not found in this company.',
+          404,
+          'ADVANCE_LEDGER_NOT_FOUND'
+        );
+      }
+
+      const advCheck = this.evaluateAdvanceLedgerEligibility(
+        advanceLedger,
+        category,
+        ctx,
+        paymentFromLedgerId
+      );
+      if (!advCheck.eligible) {
+        throw createHttpError(
+          advCheck.reason || 'Selected Advance / On Account ledger is not eligible.',
+          400,
+          'INELIGIBLE_ADVANCE_LEDGER'
+        );
+      }
+      validatedAdvanceLedgerId = advanceLedger.id;
+    }
+
+    return {
+      supportsOutstanding: true,
+      outstandingBalance,
+      settlementAmount,
+      excessAdvanceAmount,
+      validatedAdvanceLedgerId,
+    };
+  }
+
+  /**
+   * Maps a Prisma PaymentVoucher record into the API DTO.
+   */
+  private static mapVoucher(
+    record: any,
+    liveOutstandingBalance?: Decimal | null
+  ): PaymentVoucherItem {
+    const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
+    const classification = (record.paidToLedger?.paymentClassification ?? null) as
+      | PaymentLedgerClassification
+      | null;
+    const isHistorical = record.status === 'POSTED' || record.status === 'REVERSED';
+    const supportsOutstanding = isHistorical
+      ? record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
+      : rootType
+        ? this.supportsOutstandingBalance(record.category, rootType, classification)
+        : record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined;
+
+    return {
+      id: record.id,
+      companyId: record.companyId,
+      voucherNumber: record.voucherNumber,
+      voucherDate:
+        record.voucherDate instanceof Date
+          ? record.voucherDate.toISOString().split('T')[0]
+          : String(record.voucherDate).slice(0, 10),
+      category: record.category,
+      paidToLedgerId: record.paidToLedgerId,
+      paidToLedgerCode: record.paidToLedger?.code ?? null,
+      paidToLedgerName: record.paidToLedger?.name || '',
+      paidToLedgerRootType: rootType,
+      paidToLedgerClassification: classification,
+      advanceLedgerId: record.advanceLedgerId ?? null,
+      advanceLedgerCode: record.advanceLedger?.code ?? null,
+      advanceLedgerName: record.advanceLedger?.name ?? null,
+      bankAccountId: record.bankAccountId,
+      bankAccountName: record.bankAccount?.bankName || '',
+      bankAccountMaskedNumber: this.safeMaskBankAccountNumber(record.bankAccount?.accountNumber),
+      paymentFromLedgerId: record.paymentFromLedgerId,
+      paymentFromLedgerCode: record.paymentFromLedger?.code ?? null,
+      paymentFromLedgerName: record.paymentFromLedger?.name || '',
+      currency: record.currency,
+      amount: AccountingMath.format(record.amount),
+      supportsOutstandingBalance: supportsOutstanding,
+      outstandingBalanceSnapshot:
+        record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
+          ? AccountingMath.format(record.outstandingBalanceSnapshot)
+          : null,
+      currentOutstandingBalance:
+        supportsOutstanding && liveOutstandingBalance !== undefined && liveOutstandingBalance !== null
+          ? AccountingMath.format(liveOutstandingBalance)
+          : null,
+      settlementAmount:
+        record.settlementAmount !== null && record.settlementAmount !== undefined
+          ? AccountingMath.format(record.settlementAmount)
+          : null,
+      excessAdvanceAmount:
+        record.excessAdvanceAmount !== null && record.excessAdvanceAmount !== undefined
+          ? AccountingMath.format(record.excessAdvanceAmount)
+          : null,
+      paymentMethod: record.paymentMethod,
+      referenceNumber: record.referenceNumber ?? null,
+      narration: record.narration,
+      status: record.status,
+      idempotencyKey: record.idempotencyKey ?? null,
+      fiscalPeriodId: record.fiscalPeriodId ?? null,
+      journalEntryId: record.journalEntryId ?? null,
+      journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
+      reversalJournalEntryId: record.reversalJournalEntryId ?? null,
+      reversalJournalVoucherNumber: record.reversalJournalEntry?.voucherNumber ?? null,
+      createdByUserId: record.createdByUserId,
+      createdByUserName: record.createdByUser?.fullName ?? null,
+      approvedByUserId: record.approvedByUserId ?? null,
+      approvedByUserName: record.approvedByUser?.fullName ?? null,
+      approvedAt: record.approvedAt
+        ? record.approvedAt instanceof Date
+          ? record.approvedAt.toISOString()
+          : record.approvedAt
+        : null,
+      postedByUserId: record.postedByUserId ?? null,
+      postedByUserName: record.postedByUser?.fullName ?? null,
+      postedAt: record.postedAt
+        ? record.postedAt instanceof Date
+          ? record.postedAt.toISOString()
+          : record.postedAt
+        : null,
+      reversedByUserId: record.reversedByUserId ?? null,
+      reversedByUserName: record.reversedByUser?.fullName ?? null,
+      reversedAt: record.reversedAt
+        ? record.reversedAt instanceof Date
+          ? record.reversedAt.toISOString()
+          : record.reversedAt
+        : null,
+      reversalReason: record.reversalReason ?? null,
+      createdAt:
+        record.createdAt instanceof Date ? record.createdAt.toISOString() : record.createdAt,
+      updatedAt:
+        record.updatedAt instanceof Date ? record.updatedAt.toISOString() : record.updatedAt,
+    };
+  }
+
+  /**
+   * Verifies that an existing PaymentVoucher found for an idempotencyKey matches the
+   * canonical business payload of the incoming create request.
+   */
+  public static assertIdempotentPayloadMatches(
+    existing: PaymentVoucherItem,
+    expected: {
+      voucherDate: string;
+      category: PaymentVoucherCategory;
+      paidToLedgerId: string;
+      advanceLedgerId: string | null;
+      bankAccountId: string;
+      amount: Decimal;
+      paymentMethod: PaymentMethod;
+      referenceNumber: string | null;
+      narration: string;
+    }
+  ): void {
+    const matches =
+      existing.voucherDate === expected.voucherDate &&
+      existing.category === expected.category &&
+      existing.paidToLedgerId === expected.paidToLedgerId &&
+      (existing.advanceLedgerId ?? null) === expected.advanceLedgerId &&
+      existing.bankAccountId === expected.bankAccountId &&
+      AccountingMath.equals(AccountingMath.from(existing.amount), expected.amount) &&
+      existing.paymentMethod === expected.paymentMethod &&
+      this.normalizeOptionalText(existing.referenceNumber) === expected.referenceNumber &&
+      this.normalizeOptionalText(existing.narration) ===
+        this.normalizeOptionalText(expected.narration);
+
+    if (!matches) {
+      throw createHttpError(
+        'Idempotency key has already been used with a different Payment Voucher payload.',
+        409,
+        'IDEMPOTENCY_KEY_CONFLICT'
+      );
+    }
+  }
+
+  /**
+   * Lists tenant-scoped Payment Vouchers with optional filters.
+   */
+  public static async listPaymentVouchers(
+    companyId: string,
+    filters?: {
+      status?: PaymentVoucherStatus;
+      category?: PaymentVoucherCategory;
+      paidToLedgerId?: string;
+      bankAccountId?: string;
+      fromDate?: string;
+      toDate?: string;
+      search?: string;
+    }
+  ): Promise<PaymentVoucherItem[]> {
+    const where: any = { companyId };
+
+    if (filters?.status !== undefined && String(filters.status).trim() !== '') {
+      where.status = this.validateStatus(String(filters.status).trim());
+    }
+    if (filters?.category !== undefined && String(filters.category).trim() !== '') {
+      where.category = this.validateCategory(String(filters.category).trim());
+    }
+    if (filters?.paidToLedgerId !== undefined && String(filters.paidToLedgerId).trim() !== '') {
+      const ledgerId = String(filters.paidToLedgerId).trim();
+      if (!isCanonicalUuid(ledgerId)) {
+        throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+      }
+      where.paidToLedgerId = ledgerId;
+    }
+    if (filters?.bankAccountId !== undefined && String(filters.bankAccountId).trim() !== '') {
+      const bankAccountId = String(filters.bankAccountId).trim();
+      if (!isCanonicalUuid(bankAccountId)) {
+        throw createHttpError(
+          'Valid bankAccountId (UUID) is required.',
+          400,
+          'INVALID_BANK_ACCOUNT_ID'
+        );
+      }
+      where.bankAccountId = bankAccountId;
+    }
+
+    if (filters?.fromDate || filters?.toDate) {
+      where.voucherDate = {};
+      if (filters.fromDate) {
+        where.voucherDate.gte = parseCalendarDate(filters.fromDate, 'fromDate').startOfDayUtc;
+      }
+      if (filters.toDate) {
+        where.voucherDate.lte = parseCalendarDate(filters.toDate, 'toDate').startOfDayUtc;
+      }
+    }
+
+    if (filters?.search && filters.search.trim()) {
+      const term = filters.search.trim();
+      where.OR = [
+        { voucherNumber: { contains: term, mode: 'insensitive' } },
+        { narration: { contains: term, mode: 'insensitive' } },
+        { referenceNumber: { contains: term, mode: 'insensitive' } },
+        { paidToLedger: { name: { contains: term, mode: 'insensitive' } } },
+        { bankAccount: { bankName: { contains: term, mode: 'insensitive' } } },
+      ];
+    }
+
+    const records = await prisma.paymentVoucher.findMany({
+      where,
+      include: PAYMENT_VOUCHER_INCLUDE,
+      orderBy: [{ voucherDate: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    return records.map((r) => this.mapVoucher(r));
+  }
+
+  /**
+   * Retrieves a single tenant-scoped Payment Voucher by ID, including live outstanding balance
+   * when applicable.
+   */
+  public static async getPaymentVoucherById(
+    companyId: string,
+    id: string,
+    txClient: any = prisma
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+
+    const record = await txClient.paymentVoucher.findUnique({
+      where: { id },
+      include: PAYMENT_VOUCHER_INCLUDE,
+    });
+
+    if (!record || record.companyId !== companyId) {
+      throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+    }
+
+    let liveOutstanding: Decimal | null = null;
+    const isHistorical = record.status === 'POSTED' || record.status === 'REVERSED';
+    const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
+    const shouldLoadLiveBalance = isHistorical
+      ? record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
+      : Boolean(
+          rootType &&
+            this.supportsOutstandingBalance(
+              record.category,
+              rootType,
+              record.paidToLedger?.paymentClassification ?? null
+            )
+        );
+    if (shouldLoadLiveBalance) {
+      const [glBal, { reservedAmount }] = await Promise.all([
+        this.getLedgerOutstandingBalance(companyId, record.paidToLedgerId, txClient),
+        this.getOpenExpenseClaimReservedAmount(companyId, record.paidToLedgerId, txClient),
+      ]);
+      liveOutstanding = AccountingMath.gt(glBal, reservedAmount)
+        ? glBal.minus(reservedAmount).toDecimalPlaces(4)
+        : new Decimal(0);
+    }
+
+    return this.mapVoucher(record, liveOutstanding);
+  }
+
+  /**
+   * Creates a new Payment Voucher in DRAFT status.
+   * Allocates PV voucher number atomically via DocumentSequenceService inside the transaction.
+   */
+  public static async createPaymentVoucher(
+    actor: AuthUser,
+    input: CreatePaymentVoucherRequest,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertSinglePaidToLedgerPayload(input);
+
+    const actorUserId = actor.userId || actor.id;
+    const category = this.validateCategory(input.category);
+    const paymentMethod = this.validatePaymentMethod(input.paymentMethod);
+    const parsedDate = parseCalendarDate(input.voucherDate, 'voucherDate');
+    const narration = (input.narration || '').trim();
+    const referenceNumber = this.normalizeOptionalText(input.referenceNumber);
+    const idempotencyKey = this.normalizeOptionalText(input.idempotencyKey);
+
+    if (!narration) {
+      throw createHttpError('Narration is required for a Payment Voucher.', 400, 'VALIDATION_ERROR');
+    }
+    if (idempotencyKey && idempotencyKey.length > 64) {
+      throw createHttpError('idempotencyKey cannot exceed 64 characters.', 400, 'VALIDATION_ERROR');
+    }
+    if (referenceNumber && referenceNumber.length > 128) {
+      throw createHttpError('referenceNumber cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
+    }
+    if (!isCanonicalUuid(input.paidToLedgerId)) {
+      throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+    }
+    if (!isCanonicalUuid(input.bankAccountId)) {
+      throw createHttpError('Valid bankAccountId (UUID) is required.', 400, 'INVALID_BANK_ACCOUNT_ID');
+    }
+
+    const amount = AccountingMath.from(input.amount).toDecimalPlaces(4);
+    if (!AccountingMath.gt(amount, 0)) {
+      throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+    }
+
+    const normalizedAdvanceId = this.normalizeOptionalText(input.advanceLedgerId);
+
+    const expectedIdempotentPayload = {
+      voucherDate: parsedDate.dateStr,
+      category,
+      paidToLedgerId: input.paidToLedgerId,
+      advanceLedgerId: normalizedAdvanceId,
+      bankAccountId: input.bankAccountId,
+      amount,
+      paymentMethod,
+      referenceNumber,
+      narration,
+    };
+
+    try {
+      return await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          // 1. Idempotency pre-check inside transaction
+          if (idempotencyKey) {
+            const existing = await tx.paymentVoucher.findFirst({
+              where: { companyId: actor.companyId, idempotencyKey },
+              include: PAYMENT_VOUCHER_INCLUDE,
+            });
+            if (existing) {
+              const existingDto = this.mapVoucher(existing);
+              this.assertIdempotentPayloadMatches(existingDto, expectedIdempotentPayload);
+              return existingDto;
+            }
+          }
+
+          // 2. Validate fiscal period for voucherDate
+          const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+            actor.companyId,
+            parsedDate.startOfDayUtc,
+            null,
+            tx
+          );
+
+          // 3. Acquire canonical deadlock-free FOR SHARE locks (AUDIT-MED-3):
+          //    AccountLedger(s) [paidTo, advance?, bank GL in sorted UUID order] -> CompanyBankAccount
+          const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
+            tx,
+            companyId: actor.companyId,
+            paidToLedgerId: input.paidToLedgerId,
+            advanceLedgerId: normalizedAdvanceId,
+            bankAccountId: input.bankAccountId,
+          });
+
+          // 4. Load eligibility context and validate freshly locked Paid To Ledger
+          const ctx = await this.loadEligibilityContext(actor.companyId, tx);
+          const paidToLedger = (await tx.accountLedger.findFirst({
+            where: { id: input.paidToLedgerId, companyId: actor.companyId },
+            include: { group: { select: { name: true, rootType: true } } },
+          })) as CandidateLedgerRecord | null;
+
+          if (!paidToLedger) {
+            throw createHttpError(
+              'Selected Paid To Ledger was not found in this company.',
+              404,
+              'LEDGER_NOT_FOUND'
+            );
+          }
+
+          const eligibility = this.evaluateLedgerEligibility(paidToLedger, category, ctx);
+          if (!eligibility.eligible) {
+            throw createHttpError(
+              eligibility.reason ||
+                `Selected ledger "${paidToLedger.name}" is not eligible for ${PAYMENT_VOUCHER_CATEGORY_LABELS[category]}.`,
+              400,
+              'INELIGIBLE_LEDGER'
+            );
+          }
+
+          // 5. Validate freshly locked Payment From Bank/Cash Account & mandatory GL mapping
+          const { bankAccount, paymentFromLedgerId } = await this.resolveValidatedBankAccount(
+            actor.companyId,
+            input.bankAccountId,
+            paidToLedger.id,
+            tx
+          );
+
+          // If bankAccount.ledgerId changed concurrently between non-locking peek and lock acquisition,
+          // trigger outer transaction retry so the updated bank GL ledger is locked in canonical order.
+          if (isCanonicalUuid(paymentFromLedgerId) && !lockedLedgerIds.includes(paymentFromLedgerId)) {
+            const retryErr = new Error(
+              'Bank account General Ledger mapping changed concurrently; retrying transaction.'
+            );
+            (retryErr as { code?: string }).code = 'P2034';
+            throw retryErr;
+          }
+
+          // 6. Compute authoritative outstanding balance & excess advance split under lock
+          const split = await this.computePaymentSplit({
+            companyId: actor.companyId,
+            category,
+            paidToLedger,
+            paymentFromLedgerId,
+            amount,
+            advanceLedgerId: normalizedAdvanceId,
+            ctx,
+            txClient: tx,
+          });
+
+          const currency =
+            bankAccount.currency ||
+            paidToLedger.currency ||
+            (await CompanyService.getBaseCurrency(actor.companyId, tx));
+
+          // 6. Allocate voucher number atomically via DocumentSequenceService (respects fiscalYearStartMonth)
+          const sequence = await DocumentSequenceService.allocateNextNumber(
+            actor.companyId,
+            'PAYMENT_VOUCHER',
+            {
+              date: parsedDate.startOfDayUtc,
+              tx,
+            }
+          );
+
+          // 7. Create DRAFT Payment Voucher
+          const created = await tx.paymentVoucher.create({
+            data: {
+              companyId: actor.companyId,
+              voucherNumber: sequence.formattedNumber,
+              voucherDate: parsedDate.startOfDayUtc,
+              category,
+              paidToLedgerId: paidToLedger.id,
+              advanceLedgerId: split.validatedAdvanceLedgerId,
+              bankAccountId: bankAccount.id,
+              paymentFromLedgerId,
+              currency,
+              amount: amount.toString(),
+              outstandingBalanceSnapshot:
+                split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
+              settlementAmount: split.settlementAmount.toString(),
+              excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+              paymentMethod,
+              referenceNumber,
+              narration,
+              status: 'DRAFT',
+              idempotencyKey,
+              fiscalPeriodId,
+              createdByUserId: actorUserId,
+            },
+            include: PAYMENT_VOUCHER_INCLUDE,
+          });
+
+          // 8. Atomic audit log
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'PAYMENT_VOUCHER_CREATED',
+              entity: 'PaymentVoucher',
+              entityId: created.id,
+              severity: 'INFO',
+              correlationId,
+              metadata: {
+                voucherNumber: created.voucherNumber,
+                voucherDate: parsedDate.dateStr,
+                category,
+                paidToLedgerId: paidToLedger.id,
+                paidToLedgerName: paidToLedger.name,
+                bankAccountId: bankAccount.id,
+                paymentFromLedgerId,
+                amount: AccountingMath.format(amount),
+                settlementAmount: AccountingMath.format(split.settlementAmount),
+                excessAdvanceAmount: AccountingMath.format(split.excessAdvanceAmount),
+                advanceLedgerId: split.validatedAdvanceLedgerId,
+              },
+            },
+            tx
+          );
+
+          return this.mapVoucher(created, split.outstandingBalance);
+        })
+      );
+    } catch (err: any) {
+      // Concurrent idempotency recovery after outer tx rollback (prevents 25P02)
+      if (idempotencyKey && isPgUniqueViolation(err)) {
+        const existing = await prisma.paymentVoucher.findFirst({
+          where: { companyId: actor.companyId, idempotencyKey },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+        if (existing) {
+          const existingDto = this.mapVoucher(existing);
+          this.assertIdempotentPayloadMatches(existingDto, expectedIdempotentPayload);
+          return existingDto;
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Edits an existing DRAFT Payment Voucher.
+   * Strictly blocks edits on APPROVED, POSTED, REVERSED, or CANCELLED vouchers.
+   */
+  public static async updatePaymentVoucher(
+    actor: AuthUser,
+    id: string,
+    input: UpdatePaymentVoucherRequest,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    this.assertSinglePaidToLedgerPayload(input);
+    const actorUserId = actor.userId || actor.id;
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const existing = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (existing.status === 'POSTED' || existing.status === 'REVERSED') {
+          throw createHttpError(
+            `Payment voucher ${existing.voucherNumber} is ${existing.status} and is immutable. Use reversal to correct posted vouchers.`,
+            400,
+            'PAYMENT_VOUCHER_IMMUTABLE'
+          );
+        }
+
+        if (existing.status !== 'DRAFT') {
+          throw createHttpError(
+            `Only DRAFT payment vouchers can be edited (current status: ${existing.status}).`,
+            400,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        const nextCategory =
+          input.category !== undefined ? this.validateCategory(input.category) : existing.category;
+        const nextDate =
+          input.voucherDate !== undefined
+            ? parseCalendarDate(input.voucherDate, 'voucherDate')
+            : parseCalendarDate(existing.voucherDate.toISOString().split('T')[0], 'voucherDate');
+        const nextPaidToLedgerId =
+          input.paidToLedgerId !== undefined ? input.paidToLedgerId : existing.paidToLedgerId;
+        const nextBankAccountId =
+          input.bankAccountId !== undefined ? input.bankAccountId : existing.bankAccountId;
+        const nextPaymentMethod =
+          input.paymentMethod !== undefined
+            ? this.validatePaymentMethod(input.paymentMethod)
+            : existing.paymentMethod;
+        const nextNarration =
+          input.narration !== undefined ? (input.narration || '').trim() : existing.narration;
+        const nextReference =
+          input.referenceNumber !== undefined
+            ? this.normalizeOptionalText(input.referenceNumber)
+            : existing.referenceNumber;
+        const nextAdvanceLedgerId =
+          input.advanceLedgerId !== undefined
+            ? this.normalizeOptionalText(input.advanceLedgerId)
+            : existing.advanceLedgerId;
+
+        if (!nextNarration) {
+          throw createHttpError('Narration cannot be empty.', 400, 'VALIDATION_ERROR');
+        }
+        if (nextReference && nextReference.length > 128) {
+          throw createHttpError('referenceNumber cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
+        }
+        if (!isCanonicalUuid(nextPaidToLedgerId)) {
+          throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+        }
+        if (!isCanonicalUuid(nextBankAccountId)) {
+          throw createHttpError('Valid bankAccountId (UUID) is required.', 400, 'INVALID_BANK_ACCOUNT_ID');
+        }
+
+        const nextAmount =
+          input.amount !== undefined
+            ? AccountingMath.from(input.amount).toDecimalPlaces(4)
+            : AccountingMath.from(existing.amount).toDecimalPlaces(4);
+
+        if (!AccountingMath.gt(nextAmount, 0)) {
+          throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+        }
+
+        const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+          actor.companyId,
+          nextDate.startOfDayUtc,
+          null,
+          tx
+        );
+
+        // Acquire canonical deadlock-free FOR SHARE locks AFTER PaymentVoucher FOR UPDATE (AUDIT-MED-3):
+        // PaymentVoucher -> AccountLedger(s) [sorted UUID] -> CompanyBankAccount
+        const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
+          tx,
+          companyId: actor.companyId,
+          paidToLedgerId: nextPaidToLedgerId,
+          advanceLedgerId: nextAdvanceLedgerId,
+          bankAccountId: nextBankAccountId,
+          knownPaymentFromLedgerId: existing.paymentFromLedgerId,
+        });
+
+        const ctx = await this.loadEligibilityContext(actor.companyId, tx);
+        const paidToLedger = (await tx.accountLedger.findFirst({
+          where: { id: nextPaidToLedgerId, companyId: actor.companyId },
+          include: { group: { select: { name: true, rootType: true } } },
+        })) as CandidateLedgerRecord | null;
+
+        if (!paidToLedger) {
+          throw createHttpError(
+            'Selected Paid To Ledger was not found in this company.',
+            404,
+            'LEDGER_NOT_FOUND'
+          );
+        }
+
+        const eligibility = this.evaluateLedgerEligibility(paidToLedger, nextCategory, ctx);
+        if (!eligibility.eligible) {
+          throw createHttpError(
+            eligibility.reason || 'Selected ledger is not eligible for this payment category.',
+            400,
+            'INELIGIBLE_LEDGER'
+          );
+        }
+
+        const { bankAccount, paymentFromLedgerId } = await this.resolveValidatedBankAccount(
+          actor.companyId,
+          nextBankAccountId,
+          paidToLedger.id,
+          tx
+        );
+
+        if (isCanonicalUuid(paymentFromLedgerId) && !lockedLedgerIds.includes(paymentFromLedgerId)) {
+          const retryErr = new Error(
+            'Bank account General Ledger mapping changed concurrently; retrying transaction.'
+          );
+          (retryErr as { code?: string }).code = 'P2034';
+          throw retryErr;
+        }
+
+        // MEDIUM-1: Auto-clear stale advanceLedgerId when a PATCH switches a draft to a non-payable
+        // category/ledger without explicitly resending advanceLedgerId.
+        const nextSupportsOutstanding = this.supportsOutstandingBalance(
+          nextCategory,
+          paidToLedger.group.rootType,
+          paidToLedger.paymentClassification ?? null
+        );
+        const effectiveAdvanceLedgerId =
+          input.advanceLedgerId === undefined && !nextSupportsOutstanding
+            ? null
+            : nextAdvanceLedgerId;
+
+        const split = await this.computePaymentSplit({
+          companyId: actor.companyId,
+          category: nextCategory,
+          paidToLedger,
+          paymentFromLedgerId,
+          amount: nextAmount,
+          advanceLedgerId: effectiveAdvanceLedgerId,
+          ctx,
+          txClient: tx,
+        });
+
+        const updatedCount = await tx.paymentVoucher.updateMany({
+          where: { id: existing.id, companyId: actor.companyId, status: 'DRAFT' },
+          data: {
+            voucherDate: nextDate.startOfDayUtc,
+            category: nextCategory,
+            paidToLedgerId: paidToLedger.id,
+            advanceLedgerId: split.validatedAdvanceLedgerId,
+            bankAccountId: bankAccount.id,
+            paymentFromLedgerId,
+            currency: bankAccount.currency || paidToLedger.currency || existing.currency,
+            amount: nextAmount.toString(),
+            outstandingBalanceSnapshot:
+              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
+            settlementAmount: split.settlementAmount.toString(),
+            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+            paymentMethod: nextPaymentMethod,
+            referenceNumber: nextReference,
+            narration: nextNarration,
+            fiscalPeriodId,
+          },
+        });
+
+        if (updatedCount.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was modified concurrently and is no longer in DRAFT status.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_UPDATED',
+            entity: 'PaymentVoucher',
+            entityId: existing.id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              voucherNumber: existing.voucherNumber,
+              category: nextCategory,
+              paidToLedgerId: paidToLedger.id,
+              bankAccountId: bankAccount.id,
+              amount: AccountingMath.format(nextAmount),
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, existing.id, tx);
+      })
+    );
+  }
+
+  /**
+   * Approves a DRAFT Payment Voucher (DRAFT -> APPROVED).
+   * Strictly enforces four-eyes control: creator cannot approve their own voucher.
+   */
+  public static async approvePaymentVoucher(
+    actor: AuthUser,
+    id: string,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    const actorUserId = actor.userId || actor.id;
+    const now = new Date();
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const voucher = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!voucher || voucher.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (voucher.status !== 'DRAFT') {
+          throw createHttpError(
+            `Only DRAFT payment vouchers can be approved (current status: ${voucher.status}).`,
+            400,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        // Four-eyes control: creator cannot approve their own payment voucher
+        if (voucher.createdByUserId === actorUserId) {
+          throw createHttpError(
+            'Four-eyes control violation: The user who created a Payment Voucher cannot approve their own voucher.',
+            403,
+            'FOUR_EYES_VIOLATION'
+          );
+        }
+
+        // Acquire canonical deadlock-free FOR SHARE locks AFTER PaymentVoucher FOR UPDATE (AUDIT-MED-3):
+        // PaymentVoucher -> AccountLedger(s) [paidTo, advance?, paymentFrom/bank GL in sorted UUID order] -> CompanyBankAccount
+        const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
+          tx,
+          companyId: actor.companyId,
+          paidToLedgerId: voucher.paidToLedgerId,
+          advanceLedgerId: voucher.advanceLedgerId,
+          bankAccountId: voucher.bankAccountId,
+          knownPaymentFromLedgerId: voucher.paymentFromLedgerId,
+        });
+
+        // Re-fetch Paid To Ledger AFTER acquiring locks (never rely on stale pre-lock relation)
+        const freshPaidToLedger = (await tx.accountLedger.findFirst({
+          where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
+          include: { group: { select: { name: true, rootType: true } } },
+        })) as CandidateLedgerRecord | null;
+
+        if (!freshPaidToLedger) {
+          throw createHttpError(
+            'Paid To Ledger was not found in this company.',
+            404,
+            'LEDGER_NOT_FOUND'
+          );
+        }
+
+        // Revalidate fiscal period, ledger eligibility, bank GL mapping, and excess advance requirement under lock
+        const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+          actor.companyId,
+          voucher.voucherDate,
+          null,
+          tx
+        );
+
+        const ctx = await this.loadEligibilityContext(actor.companyId, tx);
+        const eligibility = this.evaluateLedgerEligibility(
+          freshPaidToLedger,
+          voucher.category,
+          ctx
+        );
+        if (!eligibility.eligible) {
+          throw createHttpError(
+            eligibility.reason || 'Paid To Ledger is no longer eligible for this payment category.',
+            400,
+            'INELIGIBLE_LEDGER'
+          );
+        }
+
+        const { paymentFromLedgerId } = await this.resolveValidatedBankAccount(
+          actor.companyId,
+          voucher.bankAccountId,
+          freshPaidToLedger.id,
+          tx
+        );
+
+        if (isCanonicalUuid(paymentFromLedgerId) && !lockedLedgerIds.includes(paymentFromLedgerId)) {
+          const retryErr = new Error(
+            'Bank account General Ledger mapping changed concurrently; retrying transaction.'
+          );
+          (retryErr as { code?: string }).code = 'P2034';
+          throw retryErr;
+        }
+
+        const amount = AccountingMath.from(voucher.amount).toDecimalPlaces(4);
+        const split = await this.computePaymentSplit({
+          companyId: actor.companyId,
+          category: voucher.category,
+          paidToLedger: freshPaidToLedger,
+          paymentFromLedgerId,
+          amount,
+          advanceLedgerId: voucher.advanceLedgerId,
+          ctx,
+          txClient: tx,
+        });
+
+        const updated = await tx.paymentVoucher.updateMany({
+          where: { id: voucher.id, companyId: actor.companyId, status: 'DRAFT' },
+          data: {
+            status: 'APPROVED',
+            paymentFromLedgerId,
+            fiscalPeriodId,
+            outstandingBalanceSnapshot:
+              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
+            settlementAmount: split.settlementAmount.toString(),
+            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+            approvedByUserId: actorUserId,
+            approvedAt: now,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was concurrently approved or modified.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_APPROVED',
+            entity: 'PaymentVoucher',
+            entityId: voucher.id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              voucherNumber: voucher.voucherNumber,
+              createdByUserId: voucher.createdByUserId,
+              approvedByUserId: actorUserId,
+              amount: AccountingMath.format(amount),
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, voucher.id, tx);
+      })
+    );
+  }
+
+  /**
+   * Returns an APPROVED Payment Voucher back to DRAFT (APPROVED -> DRAFT) so it can be edited
+   * (e.g., attaching an Advance / On Account ledger or fixing a bank account) and re-approved
+   * under full four-eyes control.
+   */
+  public static async returnToDraft(
+    actor: AuthUser,
+    id: string,
+    reason: string,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    const trimmedReason = (reason || '').trim();
+    if (!trimmedReason) {
+      throw createHttpError(
+        'A reason is required to return an approved Payment Voucher to DRAFT.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const actorUserId = actor.userId || actor.id;
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const voucher = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!voucher || voucher.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (voucher.status === 'POSTED' || voucher.status === 'REVERSED') {
+          throw createHttpError(
+            `Payment voucher ${voucher.voucherNumber} is ${voucher.status} and cannot be returned to DRAFT. Use reversal for posted vouchers.`,
+            400,
+            'PAYMENT_VOUCHER_IMMUTABLE'
+          );
+        }
+
+        if (voucher.status !== 'APPROVED') {
+          throw createHttpError(
+            `Only APPROVED payment vouchers can be returned to DRAFT (current status: ${voucher.status}).`,
+            400,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        const updated = await tx.paymentVoucher.updateMany({
+          where: { id: voucher.id, companyId: actor.companyId, status: 'APPROVED' },
+          data: {
+            status: 'DRAFT',
+            approvedByUserId: null,
+            approvedAt: null,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was modified concurrently and is no longer APPROVED.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_RETURNED_TO_DRAFT',
+            entity: 'PaymentVoucher',
+            entityId: voucher.id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: voucher.voucherNumber,
+              previousStatus: 'APPROVED',
+              previousApprovedByUserId: voucher.approvedByUserId,
+              reason: trimmedReason,
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, voucher.id, tx);
+      })
+    );
+  }
+
+  /**
+   * Cancels an unposted Payment Voucher (DRAFT | APPROVED -> CANCELLED) with a mandatory audit reason.
+   * Posted and reversed vouchers can NEVER be cancelled.
+   */
+  public static async cancelPaymentVoucher(
+    actor: AuthUser,
+    id: string,
+    reason: string,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    const trimmedReason = (reason || '').trim();
+    if (!trimmedReason) {
+      throw createHttpError(
+        'A cancellation reason is required to cancel a Payment Voucher.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const actorUserId = actor.userId || actor.id;
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const voucher = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!voucher || voucher.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (voucher.status === 'CANCELLED') {
+          throw createHttpError(
+            `Payment voucher ${voucher.voucherNumber} is already CANCELLED.`,
+            409,
+            'PAYMENT_VOUCHER_ALREADY_CANCELLED'
+          );
+        }
+
+        if (voucher.status === 'POSTED' || voucher.status === 'REVERSED') {
+          throw createHttpError(
+            `Payment voucher ${voucher.voucherNumber} is ${voucher.status} and cannot be cancelled. Use reversal to correct posted vouchers.`,
+            400,
+            'PAYMENT_VOUCHER_IMMUTABLE'
+          );
+        }
+
+        if (voucher.status !== 'DRAFT' && voucher.status !== 'APPROVED') {
+          throw createHttpError(
+            `Only DRAFT or APPROVED payment vouchers can be cancelled (current status: ${voucher.status}).`,
+            400,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        const updated = await tx.paymentVoucher.updateMany({
+          where: {
+            id: voucher.id,
+            companyId: actor.companyId,
+            status: { in: ['DRAFT', 'APPROVED'] },
+          },
+          data: {
+            status: 'CANCELLED',
+            approvedByUserId: null,
+            approvedAt: null,
+            reversalReason: trimmedReason,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was modified concurrently and could not be cancelled.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_CANCELLED',
+            entity: 'PaymentVoucher',
+            entityId: voucher.id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: voucher.voucherNumber,
+              previousStatus: voucher.status,
+              reason: trimmedReason,
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, voucher.id, tx);
+      })
+    );
+  }
+
+  /**
+   * Posts an APPROVED Payment Voucher atomically to the General Ledger via JournalService.createJournal.
+   *
+   * Guarantees:
+   * - Only APPROVED vouchers with valid four-eyes approval can be posted.
+   * - Fail-closed FOR UPDATE row locks in deterministic order:
+   *   PaymentVoucher -> AccountLedger (when payable) -> CompanyBankAccount
+   *   serialize concurrent postings, bank account edits/deactivations, and expense-claim settlements.
+   * - Re-validates FiscalPeriod lock, active ledgers, and Bank/Cash GL mapping under lock.
+   * - Splits excess payment over payable outstanding balance to the validated Advance / On Account Asset ledger.
+   * - Single atomic transaction: if journal posting or status transition fails, everything rolls back.
+   */
+  public static async postPaymentVoucher(
+    actor: AuthUser,
+    id: string,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    const actorUserId = actor.userId || actor.id;
+    const now = new Date();
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // 1. Lock PaymentVoucher row first (ordered lock acquisition)
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const voucher = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!voucher || voucher.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (voucher.status === 'POSTED') {
+          throw createHttpError(
+            `Payment voucher ${voucher.voucherNumber} has already been posted (Journal: ${voucher.journalEntry?.voucherNumber || voucher.journalEntryId}). Duplicate posting is not permitted.`,
+            409,
+            'PAYMENT_VOUCHER_ALREADY_POSTED'
+          );
+        }
+
+        if (voucher.status !== 'APPROVED') {
+          throw createHttpError(
+            `Only APPROVED payment vouchers can be posted (current status: ${voucher.status}).`,
+            400,
+            'PAYMENT_VOUCHER_NOT_APPROVED'
+          );
+        }
+
+        // Defense-in-depth four-eyes check
+        if (!voucher.approvedByUserId || voucher.approvedByUserId === voucher.createdByUserId) {
+          throw createHttpError(
+            'Payment voucher lacks valid independent four-eyes approval and cannot be posted.',
+            403,
+            'FOUR_EYES_VIOLATION'
+          );
+        }
+
+        // 2. Acquire deterministic deadlock-free locks (HIGH-1C & Defect 3B):
+        //    PaymentVoucher -> AccountLedger(s) [paidTo, advance, paymentFrom in sorted canonical UUID order] -> CompanyBankAccount
+        const ledgerIdsToLock = Array.from(
+          new Set(
+            [
+              voucher.paidToLedgerId,
+              voucher.advanceLedgerId,
+              voucher.paymentFromLedgerId,
+            ].filter(
+              (lid): lid is string => typeof lid === 'string' && lid.trim().length > 0
+            )
+          )
+        ).sort();
+
+        for (const ledgerIdToLock of ledgerIdsToLock) {
+          await lockAccountingRowForUpdate(
+            tx,
+            'AccountLedger',
+            actor.companyId,
+            ledgerIdToLock
+          );
+        }
+
+        // Lock CompanyBankAccount after all AccountLedger locks (preserves canonical lock hierarchy)
+        await lockAccountingRowForUpdate(
+          tx,
+          'CompanyBankAccount',
+          actor.companyId,
+          voucher.bankAccountId
+        );
+
+        // 3. Re-fetch Paid To Ledger AFTER acquiring AccountLedger FOR UPDATE lock (Defect 3B).
+        //    Never rely on pre-lock voucher.paidToLedger relations loaded prior to locking.
+        const freshPaidToLedger = (await tx.accountLedger.findFirst({
+          where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
+          include: { group: { select: { name: true, rootType: true } } },
+        })) as CandidateLedgerRecord | null;
+
+        if (!freshPaidToLedger) {
+          throw createHttpError(
+            'Paid To Ledger was not found in this company.',
+            404,
+            'LEDGER_NOT_FOUND'
+          );
+        }
+
+        // 4. Revalidate fiscal period (rejects CLOSED / LOCKED / overlapping / missing periods)
+        const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+          actor.companyId,
+          voucher.voucherDate,
+          null,
+          tx
+        );
+
+        // 5. Revalidate freshly locked Paid To Ledger eligibility under lock
+        const ctx = await this.loadEligibilityContext(actor.companyId, tx);
+        const eligibility = this.evaluateLedgerEligibility(
+          freshPaidToLedger,
+          voucher.category,
+          ctx
+        );
+        if (!eligibility.eligible) {
+          throw createHttpError(
+            eligibility.reason || 'Paid To Ledger is no longer active or eligible for posting.',
+            400,
+            'INELIGIBLE_LEDGER'
+          );
+        }
+
+        // 6. AUDIT-LOW-3 & HIGH-1C: Re-read fresh Bank/Cash account under CompanyBankAccount FOR UPDATE
+        //    and compare freshBankAccount.ledgerId against the approved voucher's paymentFromLedgerId
+        //    BEFORE calling resolveValidatedBankAccount() so post-approval unmapping or remapping
+        //    deterministically returns 409 BANK_ACCOUNT_GL_CHANGED_AFTER_APPROVAL.
+        const lockedBankSnapshot = await tx.companyBankAccount.findFirst({
+          where: { id: voucher.bankAccountId, companyId: actor.companyId },
+          select: { id: true, bankName: true, isActive: true, ledgerId: true, currency: true },
+        });
+
+        if (!lockedBankSnapshot) {
+          throw createHttpError(
+            'Selected Payment From Bank/Cash account was not found in this company.',
+            404,
+            'BANK_ACCOUNT_NOT_FOUND'
+          );
+        }
+
+        if (lockedBankSnapshot.ledgerId !== voucher.paymentFromLedgerId) {
+          throw createHttpError(
+            `Bank account "${lockedBankSnapshot.bankName}" General Ledger mapping changed after four-eyes approval. Return this voucher to DRAFT and re-approve before posting.`,
+            409,
+            'BANK_ACCOUNT_GL_CHANGED_AFTER_APPROVAL'
+          );
+        }
+
+        // NEW-3: Revalidate bank account currency under CompanyBankAccount FOR UPDATE lock
+        const lockedBankCurrency =
+          typeof lockedBankSnapshot.currency === 'string'
+            ? lockedBankSnapshot.currency.trim().toUpperCase()
+            : null;
+        const voucherCurrency =
+          typeof voucher.currency === 'string'
+            ? voucher.currency.trim().toUpperCase()
+            : null;
+        if (lockedBankCurrency && voucherCurrency && lockedBankCurrency !== voucherCurrency) {
+          throw createHttpError(
+            `Bank account "${lockedBankSnapshot.bankName}" currency (${lockedBankCurrency}) does not match Payment Voucher currency (${voucherCurrency}). Return this voucher to DRAFT and align bank account or currency before posting.`,
+            409,
+            'BANK_ACCOUNT_CURRENCY_MISMATCH'
+          );
+        }
+
+        // Now validate active bank status, active ASSET GL mapping, and non-self-payment under lock
+        const { bankAccount: freshBankAccount, paymentFromLedgerId } =
+          await this.resolveValidatedBankAccount(
+            actor.companyId,
+            voucher.bankAccountId,
+            freshPaidToLedger.id,
+            tx
+          );
+
+        // 7. Recompute authoritative outstanding balance & excess advance split under lock
+        //    (advanceLedger, if present, is already locked above and re-fetched via tx.accountLedger.findFirst)
+        const amount = AccountingMath.from(voucher.amount).toDecimalPlaces(4);
+        const split = await this.computePaymentSplit({
+          companyId: actor.companyId,
+          category: voucher.category,
+          paidToLedger: freshPaidToLedger,
+          paymentFromLedgerId,
+          amount,
+          advanceLedgerId: voucher.advanceLedgerId,
+          ctx,
+          txClient: tx,
+        });
+
+        // 8. Build strictly balanced double-entry journal lines using freshly locked entities
+        const voucherDateStr = voucher.voucherDate.toISOString().split('T')[0];
+        const categoryLabel = PAYMENT_VOUCHER_CATEGORY_LABELS[voucher.category as PaymentVoucherCategory] || voucher.category;
+        const journalLines: Array<{
+          ledgerId: string;
+          debit: string;
+          credit: string;
+          description: string;
+        }> = [];
+
+        if (split.supportsOutstanding) {
+          if (AccountingMath.gt(split.settlementAmount, 0)) {
+            journalLines.push({
+              ledgerId: freshPaidToLedger.id,
+              debit: AccountingMath.format(split.settlementAmount),
+              credit: '0.0000',
+              description: `${voucher.voucherNumber} — ${categoryLabel} settlement (${freshPaidToLedger.name})`,
+            });
+          }
+          if (AccountingMath.gt(split.excessAdvanceAmount, 0) && split.validatedAdvanceLedgerId) {
+            journalLines.push({
+              ledgerId: split.validatedAdvanceLedgerId,
+              debit: AccountingMath.format(split.excessAdvanceAmount),
+              credit: '0.0000',
+              description: `${voucher.voucherNumber} — Excess payment recorded as Advance / On Account`,
+            });
+          }
+        } else {
+          journalLines.push({
+            ledgerId: freshPaidToLedger.id,
+            debit: AccountingMath.format(amount),
+            credit: '0.0000',
+            description: `${voucher.voucherNumber} — ${categoryLabel} (${freshPaidToLedger.name})`,
+          });
+        }
+
+        journalLines.push({
+          ledgerId: paymentFromLedgerId,
+          debit: '0.0000',
+          credit: AccountingMath.format(amount),
+          description: `${voucher.voucherNumber} — Paid via ${freshBankAccount.bankName} (${voucher.paymentMethod})${voucher.referenceNumber ? ` Ref: ${voucher.referenceNumber}` : ''}`,
+        });
+
+        // 8. Post balanced journal entry through CoreERP's single JournalService engine
+        const postedJournal = await JournalService.createJournal(
+          actor,
+          {
+            entryDate: voucherDateStr,
+            fiscalPeriodId,
+            narration: `Payment Voucher ${voucher.voucherNumber} (${categoryLabel}): ${voucher.narration}`,
+            reference: voucher.referenceNumber
+              ? `${voucher.voucherNumber} | ${voucher.referenceNumber}`
+              : voucher.voucherNumber,
+            idempotencyKey: `PV_POST:${voucher.id}`,
+            autoPost: true,
+            lines: journalLines,
+          },
+          correlationId,
+          tx
+        );
+
+        // 9. Conditional atomic state transition APPROVED -> POSTED
+        const updated = await tx.paymentVoucher.updateMany({
+          where: {
+            id: voucher.id,
+            companyId: actor.companyId,
+            status: 'APPROVED',
+          },
+          data: {
+            status: 'POSTED',
+            paymentFromLedgerId,
+            fiscalPeriodId,
+            journalEntryId: postedJournal.id,
+            outstandingBalanceSnapshot:
+              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
+            settlementAmount: split.settlementAmount.toString(),
+            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+            postedByUserId: actorUserId,
+            postedAt: now,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was concurrently posted or modified. Transaction rolled back.',
+            409,
+            'CONCURRENT_POST_CONFLICT'
+          );
+        }
+
+        // 10. Atomic audit log inside the same transaction
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_POSTED',
+            entity: 'PaymentVoucher',
+            entityId: voucher.id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              voucherNumber: voucher.voucherNumber,
+              journalEntryId: postedJournal.id,
+              journalVoucherNumber: postedJournal.voucherNumber,
+              category: voucher.category,
+              paidToLedgerId: voucher.paidToLedgerId,
+              paymentFromLedgerId,
+              amount: AccountingMath.format(amount),
+              settlementAmount: AccountingMath.format(split.settlementAmount),
+              excessAdvanceAmount: AccountingMath.format(split.excessAdvanceAmount),
+              advanceLedgerId: split.validatedAdvanceLedgerId,
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, voucher.id, tx);
+      })
+    );
+  }
+
+  /**
+   * Reverses a POSTED Payment Voucher atomically by delegating to JournalService.reverseJournal.
+   * Posted vouchers are never edited or deleted; reversal creates an inverse posted journal entry.
+   */
+  public static async reversePaymentVoucher(
+    actor: AuthUser,
+    id: string,
+    reason: string,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    this.assertValidVoucherId(id);
+    const trimmedReason = (reason || '').trim();
+    if (!trimmedReason) {
+      throw createHttpError(
+        'A reversal reason is required to reverse a posted Payment Voucher.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const actorUserId = actor.userId || actor.id;
+    const now = new Date();
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await lockAccountingRowForUpdate(tx, 'PaymentVoucher', actor.companyId, id);
+
+        const voucher = await tx.paymentVoucher.findUnique({
+          where: { id },
+          include: PAYMENT_VOUCHER_INCLUDE,
+        });
+
+        if (!voucher || voucher.companyId !== actor.companyId) {
+          throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+        }
+
+        if (voucher.status === 'REVERSED') {
+          throw createHttpError(
+            `Payment voucher ${voucher.voucherNumber} has already been reversed.`,
+            409,
+            'PAYMENT_VOUCHER_ALREADY_REVERSED'
+          );
+        }
+
+        if (voucher.status !== 'POSTED' || !voucher.journalEntryId) {
+          throw createHttpError(
+            `Only POSTED payment vouchers can be reversed (current status: ${voucher.status}).`,
+            400,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        // Delegate accounting reversal to JournalService inside the same transaction
+        const { reversal } = await JournalService.reverseJournal(
+          actor,
+          voucher.journalEntryId,
+          `Payment Voucher ${voucher.voucherNumber} Reversal: ${trimmedReason}`,
+          correlationId,
+          tx
+        );
+
+        const updated = await tx.paymentVoucher.updateMany({
+          where: {
+            id: voucher.id,
+            companyId: actor.companyId,
+            status: 'POSTED',
+          },
+          data: {
+            status: 'REVERSED',
+            reversalJournalEntryId: reversal.id,
+            reversedByUserId: actorUserId,
+            reversedAt: now,
+            reversalReason: trimmedReason,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw createHttpError(
+            'Payment voucher was concurrently reversed. Transaction rolled back.',
+            409,
+            'CONCURRENT_REVERSAL_CONFLICT'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'PAYMENT_VOUCHER_REVERSED',
+            entity: 'PaymentVoucher',
+            entityId: voucher.id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: voucher.voucherNumber,
+              originalJournalEntryId: voucher.journalEntryId,
+              reversalJournalEntryId: reversal.id,
+              reversalJournalVoucherNumber: reversal.voucherNumber,
+              reason: trimmedReason,
+            },
+          },
+          tx
+        );
+
+        return this.getPaymentVoucherById(actor.companyId, voucher.id, tx);
+      })
+    );
+  }
+}

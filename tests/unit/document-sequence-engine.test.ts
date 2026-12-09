@@ -35,6 +35,12 @@ describe('Phase 2.2: Centralized Document Sequence Engine', () => {
       expect(num).toBe('JV-2026-00001');
     });
 
+    it('should register CONTRA_VOUCHER with CV prefix and format 4-digit CV-YYYY-0001 numbers', () => {
+      expect(DEFAULT_DOCUMENT_PREFIXES.CONTRA_VOUCHER).toBe('CV');
+      const num = DocumentSequenceService.formatDocumentNumber('CV', '2026', 1, 4);
+      expect(num).toBe('CV-2026-0001');
+    });
+
     it('should parse valid document numbers back into constituent components', () => {
       const parsed = DocumentSequenceService.parseDocumentNumber('INV-2026-00042');
       expect(parsed).not.toBeNull();
@@ -265,27 +271,126 @@ describe('Phase 2.2: Centralized Document Sequence Engine', () => {
     });
   });
 
-  describe('5. Concurrency Conflict Recovery & Retry Exhaustion', () => {
-    it('should retry on transient PostgreSQL conflict codes (40001, 40P01, 23505) and succeed on recovery', async () => {
+  describe('5. Concurrency Conflict Recovery, Transaction Boundaries & Retry Exhaustion', () => {
+    it('should retry standalone calls across fresh prisma.$transaction boundaries on 40001 and succeed on recovery', async () => {
+      const { prisma } = await import('../../src/server/db/client.js');
+      let txCount = 0;
+      const txSpy = vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => {
+        txCount++;
+        const freshTx = {
+          $queryRaw: vi.fn().mockImplementation(async () => {
+            if (txCount === 1) {
+              const conflictErr: any = new Error('could not serialize access due to concurrent update');
+              conflictErr.code = '40001';
+              throw conflictErr;
+            }
+            return [
+              {
+                id: 'seq-recovered',
+                companyId: companyA,
+                documentType: 'INVOICE',
+                prefix: 'INV',
+                fiscalYear: '2026',
+                lastNumber: 42,
+                paddingZeros: 5,
+              },
+            ];
+          }),
+        };
+        return cb(freshTx);
+      });
+
+      try {
+        const result = await DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+          fiscalYear: '2026',
+          maxRetries: 3,
+        });
+
+        expect(txCount).toBe(2);
+        expect(result.sequenceNumber).toBe(42);
+        expect(result.formattedNumber).toBe('INV-2026-00042');
+      } finally {
+        txSpy.mockRestore();
+      }
+    });
+
+    it('should throw SEQUENCE_ALLOCATION_EXHAUSTED when standalone retries across fresh transactions exhaust', async () => {
+      const { prisma } = await import('../../src/server/db/client.js');
+      let txCount = 0;
+      const txSpy = vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => {
+        txCount++;
+        const freshTx = {
+          $queryRaw: vi.fn().mockImplementation(async () => {
+            const deadlockErr: any = new Error('deadlock detected');
+            deadlockErr.code = '40P01';
+            throw deadlockErr;
+          }),
+        };
+        return cb(freshTx);
+      });
+
+      try {
+        await expect(
+          DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+            fiscalYear: '2026',
+            maxRetries: 3,
+          })
+        ).rejects.toThrowError(/\[SEQUENCE_ALLOCATION_EXHAUSTED\]/);
+
+        expect(txCount).toBe(3);
+      } finally {
+        txSpy.mockRestore();
+      }
+    });
+
+    it('CRITICAL-3: must NOT retry 40001/40P01 inside an aborted caller-managed tx (propagates immediately to outer tx boundary)', async () => {
       let attempts = 0;
+      const execCalls: string[] = [];
       const mockTx = {
+        $executeRawUnsafe: vi.fn().mockImplementation(async (sql: string) => {
+          execCalls.push(sql);
+        }),
+        $queryRaw: vi.fn().mockImplementation(async () => {
+          attempts++;
+          const conflictErr: any = new Error('could not serialize access due to concurrent update');
+          conflictErr.code = '40001';
+          throw conflictErr;
+        }),
+      } as any;
+
+      await expect(
+        DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+          tx: mockTx,
+          fiscalYear: '2026',
+          maxRetries: 3,
+        })
+      ).rejects.toMatchObject({ code: '40001' });
+
+      expect(attempts).toBe(1);
+    });
+
+    it('CRITICAL-3: retries 23505 inside caller-managed tx only after cleanly rolling back SAVEPOINT', async () => {
+      let attempts = 0;
+      const execCalls: string[] = [];
+      const mockTx = {
+        $executeRawUnsafe: vi.fn().mockImplementation(async (sql: string) => {
+          execCalls.push(sql);
+        }),
         $queryRaw: vi.fn().mockImplementation(async () => {
           attempts++;
           if (attempts === 1) {
-            // First attempt encounters PostgreSQL serialization failure (40001)
-            const conflictErr: any = new Error('could not serialize access due to concurrent update');
-            conflictErr.code = '40001';
-            throw conflictErr;
+            const dupErr: any = new Error('duplicate key value violates unique constraint');
+            dupErr.code = '23505';
+            throw dupErr;
           }
-          // Second attempt succeeds
           return [
             {
-              id: 'seq-recovered',
+              id: 'seq-sp-recovered',
               companyId: companyA,
               documentType: 'INVOICE',
               prefix: 'INV',
               fiscalYear: '2026',
-              lastNumber: 42,
+              lastNumber: 7,
               paddingZeros: 5,
             },
           ];
@@ -299,30 +404,14 @@ describe('Phase 2.2: Centralized Document Sequence Engine', () => {
       });
 
       expect(attempts).toBe(2);
-      expect(result.sequenceNumber).toBe(42);
-      expect(result.formattedNumber).toBe('INV-2026-00042');
-    });
-
-    it('should throw an explicit SEQUENCE_ALLOCATION_EXHAUSTED error when max retries are exhausted without silent fallback', async () => {
-      let attempts = 0;
-      const mockTx = {
-        $queryRaw: vi.fn().mockImplementation(async () => {
-          attempts++;
-          const deadlockErr: any = new Error('deadlock detected');
-          deadlockErr.code = '40P01';
-          throw deadlockErr;
-        }),
-      } as any;
-
-      await expect(
-        DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
-          tx: mockTx,
-          fiscalYear: '2026',
-          maxRetries: 3,
-        })
-      ).rejects.toThrowError(/\[SEQUENCE_ALLOCATION_EXHAUSTED\]/);
-
-      expect(attempts).toBe(3);
+      expect(result.formattedNumber).toBe('INV-2026-00007');
+      expect(execCalls).toEqual([
+        'SAVEPOINT coreerp_doc_seq_upsert',
+        'ROLLBACK TO SAVEPOINT coreerp_doc_seq_upsert',
+        'RELEASE SAVEPOINT coreerp_doc_seq_upsert',
+        'SAVEPOINT coreerp_doc_seq_upsert',
+        'RELEASE SAVEPOINT coreerp_doc_seq_upsert',
+      ]);
     });
   });
 

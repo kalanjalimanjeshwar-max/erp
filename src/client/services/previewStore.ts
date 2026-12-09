@@ -43,6 +43,9 @@ import {
   JournalStatus,
   CompanyBankDetailsConfig,
   UpsertCompanyBankDetailsRequest,
+  CompanyBankAccountItem,
+  CreateCompanyBankAccountRequest,
+  UpdateCompanyBankAccountRequest,
 } from '../../shared/types.ts';
 import { getDefaultAccountNature } from '../../shared/account-nature.ts';
 import {
@@ -957,6 +960,7 @@ class PreviewUserStore {
         INVOICE: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
         QUOTATION: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
         RECEIPT: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin },
+        PAYMENT_VOUCHER: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin, APPROVE: isSuperAdmin || isAdmin },
       },
     };
   }
@@ -1066,6 +1070,189 @@ class PreviewUserStore {
 
   deleteCompanyBankDetails(): void {
     this.companyBankDetails = null;
+  }
+
+  private companyBankAccounts: CompanyBankAccountItem[] = [
+    {
+      id: 'preview-bank-1',
+      companyId: 'preview-company-id',
+      bankName: 'Primary Operating Bank',
+      accountHolderName: 'CoreERP Preview Sandbox',
+      accountNumber: '•••• •••• 4821',
+      routingCode: '•••••0042',
+      branchName: 'Main Commercial Branch',
+      swiftBic: 'COREUS33',
+      iban: null,
+      upiId: null,
+      accountType: 'CURRENT',
+      currency: 'USD',
+      isDefault: true,
+      isActive: true,
+      showOnInvoices: true,
+      showOnQuotations: false,
+      ledgerId: 'preview-ldr-1020',
+      ledgerCode: '1020',
+      ledgerName: 'Bank Operating Account',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  private resolvePreviewBankLedger(ledgerId?: string | null): {
+    ledgerId: string | null;
+    ledgerCode: string | null;
+    ledgerName: string | null;
+  } {
+    if (!ledgerId || !ledgerId.trim()) {
+      return { ledgerId: null, ledgerCode: null, ledgerName: null };
+    }
+    const ledger = this.accountLedgers.find((l) => l.id === ledgerId.trim());
+    if (!ledger || !ledger.isActive || ledger.rootType !== 'ASSET') {
+      throw new Error('Selected General Ledger must be an active ASSET account.');
+    }
+    if (/\b(receivable|debtor)\b/i.test(ledger.name)) {
+      throw new Error('Receivable/debtor ledgers cannot be mapped to a company bank account.');
+    }
+    return {
+      ledgerId: ledger.id,
+      ledgerCode: ledger.code ?? null,
+      ledgerName: ledger.name,
+    };
+  }
+
+  getCompanyBankAccounts(isActive?: boolean): CompanyBankAccountItem[] {
+    const items =
+      isActive === undefined
+        ? [...this.companyBankAccounts]
+        : this.companyBankAccounts.filter((b) => b.isActive === isActive);
+    return items.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  }
+
+  createCompanyBankAccount(input: CreateCompanyBankAccountRequest): CompanyBankAccountItem {
+    if (!input.bankName?.trim()) throw new Error('bankName is required.');
+    if (!input.accountHolderName?.trim()) throw new Error('accountHolderName is required.');
+    if (!input.accountNumber?.trim()) throw new Error('accountNumber is required.');
+
+    const ledgerMeta = this.resolvePreviewBankLedger(input.ledgerId);
+    const shouldBeDefault = Boolean(input.isDefault);
+    if (shouldBeDefault) {
+      this.companyBankAccounts = this.companyBankAccounts.map((b) => ({ ...b, isDefault: false }));
+    }
+    const now = new Date().toISOString();
+    const created: CompanyBankAccountItem = {
+      id: `preview-bank-${Date.now()}`,
+      companyId: 'preview-company-id',
+      bankName: input.bankName.trim(),
+      accountHolderName: input.accountHolderName.trim(),
+      accountNumber: this.maskPreviewAccountNumber(input.accountNumber.trim()),
+      routingCode: input.routingCode ? `•••••${input.routingCode.trim().slice(-4)}` : null,
+      branchName: input.branchName?.trim() || null,
+      swiftBic: input.swiftBic?.trim().toUpperCase() || null,
+      iban: input.iban ? `•••• •••• ${input.iban.trim().slice(-4)}` : null,
+      upiId: this.maskPreviewUpiId(input.upiId),
+      accountType: input.accountType?.trim() || null,
+      currency: (input.currency || 'USD').trim().toUpperCase(),
+      isDefault: shouldBeDefault,
+      isActive: true,
+      showOnInvoices: input.showOnInvoices ?? true,
+      showOnQuotations: input.showOnQuotations ?? false,
+      ...ledgerMeta,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.companyBankAccounts = [created, ...this.companyBankAccounts];
+    return created;
+  }
+
+  updateCompanyBankAccount(
+    id: string,
+    input: UpdateCompanyBankAccountRequest
+  ): CompanyBankAccountItem {
+    const idx = this.companyBankAccounts.findIndex((b) => b.id === id);
+    if (idx === -1) throw new Error('Bank account not found.');
+    const existing = this.companyBankAccounts[idx];
+    const ledgerMeta =
+      input.ledgerId !== undefined
+        ? this.resolvePreviewBankLedger(input.ledgerId)
+        : {
+            ledgerId: existing.ledgerId ?? null,
+            ledgerCode: existing.ledgerCode ?? null,
+            ledgerName: existing.ledgerName ?? null,
+          };
+
+    if (input.isDefault === false && existing.isDefault) {
+      throw new Error('Cannot unset the active default account directly. Please designate another account as default.');
+    }
+    if (input.isDefault === true) {
+      this.companyBankAccounts = this.companyBankAccounts.map((b) => ({ ...b, isDefault: false }));
+    }
+
+    const updated: CompanyBankAccountItem = {
+      ...existing,
+      ...(input.bankName !== undefined ? { bankName: input.bankName.trim() } : {}),
+      ...(input.accountHolderName !== undefined ? { accountHolderName: input.accountHolderName.trim() } : {}),
+      ...(input.accountNumber !== undefined && input.accountNumber.trim()
+        ? { accountNumber: this.maskPreviewAccountNumber(input.accountNumber.trim()) }
+        : {}),
+      ...(input.routingCode !== undefined
+        ? { routingCode: input.routingCode ? `•••••${input.routingCode.trim().slice(-4)}` : null }
+        : {}),
+      ...(input.branchName !== undefined ? { branchName: input.branchName?.trim() || null } : {}),
+      ...(input.swiftBic !== undefined ? { swiftBic: input.swiftBic?.trim().toUpperCase() || null } : {}),
+      ...(input.iban !== undefined
+        ? { iban: input.iban ? `•••• •••• ${input.iban.trim().slice(-4)}` : null }
+        : {}),
+      ...(input.upiId !== undefined ? { upiId: this.maskPreviewUpiId(input.upiId) } : {}),
+      ...(input.accountType !== undefined ? { accountType: input.accountType?.trim() || null } : {}),
+      ...(input.currency !== undefined ? { currency: input.currency.trim().toUpperCase() } : {}),
+      ...(input.isDefault === true ? { isDefault: true, isActive: true } : {}),
+      ...(input.showOnInvoices !== undefined ? { showOnInvoices: input.showOnInvoices } : {}),
+      ...(input.showOnQuotations !== undefined ? { showOnQuotations: input.showOnQuotations } : {}),
+      ...ledgerMeta,
+      updatedAt: new Date().toISOString(),
+    };
+    this.companyBankAccounts[idx] = updated;
+    return updated;
+  }
+
+  setDefaultCompanyBankAccount(id: string): CompanyBankAccountItem {
+    const existing = this.companyBankAccounts.find((b) => b.id === id);
+    if (!existing) throw new Error('Bank account not found.');
+    if (!existing.isActive) {
+      throw new Error('Cannot designate an inactive bank account as default. Activate it first.');
+    }
+    this.companyBankAccounts = this.companyBankAccounts.map((b) => ({
+      ...b,
+      isDefault: b.id === id,
+      updatedAt: b.id === id ? new Date().toISOString() : b.updatedAt,
+    }));
+    return this.companyBankAccounts.find((b) => b.id === id)!;
+  }
+
+  updateCompanyBankAccountStatus(id: string, isActive: boolean): CompanyBankAccountItem {
+    const idx = this.companyBankAccounts.findIndex((b) => b.id === id);
+    if (idx === -1) throw new Error('Bank account not found.');
+    const existing = this.companyBankAccounts[idx];
+    if (!isActive && existing.isDefault && existing.isActive) {
+      throw new Error('Cannot deactivate the active default bank account. Please designate another active account as default before deactivating this account.');
+    }
+    const updated: CompanyBankAccountItem = {
+      ...existing,
+      isActive,
+      updatedAt: new Date().toISOString(),
+    };
+    this.companyBankAccounts[idx] = updated;
+    return updated;
+  }
+
+  deleteCompanyBankAccount(id: string): { success: boolean; id: string } {
+    const existing = this.companyBankAccounts.find((b) => b.id === id);
+    if (!existing) throw new Error('Bank account not found.');
+    if (existing.isDefault) {
+      throw new Error('Cannot delete the default bank account. Please designate another account as default first.');
+    }
+    this.companyBankAccounts = this.companyBankAccounts.filter((b) => b.id !== id);
+    return { success: true, id };
   }
 
   setCompanySettings(settings: Partial<{ salesInvoiceEnabled: boolean }>): void {
@@ -3236,6 +3423,31 @@ class PreviewUserStore {
     this.users = [{ ...INITIAL_PREVIEW_ADMIN }];
     this.companySettings = { salesInvoiceEnabled: true };
     this.companyBankDetails = null;
+    this.companyBankAccounts = [
+      {
+        id: 'preview-bank-1',
+        companyId: 'preview-company-id',
+        bankName: 'Primary Operating Bank',
+        accountHolderName: 'CoreERP Preview Sandbox',
+        accountNumber: '•••• •••• 4821',
+        routingCode: '•••••0042',
+        branchName: 'Main Commercial Branch',
+        swiftBic: 'COREUS33',
+        iban: null,
+        upiId: null,
+        accountType: 'CURRENT',
+        currency: 'USD',
+        isDefault: true,
+        isActive: true,
+        showOnInvoices: true,
+        showOnQuotations: false,
+        ledgerId: 'preview-ldr-1020',
+        ledgerCode: '1020',
+        ledgerName: 'Bank Operating Account',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
     this.contraEntries = [...INITIAL_PREVIEW_CONTRA_ENTRIES];
     this.journals = [...PREVIEW_JOURNALS];
     this.customers = [...PREVIEW_CUSTOMERS];

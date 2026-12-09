@@ -32,6 +32,7 @@ import {
 } from '../../shared/types.ts';
 import { SUPPORTED_CURRENCIES, COMMON_TIMEZONES } from '../../shared/constants.ts';
 import { BrandingAssetCard } from '../components/company/BrandingAssetCard.tsx';
+import { CompanyBankAccountsSection } from '../components/company/CompanyBankAccountsSection.tsx';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 
 const DocumentPrintSettingsSection = lazy(() =>
@@ -194,6 +195,11 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
 
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const canEditBranding = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
+  const canEditCompanyBankAccounts =
+    currentUser?.role === 'SUPER_ADMIN' ||
+    (currentUser?.effectivePermissions
+      ? Boolean(currentUser.effectivePermissions.COMPANY?.EDIT)
+      : currentUser?.role === 'ADMIN');
 
   const applyLoadedProfile = (data: CompanyProfile) => {
     setProfile(data);
@@ -849,6 +855,12 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
           )}
 
           {activeTab === 'BANK_DETAILS' ? (
+            <div className="space-y-6">
+              <CompanyBankAccountsSection
+                currentUser={currentUser}
+                canEdit={canEditCompanyBankAccounts}
+                defaultCurrency={currency}
+              />
             <form onSubmit={handleSaveBankDetails} className="space-y-6">
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
@@ -1091,6 +1103,7 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                 </div>
               </div>
             </form>
+            </div>
           ) : (
           <form onSubmit={handleSubmit} className="space-y-6">
         {/* Section 1: Core Corporate Identity */}

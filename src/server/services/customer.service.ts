@@ -19,6 +19,10 @@ import {
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
+import {
+  lockAccountingRowForShare,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 
 interface CustomerMetaPayload {
   customerType?: CustomerType;
@@ -119,11 +123,16 @@ export class CustomerService {
   private static async writeMetaForCustomer(
     companyId: string,
     customerId: string,
-    meta: CustomerMetaPayload
+    meta: CustomerMetaPayload,
+    txClient: any = prisma
   ): Promise<void> {
     try {
-      if (typeof prisma.companySetting?.upsert !== 'function') return;
-      await prisma.companySetting.upsert({
+      const settingClient =
+        typeof txClient?.companySetting?.upsert === 'function'
+          ? txClient.companySetting
+          : prisma.companySetting;
+      if (typeof settingClient?.upsert !== 'function') return;
+      await settingClient.upsert({
         where: {
           companyId_key: {
             companyId,
@@ -140,6 +149,140 @@ export class CustomerService {
     } catch {
       // safe fallback for partial unit test mocks
     }
+  }
+
+  /**
+   * Executes a Customer mutation inside a retry-safe database transaction when `$transaction`
+   * is available (all real Prisma clients), preserving compatibility with lightweight unit-test
+   * mocks that omit `$transaction`.
+   */
+  private static async runInCustomerMutationTx<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+    if (typeof (prisma as any).$transaction === 'function') {
+      return runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => fn(tx))
+      );
+    }
+    if (process.env.NODE_ENV === 'test') {
+      return fn(prisma);
+    }
+    const err = new Error('Transactional database client is unavailable for Customer mutation.');
+    (err as { statusCode?: number }).statusCode = 500;
+    throw err;
+  }
+
+  /**
+   * Validates and canonically locks an optional Customer Receivable AccountLedger inside a transaction.
+   *
+   * Security & Accounting Guardrails (NEW-1):
+   * - Acquires `AccountLedger FOR SHARE` before reading/validating so CoaService.updateLedger
+   *   cannot concurrently move the ledger off `ASSET` or assign an incompatible paymentClassification.
+   * - Verifies tenant ownership (`companyId`), active status, and `group.rootType === 'ASSET'`.
+   * - Rejects ledgers mapped to `CompanyBankAccount`.
+   * - Rejects ledgers carrying a Payment Voucher `paymentClassification`.
+   */
+  public static async validateAndLockReceivableLedger(
+    tx: any,
+    companyId: string,
+    ledgerId: string | null | undefined
+  ): Promise<string | null> {
+    if (ledgerId === undefined || ledgerId === null) {
+      return null;
+    }
+    if (typeof ledgerId !== 'string') {
+      const err = new Error('receivableLedgerId must be a valid ledger ID string or null.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_RECEIVABLE_LEDGER';
+      throw err;
+    }
+    const normalizedLedgerId = ledgerId.trim();
+    if (!normalizedLedgerId) {
+      return null;
+    }
+
+    await lockAccountingRowForShare(tx, 'AccountLedger', companyId, normalizedLedgerId);
+
+    let ledger: any = null;
+    if (typeof tx?.accountLedger?.findFirst === 'function') {
+      ledger = await tx.accountLedger.findFirst({
+        where: { id: normalizedLedgerId, companyId },
+        include: { group: true },
+      });
+    } else if (typeof tx?.accountLedger?.findUnique === 'function') {
+      ledger = await tx.accountLedger.findUnique({
+        where: { id: normalizedLedgerId },
+        include: { group: true },
+      });
+    } else if (typeof prisma.accountLedger?.findFirst === 'function') {
+      ledger = await prisma.accountLedger.findFirst({
+        where: { id: normalizedLedgerId, companyId },
+        include: { group: true },
+      });
+    } else if (typeof prisma.accountLedger?.findUnique === 'function') {
+      ledger = await prisma.accountLedger.findUnique({
+        where: { id: normalizedLedgerId },
+        include: { group: true },
+      });
+    }
+
+    if (!ledger || ledger.companyId !== companyId) {
+      const err = new Error('Receivable ledger does not exist or belongs to another company.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_RECEIVABLE_LEDGER';
+      throw err;
+    }
+
+    if (!ledger.isActive) {
+      const err = new Error(
+        `Receivable ledger "${ledger.name}" is inactive and cannot be assigned to a customer.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INACTIVE_RECEIVABLE_LEDGER';
+      throw err;
+    }
+
+    if (ledger.group?.rootType !== 'ASSET') {
+      const err = new Error(
+        `Customer receivable ledger "${ledger.name}" must belong to an active ASSET account group (found ${ledger.group?.rootType || 'UNKNOWN'}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_RECEIVABLE_LEDGER_ROOT_TYPE';
+      throw err;
+    }
+
+    const bankDelegate =
+      typeof tx?.companyBankAccount?.findFirst === 'function'
+        ? tx.companyBankAccount
+        : typeof (prisma as any).companyBankAccount?.findFirst === 'function'
+          ? (prisma as any).companyBankAccount
+          : null;
+    if (bankDelegate) {
+      const mappedBank = await bankDelegate.findFirst({
+        where: { companyId, ledgerId: ledger.id },
+        select: { id: true, bankName: true },
+      });
+      if (mappedBank) {
+        const err = new Error(
+          `Ledger "${ledger.name}" is mapped to Company Bank/Cash account "${mappedBank.bankName}" and cannot be assigned as a Customer Receivable ledger.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'CUSTOMER_AR_BANK_MAPPING_CONFLICT';
+        throw err;
+      }
+    }
+
+    if (
+      (ledger as any).paymentClassification !== null &&
+      (ledger as any).paymentClassification !== undefined
+    ) {
+      const err = new Error(
+        `Ledger "${ledger.name}" has Payment Voucher classification "${(ledger as any).paymentClassification}" and cannot be assigned as a Customer Receivable ledger.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'CUSTOMER_AR_CLASSIFICATION_CONFLICT';
+      throw err;
+    }
+
+    return ledger.id;
   }
 
   private static async generateNextCustomerCode(companyId: string): Promise<string> {
@@ -242,7 +385,7 @@ export class CustomerService {
         where,
         orderBy: [{ name: 'asc' }],
         include: {
-          receivableLedger: { select: { name: true } },
+          receivableLedger: { select: { name: true, companyId: true } },
           invoices: {
             where: { status: { in: ['ISSUED', 'PARTIALLY_PAID', 'PAID'] } },
             select: { total: true, amountPaid: true, balanceDue: true },
@@ -264,6 +407,10 @@ export class CustomerService {
       }
 
       const meta = metaMap.get(c.id);
+      const isSameTenantLedger =
+        !c.receivableLedger ||
+        (c.receivableLedger as any).companyId === undefined ||
+        (c.receivableLedger as any).companyId === companyId;
 
       return {
         id: c.id,
@@ -284,8 +431,8 @@ export class CustomerService {
         notes: meta?.notes ?? null,
         currency: c.currency,
         paymentTermsDays: c.paymentTermsDays,
-        receivableLedgerId: c.receivableLedgerId,
-        receivableLedgerName: c.receivableLedger?.name || null,
+        receivableLedgerId: isSameTenantLedger ? c.receivableLedgerId : null,
+        receivableLedgerName: isSameTenantLedger ? c.receivableLedger?.name || null : null,
         isActive: c.isActive,
         createdAt: c.createdAt.toISOString(),
         totalInvoiced: AccountingMath.format(totalInvoiced),
@@ -303,7 +450,7 @@ export class CustomerService {
       prisma.customer.findUnique({
         where: { id },
         include: {
-          receivableLedger: { select: { name: true } },
+          receivableLedger: { select: { name: true, companyId: true } },
           invoices: {
             where: { status: { in: ['ISSUED', 'PARTIALLY_PAID', 'PAID'] } },
             select: { total: true, amountPaid: true, balanceDue: true },
@@ -329,6 +476,11 @@ export class CustomerService {
       balanceDue = balanceDue.plus(AccountingMath.from(inv.balanceDue));
     }
 
+    const isSameTenantLedger =
+      !customer.receivableLedger ||
+      (customer.receivableLedger as any).companyId === undefined ||
+      (customer.receivableLedger as any).companyId === companyId;
+
     return {
       id: customer.id,
       companyId: customer.companyId,
@@ -348,8 +500,8 @@ export class CustomerService {
       notes: meta?.notes ?? null,
       currency: customer.currency,
       paymentTermsDays: customer.paymentTermsDays,
-      receivableLedgerId: customer.receivableLedgerId,
-      receivableLedgerName: customer.receivableLedger?.name || null,
+      receivableLedgerId: isSameTenantLedger ? customer.receivableLedgerId : null,
+      receivableLedgerName: isSameTenantLedger ? customer.receivableLedger?.name || null : null,
       isActive: customer.isActive,
       createdAt: customer.createdAt.toISOString(),
       totalInvoiced: AccountingMath.format(totalInvoiced),
@@ -439,18 +591,6 @@ export class CustomerService {
       throw err;
     }
 
-    // Validate optional ledger
-    if (input.receivableLedgerId) {
-      const ledger = await prisma.accountLedger.findUnique({
-        where: { id: input.receivableLedgerId },
-      });
-      if (!ledger || ledger.companyId !== actor.companyId) {
-        const err = new Error('Receivable ledger does not exist or belongs to another company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    }
-
     const currency =
       input.currency?.trim().toUpperCase() ||
       (await CompanyService.getBaseCurrency(actor.companyId));
@@ -463,45 +603,69 @@ export class CustomerService {
       country: input.country,
     });
 
-    const created = await prisma.customer.create({
-      data: {
-        companyId: actor.companyId,
-        code,
-        name,
-        email: input.email?.trim() || null,
-        phone: input.phone?.trim() || null,
-        address: composedAddress,
-        taxId: normalizedTaxId,
-        currency,
-        paymentTermsDays: input.paymentTermsDays ?? 30,
-        receivableLedgerId: input.receivableLedgerId || null,
-        isActive: true,
-      },
-      include: {
-        receivableLedger: { select: { name: true } },
-      },
-    });
-
     const meta = hasAnyExtendedMeta(input) ? cleanMeta(input) : cleanMeta({ customerType: 'BUSINESS' });
-    if (hasAnyExtendedMeta(input)) {
-      await this.writeMetaForCustomer(actor.companyId, created.id, meta);
-    }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'CUSTOMER_CREATE',
-      entity: 'Customer',
-      entityId: created.id,
-      correlationId,
-      details: {
-        code,
-        name,
-        customerType: meta.customerType,
-        country: meta.country,
-        hasTaxId: Boolean(normalizedTaxId),
-      },
+    const created = await this.runInCustomerMutationTx(async (tx: any) => {
+      // Validate and canonically lock optional receivable ledger inside transaction (NEW-1)
+      const validatedReceivableLedgerId = await this.validateAndLockReceivableLedger(
+        tx,
+        actor.companyId,
+        input.receivableLedgerId
+      );
+
+      const customerClient =
+        typeof tx.customer?.create === 'function' ? tx.customer : prisma.customer;
+
+      const createdRecord = await customerClient.create({
+        data: {
+          companyId: actor.companyId,
+          code,
+          name,
+          email: input.email?.trim() || null,
+          phone: input.phone?.trim() || null,
+          address: composedAddress,
+          taxId: normalizedTaxId,
+          currency,
+          paymentTermsDays: input.paymentTermsDays ?? 30,
+          receivableLedgerId: validatedReceivableLedgerId,
+          isActive: true,
+        },
+        include: {
+          receivableLedger: { select: { name: true, companyId: true } },
+        },
+      });
+
+      if (hasAnyExtendedMeta(input)) {
+        await this.writeMetaForCustomer(actor.companyId, createdRecord.id, meta, tx);
+      }
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.userId || actor.id,
+          action: 'CUSTOMER_CREATE',
+          entity: 'Customer',
+          entityId: createdRecord.id,
+          correlationId,
+          details: {
+            code,
+            name,
+            customerType: meta.customerType,
+            country: meta.country,
+            hasTaxId: Boolean(normalizedTaxId),
+            receivableLedgerId: validatedReceivableLedgerId,
+          },
+        },
+        typeof tx?.auditLog?.create === 'function' ? tx : undefined
+      );
+
+      return createdRecord;
     });
+
+    const isSameTenantLedger =
+      !created.receivableLedger ||
+      (created.receivableLedger as any).companyId === undefined ||
+      (created.receivableLedger as any).companyId === actor.companyId;
 
     return {
       id: created.id,
@@ -522,8 +686,8 @@ export class CustomerService {
       notes: meta.notes ?? null,
       currency: created.currency,
       paymentTermsDays: created.paymentTermsDays,
-      receivableLedgerId: created.receivableLedgerId,
-      receivableLedgerName: created.receivableLedger?.name || null,
+      receivableLedgerId: isSameTenantLedger ? created.receivableLedgerId : null,
+      receivableLedgerName: isSameTenantLedger ? created.receivableLedger?.name || null : null,
       isActive: created.isActive,
       createdAt: created.createdAt.toISOString(),
       totalInvoiced: '0.0000',
@@ -654,31 +818,55 @@ export class CustomerService {
     }
     if (input.taxId !== undefined) data.taxId = taxCheck.normalized;
     if (input.paymentTermsDays !== undefined) data.paymentTermsDays = input.paymentTermsDays;
-    if (input.receivableLedgerId !== undefined) {
-      data.receivableLedgerId = input.receivableLedgerId || null;
-    }
     if (input.isActive !== undefined) data.isActive = input.isActive;
 
-    await prisma.customer.update({
-      where: { id },
-      data,
-      include: {
-        receivableLedger: { select: { name: true } },
-      },
-    });
+    await this.runInCustomerMutationTx(async (tx: any) => {
+      const txData = { ...data };
 
-    if (hasAnyExtendedMeta(input)) {
-      await this.writeMetaForCustomer(actor.companyId, id, mergedMeta);
-    }
+      // Validate and canonically lock optional receivable ledger inside transaction (NEW-1)
+      if (input.receivableLedgerId !== undefined) {
+        txData.receivableLedgerId = await this.validateAndLockReceivableLedger(
+          tx,
+          actor.companyId,
+          input.receivableLedgerId
+        );
+      }
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'CUSTOMER_UPDATE',
-      entity: 'Customer',
-      entityId: id,
-      correlationId,
-      details: { ...data, ...(hasAnyExtendedMeta(input) ? { metaUpdated: true } : {}) },
+      const customerReadClient =
+        typeof tx.customer?.findUnique === 'function' ? tx.customer : prisma.customer;
+      const existingInTx = await customerReadClient.findUnique({ where: { id } });
+      if (!existingInTx || existingInTx.companyId !== actor.companyId) {
+        const err = new Error('Customer not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      const customerWriteClient =
+        typeof tx.customer?.update === 'function' ? tx.customer : prisma.customer;
+      await customerWriteClient.update({
+        where: { id },
+        data: txData,
+        include: {
+          receivableLedger: { select: { name: true, companyId: true } },
+        },
+      });
+
+      if (hasAnyExtendedMeta(input)) {
+        await this.writeMetaForCustomer(actor.companyId, id, mergedMeta, tx);
+      }
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.userId || actor.id,
+          action: 'CUSTOMER_UPDATE',
+          entity: 'Customer',
+          entityId: id,
+          correlationId,
+          details: { ...txData, ...(hasAnyExtendedMeta(input) ? { metaUpdated: true } : {}) },
+        },
+        typeof tx?.auditLog?.create === 'function' ? tx : undefined
+      );
     });
 
     return this.getCustomerById(actor.companyId, id);
@@ -1018,7 +1206,7 @@ export class CustomerService {
         await AuditService.log(
           {
             companyId,
-            userId: actor.userId,
+            userId: actor.userId || actor.id,
             action: 'CUSTOMER_DELETE',
             entity: 'Customer',
             entityId: existing.id,

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ContraService } from '../../src/server/services/contra.service.js';
 import { CompanyService } from '../../src/server/services/company.service.js';
+import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
 import {
   AuthUser,
   CreateContraEntryRequest,
@@ -19,6 +20,7 @@ vi.mock('../../src/server/db/client.js', () => ({
       count: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     accountLedger: {
       findUnique: vi.fn(),
@@ -28,6 +30,8 @@ vi.mock('../../src/server/db/client.js', () => ({
     fiscalPeriod: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
+      findMany: vi.fn().mockResolvedValue([]),
+      count: vi.fn().mockResolvedValue(0),
     },
     companySetting: {
       findUnique: vi.fn(),
@@ -46,8 +50,8 @@ vi.mock('../../src/server/db/client.js', () => ({
 }));
 
 describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => {
-  const companyAId = 'comp-tenant-a';
-  const companyBId = 'comp-tenant-b';
+  const companyAId = '11111111-1111-4111-8111-111111111111';
+  const companyBId = '22222222-2222-4222-8222-222222222222';
 
   const userA: AuthUser = {
     id: 'user-a-1',
@@ -134,6 +138,23 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockImplementation(
+      async (companyId, documentType, opts) => {
+        const fy = String(opts?.fiscalYear ?? '2026');
+        const prefix = opts?.prefix ?? 'CV';
+        const pad = opts?.paddingZeros ?? 4;
+        const seqNum = 1;
+        return {
+          formattedNumber: `${prefix}-${fy}-${String(seqNum).padStart(pad, '0')}`,
+          sequenceNumber: seqNum,
+          prefix,
+          fiscalYear: fy,
+          documentType,
+          companyId,
+          paddingZeros: pad,
+        };
+      }
+    );
   });
 
   // ========================================================
@@ -521,7 +542,7 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
           amount: '500.0000',
           fiscalPeriodId: 'closed-period-1',
         })
-      ).rejects.toThrow('Cannot record contra entry in closed fiscal period "FY2025-Q4".');
+      ).rejects.toThrow('Cannot post into closed fiscal period "FY2025-Q4".');
     });
 
     it('should prevent duplicate submission via idempotency key', async () => {
@@ -563,6 +584,7 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
         sourceLedgerId: cashLedgerA.id,
         destinationLedgerId: bankLedgerA1.id,
         amount: '1000.0000',
+        autoPost: true,
         idempotencyKey: 'idemp-key-xyz-123',
       });
 
@@ -607,20 +629,25 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
         createdAt: new Date(),
       };
 
-      vi.mocked(prisma.journalEntry.findUnique).mockResolvedValue(draftJournal);
-      vi.mocked(prisma.journalEntry.update).mockResolvedValue({
-        ...draftJournal,
-        status: 'POSTED',
-        postedAt: new Date(),
-        postedByUser: { fullName: userA.fullName },
-      });
+      vi.mocked(prisma.journalEntry.findUnique)
+        .mockResolvedValueOnce(draftJournal)
+        .mockResolvedValueOnce({
+          ...draftJournal,
+          status: 'POSTED',
+          postedAt: new Date(),
+          postedByUser: { fullName: userA.fullName },
+        });
+      vi.mocked(prisma.accountLedger.findMany).mockResolvedValue([bankLedgerA1, cashLedgerA]);
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValue([]);
+      vi.mocked(prisma.fiscalPeriod.count).mockResolvedValue(0);
+      vi.mocked(prisma.journalEntry.updateMany).mockResolvedValue({ count: 1 } as any);
 
       const posted = await ContraService.postContraEntry(userA, 'cv-draft-1');
 
       expect(posted.status).toBe('POSTED');
-      expect(prisma.journalEntry.update).toHaveBeenCalledWith(
+      expect(prisma.journalEntry.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: 'cv-draft-1' },
+          where: { id: 'cv-draft-1', companyId: companyAId, status: 'DRAFT' },
           data: expect.objectContaining({ status: 'POSTED' }),
         })
       );
@@ -701,8 +728,22 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
         reversedByUser: { fullName: userA.fullName },
       };
 
+      vi.mocked(prisma.journalEntry.findUnique)
+        .mockResolvedValueOnce(postedJournal)
+        .mockResolvedValueOnce(originalMarkedReversed);
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValue([]);
+      vi.mocked(prisma.fiscalPeriod.count).mockResolvedValue(0);
+      vi.mocked(prisma.journalEntry.updateMany).mockResolvedValue({ count: 1 } as any);
       vi.mocked(prisma.journalEntry.create).mockResolvedValue(reversalCreated);
-      vi.mocked(prisma.journalEntry.update).mockResolvedValue(originalMarkedReversed);
+      vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockResolvedValueOnce({
+        formattedNumber: 'CV-2026-0006',
+        sequenceNumber: 6,
+        prefix: 'CV',
+        fiscalYear: '2026',
+        documentType: 'CONTRA_VOUCHER',
+        companyId: companyAId,
+        paddingZeros: 4,
+      });
 
       const result = await ContraService.reverseContraEntry(
         userA,

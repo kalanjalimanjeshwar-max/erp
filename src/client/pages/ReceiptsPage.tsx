@@ -31,6 +31,7 @@ import {
   CreateCustomerReceiptRequest,
 } from '../../shared/types.ts';
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
+import { formatPaymentMethodLabel } from '../../shared/export/document-branding.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { InlineCustomerModal } from '../components/customers/InlineCustomerModal.tsx';
 
@@ -56,6 +57,62 @@ interface InvoiceAllocationRow {
   amountToAllocate: string;
 }
 
+const VALID_RECEIPT_PAYMENT_METHODS: ReadonlySet<string> = new Set<PaymentMethod>([
+  'CASH',
+  'BANK_TRANSFER',
+  'CHEQUE',
+  'CREDIT_CARD',
+  'OTHER',
+]);
+
+const VALID_RECEIPT_STATUSES: ReadonlySet<string> = new Set<ReceiptStatus>(['POSTED', 'VOID']);
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isFiniteNumericString(value: unknown): value is string {
+  if (!isNonEmptyString(value)) return false;
+  const cleaned = value.replace(/,/g, '').trim();
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed);
+}
+
+export function isCompleteReceiptDetail(
+  receipt: CustomerReceiptItem | null | undefined
+): receipt is CustomerReceiptItem {
+  if (!receipt || typeof receipt !== 'object') {
+    return false;
+  }
+
+  if (
+    !isNonEmptyString(receipt.id) ||
+    !isNonEmptyString(receipt.receiptNumber) ||
+    !isNonEmptyString(receipt.receiptDate) ||
+    !isNonEmptyString(receipt.customerName) ||
+    !isFiniteNumericString(receipt.amount) ||
+    !isFiniteNumericString(receipt.allocatedTotal) ||
+    !isFiniteNumericString(receipt.unallocatedAmount) ||
+    typeof receipt.paymentMethod !== 'string' ||
+    !VALID_RECEIPT_PAYMENT_METHODS.has(receipt.paymentMethod) ||
+    typeof receipt.status !== 'string' ||
+    !VALID_RECEIPT_STATUSES.has(receipt.status) ||
+    !Array.isArray(receipt.allocations)
+  ) {
+    return false;
+  }
+
+  return receipt.allocations.every(
+    (alloc) =>
+      Boolean(alloc) &&
+      typeof alloc === 'object' &&
+      isNonEmptyString(alloc.invoiceId) &&
+      isNonEmptyString(alloc.invoiceNumber) &&
+      isFiniteNumericString(alloc.invoiceTotal) &&
+      isFiniteNumericString(alloc.allocatedAmount)
+  );
+}
+
 export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   currentUser,
   companyProfile,
@@ -78,6 +135,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   // Selected for View / Print Modal
   const [selectedReceipt, setSelectedReceipt] = useState<CustomerReceiptItem | null>(null);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  const [loadingPrintReceiptId, setLoadingPrintReceiptId] = useState<string | null>(null);
   const [defaultBankAccount, setDefaultBankAccount] = useState<CompanyBankAccountItem | null>(null);
 
   // Void confirmation modal
@@ -111,6 +169,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const [isLoadingInvoices, setIsLoadingInvoices] = useState(false);
   const [invoicesError, setInvoicesError] = useState<string | null>(null);
   const invoiceFetchSeqRef = useRef<number>(0);
+  const receiptDetailFetchSeqRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
 
   useEffect(() => {
@@ -118,8 +177,58 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     return () => {
       isMountedRef.current = false;
       invoiceFetchSeqRef.current += 1;
+      receiptDetailFetchSeqRef.current += 1;
     };
   }, []);
+
+  const handleOpenReceiptPrint = useCallback(
+    async (receiptId: string) => {
+      const reqSeq = ++receiptDetailFetchSeqRef.current;
+      setErrorMessage(null);
+      setSelectedReceipt(null);
+      setIsPrintModalOpen(false);
+      setLoadingPrintReceiptId(receiptId);
+
+      try {
+        let freshReceipt: CustomerReceiptItem | undefined;
+        if (currentUser?.isPreview) {
+          freshReceipt = previewStore.getReceipts().find((r) => r.id === receiptId);
+        } else {
+          freshReceipt = await api.getReceipt(receiptId);
+        }
+
+        if (!isMountedRef.current || reqSeq !== receiptDetailFetchSeqRef.current) {
+          return;
+        }
+
+        if (!isCompleteReceiptDetail(freshReceipt)) {
+          setErrorMessage(
+            'Unable to open receipt voucher: server returned incomplete receipt details.'
+          );
+          return;
+        }
+
+        setSelectedReceipt(freshReceipt);
+        setIsPrintModalOpen(true);
+      } catch (err: unknown) {
+        if (!isMountedRef.current || reqSeq !== receiptDetailFetchSeqRef.current) {
+          return;
+        }
+        setSelectedReceipt(null);
+        setIsPrintModalOpen(false);
+        if (err instanceof ApiError) {
+          setErrorMessage(err.message);
+        } else {
+          setErrorMessage('Failed to load latest receipt details. Please try again.');
+        }
+      } finally {
+        if (isMountedRef.current && reqSeq === receiptDetailFetchSeqRef.current) {
+          setLoadingPrintReceiptId(null);
+        }
+      }
+    },
+    [currentUser?.isPreview]
+  );
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -692,7 +801,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                     <td className="py-3 px-4 font-medium text-slate-200">{rct.customerName}</td>
                     <td className="py-3 px-4">
                       <div className="text-slate-300 capitalize">
-                        {rct.paymentMethod.replace('_', ' ').toLowerCase()}
+                        {formatPaymentMethodLabel(rct.paymentMethod).toLowerCase()}
                       </div>
                       {rct.referenceNumber && (
                         <div className="text-[10px] text-slate-500 font-mono">
@@ -723,10 +832,11 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                     <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
                       <button
                         onClick={() => {
-                          setSelectedReceipt(rct);
-                          setIsPrintModalOpen(true);
+                          void handleOpenReceiptPrint(rct.id);
                         }}
-                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer"
+                        disabled={loadingPrintReceiptId !== null}
+                        aria-busy={loadingPrintReceiptId === rct.id ? true : undefined}
+                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                         title="View / Print Voucher"
                       >
                         <Eye className="w-4 h-4" />
@@ -1139,8 +1249,18 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         </div>
       )}
 
+      {/* Loading latest receipt details before opening print view */}
+      {loadingPrintReceiptId && (
+        <div
+          data-testid="receipt-print-loading-overlay"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center"
+        >
+          <LoadingSpinner message="Loading latest receipt details..." size="md" />
+        </div>
+      )}
+
       {/* View / Print Receipt Voucher Modal */}
-      {selectedReceipt && isPrintModalOpen && (
+      {selectedReceipt && isPrintModalOpen && !loadingPrintReceiptId && (
         <Suspense
           fallback={
             <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center">

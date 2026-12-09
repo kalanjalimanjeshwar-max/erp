@@ -1,5 +1,28 @@
 import { Request, Response, NextFunction } from 'express';
 import { CompanyBankAccountService } from '../services/company-bank-account.service.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
+
+function assertBankAccountIdUuid(id: unknown): string {
+  if (!isCanonicalUuid(id)) {
+    const err = new Error('Valid bank account ID (UUID) is required.');
+    (err as { statusCode?: number; code?: string }).statusCode = 400;
+    (err as { statusCode?: number; code?: string }).code = 'INVALID_BANK_ACCOUNT_ID';
+    throw err;
+  }
+  return id;
+}
+
+function assertOptionalLedgerIdUuid(ledgerId: unknown): void {
+  if (ledgerId === undefined || ledgerId === null || String(ledgerId).trim() === '') {
+    return;
+  }
+  if (!isCanonicalUuid(String(ledgerId).trim())) {
+    const err = new Error('Valid General Ledger ID (UUID) is required.');
+    (err as { statusCode?: number; code?: string }).statusCode = 400;
+    (err as { statusCode?: number; code?: string }).code = 'INVALID_LEDGER_ID';
+    throw err;
+  }
+}
 
 export class CompanyBankAccountController {
   /**
@@ -53,7 +76,7 @@ export class CompanyBankAccountController {
         return;
       }
 
-      const { id } = req.params;
+      const id = assertBankAccountIdUuid(req.params.id);
       const account = await CompanyBankAccountService.getBankAccountById(actor, id);
       res.status(200).json(account);
     } catch (error) {
@@ -70,6 +93,7 @@ export class CompanyBankAccountController {
       const actor = req.user!;
       const correlationId =
         req.correlationId || (req.headers?.['x-correlation-id'] as string | undefined);
+      assertOptionalLedgerIdUuid(req.body?.ledgerId);
       const created = await CompanyBankAccountService.createBankAccount(
         actor,
         req.body,
@@ -88,7 +112,8 @@ export class CompanyBankAccountController {
   static async update(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const { id } = req.params;
+      const id = assertBankAccountIdUuid(req.params.id);
+      assertOptionalLedgerIdUuid(req.body?.ledgerId);
       const correlationId =
         req.correlationId || (req.headers?.['x-correlation-id'] as string | undefined);
       const updated = await CompanyBankAccountService.updateBankAccount(
@@ -110,7 +135,7 @@ export class CompanyBankAccountController {
   static async setDefault(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const { id } = req.params;
+      const id = assertBankAccountIdUuid(req.params.id);
       const correlationId =
         req.correlationId || (req.headers?.['x-correlation-id'] as string | undefined);
       const updated = await CompanyBankAccountService.setDefaultAccount(
@@ -131,7 +156,6 @@ export class CompanyBankAccountController {
   static async updateStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const { id } = req.params;
       const { isActive } = req.body;
       const correlationId =
         req.correlationId || (req.headers?.['x-correlation-id'] as string | undefined);
@@ -141,6 +165,8 @@ export class CompanyBankAccountController {
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
+
+      const id = assertBankAccountIdUuid(req.params.id);
 
       const updated = isActive
         ? await CompanyBankAccountService.activateBankAccount(actor, id, correlationId)
@@ -159,7 +185,7 @@ export class CompanyBankAccountController {
   static async delete(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const { id } = req.params;
+      const id = assertBankAccountIdUuid(req.params.id);
       const correlationId =
         req.correlationId || (req.headers?.['x-correlation-id'] as string | undefined);
       const result = await CompanyBankAccountService.deleteBankAccount(

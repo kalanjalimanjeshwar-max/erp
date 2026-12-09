@@ -13,18 +13,12 @@ import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
+import {
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 
 export class BillingService {
-  /**
-   * Generates sequential invoice number scoped to company and year using DocumentSequenceService
-   */
-  private static async generateInvoiceNumber(companyId: string, year: number, tx?: any): Promise<string> {
-    const seq = await DocumentSequenceService.allocateNextNumber(companyId, 'INVOICE', {
-      fiscalYear: year,
-      tx,
-    });
-    return seq.formattedNumber;
-  }
 
   /**
    * Lists invoices for the company with filtering
@@ -357,60 +351,62 @@ export class BillingService {
       input.currency?.trim().toUpperCase() ||
       (await CompanyService.getBaseCurrency(actor.companyId));
 
-    const created = await prisma.$transaction(async (tx) => {
-      const seq = await DocumentSequenceService.allocateNextNumber(actor.companyId, 'INVOICE', {
-        date: invDate,
-        tx,
-      });
-      const invoiceNumber = seq.formattedNumber;
+    const created = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        const seq = await DocumentSequenceService.allocateNextNumber(actor.companyId, 'INVOICE', {
+          date: invDate,
+          tx,
+        });
+        const invoiceNumber = seq.formattedNumber;
 
-      const inv = await tx.invoice.create({
-        data: {
-          companyId: actor.companyId,
-          invoiceNumber,
-          quotationId: input.quotationId || null,
-          customerId: input.customerId || null,
-          customerName: input.customerName.trim(),
-          customerEmail: input.customerEmail?.trim() || null,
-          customerPhone: input.customerPhone?.trim() || null,
-          customerAddress: input.customerAddress?.trim() || null,
-          customerTaxId: input.customerTaxId?.trim() || null,
-          invoiceDate: invDate,
-          dueDate,
-          status: 'DRAFT',
-          currency,
-          subtotal,
-          discountTotal,
-          taxTotal,
-          total,
-          amountPaid: new Decimal(0),
-          balanceDue: total,
-          notes: input.notes?.trim() || null,
-          terms: input.terms?.trim() || null,
-          documentTitle: input.documentTitle?.trim() || null,
-          createdByUserId: actor.userId,
-        },
-      });
-
-      for (const line of parsedLines) {
-        await tx.invoiceLine.create({
+        const inv = await tx.invoice.create({
           data: {
-            invoiceId: inv.id,
-            lineNumber: line.lineNumber,
-            itemDescription: line.itemDescription,
-            quantity: line.quantity,
-            unitPrice: line.unitPrice,
-            discountAmount: line.discountAmount,
-            taxRate: line.taxRate,
-            taxAmount: line.taxAmount,
-            lineTotal: line.lineTotal,
-            revenueLedgerId: line.revenueLedgerId || null,
+            companyId: actor.companyId,
+            invoiceNumber,
+            quotationId: input.quotationId || null,
+            customerId: input.customerId || null,
+            customerName: input.customerName.trim(),
+            customerEmail: input.customerEmail?.trim() || null,
+            customerPhone: input.customerPhone?.trim() || null,
+            customerAddress: input.customerAddress?.trim() || null,
+            customerTaxId: input.customerTaxId?.trim() || null,
+            invoiceDate: invDate,
+            dueDate,
+            status: 'DRAFT',
+            currency,
+            subtotal,
+            discountTotal,
+            taxTotal,
+            total,
+            amountPaid: new Decimal(0),
+            balanceDue: total,
+            notes: input.notes?.trim() || null,
+            terms: input.terms?.trim() || null,
+            documentTitle: input.documentTitle?.trim() || null,
+            createdByUserId: actor.userId,
           },
         });
-      }
 
-      return inv;
-    });
+        for (const line of parsedLines) {
+          await tx.invoiceLine.create({
+            data: {
+              invoiceId: inv.id,
+              lineNumber: line.lineNumber,
+              itemDescription: line.itemDescription,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              discountAmount: line.discountAmount,
+              taxRate: line.taxRate,
+              taxAmount: line.taxAmount,
+              lineTotal: line.lineTotal,
+              revenueLedgerId: line.revenueLedgerId || null,
+            },
+          });
+        }
+
+        return inv;
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -740,17 +736,20 @@ export class BillingService {
   private static async resolveAccountMappings(
     companyId: string,
     customerReceivableLedgerId?: string | null,
-    overrides?: IssueInvoiceRequest
+    overrides?: IssueInvoiceRequest,
+    txClient?: any
   ): Promise<{
     receivablesLedgerId: string;
     revenueLedgerId: string;
     taxPayableLedgerId?: string;
   }> {
+    const client = (txClient || prisma) as typeof prisma;
+
     // 1. Receivables Ledger (Asset)
     let receivablesLedgerId = overrides?.receivablesLedgerId || customerReceivableLedgerId;
 
     if (!receivablesLedgerId) {
-      const setting = await prisma.companySetting.findUnique({
+      const setting = await client.companySetting.findUnique({
         where: { companyId_key: { companyId, key: 'DEFAULT_RECEIVABLES_LEDGER_ID' } },
       });
       if (setting && setting.value) {
@@ -760,7 +759,7 @@ export class BillingService {
 
     if (!receivablesLedgerId) {
       // Find active asset ledger named "Accounts Receivable"
-      const autoFound = await prisma.accountLedger.findFirst({
+      const autoFound = await client.accountLedger.findFirst({
         where: {
           companyId,
           isActive: true,
@@ -780,7 +779,7 @@ export class BillingService {
     }
 
     // Verify receivables ledger is active and belongs to this company
-    const recLedger = await prisma.accountLedger.findUnique({
+    const recLedger = await client.accountLedger.findUnique({
       where: { id: receivablesLedgerId },
     });
     if (!recLedger || recLedger.companyId !== companyId || !recLedger.isActive) {
@@ -795,7 +794,7 @@ export class BillingService {
     let revenueLedgerId = overrides?.revenueLedgerId;
 
     if (!revenueLedgerId) {
-      const setting = await prisma.companySetting.findUnique({
+      const setting = await client.companySetting.findUnique({
         where: { companyId_key: { companyId, key: 'DEFAULT_REVENUE_LEDGER_ID' } },
       });
       if (setting && setting.value) {
@@ -804,7 +803,7 @@ export class BillingService {
     }
 
     if (!revenueLedgerId) {
-      const autoFound = await prisma.accountLedger.findFirst({
+      const autoFound = await client.accountLedger.findFirst({
         where: {
           companyId,
           isActive: true,
@@ -822,7 +821,7 @@ export class BillingService {
       throw err;
     }
 
-    const revLedger = await prisma.accountLedger.findUnique({
+    const revLedger = await client.accountLedger.findUnique({
       where: { id: revenueLedgerId },
     });
     if (!revLedger || revLedger.companyId !== companyId || !revLedger.isActive) {
@@ -836,7 +835,7 @@ export class BillingService {
     // 3. Tax Payable Ledger (Liability)
     let taxPayableLedgerId = overrides?.taxPayableLedgerId;
     if (!taxPayableLedgerId) {
-      const setting = await prisma.companySetting.findUnique({
+      const setting = await client.companySetting.findUnique({
         where: { companyId_key: { companyId, key: 'DEFAULT_TAX_PAYABLE_LEDGER_ID' } },
       });
       if (setting && setting.value) {
@@ -844,7 +843,7 @@ export class BillingService {
       }
     }
     if (!taxPayableLedgerId) {
-      const autoFound = await prisma.accountLedger.findFirst({
+      const autoFound = await client.accountLedger.findFirst({
         where: {
           companyId,
           isActive: true,
@@ -859,8 +858,10 @@ export class BillingService {
   }
 
   /**
-   * Issues/finalizes an invoice and atomically posts the double-entry accounting journal
-   * Idempotent & atomic: Single database transaction ensures either both invoice and journal succeed, or both roll back.
+   * Issues/finalizes an invoice and atomically posts the double-entry accounting journal.
+   * Acquires FOR UPDATE row lock, rejects VOID with HTTP 400, propagates tx into JournalService
+   * with deterministic idempotencyKey INVOICE_ISSUE:<invoice.id>, performs conditional DRAFT -> ISSUED
+   * update, and logs audit inside the same transaction.
    */
   static async issueInvoice(
     actor: AuthUser,
@@ -875,128 +876,182 @@ export class BillingService {
       throw err;
     }
 
-    const invoice = await prisma.invoice.findUnique({
-      where: { id },
-      include: {
-        customer: true,
-        lines: true,
-      },
-    });
+    const actorUserId = actor.userId || actor.id;
+    const now = new Date();
 
-    if (!invoice || invoice.companyId !== actor.companyId) {
-      const err = new Error('Invoice not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // 1. Lock the target invoice row to serialize concurrent issuance attempts (fail-closed)
+        await lockAccountingRowForUpdate(tx, 'Invoice', actor.companyId, id);
 
-    // Idempotency: If already issued, return cleanly
-    if (invoice.status !== 'DRAFT') {
-      return this.getInvoiceById(actor.companyId, id);
-    }
-
-    // Resolve mappings
-    const mappings = await this.resolveAccountMappings(
-      actor.companyId,
-      invoice.customer?.receivableLedgerId,
-      req
-    );
-
-    const subtotalAfterDiscount = invoice.subtotal.minus(invoice.discountTotal);
-    const taxTotal = invoice.taxTotal;
-    const total = invoice.total;
-
-    if (taxTotal.greaterThan(0) && !mappings.taxPayableLedgerId) {
-      const err = new Error(
-        'Configuration required: Tax Payable ledger mapping is missing for an invoice with configured taxes.'
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // Build balanced double-entry posting lines
-    // Debit: Accounts Receivable (total)
-    // Credit: Revenue (subtotal after discount)
-    // Credit (optional): Tax Payable (taxTotal)
-    const journalLines: Array<{
-      ledgerId: string;
-      debit: string;
-      credit: string;
-      description: string;
-    }> = [
-      {
-        ledgerId: mappings.receivablesLedgerId,
-        debit: AccountingMath.format(total),
-        credit: '0.0000',
-        description: `Invoice ${invoice.invoiceNumber} - ${invoice.customerName}`,
-      },
-      {
-        ledgerId: mappings.revenueLedgerId,
-        debit: '0.0000',
-        credit: AccountingMath.format(subtotalAfterDiscount),
-        description: `Revenue: Invoice ${invoice.invoiceNumber}`,
-      },
-    ];
-
-    if (taxTotal.greaterThan(0) && mappings.taxPayableLedgerId) {
-      journalLines.push({
-        ledgerId: mappings.taxPayableLedgerId,
-        debit: '0.0000',
-        credit: AccountingMath.format(taxTotal),
-        description: `Tax Payable: Invoice ${invoice.invoiceNumber}`,
+      const invoice = await tx.invoice.findUnique({
+        where: { id },
+        include: {
+          customer: true,
+          lines: true,
+        },
       });
-    }
 
-    // Atomically create Journal voucher and update Invoice in a transaction
-    const issuedInvoice = await prisma.$transaction(async (tx) => {
-      // 1. Create and post Journal Voucher
+      if (!invoice || invoice.companyId !== actor.companyId) {
+        const err = new Error('Invoice not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      // 2. Reject issuing a VOID invoice explicitly with HTTP 400 (Approved Decision #6)
+      if (invoice.status === 'VOID') {
+        const err = new Error(
+          `Cannot issue void invoice ${invoice.invoiceNumber}. Void invoices cannot be re-issued.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 3. Idempotency: If already issued/partially paid/paid, return cleanly without creating another journal
+      if (
+        invoice.status === 'ISSUED' ||
+        invoice.status === 'PARTIALLY_PAID' ||
+        invoice.status === 'PAID'
+      ) {
+        return;
+      }
+
+      if (invoice.status !== 'DRAFT') {
+        const err = new Error(
+          `Only draft invoices can be issued. Current status: ${invoice.status}.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 4. Resolve mappings inside the same transaction
+      const mappings = await this.resolveAccountMappings(
+        actor.companyId,
+        invoice.customer?.receivableLedgerId,
+        req,
+        tx
+      );
+
+      const subtotalAfterDiscount = AccountingMath.from(invoice.subtotal).minus(
+        AccountingMath.from(invoice.discountTotal)
+      );
+      const taxTotal = AccountingMath.from(invoice.taxTotal);
+      const total = AccountingMath.from(invoice.total);
+
+      if (!AccountingMath.gt(total, 0)) {
+        const err = new Error('Cannot issue an invoice with a zero or negative total.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (taxTotal.greaterThan(0) && !mappings.taxPayableLedgerId) {
+        const err = new Error(
+          'Configuration required: Tax Payable ledger mapping is missing for an invoice with configured taxes.'
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Build balanced double-entry posting lines
+      // Debit: Accounts Receivable (total)
+      // Credit: Revenue (subtotal after discount)
+      // Credit (optional): Tax Payable (taxTotal)
+      const journalLines: Array<{
+        ledgerId: string;
+        debit: string;
+        credit: string;
+        description: string;
+      }> = [
+        {
+          ledgerId: mappings.receivablesLedgerId,
+          debit: AccountingMath.format(total),
+          credit: '0.0000',
+          description: `Invoice ${invoice.invoiceNumber} - ${invoice.customerName}`,
+        },
+        {
+          ledgerId: mappings.revenueLedgerId,
+          debit: '0.0000',
+          credit: AccountingMath.format(subtotalAfterDiscount),
+          description: `Revenue: Invoice ${invoice.invoiceNumber}`,
+        },
+      ];
+
+      if (taxTotal.greaterThan(0) && mappings.taxPayableLedgerId) {
+        journalLines.push({
+          ledgerId: mappings.taxPayableLedgerId,
+          debit: '0.0000',
+          credit: AccountingMath.format(taxTotal),
+          description: `Tax Payable: Invoice ${invoice.invoiceNumber}`,
+        });
+      }
+
+      // 5. Create and post Journal Voucher INSIDE THE SAME TRANSACTION (tx!)
+      //    with deterministic idempotency key INVOICE_ISSUE:<invoice.id>
       const journal = await JournalService.createJournal(
         actor,
         {
           entryDate: invoice.invoiceDate.toISOString().split('T')[0],
           reference: invoice.invoiceNumber,
           narration: `Sales Invoice ${invoice.invoiceNumber} for ${invoice.customerName}`,
+          idempotencyKey: `INVOICE_ISSUE:${invoice.id}`,
           lines: journalLines,
           autoPost: true,
         },
-        correlationId
+        correlationId,
+        tx
       );
 
-      // 2. Mark invoice as ISSUED and link journal
-      const updated = await tx.invoice.update({
-        where: { id },
+      // 6. Conditional atomic DRAFT -> ISSUED transition
+      const updated = await tx.invoice.updateMany({
+        where: {
+          id,
+          companyId: actor.companyId,
+          status: 'DRAFT',
+        },
         data: {
           status: 'ISSUED',
           journalEntryId: journal.id,
-          issuedAt: new Date(),
-          issuedByUserId: actor.userId,
+          issuedAt: now,
+          issuedByUserId: actorUserId,
         },
       });
 
-      // 3. Capture immutable branding & print-layout snapshot at moment of issuance
+      if (updated.count !== 1) {
+        const err = new Error('Invoice was already issued or modified by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // 7. Capture immutable branding & print-layout snapshot at moment of issuance
       await BrandingAssetService.captureDocumentSnapshot(actor.companyId, 'INVOICE', id, tx);
 
-      return updated;
-    });
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'INVOICE_ISSUE',
-      entity: 'Invoice',
-      entityId: id,
-      correlationId,
-      details: {
-        invoiceNumber: invoice.invoiceNumber,
-        total: AccountingMath.format(total),
-        journalEntryId: issuedInvoice.journalEntryId,
-      },
-    });
+      // 8. Atomic audit logging inside the SAME transaction
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'INVOICE_ISSUE',
+          entity: 'Invoice',
+          entityId: id,
+          correlationId,
+          details: {
+            invoiceNumber: invoice.invoiceNumber,
+            total: AccountingMath.format(total),
+            journalEntryId: journal.id,
+          },
+        },
+        tx
+      );
+      })
+    );
 
     return this.getInvoiceById(actor.companyId, id);
   }
 
   /**
-   * Voids an issued invoice and reverses its accounting journal
+   * Voids an issued/draft invoice atomically: locks invoice row, checks fresh amountPaid and
+   * active POSTED receipt allocations, transitions conditionally to VOID, reverses accounting
+   * journal inside the same transaction, and records audit trail inside the same transaction.
    */
   static async voidInvoice(
     actor: AuthUser,
@@ -1004,61 +1059,104 @@ export class BillingService {
     reason: string,
     correlationId?: string
   ): Promise<InvoiceItem> {
-    const invoice = await prisma.invoice.findUnique({
-      where: { id },
-    });
+    const actorUserId = actor.userId || actor.id;
+    const now = new Date();
+    const trimmedReason = reason.trim();
 
-    if (!invoice || invoice.companyId !== actor.companyId) {
-      const err = new Error('Invoice not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
+    await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // 1. Lock the target invoice row inside the transaction (fail-closed)
+      await lockAccountingRowForUpdate(tx, 'Invoice', actor.companyId, id);
 
-    if (invoice.status === 'VOID') {
-      const err = new Error('Invoice is already void.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+      const invoice = await tx.invoice.findUnique({
+        where: { id },
+      });
 
-    if (AccountingMath.gt(invoice.amountPaid, 0)) {
-      const err = new Error(
-        `Cannot void invoice with existing payments (Paid: ${invoice.currency} ${AccountingMath.format(invoice.amountPaid)}). Void all related customer receipts first.`
-      );
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+      if (!invoice || invoice.companyId !== actor.companyId) {
+        const err = new Error('Invoice not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
 
-    await prisma.$transaction(async (tx) => {
-      // Reverse journal voucher if it was posted
+      if (invoice.status === 'VOID') {
+        const err = new Error('Invoice is already void.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // 2. Verify zero paid amount AND zero active POSTED receipt allocations under lock
+      if (AccountingMath.gt(invoice.amountPaid, 0)) {
+        const err = new Error(
+          `Cannot void invoice with existing payments (Paid: ${invoice.currency} ${AccountingMath.format(invoice.amountPaid)}). Void all related customer receipts first.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (typeof tx.receiptAllocation?.count === 'function') {
+        const activeAllocations = await tx.receiptAllocation.count({
+          where: {
+            companyId: actor.companyId,
+            invoiceId: id,
+            receipt: { status: 'POSTED' },
+          },
+        });
+        if (activeAllocations > 0) {
+          const err = new Error(
+            'Cannot void invoice with active posted receipt allocations. Void all related customer receipts first.'
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+      }
+
+      // 3. Conditional atomic status -> VOID transition
+      const voidResult = await tx.invoice.updateMany({
+        where: {
+          id,
+          companyId: actor.companyId,
+          status: invoice.status,
+        },
+        data: {
+          status: 'VOID',
+          voidedAt: now,
+          voidedByUserId: actorUserId,
+          voidReason: trimmedReason,
+        },
+      });
+
+      if (voidResult.count !== 1) {
+        const err = new Error('Invoice was already voided or modified by another request.');
+        (err as { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // 4. Reverse journal voucher inside the SAME transaction if it was posted
       if (invoice.journalEntryId) {
         await JournalService.reverseJournal(
           actor,
           invoice.journalEntryId,
-          `Invoice ${invoice.invoiceNumber} voided: ${reason.trim()}`,
-          correlationId
+          `Invoice ${invoice.invoiceNumber} voided: ${trimmedReason}`,
+          correlationId,
+          tx
         );
       }
 
-      await tx.invoice.update({
-        where: { id },
-        data: {
-          status: 'VOID',
-          voidedAt: new Date(),
-          voidedByUserId: actor.userId,
-          voidReason: reason.trim(),
+      // 5. Write audit log inside the SAME transaction
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actorUserId,
+          action: 'INVOICE_VOID',
+          entity: 'Invoice',
+          entityId: id,
+          correlationId,
+          details: { invoiceNumber: invoice.invoiceNumber, reason: trimmedReason },
         },
-      });
-    });
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'INVOICE_VOID',
-      entity: 'Invoice',
-      entityId: id,
-      correlationId,
-      details: { invoiceNumber: invoice.invoiceNumber, reason: reason.trim() },
-    });
+        tx
+      );
+      })
+    );
 
     return this.getInvoiceById(actor.companyId, id);
   }

@@ -20,8 +20,10 @@ import {
   ArrowLeftRight,
   UserCheck,
   Receipt,
+  CreditCard,
 } from 'lucide-react';
 import { AuthUser, CompanyProfile } from '../../../shared/types.ts';
+import { resolvePaymentVoucherAccessState } from '../../utils/authSessionState.ts';
 
 interface SidebarProps {
   currentTab: string;
@@ -29,6 +31,7 @@ interface SidebarProps {
   currentUser: AuthUser | null;
   companyProfile?: CompanyProfile | null;
   isSetupRequired: boolean;
+  isPermissionsLoading?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -37,6 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   currentUser,
   companyProfile,
   isSetupRequired,
+  isPermissionsLoading = false,
 }) => {
   const isEmployee = currentUser?.role === 'EMPLOYEE';
   const canManageUsers = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
@@ -64,14 +68,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const isSalesInvoiceEnabled = companyProfile?.salesInvoiceEnabled ?? false;
 
-  const salesNav = [
-    { id: 'customers', label: 'Customers', icon: Users },
-    { id: 'quotations', label: 'Quotations', icon: FileCheck },
-    ...(isSalesInvoiceEnabled
-      ? [{ id: 'invoices', label: 'Invoices & Billing', icon: FileText }]
-      : []),
-    { id: 'receipts', label: 'Customer Receipts', icon: DollarSign },
-  ];
+  const paymentVoucherAccess = resolvePaymentVoucherAccessState(
+    currentUser,
+    isPermissionsLoading
+  );
+  const canViewPaymentVouchers = paymentVoucherAccess.canView;
+
+  const salesNav = isEmployee
+    ? canViewPaymentVouchers
+      ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
+      : []
+    : [
+        { id: 'customers', label: 'Customers', icon: Users },
+        { id: 'quotations', label: 'Quotations', icon: FileCheck },
+        ...(isSalesInvoiceEnabled
+          ? [{ id: 'invoices', label: 'Invoices & Billing', icon: FileText }]
+          : []),
+        { id: 'receipts', label: 'Customer Receipts', icon: DollarSign },
+        ...(canViewPaymentVouchers
+          ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
+          : []),
+      ];
 
   const hrNav = isEmployee
     ? [
@@ -218,16 +235,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {/* Sales & Billing Section */}
-        {!isEmployee && (
+        {/* Business Operations Section (Sales, Receipts & Payment Vouchers) */}
+        {salesNav.length > 0 && (
           <div>
             <div className="px-3 mb-2 text-[11px] font-semibold uppercase tracking-wider text-emerald-400 flex items-center justify-between">
-              <span>Sales & Billing</span>
+              <span>Business Operations</span>
               <span className="text-[9px] px-1.5 py-0.2 bg-emerald-950 text-emerald-300 border border-emerald-800 rounded">
                 Live
               </span>
             </div>
-            <nav className="space-y-1">
+            <nav
+              className="space-y-1"
+              data-payment-voucher-access={paymentVoucherAccess.status}
+              aria-busy={paymentVoucherAccess.status === 'LOADING' ? true : undefined}
+            >
               {salesNav.map((item) => {
                 const Icon = item.icon;
                 const isActive = currentTab === item.id;
@@ -248,6 +269,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </button>
                 );
               })}
+              {paymentVoucherAccess.status === 'LOADING' && !isEmployee && (
+                <div
+                  data-testid="sidebar-payment-voucher-loading"
+                  aria-busy="true"
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-slate-500 select-none"
+                >
+                  <span className="w-4 h-4 rounded bg-slate-800 animate-pulse shrink-0" />
+                  <span className="h-3 w-28 rounded bg-slate-800 animate-pulse" />
+                </div>
+              )}
             </nav>
           </div>
         )}

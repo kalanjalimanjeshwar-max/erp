@@ -19,8 +19,13 @@ import {
   AccountLedgerItem,
   AccountRootType,
   BalanceType,
+  PaymentLedgerClassification,
   AuthUser,
 } from '../../shared/types.ts';
+import {
+  PAYMENT_LEDGER_CLASSIFICATIONS,
+  PAYMENT_LEDGER_CLASSIFICATION_MAP,
+} from '../../shared/payment-classification.ts';
 import {
   PREVIEW_ACCOUNT_GROUPS,
   PREVIEW_ACCOUNT_LEDGERS,
@@ -58,6 +63,15 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [savingClassificationLedgerId, setSavingClassificationLedgerId] = useState<string | null>(
+    null
+  );
+
+  const canEditAccounting =
+    currentUser.role === 'SUPER_ADMIN' ||
+    (currentUser.effectivePermissions?.ACCOUNTING?.EDIT !== undefined
+      ? Boolean(currentUser.effectivePermissions.ACCOUNTING.EDIT)
+      : currentUser.role === 'ADMIN');
 
   // Filters
   const [selectedRootType, setSelectedRootType] = useState<AccountRootType | 'ALL'>('ALL');
@@ -85,6 +99,9 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
   const [ledgerName, setLedgerName] = useState('');
   const [ledgerDesc, setLedgerDesc] = useState('');
   const [ledgerOpeningBal, setLedgerOpeningBal] = useState('0.0000');
+  const [ledgerPaymentClassification, setLedgerPaymentClassification] = useState<
+    PaymentLedgerClassification | ''
+  >('');
   const [isSubmittingLedger, setIsSubmittingLedger] = useState(false);
   const [modalLedgerError, setModalLedgerError] = useState<string | null>(null);
 
@@ -273,10 +290,45 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
     setLedgerName('');
     setLedgerDesc('');
     setLedgerOpeningBal('0.0000');
+    setLedgerPaymentClassification('');
     if (!ledgerGroupId && groups.length > 0) {
       setLedgerGroupId(groups[0].id);
     }
     setIsLedgerModalOpen(true);
+  };
+
+  const handleUpdatePaymentClassification = async (
+    ledger: AccountLedgerItem,
+    nextClassification: PaymentLedgerClassification | ''
+  ) => {
+    if (!canEditAccounting) {
+      setErrorMessage('You do not have ACCOUNTING:EDIT permission to update ledger classifications.');
+      return;
+    }
+    if (currentUser?.isPreview) {
+      setErrorMessage('Ledger classification updates are unavailable in Preview Mode.');
+      return;
+    }
+    setSavingClassificationLedgerId(ledger.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await api.updateAccountLedger(ledger.id, {
+        paymentClassification: nextClassification || null,
+      });
+      setSuccessMessage(
+        `Updated payment classification for "${ledger.name}"${nextClassification ? ` to ${PAYMENT_LEDGER_CLASSIFICATION_MAP[nextClassification].label}` : ' (cleared)'}.`
+      );
+      fetchData();
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage('Failed to update ledger payment classification.');
+      }
+    } finally {
+      setSavingClassificationLedgerId(null);
+    }
   };
 
   const handleCreateLedger = async (e: React.FormEvent) => {
@@ -301,6 +353,7 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
           name: ledgerName.trim(),
           description: ledgerDesc.trim() || null,
           openingBalance: ledgerOpeningBal,
+          paymentClassification: ledgerPaymentClassification || null,
         });
         setSuccessMessage(
           `[Preview Demo] Ledger "${created.name}" (${created.code}) created in-memory. Not saved to database.`
@@ -311,6 +364,7 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
         setLedgerName('');
         setLedgerDesc('');
         setLedgerOpeningBal('0.0000');
+        setLedgerPaymentClassification('');
         fetchData();
       } catch (err: unknown) {
         setModalLedgerError(err instanceof Error ? err.message : 'Failed to create ledger.');
@@ -328,6 +382,7 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
         name: ledgerName.trim(),
         description: ledgerDesc.trim() || null,
         openingBalance: ledgerOpeningBal,
+        paymentClassification: ledgerPaymentClassification || null,
       });
 
       setSuccessMessage(`Ledger "${created.name}" (${created.code}) created successfully.`);
@@ -337,6 +392,7 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
       setLedgerName('');
       setLedgerDesc('');
       setLedgerOpeningBal('0.0000');
+      setLedgerPaymentClassification('');
       fetchData();
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -579,9 +635,47 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5">
-                        <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-mono border font-medium ${rootBadge}`}>
-                          {l.rootType}
-                        </span>
+                        <div className="flex flex-col gap-1 items-start">
+                          <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-mono border font-medium ${rootBadge}`}>
+                            {l.rootType}
+                          </span>
+                          {l.rootType && l.rootType !== 'INCOME' && (
+                            canEditAccounting ? (
+                              <select
+                                aria-label={`Payment classification for ${l.name}`}
+                                value={l.paymentClassification || ''}
+                                disabled={savingClassificationLedgerId === l.id}
+                                onChange={(e) =>
+                                  handleUpdatePaymentClassification(
+                                    l,
+                                    e.target.value as PaymentLedgerClassification | ''
+                                  )
+                                }
+                                className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[10px] text-slate-300 focus:outline-none focus:border-indigo-500 max-w-[165px] disabled:opacity-50 disabled:cursor-wait"
+                              >
+                                <option value="">Payment Role: Unclassified</option>
+                                {PAYMENT_LEDGER_CLASSIFICATIONS.filter((c) =>
+                                  c.allowedRootTypes.includes(l.rootType!)
+                                ).map((c) => (
+                                  <option key={c.value} value={c.value}>
+                                    {c.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span
+                                data-testid={`payment-classification-readonly-${l.id}`}
+                                className="inline-block px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-400 max-w-[165px] truncate"
+                                title="Read-only: ACCOUNTING:EDIT permission required to change Payment Role"
+                              >
+                                {l.paymentClassification
+                                  ? PAYMENT_LEDGER_CLASSIFICATION_MAP[l.paymentClassification]?.label ||
+                                    l.paymentClassification
+                                  : 'Payment Role: Unclassified'}
+                              </span>
+                            )
+                          )}
+                        </div>
                       </td>
 
                       <td className="px-4 py-3.5 text-right font-mono">
@@ -913,6 +1007,32 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
                   </div>
                 </div>
               </div>
+
+              {selectedLedgerGroup && selectedLedgerGroup.rootType !== 'INCOME' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Payment Voucher Classification (Optional)
+                  </label>
+                  <select
+                    value={ledgerPaymentClassification}
+                    onChange={(e) =>
+                      setLedgerPaymentClassification(
+                        e.target.value as PaymentLedgerClassification | ''
+                      )
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">None (Unclassified)</option>
+                    {PAYMENT_LEDGER_CLASSIFICATIONS.filter((c) =>
+                      c.allowedRootTypes.includes(selectedLedgerGroup.rootType)
+                    ).map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label} — {c.description}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {currentUser?.isPreview && (
                 <div className="p-3 bg-amber-950/70 border border-amber-800/70 rounded-lg text-xs text-amber-300">

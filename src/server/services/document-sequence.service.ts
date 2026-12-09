@@ -21,6 +21,13 @@
 
 import { DocumentNumberType, Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
+import { parseCalendarDate } from '../accounting/calendar-date.js';
+import {
+  executeInPgSavepoint,
+  isCanonicalUuid,
+  isPgUniqueViolation,
+  isRetryablePgTransactionError,
+} from '../db/tx-safety.js';
 
 export const DEFAULT_DOCUMENT_PREFIXES: Readonly<Record<DocumentNumberType, string>> = Object.freeze({
   INVOICE: 'INV',
@@ -28,6 +35,8 @@ export const DEFAULT_DOCUMENT_PREFIXES: Readonly<Record<DocumentNumberType, stri
   RECEIPT: 'REC',
   JOURNAL_VOUCHER: 'JV',
   EXPENSE_CLAIM: 'EXP',
+  CONTRA_VOUCHER: 'CV',
+  PAYMENT_VOUCHER: 'PV',
 });
 
 export const DEFAULT_PADDING_ZEROS = 5;
@@ -77,11 +86,10 @@ export interface ParsedDocumentNumber {
 
 export class DocumentSequenceService {
   /**
-   * Validates UUID string format
+   * Validates canonical PostgreSQL UUID format (accepts v1-v7, nil, and seeded UUIDs).
    */
   private static isValidUuid(id: string): boolean {
-    if (!id || typeof id !== 'string') return false;
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+    return isCanonicalUuid(id);
   }
 
   /**
@@ -115,22 +123,31 @@ export class DocumentSequenceService {
       return fyStr;
     }
 
-    const d = dateInput instanceof Date ? dateInput : dateInput ? new Date(dateInput) : new Date();
-    if (isNaN(d.getTime())) {
-      throw new Error(`[INVALID_DATE] Invalid document date provided for sequence allocation: "${dateInput}".`);
+    let year: number;
+    let month: number; // 1-indexed (1 = Jan, 12 = Dec)
+
+    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+      const parsed = parseCalendarDate(dateInput, 'date');
+      year = parsed.year;
+      month = parsed.month;
+    } else {
+      const d = dateInput instanceof Date ? dateInput : dateInput ? new Date(dateInput) : new Date();
+      if (isNaN(d.getTime())) {
+        throw new Error(`[INVALID_DATE] Invalid document date provided for sequence allocation: "${dateInput}".`);
+      }
+      year = d.getUTCFullYear();
+      month = d.getUTCMonth() + 1;
     }
 
     const startMonth = Math.max(1, Math.min(12, Math.floor(fiscalYearStartMonth)));
     if (startMonth === 1) {
-      return d.getFullYear().toString();
+      return year.toString();
     }
 
-    // 1-indexed month (1 = Jan, 12 = Dec)
-    const month = d.getMonth() + 1;
     if (month < startMonth) {
-      return (d.getFullYear() - 1).toString();
+      return (year - 1).toString();
     }
-    return d.getFullYear().toString();
+    return year.toString();
   }
 
   /**
@@ -184,7 +201,15 @@ export class DocumentSequenceService {
     }
 
     // 2. Document Type Validation
-    const validTypes: DocumentNumberType[] = ['INVOICE', 'QUOTATION', 'RECEIPT', 'JOURNAL_VOUCHER', 'EXPENSE_CLAIM'];
+    const validTypes: DocumentNumberType[] = [
+      'INVOICE',
+      'QUOTATION',
+      'RECEIPT',
+      'JOURNAL_VOUCHER',
+      'EXPENSE_CLAIM',
+      'CONTRA_VOUCHER',
+      'PAYMENT_VOUCHER',
+    ];
     if (!validTypes.includes(documentType)) {
       throw new Error(
         `[INVALID_DOCUMENT_TYPE] Unsupported document type "${documentType}". Must be one of: ${validTypes.join(', ')}`
@@ -205,54 +230,112 @@ export class DocumentSequenceService {
     if (options.fiscalYear !== undefined && options.fiscalYear !== null) {
       fiscalYear = DocumentSequenceService.resolveFiscalYear(undefined, options.fiscalYear);
     } else {
-      // Lookup company fiscalYearStartMonth if not explicitly provided
+      // Lookup company fiscalYearStartMonth if not explicitly provided.
+      // MEDIUM-C: Never silently fall back to January (month 1) when the DB lookup fails —
+      // propagate retryable PG concurrency errors directly for outer-tx retry, and wrap
+      // non-retryable lookup failures clearly so the outer business transaction aborts safely.
       const client = options.tx || prisma;
       let startMonth = 1;
-      try {
-        const company = await client.company.findUnique({
-          where: { id: companyId },
-          select: { fiscalYearStartMonth: true },
-        });
-        if (company?.fiscalYearStartMonth) {
-          startMonth = company.fiscalYearStartMonth;
+      if (typeof client?.company?.findUnique === 'function') {
+        try {
+          const company = await client.company.findUnique({
+            where: { id: companyId },
+            select: { fiscalYearStartMonth: true },
+          });
+          if (
+            typeof company?.fiscalYearStartMonth === 'number' &&
+            Number.isFinite(company.fiscalYearStartMonth) &&
+            company.fiscalYearStartMonth >= 1 &&
+            company.fiscalYearStartMonth <= 12
+          ) {
+            startMonth = company.fiscalYearStartMonth;
+          }
+          // If company genuinely has no configured fiscalYearStartMonth (null/undefined),
+          // legitimate calendar-year default (startMonth = 1) applies.
+        } catch (err: any) {
+          if (isRetryablePgTransactionError(err)) {
+            throw err;
+          }
+          const lookupErr = new Error(
+            `[FISCAL_YEAR_LOOKUP_FAILED] Failed to resolve fiscalYearStartMonth for company ${companyId}: ${err instanceof Error ? err.message : String(err)}`
+          );
+          (lookupErr as { statusCode?: number; code?: string; cause?: unknown }).statusCode = 500;
+          (lookupErr as { statusCode?: number; code?: string; cause?: unknown }).code =
+            'FISCAL_YEAR_LOOKUP_FAILED';
+          (lookupErr as { statusCode?: number; code?: string; cause?: unknown }).cause = err;
+          throw lookupErr;
         }
-      } catch {
-        // Fallback to month 1 (calendar year) if lookup unavailable
-        startMonth = 1;
       }
       fiscalYear = DocumentSequenceService.resolveFiscalYear(options.date, undefined, startMonth);
     }
 
+    const maxRetries = Math.max(1, options.maxRetries ?? DEFAULT_MAX_RETRIES);
+
     // 6. Execute Atomic PostgreSQL Allocation
+    //
+    // CRITICAL-3 Retry Boundary Semantics:
+    // - When `options.tx` is provided (caller-managed transaction):
+    //   PostgreSQL immediately aborts the entire transaction on 40001 (serialization_failure)
+    //   and 40P01 (deadlock_detected); retrying on the same aborted `tx` always fails with 25P02.
+    //   Therefore, 40001/40P01/P2034 MUST propagate immediately to the outer transaction boundary.
+    //   For 23505 (subtransaction unique violation), retry inside `options.tx` ONLY when guarded
+    //   by a PostgreSQL SAVEPOINT that rolls back cleanly.
+    // - When `options.tx` is NOT provided (standalone call):
+    //   Retry loop wraps `prisma.$transaction(...)` so every retry opens a fresh PostgreSQL
+    //   transaction on a clean state.
     if (options.tx) {
-      return DocumentSequenceService.executeAtomicUpsert(
+      return DocumentSequenceService.executeInsideCallerTransaction(
         options.tx,
         companyId,
         documentType,
         prefix,
         fiscalYear,
         requestedPadding,
-        options.maxRetries ?? DEFAULT_MAX_RETRIES
+        maxRetries
       );
     }
 
-    return prisma.$transaction(async (tx) => {
-      return DocumentSequenceService.executeAtomicUpsert(
-        tx,
-        companyId,
-        documentType,
-        prefix,
-        fiscalYear,
-        requestedPadding,
-        options.maxRetries ?? DEFAULT_MAX_RETRIES
-      );
-    });
+    let attempt = 0;
+    while (attempt < maxRetries) {
+      attempt++;
+      try {
+        return await prisma.$transaction(async (tx) => {
+          return DocumentSequenceService.executeAtomicUpsertOnce(
+            tx,
+            companyId,
+            documentType,
+            prefix,
+            fiscalYear,
+            requestedPadding
+          );
+        });
+      } catch (err: any) {
+        const isConflict = isRetryablePgTransactionError(err) || isPgUniqueViolation(err);
+        if (isConflict && attempt < maxRetries) {
+          const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt - 1) + Math.random() * 20;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+        if (isConflict && attempt >= maxRetries) {
+          throw new Error(
+            `[SEQUENCE_ALLOCATION_EXHAUSTED] Maximum retries (${maxRetries}) exhausted for ${documentType} (${prefix}-${fiscalYear}) in company ${companyId}: ${err?.message || err}`
+          );
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(
+      `[SEQUENCE_ALLOCATION_EXHAUSTED] Unable to allocate sequence number after ${maxRetries} attempts.`
+    );
   }
 
   /**
-   * Internal worker executing atomic SQL upsert with row-level lock and retry handling.
+   * Executes atomic sequence allocation inside an existing caller-managed transaction `tx`.
+   * Never retries transaction-aborting errors (40001/40P01/P2034) on an aborted `tx`.
+   * Only retries 23505 when a PostgreSQL SAVEPOINT cleanly rolls back the failed statement.
    */
-  private static async executeAtomicUpsert(
+  private static async executeInsideCallerTransaction(
     tx: Prisma.TransactionClient,
     companyId: string,
     documentType: DocumentNumberType,
@@ -261,122 +344,150 @@ export class DocumentSequenceService {
     paddingZeros: number,
     maxRetries: number
   ): Promise<AllocatedDocumentNumber> {
-    let attempt = 0;
+    const canUseSavepoint = typeof (tx as any)?.$executeRawUnsafe === 'function';
 
+    if (!canUseSavepoint) {
+      return DocumentSequenceService.executeAtomicUpsertOnce(
+        tx,
+        companyId,
+        documentType,
+        prefix,
+        fiscalYear,
+        paddingZeros
+      );
+    }
+
+    let attempt = 0;
     while (attempt < maxRetries) {
       attempt++;
-
-      try {
-        // Atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE RETURNING
-        // Guarantees:
-        // - Row exists: takes exclusive row lock, increments lastNumber by 1
-        // - Row does not exist: inserts row with lastNumber = 1
-        // - Concurrent race on initial insert: conflict handler detects existing row and updates
-        const result = await tx.$queryRaw<
-          Array<{
-            id: string;
-            companyId: string;
-            documentType: string;
-            prefix: string;
-            fiscalYear: string;
-            lastNumber: number | bigint;
-            paddingZeros: number | null;
-          }>
-        >`
-          INSERT INTO "DocumentNumberSequence" (
-            "id",
-            "companyId",
-            "documentType",
-            "prefix",
-            "fiscalYear",
-            "lastNumber",
-            "paddingZeros",
-            "createdAt",
-            "updatedAt"
-          )
-          VALUES (
-            gen_random_uuid(),
-            ${companyId}::uuid,
-            ${documentType}::"DocumentNumberType",
-            ${prefix},
-            ${fiscalYear},
-            1,
-            ${paddingZeros},
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP
-          )
-          ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")
-          DO UPDATE SET
-            "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1,
-            "updatedAt" = CURRENT_TIMESTAMP
-          RETURNING
-            "id",
-            "companyId",
-            "documentType",
-            "prefix",
-            "fiscalYear",
-            "lastNumber",
-            "paddingZeros";
-        `;
-
-        if (!result || result.length === 0) {
-          throw new Error('[SEQUENCE_ALLOCATION_FAILED] Database returned 0 rows on atomic sequence upsert.');
-        }
-
-        const row = result[0];
-        const assignedNumber = Number(row.lastNumber);
-        const resolvedPadding = row.paddingZeros !== null && row.paddingZeros !== undefined
-          ? Number(row.paddingZeros)
-          : paddingZeros;
-
-        const formatted = DocumentSequenceService.formatDocumentNumber(
-          prefix,
-          fiscalYear,
-          assignedNumber,
-          resolvedPadding
-        );
-
-        return {
-          formattedNumber: formatted,
-          sequenceNumber: assignedNumber,
-          prefix,
-          fiscalYear,
-          documentType,
+      const outcome = await executeInPgSavepoint(tx, 'coreerp_doc_seq_upsert', () =>
+        DocumentSequenceService.executeAtomicUpsertOnce(
+          tx,
           companyId,
-          paddingZeros: resolvedPadding,
-        };
-      } catch (err: any) {
-        // Detect PostgreSQL concurrency conflict codes:
-        // 40001 = serialization_failure
-        // 40P01 = deadlock_detected
-        // 23505 = unique_violation (in case of subtransaction race)
-        const isConflict =
-          err?.code === '40001' ||
-          err?.code === '40P01' ||
-          err?.code === '23505' ||
-          err?.message?.includes('could not serialize') ||
-          err?.message?.includes('deadlock') ||
-          err?.message?.includes('conflict');
+          documentType,
+          prefix,
+          fiscalYear,
+          paddingZeros
+        )
+      );
 
-        if (isConflict && attempt < maxRetries) {
-          const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt - 1) + Math.random() * 20;
-          await new Promise((resolve) => setTimeout(resolve, delay));
-          continue;
-        }
-
-        if (attempt >= maxRetries) {
-          throw new Error(
-            `[SEQUENCE_ALLOCATION_EXHAUSTED] Maximum retries (${maxRetries}) exhausted for ${documentType} (${prefix}-${fiscalYear}) in company ${companyId}: ${err?.message || err}`
-          );
-        }
-
-        throw err;
+      if (outcome.ok && outcome.value) {
+        return outcome.value;
       }
+
+      // 40001 / 40P01 / P2034 abort the entire PostgreSQL transaction — propagate immediately
+      // to the caller's outer transaction boundary so the whole transaction can be retried cleanly.
+      if (!outcome.rolledBack || !isPgUniqueViolation(outcome.error)) {
+        throw outcome.error;
+      }
+
+      if (attempt < maxRetries) {
+        const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt - 1) + Math.random() * 20;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+
+      const errMsg =
+        outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+      throw new Error(
+        `[SEQUENCE_ALLOCATION_EXHAUSTED] Maximum retries (${maxRetries}) exhausted for ${documentType} (${prefix}-${fiscalYear}) in company ${companyId}: ${errMsg}`
+      );
     }
 
     throw new Error(
       `[SEQUENCE_ALLOCATION_EXHAUSTED] Unable to allocate sequence number after ${maxRetries} attempts.`
     );
+  }
+
+  /**
+   * Single atomic SQL upsert attempt with row-level lock (`INSERT ... ON CONFLICT DO UPDATE RETURNING`).
+   */
+  private static async executeAtomicUpsertOnce(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    documentType: DocumentNumberType,
+    prefix: string,
+    fiscalYear: string,
+    paddingZeros: number
+  ): Promise<AllocatedDocumentNumber> {
+    // Atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE RETURNING
+    // Guarantees:
+    // - Row exists: takes exclusive row lock, increments lastNumber by 1
+    // - Row does not exist: inserts row with lastNumber = 1
+    // - Concurrent race on initial insert: conflict handler detects existing row and updates
+    const result = await tx.$queryRaw<
+      Array<{
+        id: string;
+        companyId: string;
+        documentType: string;
+        prefix: string;
+        fiscalYear: string;
+        lastNumber: number | bigint;
+        paddingZeros: number | null;
+      }>
+    >`
+      INSERT INTO "DocumentNumberSequence" (
+        "id",
+        "companyId",
+        "documentType",
+        "prefix",
+        "fiscalYear",
+        "lastNumber",
+        "paddingZeros",
+        "createdAt",
+        "updatedAt"
+      )
+      VALUES (
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${documentType}::"DocumentNumberType",
+        ${prefix},
+        ${fiscalYear},
+        1,
+        ${paddingZeros},
+        CURRENT_TIMESTAMP,
+        CURRENT_TIMESTAMP
+      )
+      ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")
+      DO UPDATE SET
+        "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1,
+        "updatedAt" = CURRENT_TIMESTAMP
+      RETURNING
+        "id",
+        "companyId",
+        "documentType",
+        "prefix",
+        "fiscalYear",
+        "lastNumber",
+        "paddingZeros";
+    `;
+
+    if (!result || result.length === 0) {
+      throw new Error('[SEQUENCE_ALLOCATION_FAILED] Database returned 0 rows on atomic sequence upsert.');
+    }
+
+    const row = result[0];
+    const assignedNumber = Number(row.lastNumber);
+    const resolvedPadding = row.paddingZeros !== null && row.paddingZeros !== undefined
+      ? Number(row.paddingZeros)
+      : paddingZeros;
+
+    const formatted = DocumentSequenceService.formatDocumentNumber(
+      prefix,
+      fiscalYear,
+      assignedNumber,
+      resolvedPadding
+    );
+
+    return {
+      formattedNumber: formatted,
+      sequenceNumber: assignedNumber,
+      prefix,
+      fiscalYear,
+      documentType,
+      companyId,
+      paddingZeros: resolvedPadding,
+    };
   }
 
   /**

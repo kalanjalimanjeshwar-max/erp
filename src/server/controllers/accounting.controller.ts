@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { CoaService } from '../services/coa.service.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
 import { JournalService } from '../services/journal.service.js';
 import { AccountingReportService } from '../services/accounting-report.service.js';
 import {
@@ -79,6 +80,17 @@ export class AccountingController {
         return;
       }
 
+      if (!isCanonicalUuid(groupId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_GROUP_ID',
+            message: 'Valid Account Group ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
       const suggestion = await CoaService.suggestNextCode(companyId, groupId);
       res.status(200).json(suggestion);
     } catch (error) {
@@ -102,6 +114,16 @@ export class AccountingController {
     try {
       const actor = req.user!;
       const ledgerId = req.params.id;
+      if (!isCanonicalUuid(ledgerId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_LEDGER_ID',
+            message: 'Valid Account Ledger ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const input = req.body as UpdateAccountLedgerRequest;
 
       const updated = await CoaService.updateLedger(actor, ledgerId, input, req.correlationId);
@@ -115,6 +137,16 @@ export class AccountingController {
     try {
       const actor = req.user!;
       const ledgerId = req.params.id;
+      if (!isCanonicalUuid(ledgerId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_LEDGER_ID',
+            message: 'Valid Account Ledger ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const { isActive } = req.body;
 
       if (isActive === undefined) {

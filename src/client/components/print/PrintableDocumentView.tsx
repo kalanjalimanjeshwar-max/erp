@@ -45,12 +45,16 @@ import {
 import { formatMoney, normalizeCurrencyCode } from '../../../shared/currency.ts';
 import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../../shared/timezone.ts';
 import {
+  adjustPostTableBlocksForFallbackReceipt,
   buildExportFileName,
+  buildVoidReceiptNotice,
   type DocumentExportBrandingImages,
+  estimateVoidReceiptBannerHeightMm,
   type PrintableBankDetailsData,
   formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
+  formatPaymentMethodLabel,
   hasFrozenHistoricalSnapshot,
   isAuthoritativePaymentQrVisible,
   isEffectiveDraftPreview,
@@ -67,7 +71,9 @@ import {
   resolvePaymentQrLayoutGeometry,
   resolvePostTableVisualPlacement,
   resolvePrintableBankDetails,
+  resolveReceiptDisplayDecimals,
   resolveTableColumnDataText,
+  resolveVisualReceiptBodyGeometry,
   shouldDisplayPaymentQr,
 } from '../../../shared/export/document-branding.ts';
 import { api, ApiError } from '../../services/api.ts';
@@ -503,9 +509,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     effectiveProfile?.currency || 'INR'
   );
 
+  const voidReceiptNotice = buildVoidReceiptNotice(document, timezone);
+
   const fmt = (amount: string | number | null | undefined) =>
     formatMoney(amount, documentCurrency, {
-      decimals: roundingPrecision,
+      decimals:
+        docType === 'RECEIPT'
+          ? resolveReceiptDisplayDecimals(amount, roundingPrecision)
+          : roundingPrecision,
       displayMode: layout.currencyDisplayMode,
     });
 
@@ -857,13 +868,39 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
 
     const tableGeo = els.tableHeadings;
     const tableConfigured = tableGeo.configured;
-    const tableStartOffsetYMm = roundMm(tableGeo.offsetYFromContentTopMm);
-    const tableStartYMm = tableGeo.yMm;
+    const renderVisualReceiptFallback =
+      document.type === 'RECEIPT' && !tableConfigured && Boolean(voidReceiptNotice);
+    const shouldRenderVisualTableOrReceipt = tableConfigured || renderVisualReceiptFallback;
+    const receiptVisualBodyGeo =
+      document.type === 'RECEIPT' ? resolveVisualReceiptBodyGeometry(docVisualGeo) : null;
+    const effectiveTableXMm = tableConfigured
+      ? tableGeo.xMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.xMm
+      : contentLeftMm;
+    const effectiveTableYMm = tableConfigured
+      ? tableGeo.yMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.yMm
+      : contentTopMm;
+    const effectiveTableWidthMm = tableConfigured
+      ? tableGeo.widthMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.widthMm
+      : contentWidthMm;
+    const effectiveTableHeightMm = tableConfigured ? tableGeo.heightMm : 8;
+    const effectiveTableOffsetXMm = tableConfigured
+      ? tableGeo.offsetXFromContentLeftMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.offsetXFromContentLeftMm
+      : 0;
+    const tableStartYMm = effectiveTableYMm;
+    const tableStartOffsetYMm = roundMm(tableStartYMm - contentTopMm);
     const tableColValues = resolveInvoiceTableColumnValues(layout, docVisualGeo);
 
     // Compute per-line heights in mm so both single-page fit checks and multi-page slicing use the exact same metrics
     const tableHeaderHeightMm = tableConfigured && tableGeo.visible ? 8 : 0;
-    const tableDescCharsPerLine = Math.max(20, Math.floor((tableGeo.widthMm * 0.34) / 1.7));
+    const tableDescCharsPerLine = Math.max(20, Math.floor((effectiveTableWidthMm * 0.34) / 1.7));
     const tableRowPadMm = layout.serviceLayout === 'compact' ? 2.6 : 4.4;
     const lineHeightsMm: number[] =
       tableConfigured && document.type !== 'RECEIPT'
@@ -886,12 +923,27 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           })
         : [];
 
-    const estTableHeightMm = !tableConfigured
+    const voidBannerHeightMm =
+      document.type === 'RECEIPT'
+        ? estimateVoidReceiptBannerHeightMm(voidReceiptNotice, effectiveTableWidthMm)
+        : 0;
+    const receiptAmountBoxHeightMm =
+      document.type === 'RECEIPT' &&
+      typeof document.data.receivingLedgerName === 'string' &&
+      document.data.receivingLedgerName.trim().length > 0
+        ? 16
+        : 12;
+    const estTableHeightMm = !shouldRenderVisualTableOrReceipt
       ? 0
       : document.type === 'RECEIPT'
-      ? (document.data.allocations?.length ?? 0) > 0
-        ? 18 + 10 + (document.data.allocations?.length ?? 0) * 7.5
-        : 18
+      ? roundMm(
+          (voidBannerHeightMm > 0 ? voidBannerHeightMm + 3 : 0) +
+            receiptAmountBoxHeightMm +
+            3 +
+            ((document.data.allocations?.length ?? 0) > 0
+              ? 8 + 7 + (document.data.allocations?.length ?? 0) * 7.5
+              : 0)
+        )
       : Math.max(
           12,
           roundMm(tableHeaderHeightMm + lineHeightsMm.reduce((sum, h) => sum + h, 0))
@@ -1001,13 +1053,19 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       });
     }
 
-    // Only enter multi-page continuation when the line-items table itself genuinely overflows Page 1
+    const savedYByKey = new Map(postTableInputs.map((b) => [b.key, b.yMm]));
+    const fallbackAdjustedPost = renderVisualReceiptFallback
+      ? adjustPostTableBlocksForFallbackReceipt(postTableInputs, estTableEndYMm, page1BottomLimitMm)
+      : { blocks: postTableInputs, overflowedPage1: false };
+
+    // Only enter multi-page continuation when the line-items/receipt table or fallback-shifted blocks overflow Page 1
     const hasTablePaginationOverflow = Boolean(
-      tableConfigured && estTableEndYMm > page1BottomLimitMm + 0.05
+      (shouldRenderVisualTableOrReceipt && estTableEndYMm > page1BottomLimitMm + 0.05) ||
+        fallbackAdjustedPost.overflowedPage1
     );
 
     const postPlacement = resolvePostTableVisualPlacement({
-      blocks: postTableInputs,
+      blocks: fallbackAdjustedPost.blocks,
       tableBottomMm: estTableEndYMm,
       footerTopLimitMm: page1BottomLimitMm,
       continuationStartYMm: continuationTopYMm,
@@ -1016,7 +1074,20 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
 
     const isMultiPage = hasTablePaginationOverflow;
 
-    const placedByKey = new Map(postPlacement.blocks.map((b) => [b.key, b]));
+    const reconciledPostBlocks = postPlacement.blocks.map((b) => {
+      const origSavedY = savedYByKey.get(b.key) ?? b.savedYMm;
+      const shiftedByFallback =
+        renderVisualReceiptFallback && Math.abs(b.placedYMm - origSavedY) > 0.05;
+      return {
+        ...b,
+        savedYMm: origSavedY,
+        placementStatus: shiftedByFallback ? ('shifted-table-overlap' as const) : b.placementStatus,
+      };
+    });
+    const anyFallbackShifted = reconciledPostBlocks.some(
+      (b) => b.placementStatus === 'shifted-table-overlap'
+    );
+    const placedByKey = new Map(reconciledPostBlocks.map((b) => [b.key, b]));
 
     const flexJustifyForAlign = (align: 'left' | 'center' | 'right') =>
       align === 'center' ? 'justify-center' : align === 'right' ? 'justify-end' : 'justify-start';
@@ -1038,9 +1109,14 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     // Shared header/metadata elements (always positioned at exact Page-1 Designer mm coordinates)
     const renderHeaderElements = () => (
       <>
-        {layout.headerText && (
+        {(layout.headerText || voidReceiptNotice) && (
           <div
-            className="text-[9px] text-slate-500 border-b border-slate-200 pb-0.5 flex items-center justify-between"
+            data-testid={voidReceiptNotice ? 'void-receipt-top-strip' : undefined}
+            className={`text-[9px] border-b pb-0.5 flex items-center justify-between ${
+              voidReceiptNotice
+                ? 'text-rose-700 font-bold border-rose-300'
+                : 'text-slate-500 border-slate-200'
+            }`}
             style={{
               position: 'absolute',
               left: 0,
@@ -1049,7 +1125,11 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               boxSizing: 'border-box',
             }}
           >
-            <span>{layout.headerText}</span>
+            <span>
+              {[layout.headerText || null, voidReceiptNotice ? 'VOID RECEIPT' : null]
+                .filter(Boolean)
+                .join('  |  ')}
+            </span>
             {!copyLabelBadgeText && (
               <span className="uppercase tracking-wider font-medium">
                 {getDocumentLabel('originalForRecipient', layout.language).primary}
@@ -1390,7 +1470,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                     <BilingualText labelKey="paymentMethod" language={layout.language} inline />:
                   </span>
                   <span className="font-medium text-slate-900">
-                    {document.data.paymentMethod.replace(/_/g, ' ')}
+                    {formatPaymentMethodLabel(document.data.paymentMethod)}
                   </span>
                 </div>
                 {document.data.referenceNumber && (
@@ -1415,7 +1495,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               <span className="text-slate-500">
                 <BilingualText labelKey="status" language={layout.language} inline />:
               </span>
-              <span className="font-semibold uppercase text-slate-900">{document.data.status}</span>
+              <span
+                className={
+                  voidReceiptNotice
+                    ? 'font-bold uppercase text-rose-700'
+                    : 'font-semibold uppercase text-slate-900'
+                }
+              >
+                {document.data.status}
+              </span>
             </div>
           </div>
         )}
@@ -1588,16 +1676,55 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           </table>
         ) : (
           <div className="space-y-2.5">
-            <div className="print-avoid-break border border-slate-300 rounded-md p-2.5 bg-slate-50 flex items-center justify-between">
-              <div>
-                <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                  <BilingualText labelKey="amountReceived" language={layout.language} inline />
+            {voidReceiptNotice && (
+              <div
+                data-testid="void-receipt-banner"
+                className="print-avoid-break border-2 border-rose-600 rounded-md p-2.5 bg-rose-50 text-rose-900 space-y-1"
+              >
+                <div className="text-xs font-extrabold uppercase tracking-wider text-rose-800">
+                  {voidReceiptNotice.bannerTitle}
                 </div>
-                <div className="text-xs text-slate-600 mt-0.5">
+                <div className="text-[11px] text-rose-800">{voidReceiptNotice.subtitle}</div>
+                {voidReceiptNotice.details.length > 0 && (
+                  <div className="pt-1 border-t border-rose-200 space-y-0.5 text-[11px]">
+                    {voidReceiptNotice.details.map((detail) => (
+                      <div key={detail.label}>
+                        <span className="font-semibold">{detail.label}:</span> {detail.value}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <div
+              className={`print-avoid-break rounded-md p-2.5 flex items-center justify-between border ${
+                voidReceiptNotice
+                  ? 'border-rose-300 bg-rose-50/70'
+                  : 'border-slate-300 bg-slate-50'
+              }`}
+            >
+              <div>
+                <div
+                  className={`text-[11px] uppercase tracking-wider font-semibold ${
+                    voidReceiptNotice ? 'text-rose-800' : 'text-slate-500'
+                  }`}
+                >
+                  <BilingualText labelKey="amountReceived" language={layout.language} inline />
+                  {voidReceiptNotice ? ' (VOID)' : ''}
+                </div>
+                <div
+                  className={`text-xs mt-0.5 ${
+                    voidReceiptNotice ? 'text-rose-700' : 'text-slate-600'
+                  }`}
+                >
                   {document.data.receivingLedgerName || 'Cash / Bank Account'}
                 </div>
               </div>
-              <div className="text-lg font-mono font-bold tabular-nums text-slate-900">
+              <div
+                className={`text-lg font-mono font-bold tabular-nums ${
+                  voidReceiptNotice ? 'text-rose-800 line-through' : 'text-slate-900'
+                }`}
+              >
                 {fmt(document.data.amount)}
               </div>
             </div>
@@ -1607,7 +1734,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                   <BilingualText labelKey="invoiceAllocations" language={layout.language} inline />
                 </div>
                 <table className="w-full border-collapse text-left text-xs">
-                  {tableGeo.visible && (
+                  {(tableGeo.visible || renderVisualReceiptFallback) && (
                     <thead>
                       <tr
                         className="bg-slate-900 text-white uppercase tracking-wider"
@@ -2210,7 +2337,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     if (!isMultiPage) {
       // Order post-table items strictly by ascending placed Y so DOM order mirrors visual top-to-bottom order
       const orderedPostEntries: Array<{ yMm: number; node: React.ReactNode }> = [];
-      const sortedPostBlocks = [...postPlacement.blocks].sort((a, b) =>
+      const sortedPostBlocks = [...reconciledPostBlocks].sort((a, b) =>
         a.placedYMm !== b.placedYMm ? a.placedYMm - b.placedYMm : a.placedXMm - b.placedXMm
       );
       for (const block of sortedPostBlocks) {
@@ -2225,8 +2352,8 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         <div
           data-visual-layout-mode="single-page"
           data-page-count="1"
-          data-placement-mode={postPlacement.placementMode}
-          data-exact-saved-layout={String(postPlacement.isExactSavedLayout)}
+          data-placement-mode={anyFallbackShifted ? 'adjusted-page-1' : postPlacement.placementMode}
+          data-exact-saved-layout={String(postPlacement.isExactSavedLayout && !anyFallbackShifted)}
           data-page1-overflow="false"
           data-overflow-reason={postPlacement.diagnostics.overflowReason}
           data-unconfigured-elements={unconfiguredElementsAttr}
@@ -2247,25 +2374,25 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           {renderHeaderElements()}
 
           {/* 8. Service / Line Items Table or Receipt Table */}
-          {tableConfigured && (
+          {shouldRenderVisualTableOrReceipt && (
             <div
               data-print-block="tableHeadings"
-              data-x-mm={String(tableGeo.xMm)}
-              data-y-mm={String(tableGeo.yMm)}
-              data-width-mm={String(tableGeo.widthMm)}
-              data-height-mm={String(tableGeo.heightMm)}
-              data-saved-x-mm={String(tableGeo.xMm)}
-              data-saved-y-mm={String(tableGeo.yMm)}
-              data-saved-width-mm={String(tableGeo.widthMm)}
-              data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+              data-x-mm={String(effectiveTableXMm)}
+              data-y-mm={String(effectiveTableYMm)}
+              data-width-mm={String(effectiveTableWidthMm)}
+              data-height-mm={String(effectiveTableHeightMm)}
+              data-saved-x-mm={String(effectiveTableXMm)}
+              data-saved-y-mm={String(effectiveTableYMm)}
+              data-saved-width-mm={String(effectiveTableWidthMm)}
+              data-offset-x-mm={String(effectiveTableOffsetXMm)}
               data-offset-y-mm={String(tableStartOffsetYMm)}
               data-align={tableGeo.align}
-              data-placement-status="exact"
+              data-placement-status={tableConfigured ? 'exact' : 'fallback'}
               style={{
                 position: 'absolute',
-                left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+                left: `${effectiveTableOffsetXMm}mm`,
                 top: `${tableStartOffsetYMm}mm`,
-                width: `${tableGeo.widthMm}mm`,
+                width: `${effectiveTableWidthMm}mm`,
                 boxSizing: 'border-box',
               }}
             >
@@ -2454,14 +2581,21 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
             paraIdx += 1;
           }
           const sliceTerms = pageParas.length > 0 ? pageParas.join('\n') : null;
+          const origTermsSavedY = savedYByKey.get('termsAndConditions') ?? tb.savedYMm;
+          const termsPlacementStatus =
+            currentPage.pageNumber > 1
+              ? 'overflow-continuation'
+              : Math.abs(startY - origTermsSavedY) > 0.05
+              ? 'shifted-table-overlap'
+              : 'exact';
           const node = renderPostTableBlock('termsAndConditions', {
             xMm: tb.placedXMm,
             yMm: startY,
             widthMm: tb.placedWidthMm,
             heightMm: Math.min(page1BottomLimitMm - startY, Math.max(els.termsAndConditions.heightMm, usedH)),
-            placementStatus: 'overflow-continuation',
+            placementStatus: termsPlacementStatus,
             savedXMm: tb.savedXMm,
-            savedYMm: tb.savedYMm,
+            savedYMm: origTermsSavedY,
             savedWidthMm: tb.savedWidthMm,
             savedHeightMm: tb.savedHeightMm,
             notesOverrideText: sliceNotes,
@@ -2494,14 +2628,21 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
           Math.min(page1BottomLimitMm - b.savedHeightMm, baseContY + relY)
         );
         const safeContY = Math.max(continuationTopYMm, placedContY);
+        const origSavedY = savedYByKey.get(b.key) ?? b.savedYMm;
+        const blockPlacementStatus =
+          currentPage.pageNumber > 1
+            ? 'overflow-continuation'
+            : Math.abs(safeContY - origSavedY) > 0.05
+            ? 'shifted-table-overlap'
+            : 'exact';
         const node = renderPostTableBlock(b.key, {
           xMm: b.placedXMm,
           yMm: safeContY,
           widthMm: b.placedWidthMm,
           heightMm: b.savedHeightMm,
-          placementStatus: currentPage.pageNumber > 1 ? 'overflow-continuation' : b.placementStatus,
+          placementStatus: blockPlacementStatus,
           savedXMm: b.savedXMm,
-          savedYMm: b.savedYMm,
+          savedYMm: origSavedY,
           savedWidthMm: b.savedWidthMm,
           savedHeightMm: b.savedHeightMm,
         });
@@ -2511,15 +2652,26 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
     }
 
     const totalPages = pages.length;
+    const hasContinuationPages = totalPages > 1;
 
     return (
       <div
-        data-visual-layout-mode="multi-page"
+        data-visual-layout-mode={hasContinuationPages ? 'multi-page' : 'single-page'}
         data-page-count={String(totalPages)}
-        data-placement-mode={postPlacement.placementMode}
-        data-exact-saved-layout="false"
-        data-page1-overflow="true"
-        data-overflow-reason={postPlacement.diagnostics.overflowReason}
+        data-placement-mode={
+          hasContinuationPages
+            ? postPlacement.placementMode
+            : anyFallbackShifted
+            ? 'adjusted-page-1'
+            : 'exact'
+        }
+        data-exact-saved-layout={String(
+          !hasContinuationPages && !anyFallbackShifted && postPlacement.isExactSavedLayout
+        )}
+        data-page1-overflow={String(hasContinuationPages)}
+        data-overflow-reason={
+          hasContinuationPages ? postPlacement.diagnostics.overflowReason : 'none'
+        }
         data-unconfigured-elements={unconfiguredElementsAttr}
         data-out-of-page-elements={outOfPageElementsAttr}
         data-overlapping-pairs={overlappingPairsAttr}
@@ -2612,22 +2764,22 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               {pg.includeReceiptTable && (
                 <div
                   data-print-block="tableHeadings"
-                  data-x-mm={String(tableGeo.xMm)}
-                  data-y-mm={String(tableGeo.yMm)}
-                  data-width-mm={String(tableGeo.widthMm)}
-                  data-height-mm={String(tableGeo.heightMm)}
-                  data-saved-x-mm={String(tableGeo.xMm)}
-                  data-saved-y-mm={String(tableGeo.yMm)}
-                  data-saved-width-mm={String(tableGeo.widthMm)}
-                  data-offset-x-mm={String(tableGeo.offsetXFromContentLeftMm)}
+                  data-x-mm={String(effectiveTableXMm)}
+                  data-y-mm={String(effectiveTableYMm)}
+                  data-width-mm={String(effectiveTableWidthMm)}
+                  data-height-mm={String(effectiveTableHeightMm)}
+                  data-saved-x-mm={String(effectiveTableXMm)}
+                  data-saved-y-mm={String(effectiveTableYMm)}
+                  data-saved-width-mm={String(effectiveTableWidthMm)}
+                  data-offset-x-mm={String(effectiveTableOffsetXMm)}
                   data-offset-y-mm={String(tableStartOffsetYMm)}
                   data-align={tableGeo.align}
-                  data-placement-status="exact"
+                  data-placement-status={tableConfigured ? 'exact' : 'fallback'}
                   style={{
                     position: 'absolute',
-                    left: `${tableGeo.offsetXFromContentLeftMm}mm`,
+                    left: `${effectiveTableOffsetXMm}mm`,
                     top: `${tableStartOffsetYMm}mm`,
-                    width: `${tableGeo.widthMm}mm`,
+                    width: `${effectiveTableWidthMm}mm`,
                     boxSizing: 'border-box',
                   }}
                 >
@@ -2670,10 +2822,21 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
         renderVisualSheetBody()
       ) : (
         <>
-      {/* Optional Custom Header Text */}
-      {layout.headerText && (
-        <div className="text-[9.5px] text-slate-500 border-b border-slate-200 pb-1 mb-2.5 flex items-center justify-between">
-          <span>{layout.headerText}</span>
+      {/* Optional Custom Header Text / VOID RECEIPT Top Strip */}
+      {(layout.headerText || voidReceiptNotice) && (
+        <div
+          data-testid={voidReceiptNotice ? 'void-receipt-top-strip' : undefined}
+          className={`text-[9.5px] border-b pb-1 mb-2.5 flex items-center justify-between ${
+            voidReceiptNotice
+              ? 'text-rose-700 font-bold border-rose-300'
+              : 'text-slate-500 border-slate-200'
+          }`}
+        >
+          <span>
+            {[layout.headerText || null, voidReceiptNotice ? 'VOID RECEIPT' : null]
+              .filter(Boolean)
+              .join('  |  ')}
+          </span>
           {!copyLabelBadgeText && (
             <span className="uppercase tracking-wider font-medium">
               {getDocumentLabel('originalForRecipient', layout.language).primary}
@@ -2942,7 +3105,7 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
                     <BilingualText labelKey="paymentMethod" language={layout.language} inline />:
                   </span>
                   <span className="font-medium text-slate-900">
-                    {document.data.paymentMethod.replace(/_/g, ' ')}
+                    {formatPaymentMethodLabel(document.data.paymentMethod)}
                   </span>
                 </div>
                 {document.data.referenceNumber && (
@@ -2967,7 +3130,15 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
               <span className="text-slate-500">
                 <BilingualText labelKey="status" language={layout.language} inline />:
               </span>
-              <span className="font-semibold uppercase text-slate-900">{document.data.status}</span>
+              <span
+                className={
+                  voidReceiptNotice
+                    ? 'font-bold uppercase text-rose-700'
+                    : 'font-semibold uppercase text-slate-900'
+                }
+              >
+                {document.data.status}
+              </span>
             </div>
           </div>
         ) : (
@@ -3084,16 +3255,55 @@ export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
       {/* Receipt Allocations Table */}
       {document.type === 'RECEIPT' && (
         <div className="mb-4 space-y-3">
-          <div className="print-avoid-break border border-slate-300 rounded-md p-3 bg-slate-50 flex items-center justify-between">
-            <div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                <BilingualText labelKey="amountReceived" language={layout.language} inline />
+          {voidReceiptNotice && (
+            <div
+              data-testid="void-receipt-banner"
+              className="print-avoid-break border-2 border-rose-600 rounded-md p-3 bg-rose-50 text-rose-900 space-y-1"
+            >
+              <div className="text-xs font-extrabold uppercase tracking-wider text-rose-800">
+                {voidReceiptNotice.bannerTitle}
               </div>
-              <div className="text-xs text-slate-600 mt-0.5">
+              <div className="text-[11px] text-rose-800">{voidReceiptNotice.subtitle}</div>
+              {voidReceiptNotice.details.length > 0 && (
+                <div className="pt-1 border-t border-rose-200 space-y-0.5 text-[11px]">
+                  {voidReceiptNotice.details.map((detail) => (
+                    <div key={detail.label}>
+                      <span className="font-semibold">{detail.label}:</span> {detail.value}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <div
+            className={`print-avoid-break rounded-md p-3 flex items-center justify-between border ${
+              voidReceiptNotice
+                ? 'border-rose-300 bg-rose-50/70'
+                : 'border-slate-300 bg-slate-50'
+            }`}
+          >
+            <div>
+              <div
+                className={`text-[11px] uppercase tracking-wider font-semibold ${
+                  voidReceiptNotice ? 'text-rose-800' : 'text-slate-500'
+                }`}
+              >
+                <BilingualText labelKey="amountReceived" language={layout.language} inline />
+                {voidReceiptNotice ? ' (VOID)' : ''}
+              </div>
+              <div
+                className={`text-xs mt-0.5 ${
+                  voidReceiptNotice ? 'text-rose-700' : 'text-slate-600'
+                }`}
+              >
                 {document.data.receivingLedgerName || 'Cash / Bank Account'}
               </div>
             </div>
-            <div className="text-lg font-mono font-bold tabular-nums text-slate-900">
+            <div
+              className={`text-lg font-mono font-bold tabular-nums ${
+                voidReceiptNotice ? 'text-rose-800 line-through' : 'text-slate-900'
+              }`}
+            >
               {fmt(document.data.amount)}
             </div>
           </div>

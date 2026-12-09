@@ -55,8 +55,12 @@ import {
   resolveTableColumnDataText,
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
+  adjustPostTableBlocksForFallbackReceipt,
   buildExportFileName,
+  buildVoidReceiptNotice,
+  estimateVoidReceiptBannerHeightMm,
   formatCompanyAddressLines,
+  formatPaymentMethodLabel,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   formatCopyLabelText,
@@ -67,6 +71,8 @@ import {
   resolveBankDetailsPosition,
   resolveBankDetailsLayoutGeometry,
   resolvePrintableBankDetails,
+  resolveReceiptDisplayDecimals,
+  resolveVisualReceiptBodyGeometry,
   formatBankDetailsBlock,
 } from './document-branding.ts';
 
@@ -81,7 +87,9 @@ export {
   resolveEffectivePrintLayout,
   resolveDocumentEffectiveBranding,
   buildExportFileName,
+  buildVoidReceiptNotice,
   formatCompanyAddressLines,
+  formatPaymentMethodLabel,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
   formatCopyLabelText,
@@ -91,6 +99,7 @@ export {
   resolveBankDetailsPosition,
   resolveBankDetailsLayoutGeometry,
   resolvePrintableBankDetails,
+  resolveReceiptDisplayDecimals,
   formatBankDetailsBlock,
 };
 
@@ -352,9 +361,14 @@ export function createWordDocument(context: DocumentExportContext): Document {
     companyProfile?.currency || 'INR'
   );
 
+  const voidReceiptNotice = buildVoidReceiptNotice(docPayload, timezone);
+
   const fmt = (amount: string | number | null | undefined) =>
     formatMoney(amount, documentCurrency, {
-      decimals: roundingPrecision,
+      decimals:
+        docType === 'RECEIPT'
+          ? resolveReceiptDisplayDecimals(amount, roundingPrecision)
+          : roundingPrecision,
       displayMode: layout.currencyDisplayMode,
     });
 
@@ -903,7 +917,9 @@ export function createWordDocument(context: DocumentExportContext): Document {
           alignment: datesTypo.docxAlign,
           spacing: { after: 40, line: datesTypo.lineTwips },
           children: makeTextRuns(
-            `${formatLabelText('paymentMethod', layout.language)}: ${docPayload.data.paymentMethod.replace(/_/g, ' ')}`,
+            `${formatLabelText('paymentMethod', layout.language)}: ${formatPaymentMethodLabel(
+              docPayload.data.paymentMethod
+            )}`,
             {
               bold: datesTypo.bold,
               size: datesTypo.halfPt,
@@ -913,6 +929,23 @@ export function createWordDocument(context: DocumentExportContext): Document {
           ),
         })
       );
+      if (docPayload.data.referenceNumber) {
+        metaParagraphs.push(
+          new Paragraph({
+            alignment: datesTypo.docxAlign,
+            spacing: { after: 40, line: datesTypo.lineTwips },
+            children: makeTextRuns(
+              `${formatLabelText('referenceNumber', layout.language)}: ${docPayload.data.referenceNumber}`,
+              {
+                bold: datesTypo.bold,
+                size: datesTypo.halfPt,
+                fontFamily: datesTypo.fontFamily,
+                letterSpacingPt: datesTypo.letterSpacing,
+              }
+            ),
+          })
+        );
+      }
     }
 
     metaParagraphs.push(
@@ -934,6 +967,7 @@ export function createWordDocument(context: DocumentExportContext): Document {
           {
             bold: true,
             size: datesTypo.halfPt,
+            color: voidReceiptNotice ? 'B91C1C' : undefined,
             fontFamily: datesTypo.fontFamily,
             letterSpacingPt: datesTypo.letterSpacing,
           }
@@ -943,6 +977,190 @@ export function createWordDocument(context: DocumentExportContext): Document {
   } else {
     metaParagraphs.push(new Paragraph({ children: [] }));
   }
+
+  const buildVoidNoticeParagraphs = (): Paragraph[] => {
+    if (!voidReceiptNotice) return [];
+    const paras: Paragraph[] = [
+      new Paragraph({
+        spacing: { after: 40 },
+        children: makeTextRuns(voidReceiptNotice.bannerTitle, {
+          bold: true,
+          size: 21,
+          color: '991B1B',
+        }),
+      }),
+      new Paragraph({
+        spacing: { after: voidReceiptNotice.details.length > 0 ? 50 : 0 },
+        children: makeTextRuns(voidReceiptNotice.subtitle, {
+          size: 16,
+          color: '7F1D1D',
+        }),
+      }),
+    ];
+    voidReceiptNotice.details.forEach((detail, idx) => {
+      paras.push(
+        new Paragraph({
+          spacing: { after: idx < voidReceiptNotice.details.length - 1 ? 30 : 0 },
+          children: makeTextRuns(`${detail.label}: ${detail.value}`, {
+            size: 16,
+            color: '7F1D1D',
+          }),
+        })
+      );
+    });
+    return paras;
+  };
+
+  const buildReceiptAmountParagraphs = (receiptData: CustomerReceiptItem): Paragraph[] => {
+    const ledgerLabel =
+      typeof receiptData.receivingLedgerName === 'string' &&
+      receiptData.receivingLedgerName.trim()
+        ? receiptData.receivingLedgerName.trim()
+        : '';
+    const amountHeading = voidReceiptNotice
+      ? `${formatLabelText('amountReceived', layout.language)} (VOID)`
+      : formatLabelText('amountReceived', layout.language);
+    const paras: Paragraph[] = [
+      new Paragraph({
+        spacing: { after: ledgerLabel ? 40 : 0 },
+        children: makeTextRuns(`${amountHeading}: ${fmt(receiptData.amount)}`, {
+          bold: true,
+          size: 24,
+          color: voidReceiptNotice ? '991B1B' : '0F172A',
+        }),
+      }),
+    ];
+    if (ledgerLabel) {
+      paras.push(
+        new Paragraph({
+          children: makeTextRuns(ledgerLabel, {
+            size: 17,
+            color: voidReceiptNotice ? '7F1D1D' : '475569',
+          }),
+        })
+      );
+    }
+    return paras;
+  };
+
+  const buildReceiptAllocationsTable = (
+    receiptData: CustomerReceiptItem,
+    opts?: { widthTwips?: number; indentTwips?: number; showHeader?: boolean }
+  ): Table => {
+    const allocCols = [
+      {
+        label: formatLabelText('invoiceNumber', layout.language),
+        percent: 46,
+        align: AlignmentType.LEFT,
+      },
+      {
+        label: formatLabelText('grandTotal', layout.language),
+        percent: 27,
+        align: AlignmentType.RIGHT,
+      },
+      {
+        label: formatLabelText('amountPaid', layout.language),
+        percent: 27,
+        align: AlignmentType.RIGHT,
+      },
+    ];
+    const fixedWidthTwips =
+      typeof opts?.widthTwips === 'number' && Number.isFinite(opts.widthTwips) && opts.widthTwips > 0
+        ? Math.max(600, opts.widthTwips)
+        : null;
+    const colWidthsTwips = fixedWidthTwips
+      ? [
+          Math.round(fixedWidthTwips * 0.46),
+          Math.round(fixedWidthTwips * 0.27),
+          fixedWidthTwips - Math.round(fixedWidthTwips * 0.46) - Math.round(fixedWidthTwips * 0.27),
+        ]
+      : null;
+
+    const headerCells = allocCols.map(
+      (col, idx) =>
+        new TableCell({
+          width: colWidthsTwips
+            ? { size: colWidthsTwips[idx], type: WidthType.DXA }
+            : { size: col.percent, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 80, bottom: 80, left: 95, right: 95 },
+          children: [
+            new Paragraph({
+              alignment: col.align,
+              children: makeTextRuns(col.label, {
+                bold: true,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+              }),
+            }),
+          ],
+        })
+    );
+
+    const dataRows = receiptData.allocations.map((alloc, idx) => {
+      const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+      const values = [
+        { text: alloc.invoiceNumber, bold: true, color: '0F172A', align: AlignmentType.LEFT },
+        { text: fmt(alloc.invoiceTotal), bold: false, color: '334155', align: AlignmentType.RIGHT },
+        {
+          text: fmt(alloc.allocatedAmount),
+          bold: true,
+          color: '0F172A',
+          align: AlignmentType.RIGHT,
+        },
+      ];
+      return new TableRow({
+        cantSplit: true,
+        children: values.map(
+          (val, colIdx) =>
+            new TableCell({
+              width: colWidthsTwips
+                ? { size: colWidthsTwips[colIdx], type: WidthType.DXA }
+                : { size: allocCols[colIdx].percent, type: WidthType.PERCENTAGE },
+              shading: { type: ShadingType.CLEAR, fill },
+              margins: { top: 75, bottom: 75, left: 95, right: 95 },
+              children: [
+                new Paragraph({
+                  alignment: val.align,
+                  children: makeTextRuns(val.text, {
+                    bold: val.bold,
+                    size: 17,
+                    color: val.color,
+                  }),
+                }),
+              ],
+            })
+        ),
+      });
+    });
+
+    const safeIndentTwips =
+      typeof opts?.indentTwips === 'number' && Number.isFinite(opts.indentTwips)
+        ? Math.max(0, opts.indentTwips)
+        : 0;
+    const shouldRenderHeader = opts?.showHeader ?? tableHeadingsVisible;
+
+    return new Table({
+      ...(fixedWidthTwips && colWidthsTwips
+        ? {
+            layout: TableLayoutType.FIXED,
+            width: { size: fixedWidthTwips, type: WidthType.DXA },
+            columnWidths: colWidthsTwips,
+            indent: { size: safeIndentTwips, type: WidthType.DXA },
+          }
+        : {
+            width: { size: 100, type: WidthType.PERCENTAGE },
+          }),
+      borders: cellBorders('CBD5E1'),
+      rows: [
+        ...(shouldRenderHeader
+          ? [new TableRow({ tableHeader: true, cantSplit: true, children: headerCells })]
+          : []),
+        ...dataRows,
+      ],
+    });
+  };
 
   if (useVisual) {
     // =========================================================================
@@ -1004,9 +1222,13 @@ export function createWordDocument(context: DocumentExportContext): Document {
       fill?: string;
       cellMargins?: { top: number; bottom: number; left: number; right: number };
     }): Table => {
-      const widthTwips = Math.max(240, mmToTwips(opts.widthMm));
-      const heightTwips = Math.max(120, mmToTwips(opts.heightMm));
-      const indentTwips = Math.max(0, mmToTwips(opts.offsetXMm));
+      const safeWidthMm =
+        Number.isFinite(opts.widthMm) && opts.widthMm > 0 ? opts.widthMm : docGeo.contentWidthMm;
+      const safeHeightMm = Number.isFinite(opts.heightMm) && opts.heightMm > 0 ? opts.heightMm : 10;
+      const safeOffsetXMm = Number.isFinite(opts.offsetXMm) ? opts.offsetXMm : 0;
+      const widthTwips = Math.max(240, mmToTwips(safeWidthMm));
+      const heightTwips = Math.max(120, mmToTwips(safeHeightMm));
+      const indentTwips = Math.max(0, mmToTwips(safeOffsetXMm));
       return new Table({
         layout: TableLayoutType.FIXED,
         width: { size: widthTwips, type: WidthType.DXA },
@@ -1035,12 +1257,13 @@ export function createWordDocument(context: DocumentExportContext): Document {
     };
 
     // Optional top strip in the top margin so Page-1 coordinates are never shifted
-    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
+    if (layout.headerText || effectiveDraftPreview || voidReceiptNotice || resolvedCopyLabel) {
       const parts = [
         layout.headerText,
         effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+        voidReceiptNotice ? 'VOID RECEIPT' : null,
         resolvedCopyLabel ||
-          (layout.headerText || effectiveDraftPreview
+          (layout.headerText || effectiveDraftPreview || voidReceiptNotice
             ? getDocumentLabel('originalForRecipient', layout.language).primary
             : null),
       ].filter(Boolean);
@@ -1053,7 +1276,11 @@ export function createWordDocument(context: DocumentExportContext): Document {
           cellMargins: { top: 0, bottom: 0, left: 0, right: 0 },
           paragraphs: [
             new Paragraph({
-              children: makeTextRuns(parts.join('  |  '), { size: 15, color: '64748B' }),
+              children: makeTextRuns(parts.join('  |  '), {
+                size: 15,
+                bold: Boolean(voidReceiptNotice),
+                color: voidReceiptNotice ? 'B91C1C' : '64748B',
+              }),
             }),
           ],
         })
@@ -1301,10 +1528,31 @@ export function createWordDocument(context: DocumentExportContext): Document {
       );
     }
 
-    // 8. Line Items Table (Rendered ONLY when tableHeadings is configured; uses shared column proportions)
+    // 8. Line Items Table (Rendered ONLY when tableHeadings is configured, or for VOID receipts)
     let estTableHeightMm = 0;
-    if (tableConfigured) {
-      const tableTopOffsetMm = Math.max(0, tableHeadingsGeo.yMm - docGeo.margins.topMm);
+    const renderVisualReceiptFallback =
+      docPayload.type === 'RECEIPT' && !tableConfigured && Boolean(voidReceiptNotice);
+    const receiptVisualBodyGeo =
+      docPayload.type === 'RECEIPT' ? resolveVisualReceiptBodyGeometry(docGeo) : null;
+    const hasRenderedTableOrReceipt = tableConfigured || renderVisualReceiptFallback;
+    const effectiveTableAnchorYMm = tableConfigured
+      ? tableHeadingsGeo.yMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.yMm
+      : docGeo.margins.topMm;
+    const effectiveTableWidthMm = tableConfigured
+      ? tableHeadingsGeo.widthMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.widthMm
+      : docGeo.contentWidthMm;
+    const effectiveTableOffsetXMm = tableConfigured
+      ? tableHeadingsGeo.offsetXFromContentLeftMm
+      : renderVisualReceiptFallback && receiptVisualBodyGeo
+      ? receiptVisualBodyGeo.offsetXFromContentLeftMm
+      : 0;
+
+    if (hasRenderedTableOrReceipt) {
+      const tableTopOffsetMm = Math.max(0, effectiveTableAnchorYMm - docGeo.margins.topMm);
       children.push(
         new Paragraph({
           spacing: {
@@ -1316,8 +1564,18 @@ export function createWordDocument(context: DocumentExportContext): Document {
         })
       );
 
-      const tableTotalTwips = Math.max(120, tableHeadingsGeo.widthTwips);
-      const tableIndentTwips = Math.max(0, tableHeadingsGeo.offsetXFromContentLeftTwips);
+      const tableTotalTwips = Math.max(
+        240,
+        tableConfigured
+          ? tableHeadingsGeo.widthTwips
+          : receiptVisualBodyGeo?.widthTwips ?? mmToTwips(docGeo.contentWidthMm)
+      );
+      const tableIndentTwips = Math.max(
+        0,
+        tableConfigured
+          ? tableHeadingsGeo.offsetXFromContentLeftTwips
+          : receiptVisualBodyGeo?.offsetXFromContentLeftTwips ?? 0
+      );
 
       estTableHeightMm = 14;
       if (docPayload.type !== 'RECEIPT') {
@@ -1528,26 +1786,65 @@ export function createWordDocument(context: DocumentExportContext): Document {
           })
         );
       } else {
-        estTableHeightMm = 14;
+        estTableHeightMm = 0;
+
+        if (voidReceiptNotice) {
+          const voidBannerHeightMm = estimateVoidReceiptBannerHeightMm(
+            voidReceiptNotice,
+            effectiveTableWidthMm
+          );
+          estTableHeightMm += voidBannerHeightMm + 3;
+          children.push(
+            buildFlowIndentedVisualTable({
+              offsetXMm: effectiveTableOffsetXMm,
+              widthMm: effectiveTableWidthMm,
+              heightMm: voidBannerHeightMm,
+              bordered: true,
+              borderColor: 'DC2626',
+              fill: 'FEF2F2',
+              cellMargins: { top: 90, bottom: 90, left: 120, right: 120 },
+              paragraphs: buildVoidNoticeParagraphs(),
+            }),
+            new Paragraph({ spacing: { after: 80 }, children: [] })
+          );
+        }
+
+        const hasLedger =
+          typeof docPayload.data.receivingLedgerName === 'string' &&
+          docPayload.data.receivingLedgerName.trim().length > 0;
+        const amountBoxHeightMm = hasLedger ? 16 : 12;
+        estTableHeightMm += amountBoxHeightMm + 3;
         children.push(
           buildFlowIndentedVisualTable({
-            offsetXMm: tableHeadingsGeo.offsetXFromContentLeftMm,
-            widthMm: tableHeadingsGeo.widthMm,
-            heightMm: 12,
+            offsetXMm: effectiveTableOffsetXMm,
+            widthMm: effectiveTableWidthMm,
+            heightMm: amountBoxHeightMm,
             bordered: true,
-            borderColor: 'CBD5E1',
-            fill: 'F8FAFC',
+            borderColor: voidReceiptNotice ? 'FCA5A5' : 'CBD5E1',
+            fill: voidReceiptNotice ? 'FFF1F2' : 'F8FAFC',
             cellMargins: { top: 100, bottom: 100, left: 120, right: 120 },
-            paragraphs: [
-              new Paragraph({
-                children: makeTextRuns(
-                  `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
-                  { bold: true, size: 24, color: '0F172A' }
-                ),
-              }),
-            ],
+            paragraphs: buildReceiptAmountParagraphs(docPayload.data),
           })
         );
+
+        if (Array.isArray(docPayload.data.allocations) && docPayload.data.allocations.length > 0) {
+          estTableHeightMm += 8 + 7 + docPayload.data.allocations.length * 7.5;
+          children.push(
+            new Paragraph({
+              indent: { left: tableIndentTwips },
+              spacing: { before: 120, after: 60 },
+              children: makeTextRuns(
+                formatLabelText('invoiceAllocations', layout.language).toUpperCase(),
+                { bold: true, size: 17, color: '475569' }
+              ),
+            }),
+            buildReceiptAllocationsTable(docPayload.data, {
+              widthTwips: tableTotalTwips,
+              indentTwips: tableIndentTwips,
+              showHeader: tableHeadingsVisible || renderVisualReceiptFallback,
+            })
+          );
+        }
       }
     }
 
@@ -1645,17 +1942,23 @@ export function createWordDocument(context: DocumentExportContext): Document {
     }
 
     const footerIsBelowTable =
-      footerVisible && footerParts.length > 0 && footerGeo.yMm > tableHeadingsGeo.yMm + 15;
+      footerVisible && footerParts.length > 0 && footerGeo.yMm > effectiveTableAnchorYMm + 15;
     const footerTopLimitMm = footerIsBelowTable
       ? Math.min(docGeo.contentBottomMm - 6, footerGeo.yMm - 2)
       : docGeo.contentBottomMm;
 
-    const tableBottomMm = tableConfigured ? tableHeadingsGeo.yMm + estTableHeightMm : docGeo.margins.topMm;
+    const tableBottomMm = hasRenderedTableOrReceipt
+      ? effectiveTableAnchorYMm + estTableHeightMm
+      : docGeo.margins.topMm;
+    const fallbackAdjusted = renderVisualReceiptFallback
+      ? adjustPostTableBlocksForFallbackReceipt(postBlocks, tableBottomMm, footerTopLimitMm)
+      : { blocks: postBlocks, overflowedPage1: false };
     const tableSpilledToContinuationPage =
-      tableConfigured && tableBottomMm > footerTopLimitMm + 0.5;
+      (hasRenderedTableOrReceipt && tableBottomMm > footerTopLimitMm + 0.5) ||
+      fallbackAdjusted.overflowedPage1;
 
     const placement = resolvePostTableVisualPlacement({
-      blocks: postBlocks,
+      blocks: fallbackAdjusted.blocks,
       tableBottomMm,
       footerTopLimitMm,
       continuationStartYMm: docGeo.margins.topMm + 8,
@@ -1924,19 +2227,24 @@ export function createWordDocument(context: DocumentExportContext): Document {
     // =========================================================================
     // LEGACY FLOW MODE (visualLayoutEnabled === false): 100% preserved
     // =========================================================================
-    if (layout.headerText || effectiveDraftPreview || resolvedCopyLabel) {
+    if (layout.headerText || effectiveDraftPreview || voidReceiptNotice || resolvedCopyLabel) {
       const parts = [
         layout.headerText,
         effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
+        voidReceiptNotice ? 'VOID RECEIPT' : null,
         resolvedCopyLabel ||
-          (layout.headerText || effectiveDraftPreview
+          (layout.headerText || effectiveDraftPreview || voidReceiptNotice
             ? getDocumentLabel('originalForRecipient', layout.language).primary
             : null),
       ].filter(Boolean);
       children.push(
         new Paragraph({
           spacing: { after: 120 },
-          children: makeTextRuns(parts.join('  |  '), { size: 16, color: '64748B' }),
+          children: makeTextRuns(parts.join('  |  '), {
+            size: 16,
+            bold: Boolean(voidReceiptNotice),
+            color: voidReceiptNotice ? 'B91C1C' : '64748B',
+          }),
         })
       );
     }
@@ -2405,15 +2713,66 @@ export function createWordDocument(context: DocumentExportContext): Document {
         })
       );
     } else {
+      if (voidReceiptNotice) {
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            borders: cellBorders('DC2626'),
+            rows: [
+              new TableRow({
+                cantSplit: true,
+                children: [
+                  new TableCell({
+                    width: { size: 100, type: WidthType.PERCENTAGE },
+                    borders: cellBorders('DC2626'),
+                    shading: { type: ShadingType.CLEAR, fill: 'FEF2F2' },
+                    margins: { top: 90, bottom: 90, left: 120, right: 120 },
+                    children: buildVoidNoticeParagraphs(),
+                  }),
+                ],
+              }),
+            ],
+          }),
+          new Paragraph({ spacing: { after: 100 }, children: [] })
+        );
+      }
+
       children.push(
-        new Paragraph({
-          spacing: { after: 120 },
-          children: makeTextRuns(
-            `${formatLabelText('amountReceived', layout.language)}: ${fmt(docPayload.data.amount)}`,
-            { bold: true, size: 24, color: '0F172A' }
-          ),
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          borders: cellBorders(voidReceiptNotice ? 'FCA5A5' : 'CBD5E1'),
+          rows: [
+            new TableRow({
+              cantSplit: true,
+              children: [
+                new TableCell({
+                  width: { size: 100, type: WidthType.PERCENTAGE },
+                  borders: cellBorders(voidReceiptNotice ? 'FCA5A5' : 'CBD5E1'),
+                  shading: {
+                    type: ShadingType.CLEAR,
+                    fill: voidReceiptNotice ? 'FFF1F2' : 'F8FAFC',
+                  },
+                  margins: { top: 100, bottom: 100, left: 120, right: 120 },
+                  children: buildReceiptAmountParagraphs(docPayload.data),
+                }),
+              ],
+            }),
+          ],
         })
       );
+
+      if (Array.isArray(docPayload.data.allocations) && docPayload.data.allocations.length > 0) {
+        children.push(
+          new Paragraph({
+            spacing: { before: 140, after: 60 },
+            children: makeTextRuns(
+              formatLabelText('invoiceAllocations', layout.language).toUpperCase(),
+              { bold: true, size: 17, color: '475569' }
+            ),
+          }),
+          buildReceiptAllocationsTable(docPayload.data)
+        );
+      }
     }
 
     children.push(new Paragraph({ spacing: { after: 180 }, children: [] }));

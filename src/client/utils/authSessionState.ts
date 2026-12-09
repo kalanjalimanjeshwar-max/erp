@@ -16,6 +16,7 @@ export const OPERATIONAL_TABS = new Set<string>([
   'quotations',
   'invoices',
   'receipts',
+  'payments',
   'employees',
   'departments',
   'my-profile',
@@ -163,3 +164,53 @@ export function resolvePostLogoutState(): {
     sessionExpiredMessage: null,
   };
 }
+
+export type PaymentVoucherAccessStatus =
+  | 'LOADING'
+  | 'UNAUTHENTICATED'
+  | 'ALLOWED'
+  | 'DENIED'
+  | 'MISSING_PERMISSIONS';
+
+export interface PaymentVoucherAccessState {
+  status: PaymentVoucherAccessStatus;
+  canView: boolean;
+}
+
+/**
+ * Resolves Payment Voucher visibility/access fail-closed:
+ * - While auth/permissions are loading/hydrating -> LOADING (never grants access).
+ * - Unauthenticated -> UNAUTHENTICATED (no access).
+ * - SUPER_ADMIN -> ALLOWED (matches backend PermissionService.hasPermission).
+ * - Non-SUPER_ADMIN requires explicit effectivePermissions.PAYMENT_VOUCHER.VIEW === true.
+ * - Explicit VIEW === false -> DENIED.
+ * - Missing/incomplete/failed effectivePermissions -> MISSING_PERMISSIONS (fail closed, never grants access).
+ */
+export function resolvePaymentVoucherAccessState(
+  currentUser: AuthUser | null,
+  isPermissionsLoading = false
+): PaymentVoucherAccessState {
+  if (isPermissionsLoading) {
+    return { status: 'LOADING', canView: false };
+  }
+
+  if (!currentUser) {
+    return { status: 'UNAUTHENTICATED', canView: false };
+  }
+
+  if (currentUser.role === 'SUPER_ADMIN') {
+    return { status: 'ALLOWED', canView: true };
+  }
+
+  const viewPermission = currentUser.effectivePermissions?.PAYMENT_VOUCHER?.VIEW;
+  if (viewPermission === true) {
+    return { status: 'ALLOWED', canView: true };
+  }
+
+  if (viewPermission === false) {
+    return { status: 'DENIED', canView: false };
+  }
+
+  return { status: 'MISSING_PERMISSIONS', canView: false };
+}
+

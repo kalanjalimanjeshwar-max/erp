@@ -51,6 +51,9 @@ const InvoicesPage = lazy(() =>
 const ReceiptsPage = lazy(() =>
   import('./client/pages/ReceiptsPage.tsx').then((m) => ({ default: m.ReceiptsPage }))
 );
+const PaymentVouchersPage = lazy(() =>
+  import('./client/pages/PaymentVouchersPage.tsx').then((m) => ({ default: m.PaymentVouchersPage }))
+);
 const EmployeesPage = lazy(() =>
   import('./client/pages/EmployeesPage.tsx').then((m) => ({ default: m.EmployeesPage }))
 );
@@ -84,6 +87,7 @@ import {
   isOperationalTab,
   parseTabFromHash,
   resolveInitialSessionState,
+  resolvePaymentVoucherAccessState,
   resolvePostLoginState,
   resolvePostLogoutState,
 } from './client/utils/authSessionState.ts';
@@ -109,9 +113,62 @@ export default function App() {
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [dbReadiness, setDbReadiness] = useState<DatabaseReadiness | null>(null);
   const [isInitializing, setIsInitializing] = useState<boolean>(true);
+  const [isPermissionsLoading, setIsPermissionsLoading] = useState<boolean>(false);
+  const [permissionsHydrationFinishedKey, setPermissionsHydrationFinishedKey] = useState<string | null>(null);
   const [isHealthLoading, setIsHealthLoading] = useState<boolean>(false);
   const [isRetryingConnection, setIsRetryingConnection] = useState<boolean>(false);
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const isLoggingOutRef = useRef<boolean>(false);
+  const sessionEpochRef = useRef<number>(0);
+  const permissionRequestSeqRef = useRef<number>(0);
+  const activePermissionRequestIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const beginPermissionRequest = useCallback((): number => {
+    const reqId = ++permissionRequestSeqRef.current;
+    activePermissionRequestIdsRef.current.add(reqId);
+    if (isMountedRef.current) {
+      setIsPermissionsLoading(true);
+    }
+    return reqId;
+  }, []);
+
+  const endPermissionRequest = useCallback((reqId: number) => {
+    const removed = activePermissionRequestIdsRef.current.delete(reqId);
+    if (reqId === permissionRequestSeqRef.current) {
+      for (const activeId of Array.from(activePermissionRequestIdsRef.current)) {
+        if (activeId < reqId) {
+          activePermissionRequestIdsRef.current.delete(activeId);
+        }
+      }
+    }
+    if (removed && isMountedRef.current) {
+      setIsPermissionsLoading(activePermissionRequestIdsRef.current.size > 0);
+    }
+  }, []);
+
+  const advanceSessionEpoch = useCallback(
+    (options?: { resetHydrationFinished?: boolean }): number => {
+      const nextEpoch = ++sessionEpochRef.current;
+      activePermissionRequestIdsRef.current.clear();
+      if (isMountedRef.current) {
+        setIsPermissionsLoading(false);
+        setIsHealthLoading(false);
+        if (options?.resetHydrationFinished !== false) {
+          setPermissionsHydrationFinishedKey(null);
+        }
+      }
+      return nextEpoch;
+    },
+    []
+  );
 
   const setCurrentTab = useCallback((next: string | ((prev: string) => string)) => {
     setCurrentTabState((prev) => {
@@ -130,12 +187,14 @@ export default function App() {
   }, []);
 
   const refreshDiagnostics = useCallback(async () => {
+    const epoch = sessionEpochRef.current;
     setIsHealthLoading(true);
     try {
       const [readinessRes, setupRes] = await Promise.allSettled([
         api.getReadiness(),
         api.getSetupStatus(),
       ]);
+      if (!isMountedRef.current || epoch !== sessionEpochRef.current) return;
       if (readinessRes.status === 'fulfilled') {
         setDbReadiness(readinessRes.value.checks.postgres);
       }
@@ -143,12 +202,16 @@ export default function App() {
         setSetupStatus(setupRes.value);
       }
     } finally {
-      setIsHealthLoading(false);
+      if (isMountedRef.current && epoch === sessionEpochRef.current) {
+        setIsHealthLoading(false);
+      }
     }
   }, []);
 
   // Initial session restoration and system bootstrap probe
   const initializeApp = useCallback(async () => {
+    isLoggingOutRef.current = false;
+    const epoch = advanceSessionEpoch();
     setIsInitializing(true);
     try {
       const [readinessRes, setupRes, authRes] = await Promise.allSettled([
@@ -156,6 +219,10 @@ export default function App() {
         api.getSetupStatus(),
         api.getMe(),
       ]);
+
+      if (!isMountedRef.current || epoch !== sessionEpochRef.current) {
+        return;
+      }
 
       const readiness =
         readinessRes.status === 'fulfilled' ? readinessRes.value.checks.postgres : null;
@@ -190,9 +257,11 @@ export default function App() {
       setSessionExpiredMessage(resolved.sessionExpiredMessage);
       setCurrentTab(resolved.activeTab);
     } finally {
-      setIsInitializing(false);
+      if (isMountedRef.current && epoch === sessionEpochRef.current) {
+        setIsInitializing(false);
+      }
     }
-  }, [setCurrentTab]);
+  }, [advanceSessionEpoch, setCurrentTab]);
 
   useEffect(() => {
     initializeApp();
@@ -201,21 +270,141 @@ export default function App() {
   const handleRetryConnection = async () => {
     setIsRetryingConnection(true);
     await initializeApp();
-    setIsRetryingConnection(false);
+    if (isMountedRef.current) {
+      setIsRetryingConnection(false);
+    }
   };
 
   const refreshCurrentUserSession = useCallback(async () => {
-    if (currentUser?.isPreview) return;
+    if (!currentUser || currentUser.isPreview || isLoggingOutRef.current) return;
+    const targetHydrationKey = `${currentUser.id}:${currentUser.tokenVersion}`;
+    const targetNeedsHydration =
+      !currentUser.isPreview &&
+      currentUser.role !== 'SUPER_ADMIN' &&
+      currentUser.effectivePermissions?.PAYMENT_VOUCHER?.VIEW === undefined;
+    const epoch = sessionEpochRef.current;
+    const reqId = beginPermissionRequest();
     try {
       const me = await api.getMe();
+      if (
+        !isMountedRef.current ||
+        isLoggingOutRef.current ||
+        epoch !== sessionEpochRef.current ||
+        reqId !== permissionRequestSeqRef.current
+      ) {
+        return;
+      }
+      if (me.user && !me.user.isPreview && me.user.role !== 'SUPER_ADMIN') {
+        setPermissionsHydrationFinishedKey(`${me.user.id}:${me.user.tokenVersion}`);
+      }
       setCurrentUser(me.user);
       setCompanyProfile(me.company);
     } catch {
-      // Non-fatal: next page refresh or authenticated API call will re-sync session state
+      // Fail closed: do not grant permissions if refresh fails, and ensure an
+      // overlapping refresh failure cannot strand isAwaitingPermissionHydration.
+      if (
+        isMountedRef.current &&
+        !isLoggingOutRef.current &&
+        epoch === sessionEpochRef.current &&
+        reqId === permissionRequestSeqRef.current &&
+        targetNeedsHydration
+      ) {
+        setPermissionsHydrationFinishedKey(targetHydrationKey);
+      }
+    } finally {
+      endPermissionRequest(reqId);
     }
-  }, [currentUser?.isPreview]);
+  }, [currentUser, beginPermissionRequest, endPermissionRequest]);
+
+  const needsPermissionHydration = Boolean(
+    currentUser &&
+      !currentUser.isPreview &&
+      currentUser.role !== 'SUPER_ADMIN' &&
+      currentUser.effectivePermissions?.PAYMENT_VOUCHER?.VIEW === undefined
+  );
+  const permissionHydrationKey = currentUser
+    ? `${currentUser.id}:${currentUser.tokenVersion}`
+    : null;
+  const isAwaitingPermissionHydration = Boolean(
+    needsPermissionHydration &&
+      permissionHydrationKey &&
+      permissionsHydrationFinishedKey !== permissionHydrationKey
+  );
+
+  useEffect(() => {
+    if (!currentUser) {
+      setPermissionsHydrationFinishedKey(null);
+      return;
+    }
+    if (isLoggingOutRef.current) {
+      return;
+    }
+    if (!needsPermissionHydration || !permissionHydrationKey) {
+      return;
+    }
+    if (permissionsHydrationFinishedKey === permissionHydrationKey) {
+      return;
+    }
+
+    let disposed = false;
+    const epoch = sessionEpochRef.current;
+    const reqId = beginPermissionRequest();
+
+    api
+      .getMe()
+      .then((me) => {
+        if (
+          disposed ||
+          !isMountedRef.current ||
+          isLoggingOutRef.current ||
+          epoch !== sessionEpochRef.current ||
+          reqId !== permissionRequestSeqRef.current
+        ) {
+          return;
+        }
+        const resolvedKey = me.user
+          ? `${me.user.id}:${me.user.tokenVersion}`
+          : permissionHydrationKey;
+        setPermissionsHydrationFinishedKey(resolvedKey);
+        setCurrentUser(me.user);
+        setCompanyProfile(me.company);
+        endPermissionRequest(reqId);
+      })
+      .catch(() => {
+        // Fail closed: keep missing permissions ungranted if hydration fails
+        if (
+          disposed ||
+          !isMountedRef.current ||
+          isLoggingOutRef.current ||
+          epoch !== sessionEpochRef.current ||
+          reqId !== permissionRequestSeqRef.current
+        ) {
+          return;
+        }
+        setPermissionsHydrationFinishedKey(permissionHydrationKey);
+        endPermissionRequest(reqId);
+      })
+      .finally(() => {
+        endPermissionRequest(reqId);
+      });
+
+    return () => {
+      disposed = true;
+      endPermissionRequest(reqId);
+    };
+  }, [
+    currentUser,
+    needsPermissionHydration,
+    permissionHydrationKey,
+    permissionsHydrationFinishedKey,
+    beginPermissionRequest,
+    endPermissionRequest,
+  ]);
 
   const handleLoginSuccess = (data: LoginResponse) => {
+    isLoggingOutRef.current = false;
+    advanceSessionEpoch();
+    setIsInitializing(false);
     const resolved = resolvePostLoginState({
       data,
       currentReadiness: dbReadiness,
@@ -232,14 +421,33 @@ export default function App() {
     }
   };
 
+  const handleSwitchPreviewUser = useCallback(
+    (nextPreviewUser: AuthUser) => {
+      isLoggingOutRef.current = false;
+      advanceSessionEpoch();
+      setIsInitializing(false);
+      setCurrentUser(nextPreviewUser);
+    },
+    [advanceSessionEpoch]
+  );
+
   const handleLogout = async () => {
+    const wasPreview = Boolean(currentUser?.isPreview);
+    isLoggingOutRef.current = true;
+    const logoutEpoch = advanceSessionEpoch({ resetHydrationFinished: false });
     try {
-      if (!currentUser?.isPreview) {
+      if (!wasPreview) {
         await api.logout();
       }
     } catch {
       // Safe exit — always clear local state even if session already expired
     } finally {
+      if (!isMountedRef.current || logoutEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      isLoggingOutRef.current = false;
+      advanceSessionEpoch();
+      setIsInitializing(false);
       const cleared = resolvePostLogoutState();
       requestedTabRef.current = null;
       if (typeof window !== 'undefined' && window.location.hash) {
@@ -328,8 +536,13 @@ export default function App() {
     );
   }
 
-  // Helper check for role restrictions (safe when currentUser is null)
+  // Helper check for role restrictions (safe when currentUser is null; fail-closed on loading/missing permissions)
   const isEmployee = currentUser?.role === 'EMPLOYEE';
+  const effectiveIsPermissionsLoading = isPermissionsLoading || isAwaitingPermissionHydration;
+  const paymentVoucherAccess = resolvePaymentVoucherAccessState(
+    currentUser,
+    effectiveIsPermissionsLoading
+  );
 
   return (
     <ErrorBoundary>
@@ -341,6 +554,7 @@ export default function App() {
         setupStatus={setupStatus}
         readiness={dbReadiness}
         isHealthLoading={isHealthLoading}
+        isPermissionsLoading={effectiveIsPermissionsLoading}
         onRefreshHealth={refreshDiagnostics}
         onLogout={handleLogout}
         onNavigateToLogin={() => setCurrentTab('login')}
@@ -379,7 +593,7 @@ export default function App() {
               currentUser={currentUser}
               companyProfile={companyProfile}
               initialOpenCreate={currentTab === 'users-create'}
-              onSwitchPreviewUser={setCurrentUser}
+              onSwitchPreviewUser={handleSwitchPreviewUser}
             />
           ))}
 
@@ -510,6 +724,35 @@ export default function App() {
               onViewJournal={(_voucherNumber) => {
                 setCurrentTab('journals');
               }}
+            />
+          ))}
+
+        {currentTab === 'payments' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="General Payment Vouchers"
+              phaseTag="Phase 2 Accounting Hardening"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : paymentVoucherAccess.status === 'LOADING' ? (
+            <div className="min-h-[40vh] flex items-center justify-center">
+              <LoadingSpinner message="Verifying Payment Voucher permissions..." size="md" />
+            </div>
+          ) : !paymentVoucherAccess.canView ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
+          ) : (
+            <PaymentVouchersPage
+              currentUser={currentUser!}
+              companyProfile={companyProfile}
+              onViewJournal={(_voucherNumber) => {
+                setCurrentTab('journals');
+              }}
+              onNavigateToCoa={() => setCurrentTab('coa')}
+              onNavigateToCompanySettings={() => setCurrentTab('company')}
             />
           ))}
 

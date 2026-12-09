@@ -22,6 +22,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     CUSTOMER: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     INVOICE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     RECEIPT: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
+    PAYMENT_VOUCHER: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     EMPLOYEE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     DEPARTMENT: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
@@ -42,6 +43,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     CUSTOMER: ['VIEW', 'CREATE', 'EDIT'],
     INVOICE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
     RECEIPT: ['VIEW', 'CREATE', 'APPROVE'],
+    PAYMENT_VOUCHER: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
     EMPLOYEE: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     DEPARTMENT: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
@@ -62,6 +64,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     CUSTOMER: ['VIEW'],
     INVOICE: ['VIEW'],
     RECEIPT: ['VIEW'],
+    PAYMENT_VOUCHER: ['VIEW'],
     EMPLOYEE: ['VIEW'],
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
@@ -82,6 +85,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     CUSTOMER: [],
     INVOICE: [],
     RECEIPT: [],
+    PAYMENT_VOUCHER: [],
     EMPLOYEE: ['VIEW'], // Access own profile only via resource-level check
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
@@ -181,6 +185,7 @@ export class PermissionService {
       'CUSTOMER',
       'INVOICE',
       'RECEIPT',
+      'PAYMENT_VOUCHER',
       'EMPLOYEE',
       'DEPARTMENT',
       'DESIGNATION',
@@ -211,9 +216,9 @@ export class PermissionService {
 
     const isTestEnv =
       process.env.VITEST === 'true' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true';
-    const findManyFn = prisma?.rolePermission?.findMany;
+    const hasFindMany = typeof prisma?.rolePermission?.findMany === 'function';
 
-    if (typeof findManyFn !== 'function') {
+    if (!hasFindMany) {
       // Partial Prisma mocks in legacy unit tests may omit rolePermission.findMany.
       // Only allow baseline defaults in unit-test mode; production always fails closed.
       if (isTestEnv) {
@@ -227,7 +232,7 @@ export class PermissionService {
 
     let overrides: Array<{ module: AppModule; action: AppAction; isGranted: boolean }> = [];
     try {
-      const rows = await findManyFn({
+      const rows = await prisma.rolePermission.findMany({
         where: { companyId, role },
       });
       if (Array.isArray(rows)) {
@@ -273,6 +278,7 @@ export class PermissionService {
       'CUSTOMER',
       'INVOICE',
       'RECEIPT',
+      'PAYMENT_VOUCHER',
       'EMPLOYEE',
       'DEPARTMENT',
       'DESIGNATION',
