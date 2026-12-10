@@ -213,6 +213,7 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       expect(args).toEqual([
         cliPath,
         'run',
+        '--no-file-parallelism',
         'tests/integration/concurrent-bank-account-default.test.ts',
       ]);
       expect(spawnOpts.shell).toBeUndefined();

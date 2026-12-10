@@ -179,7 +179,7 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
   }
 
   const targets = targetArgs.length > 0 ? targetArgs : ['tests/integration'];
-  const args = [resolvedVitestCli, 'run', ...targets];
+  const args = [resolvedVitestCli, 'run', '--no-file-parallelism', ...targets];
 
   const result = spawnFn(execPath, args, {
     stdio: 'inherit',
