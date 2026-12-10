@@ -152,37 +152,52 @@ function inspectPdfFontsAndUnicodeText(pdfBuffer: Buffer): {
     const glyphMap = new Map<string, string>();
 
     for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-      for (const pair of block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      for (const pair of block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]*)>/g)) {
         glyphMap.set(pair[1].toUpperCase(), decodePdfUtf16BeHex(pair[2]));
       }
     }
     for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
       const rangeBody = block[1];
+      const arrayRangeRegex = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g;
       // Array form: <start> <end> [<u1> <u2> ...]
-      for (const range of rangeBody.matchAll(
-        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g
-      )) {
+      for (const range of rangeBody.matchAll(arrayRangeRegex)) {
         const start = parseInt(range[1], 16);
         const end = parseInt(range[2], 16);
         const hexLen = range[1].length;
-        const targets = Array.from(range[3].matchAll(/<([0-9A-Fa-f]+)>/g)).map((m) => m[1]);
+        const targets = Array.from(range[3].matchAll(/<([0-9A-Fa-f\s]*)>/g)).map((m) => m[1]);
         for (let code = start, idx = 0; code <= end && idx < targets.length; code++, idx++) {
           const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
           glyphMap.set(srcHex, decodePdfUtf16BeHex(targets[idx]));
         }
       }
-      // Scalar form: <start> <end> <dst>
-      for (const range of rangeBody.matchAll(
-        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g
+      // Scalar form: <start> <end> <dst> (excluding array-form payloads)
+      const scalarRangeBody = rangeBody.replace(arrayRangeRegex, ' ');
+      for (const range of scalarRangeBody.matchAll(
+        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]+)>/g
       )) {
         const start = parseInt(range[1], 16);
         const end = parseInt(range[2], 16);
         const hexLen = range[1].length;
-        let dst = parseInt(range[3], 16);
-        for (let code = start; code <= end; code++, dst++) {
-          const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
-          if (!glyphMap.has(srcHex)) {
-            glyphMap.set(srcHex, String.fromCodePoint(dst));
+        const dstClean = range[3].replace(/\s+/g, '');
+        if (!dstClean) continue;
+        if (dstClean.length <= 4) {
+          let dst = parseInt(dstClean, 16);
+          for (let code = start; code <= end; code++, dst++) {
+            const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
+            if (!glyphMap.has(srcHex)) {
+              glyphMap.set(srcHex, String.fromCodePoint(dst));
+            }
+          }
+        } else {
+          const prefixHex = dstClean.slice(0, -4);
+          let lowUnit = parseInt(dstClean.slice(-4), 16);
+          for (let code = start; code <= end; code++, lowUnit++) {
+            const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
+            if (!glyphMap.has(srcHex)) {
+              const fullHex =
+                prefixHex + (lowUnit & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+              glyphMap.set(srcHex, decodePdfUtf16BeHex(fullHex));
+            }
           }
         }
       }

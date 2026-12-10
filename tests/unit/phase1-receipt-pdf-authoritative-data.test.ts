@@ -374,35 +374,50 @@ function extractPdfUnicodeText(pdfBuffer: Buffer): string {
     const glyphMap = new Map<string, string>();
 
     for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-      for (const pair of block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      for (const pair of block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]*)>/g)) {
         glyphMap.set(pair[1].toUpperCase(), decodePdfUtf16BeHex(pair[2]));
       }
     }
     for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
       const rangeBody = block[1];
-      for (const range of rangeBody.matchAll(
-        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g
-      )) {
+      const arrayRangeRegex = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g;
+      for (const range of rangeBody.matchAll(arrayRangeRegex)) {
         const start = parseInt(range[1], 16);
         const end = parseInt(range[2], 16);
         const hexLen = range[1].length;
-        const targets = Array.from(range[3].matchAll(/<([0-9A-Fa-f]+)>/g)).map((m) => m[1]);
+        const targets = Array.from(range[3].matchAll(/<([0-9A-Fa-f\s]*)>/g)).map((m) => m[1]);
         for (let code = start, idx = 0; code <= end && idx < targets.length; code++, idx++) {
           const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
           glyphMap.set(srcHex, decodePdfUtf16BeHex(targets[idx]));
         }
       }
-      for (const range of rangeBody.matchAll(
-        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g
+      const scalarRangeBody = rangeBody.replace(arrayRangeRegex, ' ');
+      for (const range of scalarRangeBody.matchAll(
+        /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]+)>/g
       )) {
         const start = parseInt(range[1], 16);
         const end = parseInt(range[2], 16);
         const hexLen = range[1].length;
-        let dst = parseInt(range[3], 16);
-        for (let code = start; code <= end; code++, dst++) {
-          const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
-          if (!glyphMap.has(srcHex)) {
-            glyphMap.set(srcHex, String.fromCodePoint(dst));
+        const dstClean = range[3].replace(/\s+/g, '');
+        if (!dstClean) continue;
+        if (dstClean.length <= 4) {
+          let dst = parseInt(dstClean, 16);
+          for (let code = start; code <= end; code++, dst++) {
+            const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
+            if (!glyphMap.has(srcHex)) {
+              glyphMap.set(srcHex, String.fromCodePoint(dst));
+            }
+          }
+        } else {
+          const prefixHex = dstClean.slice(0, -4);
+          let lowUnit = parseInt(dstClean.slice(-4), 16);
+          for (let code = start; code <= end; code++, lowUnit++) {
+            const srcHex = code.toString(16).toUpperCase().padStart(hexLen, '0');
+            if (!glyphMap.has(srcHex)) {
+              const fullHex =
+                prefixHex + (lowUnit & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+              glyphMap.set(srcHex, decodePdfUtf16BeHex(fullHex));
+            }
           }
         }
       }
@@ -1597,5 +1612,59 @@ describe('Phase 1 Task B — Authoritative Server-Side Receipt Export Integrity'
       expect(content).toContain('$1,250.00');
       expect(content).toContain('INV-2026-0101');
     }
+  });
+
+  it('extractPdfUnicodeText decodes whitespace-separated multi-codepoint ToUnicode CMap destinations without shifting subsequent CIDs', () => {
+    const cmapStream = [
+      '/CIDInit /ProcSet findresource begin',
+      '12 dict begin',
+      'begincmap',
+      '1 begincodespacerange',
+      '<0000><ffff>',
+      'endcodespacerange',
+      '2 beginbfrange',
+      '<0000> <000B> [<0000> <004F> <0066 0066 0069> <0048> <> <0063> <0065> <0072> <0020> <0022> <005A> <D83D DE00>]',
+      '<0010> <0012> <0041>',
+      'endbfrange',
+      '1 beginbfchar',
+      '<000C> <0066 0069>',
+      'endbfchar',
+      'endcmap',
+      'end',
+      'end',
+    ].join('\n');
+
+    const contentStream = [
+      'BT',
+      '/F1 10 Tf',
+      '[<00010002000500060007> 0 <0008000300080010001100120008000C0008000B>] TJ',
+      '[<0002>] TJ',
+      '[<0003>] TJ',
+      '[<0020>] TJ',
+      'ET',
+    ].join('\n');
+
+    const syntheticPdf = Buffer.from(
+      [
+        '%PDF-1.3',
+        `1 0 obj\n<< /Length ${Buffer.byteLength(cmapStream, 'latin1')} >>\nstream\n${cmapStream}\nendstream\nendobj`,
+        '2 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 1 0 R >>\nendobj',
+        '3 0 obj\n<< /Font << /F1 2 0 R >> >>\nendobj',
+        `4 0 obj\n<< /Length ${Buffer.byteLength(contentStream, 'latin1')} >>\nstream\n${contentStream}\nendstream\nendobj`,
+        '%%EOF',
+      ].join('\n'),
+      'latin1'
+    );
+
+    const extracted = extractPdfUnicodeText(syntheticPdf);
+    const lines = extracted.split('\n');
+
+    expect(lines[0]).toBe('Officer H ABC fi 😀');
+    expect(lines[1]).toBe('ffi');
+    expect(lines[2]).toBe('H');
+    // Unmapped CID 0020 must NOT be erroneously populated from array-form payload <0020> <0022> <005A>
+    expect(lines).toHaveLength(3);
+    expect(extracted).not.toContain('OHcer');
+    expect(extracted).not.toContain('Z');
   });
 });
