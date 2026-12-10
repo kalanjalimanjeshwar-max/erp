@@ -1665,7 +1665,7 @@ describe('Employee APIs, Work Policy Endpoints, RBAC, Tenant Isolation & Company
         .send({ fullName: 'Should Fail Closed' });
 
       expect(patchRes.status).toBe(500);
-      expect(patchRes.body.error.code).toBe('EMPLOYEE_UPDATE_FAILED');
+      expect(patchRes.body.error.code).toBe('BIOMETRIC_MAPPING_STORE_CORRUPT');
       expect(patchRes.body.error.message).toMatch(/biometric enrollment mappings.*fail-closed/i);
 
       const revRes = await request(app)
@@ -1674,7 +1674,7 @@ describe('Employee APIs, Work Policy Endpoints, RBAC, Tenant Isolation & Company
         .send({ monthlyLeaveAllowance: 5 });
 
       expect(revRes.status).toBe(500);
-      expect(revRes.body.error.code).toBe('WORK_POLICY_REVISION_CREATE_FAILED');
+      expect(revRes.body.error.code).toBe('BIOMETRIC_MAPPING_STORE_CORRUPT');
       expect(revRes.body.error.message).toMatch(/biometric enrollment mappings.*fail-closed/i);
     });
   });

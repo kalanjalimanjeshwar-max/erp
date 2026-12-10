@@ -71,6 +71,7 @@ vi.mock('../../src/server/db/client.js', () => {
         create: vi.fn(),
         findUnique: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn(),
       },
       invoiceLine: {
         create: vi.fn(),
@@ -726,9 +727,34 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
         storedInvoice = { ...storedInvoice, ...data };
         return storedInvoice;
       });
+      (prisma.invoice.updateMany as any).mockImplementation(async ({ where, data }: any) => {
+        if (
+          storedInvoice &&
+          storedInvoice.id === where?.id &&
+          storedInvoice.companyId === where?.companyId &&
+          storedInvoice.status === where?.status
+        ) {
+          storedInvoice = { ...storedInvoice, ...data };
+          return { count: 1 };
+        }
+        return { count: 0 };
+      });
 
       const issued = await BillingService.issueInvoice(adminActor, convertedInvoice.id);
       expect(issued.status).toBe('ISSUED');
+      expect(prisma.invoice.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: convertedInvoice.id,
+            companyId,
+            status: 'DRAFT',
+          },
+          data: expect.objectContaining({
+            status: 'ISSUED',
+            journalEntryId: 'je-mock-1',
+          }),
+        })
+      );
       expect(JournalService.createJournal).toHaveBeenCalledTimes(1);
       expect(JournalService.createJournal).toHaveBeenCalledWith(
         adminActor,
@@ -740,7 +766,8 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
             expect.objectContaining({ ledgerId: 'led-gst-1', debit: '0.0000', credit: '23400.0000' }),
           ]),
         }),
-        undefined
+        undefined,
+        prisma
       );
     });
   });

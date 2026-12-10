@@ -12,6 +12,7 @@ import {
 } from '../../src/server/db/setup-env.js';
 import {
   COREERP_DB_ENVIRONMENTS,
+  getExpectedPrismaMigrations,
   validateStagingDatabaseUrl,
 } from '../../src/server/db/staging-safety.js';
 import { runStagingVerification } from '../../src/server/db/staging-verifier.js';
@@ -592,16 +593,22 @@ describe('Permanent Database Environment & Fresh Installation Reliability', () =
         runPrismaCommand,
       },
     });
+    const expectedMigrationsCount = getExpectedPrismaMigrations().length;
+    expect(expectedMigrationsCount).toBeGreaterThanOrEqual(23);
     expect(dryMigrator.exitCode).toBe(0);
     expect(dryMigrator.mode).toBe('DRY_RUN');
-    expect(dryMigrator.expectedMigrationsCount).toBe(17);
+    expect(dryMigrator.expectedMigrationsCount).toBe(expectedMigrationsCount);
     expect(checkPortReachable).not.toHaveBeenCalled();
     expect(runPrismaCommand).not.toHaveBeenCalled();
 
     // When execute: true is explicitly requested on an isolated mocked target, prisma migrate deploy & status run cleanly
     const mockRunPrisma = vi
       .fn()
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'Applied 17 migrations', stderr: '' })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: `Applied ${expectedMigrationsCount} migrations`,
+        stderr: '',
+      })
       .mockResolvedValueOnce({ exitCode: 0, stdout: 'Database schema is up to date!', stderr: '' });
     const execMigrator = await runIsolatedTargetMigration({
       target: 'staging',

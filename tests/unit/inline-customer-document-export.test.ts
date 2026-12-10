@@ -552,7 +552,8 @@ describe('Inline Customer Creation, Draft Editing & Document Print/Export Suite'
           action: 'CUSTOMER_CREATE',
           entity: 'Customer',
           entityId: 'cust-new-5',
-        })
+        }),
+        undefined
       );
     });
   });
