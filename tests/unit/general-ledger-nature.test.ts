@@ -476,6 +476,9 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
         fn({
           employee: { update: vi.fn() },
           accountLedger: { update: vi.fn() },
+          auditLog: {
+            create: (...args: any[]) => (prisma.auditLog.create as any)(...args),
+          },
         })
       );
       vi.spyOn(EmployeeService, 'getEmployeeById').mockResolvedValue({ id: 'emp-1' } as any);

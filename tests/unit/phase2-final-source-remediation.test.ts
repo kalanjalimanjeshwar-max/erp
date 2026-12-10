@@ -3445,6 +3445,9 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         },
         companyBankAccount: { findFirst: vi.fn().mockResolvedValue(null) },
         customer: { findFirst: vi.fn().mockResolvedValue(null) },
+        paymentVoucher: {
+          count: vi.fn().mockResolvedValue(0),
+        },
         employee: {
           findFirst: vi.fn().mockResolvedValue({
             id: EMPLOYEE_ID,
