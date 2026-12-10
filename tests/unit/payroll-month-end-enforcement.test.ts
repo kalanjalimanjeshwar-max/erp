@@ -446,7 +446,7 @@ describe('Phase 1 & 3: Month-End Payroll Enforcement, BD-1 Full Calendar Months 
 
         const createdPayslips: any[] = [];
         const period = {
-          id: `pp-${year}-${month}`,
+          id: `22222222-2222-4222-8222-${String(year).padStart(4, '0')}${String(month).padStart(2, '0')}000001`,
           companyId,
           year,
           month,

@@ -14,6 +14,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
   const companyB = '22222222-2222-4222-8222-222222222222';
   const expLedgerUuid = '44444444-4444-4444-8444-444444444411';
   const payLedgerUuid = '44444444-4444-4444-8444-444444444412';
+  const empLedgerUuid = '44444444-4444-4444-8444-444444444413';
 
   // Accounts Approver (Option A: has ACCOUNTING:APPROVE)
   const accountsUser: AuthUser = {
@@ -102,7 +103,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
           grossSalary: '10000.00',
           netSalary: '9500.00',
           deductions: '500.00',
-          employee: { id: 'emp-1', fullName: 'Alice', employeeCode: 'EMP001', ledgerId: 'ldr-emp-1' },
+          employee: { id: 'emp-1', fullName: 'Alice', employeeCode: 'EMP001', ledgerId: empLedgerUuid },
         },
       ],
       ...overrides,
@@ -266,7 +267,7 @@ describe('SEC-11-03: Four-Eyes Dual Approval for Payroll Finalization', () => {
       };
 
       vi.spyOn(prisma.payrollPeriod, 'findUnique').mockResolvedValue(postedPeriod as any);
-      vi.spyOn(prisma.accountLedger, 'findMany').mockResolvedValue([{ id: 'ldr-emp-1' }] as any);
+      vi.spyOn(prisma.accountLedger, 'findMany').mockResolvedValue([{ id: empLedgerUuid }] as any);
       vi.spyOn(JournalService, 'createJournal').mockResolvedValue({
         id: 'jrn-1',
         voucherNumber: 'JV-2026-0001',

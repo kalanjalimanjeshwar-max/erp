@@ -500,7 +500,7 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
 
     vi.spyOn(prisma.expenseClaim, 'create').mockImplementation((async (args: any) => {
       const d = args.data;
-      const id = `claim-${++seq}`;
+      const id = `77777777-7777-4777-8777-${String(++seq).padStart(12, '0')}`;
       const now = new Date('2026-06-10T10:00:00.000Z');
       const created: SharedExpenseClaim = {
         id,
