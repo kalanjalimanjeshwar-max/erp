@@ -390,29 +390,44 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
 
   describe('4. Related Services & Preview Store Consistency', () => {
     it('ExpenseClaimService auto-creates payable (CREDIT) and expense (DEBIT) ledgers with group-derived natures', async () => {
+      const liabilityGroup = {
+        id: 'grp-2000',
+        companyId,
+        code: '2000',
+        name: 'Liabilities',
+        rootType: 'LIABILITY',
+      };
+      const expenseGroup = {
+        id: 'grp-5000',
+        companyId,
+        code: '5000',
+        name: 'Expenses',
+        rootType: 'EXPENSE',
+      };
+
       (prisma.accountLedger.findFirst as any).mockResolvedValue(null);
+      (prisma.accountGroup.findMany as any)
+        .mockResolvedValueOnce([liabilityGroup])
+        .mockResolvedValueOnce([expenseGroup]);
       (prisma.accountGroup.findFirst as any)
-        .mockResolvedValueOnce({
-          id: 'grp-2100',
-          companyId,
-          code: '2100',
-          name: 'Employees & Payroll',
-          rootType: 'LIABILITY',
-        })
-        .mockResolvedValueOnce({
-          id: 'grp-5000',
-          companyId,
-          code: '5000',
-          name: 'Expenses',
-          rootType: 'EXPENSE',
-        });
+        .mockResolvedValueOnce(liabilityGroup)
+        .mockResolvedValueOnce(expenseGroup);
+      (prisma.accountGroup.create as any).mockImplementation(async ({ data }: any) => ({
+        id: `auto-grp-${data.rootType === 'LIABILITY' ? 'liab' : 'exp'}`,
+        ...data,
+      }));
 
       const createdLedgers: any[] = [];
       (prisma.accountLedger.create as any).mockImplementation(async ({ data }: any) => {
         const rec = {
           id: `auto-led-${createdLedgers.length + 1}`,
           ...data,
-          group: { rootType: data.groupId === 'grp-2100' ? 'LIABILITY' : 'EXPENSE' },
+          group: {
+            rootType:
+              data.groupId === liabilityGroup.id || String(data.groupId).startsWith('auto-grp-liab')
+                ? 'LIABILITY'
+                : 'EXPENSE',
+          },
         };
         createdLedgers.push(rec);
         return rec;
@@ -425,6 +440,14 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
     });
 
     it('EmployeeService.linkEmployeeLedger derives CREDIT nature from Employees & Payroll (2100)', async () => {
+      const employeePayrollGroup = {
+        id: 'grp-2100',
+        companyId,
+        code: '2100',
+        name: 'Employees & Payroll',
+        rootType: 'LIABILITY',
+      };
+
       (prisma.employee.findUnique as any).mockResolvedValue({
         id: 'emp-1',
         companyId,
@@ -432,20 +455,23 @@ describe('CoreERP General Ledger Default Account Nature Automation', () => {
         fullName: 'Asha Rao',
         ledger: null,
       });
-      (prisma.accountGroup.findFirst as any).mockResolvedValue({
-        id: 'grp-2100',
-        companyId,
-        code: '2100',
-        name: 'Employees & Payroll',
-        rootType: 'LIABILITY',
-      });
-      (prisma.accountLedger.findFirst as any).mockResolvedValue(null);
+      (prisma.accountGroup.findMany as any).mockResolvedValueOnce([employeePayrollGroup]);
+      (prisma.accountGroup.findFirst as any).mockResolvedValue(employeePayrollGroup);
 
       let capturedNature: BalanceType | undefined;
+      let createdLedgerRecord: any = null;
       (prisma.accountLedger.create as any).mockImplementation(async ({ data }: any) => {
         capturedNature = data.openingBalanceType;
-        return { id: 'emp-led-1', ...data };
+        createdLedgerRecord = {
+          id: 'emp-led-1',
+          ...data,
+          group: employeePayrollGroup,
+        };
+        return createdLedgerRecord;
       });
+      (prisma.accountLedger.findFirst as any)
+        .mockResolvedValueOnce(null)
+        .mockImplementationOnce(async () => createdLedgerRecord);
       (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
         fn({
           employee: { update: vi.fn() },

@@ -3398,6 +3398,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
             employeeId: null,
             group: liabGroup,
           }),
+          findFirst: vi.fn().mockResolvedValue(null),
           update: vi.fn().mockResolvedValue({
             id: LEDGER_LIABILITY,
             companyId: COMPANY_A,
@@ -3409,6 +3410,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
             paymentClassification: null,
             currency: 'USD',
             isActive: true,
+            createdAt: new Date('2026-01-01T00:00:00Z'),
             group: liabGroup,
             _count: { journalLines: 0 },
           }),

@@ -570,6 +570,9 @@ describe('CoreERP Phase 2 Audit Remediation — All 8 Findings (DB-Free Unit Tes
       companySetting: { findUnique: vi.fn().mockResolvedValue(null) },
       companyBankAccount: { findFirst: vi.fn().mockResolvedValue(opts.mappedBank ?? null) },
       customer: { findFirst: vi.fn().mockResolvedValue(opts.mappedCustomer ?? null) },
+      employee: {
+        findFirst: vi.fn().mockResolvedValue(null),
+      },
       paymentVoucher: { count: vi.fn().mockResolvedValue(0) },
       payslip: { findMany: vi.fn().mockResolvedValue([]) },
     });

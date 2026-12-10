@@ -306,6 +306,9 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     customer: {
       findMany: vi.fn(async () => [{ receivableLedgerId: CUSTOMER_AR_ID }]),
     },
+    employee: {
+      findFirst: vi.fn(async () => null),
+    },
     accountLedger: {
       findMany: vi.fn(async ({ where }: any) =>
         catalog.filter(
@@ -475,6 +478,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     (prisma as any).companySetting = txMock.companySetting;
     (prisma as any).companyBankAccount = txMock.companyBankAccount;
     (prisma as any).customer = txMock.customer;
+    (prisma as any).employee = txMock.employee;
     (prisma as any).accountLedger = txMock.accountLedger;
     (prisma as any).journalLine = txMock.journalLine;
     (prisma as any).expenseClaim = txMock.expenseClaim;
@@ -1228,7 +1232,6 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       updateMany: vi.fn(async () => ({ count: 1 })),
       update: vi.fn(async () => ({})),
     };
-    (prisma as any).employee = { findFirst: vi.fn(async () => null) };
     (prisma as any).fiscalPeriod = {
       findFirst: vi.fn(async () => ({ id: FISCAL_PERIOD_ID, status: 'OPEN', isLocked: false })),
     };
