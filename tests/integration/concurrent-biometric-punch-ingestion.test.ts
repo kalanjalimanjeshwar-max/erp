@@ -213,6 +213,8 @@ describe('PostgreSQL 16 Concurrency Integration Test: Biometric Raw Punch Ingest
       const settingFindUniqueSpy = vi.spyOn(testPrisma.companySetting, 'findUnique');
       const settingUpsertSpy = vi.spyOn(testPrisma.companySetting, 'upsert');
 
+      let findManyCallArgs: Array<Record<string, any> | undefined> = [];
+
       try {
         const [resA, resB] = await Promise.all([
           BiometricService.ingestPunches(terminal, batchPayload),
@@ -222,8 +224,12 @@ describe('PostgreSQL 16 Concurrency Integration Test: Biometric Raw Punch Ingest
         expect(resA.inserted + resB.inserted).toBe(2);
         expect(resA.duplicates + resB.duplicates).toBe(2);
 
+        // Capture real Prisma findMany arguments before restoring spies so post-test DB assertions do not skew counts
+        findManyCallArgs = findManySpy.mock.calls.map(
+          ([args]) => args as Record<string, any> | undefined
+        );
+
         // Verify BiometricService routed its real Prisma operations through `testPrisma`
-        expect(findManySpy).toHaveBeenCalledTimes(2);
         expect(transactionSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
         expect(settingFindUniqueSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
         expect(settingUpsertSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
@@ -234,10 +240,54 @@ describe('PostgreSQL 16 Concurrency Integration Test: Biometric Raw Punch Ingest
         settingUpsertSpy.mockRestore();
       }
 
-      const persistedCount = await testPrisma.rawPunchLog.count({
+      const persistedPunches = await testPrisma.rawPunchLog.findMany({
         where: { companyId: company.id, terminalId: terminal.id },
+        select: { id: true, idempotencyKey: true },
       });
-      expect(persistedCount).toBe(2);
+      expect(persistedPunches).toHaveLength(2);
+
+      const expectedIdempotencyKeys = batchPayload.punches
+        .map((p) => `${terminal.id}:${p.devicePunchId}`)
+        .sort();
+      const persistedPunchIds = persistedPunches.map((p) => p.id).sort();
+      expect(persistedPunches.map((p) => p.idempotencyKey).sort()).toEqual(expectedIdempotencyKeys);
+
+      // Classify all rawPunchLog.findMany calls by purpose and validate their exact query arguments:
+      // 1. Two idempotency pre-check calls (one per concurrent ingestPunches request)
+      const idempotencyPrecheckCalls = findManyCallArgs.filter(
+        (args) =>
+          args?.where?.companyId === company.id &&
+          Array.isArray(args?.where?.idempotencyKey?.in)
+      );
+      expect(idempotencyPrecheckCalls).toHaveLength(2);
+      for (const call of idempotencyPrecheckCalls) {
+        expect([...call!.where.idempotencyKey.in].sort()).toEqual(expectedIdempotencyKeys);
+      }
+
+      // 2. Post-insert auto-reconciliation lookup(s) scoped strictly to exact newly inserted PENDING punch IDs.
+      // Depending on concurrent interleaving, either 1 caller inserts both punches (1 lookup)
+      // or each caller inserts 1 punch (2 lookups with disjoint IDs).
+      const reconciliationLookupCalls = findManyCallArgs.filter(
+        (args) =>
+          args?.where?.companyId === company.id &&
+          args?.where?.terminalId === terminal.id &&
+          args?.where?.syncStatus === 'PENDING' &&
+          Array.isArray(args?.where?.id?.in)
+      );
+      expect(reconciliationLookupCalls.length).toBeGreaterThanOrEqual(1);
+      expect(reconciliationLookupCalls.length).toBeLessThanOrEqual(2);
+
+      const reconciledIdsAcrossCalls = reconciliationLookupCalls.flatMap(
+        (call) => call!.where.id.in as string[]
+      );
+      expect(reconciledIdsAcrossCalls).toHaveLength(persistedPunchIds.length);
+      expect(new Set(reconciledIdsAcrossCalls).size).toBe(persistedPunchIds.length);
+      expect([...reconciledIdsAcrossCalls].sort()).toEqual(persistedPunchIds);
+
+      // Confirm no unexpected unclassified rawPunchLog.findMany calls occurred
+      expect(findManyCallArgs).toHaveLength(
+        idempotencyPrecheckCalls.length + reconciliationLookupCalls.length
+      );
     } finally {
       await fixtures.cleanup(testPrisma);
     }

@@ -14,6 +14,10 @@ import { ReceiptService } from '../../src/server/services/receipt.service.js';
 import { CompanyBankAccountService } from '../../src/server/services/company-bank-account.service.js';
 import { EncryptionService } from '../../src/server/security/encryption.service.js';
 import type { AuthUser } from '../../src/shared/types.js';
+import {
+  runOwnedCleanupSteps,
+  throwIfCleanupErrors,
+} from '../helpers/integration-fixture-manager.js';
 
 /**
  * Real PostgreSQL 16 Integration Test Suite:
@@ -65,33 +69,63 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Accounting Integrity Hardening
       socket.connect(port, host);
     });
 
-  const cleanupCompany = async (client: PrismaClient, companyId: string): Promise<void> => {
-    const steps: Array<() => Promise<unknown>> = [
-      () => client.auditLog.deleteMany({ where: { companyId } }),
-      () => client.receiptAllocation.deleteMany({ where: { companyId } }),
-      () => client.customerReceipt.deleteMany({ where: { companyId } }),
-      () => client.invoiceLine.deleteMany({ where: { invoice: { companyId } } }),
-      () => client.invoice.deleteMany({ where: { companyId } }),
-      () => client.customer.deleteMany({ where: { companyId } }),
-      () => client.companyBankAccount.deleteMany({ where: { companyId } }),
-      () => client.journalLine.deleteMany({ where: { companyId } }),
-      () => client.journalEntry.deleteMany({ where: { companyId } }),
-      () => client.fiscalPeriod.deleteMany({ where: { companyId } }),
-      () => client.documentNumberSequence.deleteMany({ where: { companyId } }),
-      () => client.accountLedger.deleteMany({ where: { companyId } }),
-      () => client.accountGroup.deleteMany({ where: { companyId } }),
-      () => client.user.deleteMany({ where: { companyId } }),
-      () => client.company.deleteMany({ where: { id: companyId } }),
-    ];
-
-    for (const run of steps) {
-      try {
-        await run();
-      } catch {
-        // Best-effort ordered cleanup
-      }
-    }
-  };
+  const cleanupCompany = async (client: PrismaClient, companyId: string): Promise<string[]> =>
+    runOwnedCleanupSteps(`companyId=${companyId}`, [
+      { label: 'auditLog', run: () => client.auditLog.deleteMany({ where: { companyId } }) },
+      {
+        label: 'notificationUserState',
+        run: () => client.notificationUserState.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'notification',
+        run: () => client.notification.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'companySetting',
+        run: () => client.companySetting.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'receiptAllocation',
+        run: () => client.receiptAllocation.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'customerReceipt',
+        run: () => client.customerReceipt.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'invoiceLine',
+        run: () => client.invoiceLine.deleteMany({ where: { invoice: { companyId } } }),
+      },
+      { label: 'invoice', run: () => client.invoice.deleteMany({ where: { companyId } }) },
+      { label: 'customer', run: () => client.customer.deleteMany({ where: { companyId } }) },
+      {
+        label: 'companyBankAccount',
+        run: () => client.companyBankAccount.deleteMany({ where: { companyId } }),
+      },
+      { label: 'journalLine', run: () => client.journalLine.deleteMany({ where: { companyId } }) },
+      {
+        label: 'journalEntry',
+        run: () => client.journalEntry.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'fiscalPeriod',
+        run: () => client.fiscalPeriod.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'documentNumberSequence',
+        run: () => client.documentNumberSequence.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'accountLedger',
+        run: () => client.accountLedger.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'accountGroup',
+        run: () => client.accountGroup.deleteMany({ where: { companyId } }),
+      },
+      { label: 'user', run: () => client.user.deleteMany({ where: { companyId } }) },
+      { label: 'company', run: () => client.company.deleteMany({ where: { id: companyId } }) },
+    ]);
 
   const seedTenant = async (client: PrismaClient, label: string): Promise<SeededTenant> => {
     const companyId = crypto.randomUUID();
@@ -107,6 +141,14 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Accounting Integrity Hardening
         legalName: `Phase1 ${label} Corp`,
         currency: 'USD',
         timezone: 'UTC',
+      },
+    });
+
+    await client.companySetting.create({
+      data: {
+        companyId,
+        key: 'SALES_INVOICE_ENABLED',
+        value: 'true',
       },
     });
 
@@ -264,13 +306,27 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Accounting Integrity Hardening
   });
 
   afterAll(async () => {
-    if (testPrisma && isDbConnected) {
-      for (const companyId of createdCompanyIds) {
-        await cleanupCompany(testPrisma, companyId);
+    const cleanupErrors: string[] = [];
+    try {
+      if (testPrisma && isDbConnected) {
+        for (const companyId of createdCompanyIds) {
+          const tenantErrors = await cleanupCompany(testPrisma, companyId);
+          cleanupErrors.push(...tenantErrors);
+        }
       }
-      await testPrisma.$disconnect();
-      resetPrismaClientForTesting();
+    } finally {
+      if (testPrisma && isDbConnected) {
+        try {
+          await testPrisma.$disconnect();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          cleanupErrors.push(`testPrisma.$disconnect failed: ${message}`);
+        }
+        resetPrismaClientForTesting();
+      }
     }
+
+    throwIfCleanupErrors(cleanupErrors, 'phase1-accounting-atomicity');
   });
 
   it('1. Concurrent invoice allocation race prevents overpayment and leaves consistent balances', async (ctx) => {

@@ -49,6 +49,14 @@ describe('PostgreSQL 16 Integration Test: EmployeeWorkPolicyRevision Overlap Tri
     runOwnedCleanupSteps(`companyId=${companyId}`, [
       { label: 'auditLog', run: () => client.auditLog.deleteMany({ where: { companyId } }) },
       {
+        label: 'notificationUserState',
+        run: () => client.notificationUserState.deleteMany({ where: { companyId } }),
+      },
+      {
+        label: 'notification',
+        run: () => client.notification.deleteMany({ where: { companyId } }),
+      },
+      {
         label: 'employeeWorkPolicyRevision',
         run: () => client.employeeWorkPolicyRevision.deleteMany({ where: { companyId } }),
       },
