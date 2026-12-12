@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   REQUIRED_REPAIR_CONFIRMATION_FLAG,
   appendEnvAssignmentPreservingContent,
@@ -89,6 +89,33 @@ const DOCKER_AVAILABLE_MIXED: DockerEnvironmentSnapshot = {
 
 describe('CoreERP Permanent Local Database Environment Repair', () => {
   const tempDirs: string[] = [];
+  const pendingCleanupDirs: string[] = [];
+  const TRANSIENT_WIN_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
+
+  async function removeTempDirSafely(
+    dir: string
+  ): Promise<{ removed: true } | { removed: false; code: string; message: string }> {
+    try {
+      // Use fs.promises.rm (not fs.rmSync): Node's sync _rmdirSync skips maxRetries on initial EBUSY.
+      await fs.promises.rm(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 8,
+        retryDelay: 100,
+      });
+      return { removed: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (process.platform === 'win32' && code && TRANSIENT_WIN_RM_CODES.has(code)) {
+        return {
+          removed: false,
+          code,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+      throw err;
+    }
+  }
 
   function makeTempProject(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coreerp-repair-env-'));
@@ -151,10 +178,31 @@ describe('CoreERP Permanent Local Database Environment Repair', () => {
     };
   }
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     for (const dir of tempDirs.splice(0, tempDirs.length)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      const outcome = await removeTempDirSafely(dir);
+      if (!outcome.removed) {
+        pendingCleanupDirs.push(dir);
+      }
+    }
+  });
+
+  afterAll(async () => {
+    const stillLocked: Array<{ dir: string; code: string; message: string }> = [];
+    for (const dir of pendingCleanupDirs.splice(0, pendingCleanupDirs.length)) {
+      const outcome = await removeTempDirSafely(dir);
+      if ('code' in outcome) {
+        stillLocked.push({ dir, code: outcome.code, message: outcome.message });
+      }
+    }
+    if (stillLocked.length > 0) {
+      const details = stillLocked
+        .map((item) => `${item.dir} (${item.code}: ${item.message})`)
+        .join('; ');
+      console.warn(
+        `[local-env-repair.test] Windows temporary directory cleanup remained locked after deferred afterAll sweep: ${details}`
+      );
     }
   });
 
