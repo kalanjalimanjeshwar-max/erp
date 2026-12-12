@@ -16,7 +16,10 @@ import { prisma } from '../db/client.js';
 import { AccountingMath } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
-import { JournalService } from './journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
@@ -2426,7 +2429,8 @@ export class ExpenseClaimService {
             autoPost: true,
           },
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('EXPENSE_CLAIM')
         );
 
         await tx.expenseClaim.update({
@@ -2886,7 +2890,8 @@ export class ExpenseClaimService {
             autoPost: true,
           },
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('EXPENSE_CLAIM')
         );
 
         await tx.expenseClaim.update({

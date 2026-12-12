@@ -709,6 +709,28 @@ export interface CreateContraEntryRequest {
   idempotencyKey?: string | null;
 }
 
+export type ContraLedgerCategory = 'CASH' | 'BANK';
+
+export interface ContraEligibleLedgerItem {
+  id: string;
+  code: string | null;
+  name: string;
+  groupId: string;
+  groupName: string;
+  rootType: AccountRootType;
+  category: ContraLedgerCategory;
+  bankAccountId?: string | null;
+  bankName?: string | null;
+  accountHolderName?: string | null;
+  accountType?: string | null;
+}
+
+export interface ContraEligibleLedgersResponse {
+  ledgers: ContraEligibleLedgerItem[];
+  cashLedgers: ContraEligibleLedgerItem[];
+  bankLedgers: ContraEligibleLedgerItem[];
+}
+
 export interface TrialBalanceRow {
   ledgerId: string;
   code: string;

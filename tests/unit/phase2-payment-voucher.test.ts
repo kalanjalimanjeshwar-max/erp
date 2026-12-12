@@ -1729,7 +1729,8 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
         ]),
       }),
       undefined,
-      txMock
+      txMock,
+      expect.objectContaining({ source: 'PAYMENT_VOUCHER', allowPayrollExpenseDebit: false })
     );
 
     // Part B: Defect 2A — ExpenseClaimService.reviewAsAccounts acquires AccountLedger FOR UPDATE
@@ -1886,7 +1887,8 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
         ]),
       }),
       undefined,
-      txMock
+      txMock,
+      expect.objectContaining({ source: 'EXPENSE_CLAIM', allowPayrollExpenseDebit: false })
     );
 
     // Case 3: Defect 2C — ExpenseClaimController.recordPayment preserves INSUFFICIENT_PAYABLE_BALANCE

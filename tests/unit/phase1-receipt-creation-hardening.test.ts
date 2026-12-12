@@ -228,7 +228,8 @@ describe('Phase 1 Workstream B & G: Receipt Creation Hardening, Idempotency & Ca
         autoPost: true,
       }),
       'corr-rec-1',
-      prisma // txClient propagated!
+      prisma, // txClient propagated!
+      expect.objectContaining({ source: 'RECEIPT', allowPayrollExpenseDebit: false })
     );
     expect(auditSpy).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'CUSTOMER_RECEIPT_POST', entityId: createdReceiptId }),

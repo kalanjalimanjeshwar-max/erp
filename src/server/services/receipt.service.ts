@@ -8,7 +8,10 @@ import {
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
-import { JournalService } from './journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
@@ -651,7 +654,8 @@ export class ReceiptService {
             autoPost: true,
           },
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('RECEIPT')
         );
 
         // 3h. Create Receipt header

@@ -1,8 +1,22 @@
 import { Request, Response, NextFunction } from 'express';
 import { ContraService } from '../services/contra.service.js';
+import { PermissionService } from '../services/permission.service.js';
 import { CreateContraEntryRequest, JournalStatus } from '../../shared/types.js';
 
 export class ContraController {
+  static async getEligibleLedgers(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const eligible = await ContraService.getEligibleLedgers(companyId);
+      res.status(200).json(eligible);
+    } catch (error) {
+      next(error);
+    }
+  }
   static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const companyId = req.user!.companyId;
@@ -39,14 +53,47 @@ export class ContraController {
   static async create(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const input = req.body as CreateContraEntryRequest;
+      const raw = (req.body || {}) as Partial<CreateContraEntryRequest>;
 
       const idempotencyKey =
-        (req.headers['idempotency-key'] as string) || input.idempotencyKey;
+        (req.headers['idempotency-key'] as string) || raw.idempotencyKey;
+
+      const sanitizedInput: CreateContraEntryRequest = {
+        entryDate: raw.entryDate as string,
+        sourceLedgerId: raw.sourceLedgerId as string,
+        destinationLedgerId: raw.destinationLedgerId as string,
+        amount: raw.amount as string,
+        contraType: raw.contraType,
+        reference: raw.reference ?? null,
+        narration: raw.narration ?? null,
+        fiscalPeriodId: raw.fiscalPeriodId ?? null,
+        autoPost: Boolean(raw.autoPost),
+        idempotencyKey: idempotencyKey ?? null,
+      };
+
+      if (sanitizedInput.autoPost) {
+        const canApprove = await PermissionService.hasPermission(
+          actor.companyId,
+          actor.role,
+          'ACCOUNTING',
+          'APPROVE'
+        );
+        if (!canApprove) {
+          res.status(403).json({
+            error: {
+              code: 'FORBIDDEN',
+              message:
+                'Forbidden: ACCOUNTING:APPROVE permission is required to auto-post contra entries.',
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+      }
 
       const entry = await ContraService.createContraEntry(
         actor,
-        { ...input, idempotencyKey },
+        sanitizedInput,
         req.correlationId
       );
 

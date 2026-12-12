@@ -75,16 +75,20 @@ vi.mock('../../src/server/services/audit.service.js', () => ({
   },
 }));
 
-vi.mock('../../src/server/services/journal.service.js', () => ({
-  JournalService: {
-    createJournal: vi.fn().mockResolvedValue({
-      id: 'je-mock-1',
-      voucherNumber: 'JV-2026-0001',
-      status: 'POSTED',
-    }),
-    reverseJournal: vi.fn().mockResolvedValue(undefined),
-  },
-}));
+vi.mock('../../src/server/services/journal.service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/services/journal.service.js')>();
+  return {
+    ...actual,
+    JournalService: {
+      createJournal: vi.fn().mockResolvedValue({
+        id: 'je-mock-1',
+        voucherNumber: 'JV-2026-0001',
+        status: 'POSTED',
+      }),
+      reverseJournal: vi.fn().mockResolvedValue(undefined),
+    },
+  };
+});
 
 /**
  * Reads a UTF-8 text entry from a standard ZIP/DOCX buffer via End of Central Directory.

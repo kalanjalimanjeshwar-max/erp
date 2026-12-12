@@ -130,16 +130,20 @@ vi.mock('../../src/server/services/document-sequence.service.js', () => ({
   },
 }));
 
-vi.mock('../../src/server/services/journal.service.js', () => ({
-  JournalService: {
-    createJournal: vi.fn().mockResolvedValue({
-      id: 'je-mock-1',
-      voucherNumber: 'JV-2026-0001',
-      status: 'POSTED',
-    }),
-    reverseJournal: vi.fn().mockResolvedValue(undefined),
-  },
-}));
+vi.mock('../../src/server/services/journal.service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/services/journal.service.js')>();
+  return {
+    ...actual,
+    JournalService: {
+      createJournal: vi.fn().mockResolvedValue({
+        id: 'je-mock-1',
+        voucherNumber: 'JV-2026-0001',
+        status: 'POSTED',
+      }),
+      reverseJournal: vi.fn().mockResolvedValue(undefined),
+    },
+  };
+});
 
 describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () => {
   const companyId = 'company-namma-media-01';
@@ -767,7 +771,8 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
           ]),
         }),
         undefined,
-        prisma
+        prisma,
+        expect.objectContaining({ source: 'BILLING', allowPayrollExpenseDebit: false })
       );
     });
   });

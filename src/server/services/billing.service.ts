@@ -8,7 +8,10 @@ import {
   IssueInvoiceRequest,
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
-import { JournalService } from './journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
@@ -998,7 +1001,8 @@ export class BillingService {
           autoPost: true,
         },
         correlationId,
-        tx
+        tx,
+        createTrustedInternalJournalContext('BILLING')
       );
 
       // 6. Conditional atomic DRAFT -> ISSUED transition

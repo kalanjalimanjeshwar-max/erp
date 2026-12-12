@@ -14,7 +14,9 @@ vi.mock('../../src/server/db/client.js', () => {
   const mockPrisma: any = {
     company: { findUnique: vi.fn(), update: vi.fn() },
     companySetting: { findUnique: vi.fn(), upsert: vi.fn() },
-    customer: { findUnique: vi.fn() },
+    rolePermission: { findUnique: vi.fn() },
+    companyBankAccount: { findMany: vi.fn() },
+    customer: { findUnique: vi.fn(), findMany: vi.fn() },
     accountLedger: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     fiscalPeriod: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), count: vi.fn() },
     invoice: { findUnique: vi.fn(), update: vi.fn() },
@@ -68,6 +70,21 @@ describe('Phase 1 Final Remediation (MEDIUM-1, MEDIUM-2, LOW-1, LOW-2, LOW-3, LO
     (prisma.auditLog.create as any).mockResolvedValue({ id: 'audit-1' });
     (prisma.companySetting.findUnique as any).mockResolvedValue(null);
     (prisma.companySetting.upsert as any).mockResolvedValue({});
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.customerReceipt.findFirst as any).mockResolvedValue(null);
+    (prisma.companyBankAccount.findMany as any).mockImplementation(async ({ where }: any) => {
+      if (where?.companyId !== companyId) return [];
+      return [
+        {
+          id: 'cba-bank-1',
+          ledgerId: bankLedgerId,
+          bankName: 'Main Operating Bank',
+          accountHolderName: 'CoreERP Test',
+          accountType: 'CURRENT',
+        },
+      ];
+    });
   });
 
   afterEach(() => {
@@ -147,8 +164,8 @@ describe('Phase 1 Final Remediation (MEDIUM-1, MEDIUM-2, LOW-1, LOW-2, LOW-3, LO
     };
 
     it('replays identical omitted-narration Contra request cleanly when CASH classification depends on ledger.group.name (in-tx and P2002 recovery)', async () => {
-      // Sanity-check that name alone would misclassify as BANK while name+group classifies as CASH
-      expect(ContraService.classifyAccountType('Head Office Counter')).toBe('BANK');
+      // Sanity-check that name alone classifies as OTHER_ASSET (never defaults to BANK) while name+group classifies as CASH
+      expect(ContraService.classifyAccountType('Head Office Counter')).toBe('OTHER_ASSET');
       expect(ContraService.classifyAccountType('Head Office Counter', 'Cash in Hand')).toBe('CASH');
 
       // 1. In-transaction replay path

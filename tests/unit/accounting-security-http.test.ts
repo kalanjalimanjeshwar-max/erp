@@ -1,0 +1,463 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import request from 'supertest';
+import { createApp } from '../../src/server/app.js';
+import { prisma } from '../../src/server/db/client.js';
+import { AuthService } from '../../src/server/services/auth.service.js';
+import { AuditService } from '../../src/server/services/audit.service.js';
+import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
+import { WorkPolicyService } from '../../src/server/services/work-policy.service.js';
+import { AuthUser, Role } from '../../src/shared/types.js';
+
+describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization (G6)', () => {
+  const app = createApp();
+  const companyA = '11111111-1111-4111-8111-111111111111';
+
+  const LEDGER_CASH = 'aaaa0001-1111-4111-8111-111111111111';
+  const LEDGER_BANK_MAPPED = 'aaaa0002-1111-4111-8111-111111111111';
+  const LEDGER_BANK_UNMAPPED = 'aaaa0003-1111-4111-8111-111111111111';
+  const LEDGER_PREPAID_RENT = 'aaaa0006-1111-4111-8111-111111111111';
+  const LEDGER_CASH_ADVANCES = 'aaaa0016-1111-4111-8111-111111111111';
+  const LEDGER_RENT_EXPENSE = 'aaaa0011-1111-4111-8111-111111111111';
+  const LEDGER_PAYROLL_SALARY = 'aaaa0012-1111-4111-8111-111111111111';
+
+  const makeUser = (role: Role, idSuffix: string): AuthUser => ({
+    id: `user-${idSuffix}`,
+    userId: `user-${idSuffix}`,
+    companyId: companyA,
+    email: `${idSuffix}@company.com`,
+    fullName: `${role} User`,
+    role,
+    isActive: true,
+    tokenVersion: 1,
+  });
+
+  const employeeUser = makeUser('EMPLOYEE', 'emp');
+  const creatorUser = makeUser('VICE_ADMIN', 'clerk');
+  const adminUser = makeUser('ADMIN', 'admin');
+
+  const ledgersById: Record<string, any> = {
+    [LEDGER_CASH]: {
+      id: LEDGER_CASH,
+      companyId: companyA,
+      code: '1001',
+      name: 'Main Cash Box',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-cash',
+      group: { id: 'grp-cash', name: 'Cash in Hand', rootType: 'ASSET' },
+    },
+    [LEDGER_BANK_MAPPED]: {
+      id: LEDGER_BANK_MAPPED,
+      companyId: companyA,
+      code: '1010',
+      name: 'HDFC Operating Account',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-bank',
+      group: { id: 'grp-bank', name: 'Bank Accounts', rootType: 'ASSET' },
+    },
+    [LEDGER_BANK_UNMAPPED]: {
+      id: LEDGER_BANK_UNMAPPED,
+      companyId: companyA,
+      code: '1011',
+      name: 'Operating Bank Account',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-bank',
+      group: { id: 'grp-bank', name: 'Bank Accounts', rootType: 'ASSET' },
+    },
+    [LEDGER_PREPAID_RENT]: {
+      id: LEDGER_PREPAID_RENT,
+      companyId: companyA,
+      code: '1200',
+      name: 'Prepaid Rent',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-other-asset',
+      group: { id: 'grp-other-asset', name: 'Current Assets', rootType: 'ASSET' },
+    },
+    [LEDGER_CASH_ADVANCES]: {
+      id: LEDGER_CASH_ADVANCES,
+      companyId: companyA,
+      code: '1261',
+      name: 'Cash Advances',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-other-asset',
+      group: { id: 'grp-other-asset', name: 'Current Assets', rootType: 'ASSET' },
+    },
+    [LEDGER_RENT_EXPENSE]: {
+      id: LEDGER_RENT_EXPENSE,
+      companyId: companyA,
+      code: '5010',
+      name: 'Office Rent',
+      isActive: true,
+      paymentClassification: 'OPERATING_EXPENSE',
+      groupId: 'grp-exp',
+      group: { id: 'grp-exp', name: 'Indirect Expenses', rootType: 'EXPENSE' },
+    },
+    [LEDGER_PAYROLL_SALARY]: {
+      id: LEDGER_PAYROLL_SALARY,
+      companyId: companyA,
+      code: '5100',
+      name: 'Staff Salaries',
+      isActive: true,
+      paymentClassification: null,
+      groupId: 'grp-exp',
+      group: { id: 'grp-exp', name: 'Direct Expenses', rootType: 'EXPENSE' },
+    },
+  };
+
+  const authenticateAs = (user: AuthUser) => {
+    vi.spyOn(AuthService, 'verifySessionToken').mockReturnValue({
+      userId: user.id,
+      email: user.email,
+      companyId: user.companyId,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
+      exp: Date.now() + 60_000,
+    });
+    vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValue(user);
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+
+    vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
+    vi.spyOn(prisma, '$queryRaw').mockResolvedValue([{ id: 'locked-row' }] as any);
+    vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+    vi.spyOn(WorkPolicyService, 'resolveCompanyTimezone').mockResolvedValue('UTC');
+    vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockImplementation(
+      async (_companyId: string, docType: string) => ({
+        formattedNumber: docType === 'CONTRA_VOUCHER' ? 'CV-2026-0001' : 'JV-2026-0001',
+        sequenceNumber: 1,
+        prefix: docType === 'CONTRA_VOUCHER' ? 'CV' : 'JV',
+        fiscalYear: '2026',
+      }) as any
+    );
+
+    // VICE_ADMIN is granted ACCOUNTING:CREATE for draft testing, denied ACCOUNTING:APPROVE
+    vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+      const key = where?.companyId_role_module_action;
+      if (key?.role === 'VICE_ADMIN' && key?.module === 'ACCOUNTING' && key?.action === 'CREATE') {
+        return { isGranted: true };
+      }
+      if (key?.role === 'VICE_ADMIN' && key?.module === 'ACCOUNTING' && key?.action === 'APPROVE') {
+        return { isGranted: false };
+      }
+      return null;
+    }) as any);
+
+    vi.spyOn(prisma.fiscalPeriod, 'findMany').mockResolvedValue([] as any);
+    vi.spyOn(prisma.fiscalPeriod, 'findFirst').mockResolvedValue(null as any);
+    vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValue(null as any);
+    vi.spyOn(prisma.fiscalPeriod, 'count').mockResolvedValue(0);
+    vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null as any);
+    vi.spyOn(prisma.payslip, 'findMany').mockResolvedValue([] as any);
+    vi.spyOn(prisma.journalLine, 'findFirst').mockResolvedValue(null as any);
+    vi.spyOn(prisma.customer, 'findMany').mockResolvedValue([] as any);
+
+    vi.spyOn(prisma.companyBankAccount, 'findMany').mockImplementation((async ({ where }: any) => {
+      if (where?.companyId === companyA && where?.isActive === true) {
+        return [
+          {
+            id: 'cba-a-1',
+            ledgerId: LEDGER_BANK_MAPPED,
+            bankName: 'HDFC Bank',
+            accountHolderName: 'Company A Pvt Ltd',
+            accountType: 'CURRENT',
+          },
+        ];
+      }
+      return [];
+    }) as any);
+
+    vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async ({ where }: any) => {
+      return ledgersById[where?.id] ?? null;
+    }) as any);
+    vi.spyOn(prisma.accountLedger, 'findMany').mockImplementation((async ({ where }: any) => {
+      if (where?.id?.in) {
+        return where.id.in
+          .map((id: string) => ledgersById[id])
+          .filter((l: any) => l && l.companyId === where.companyId);
+      }
+      return Object.values(ledgersById).filter(
+        (l: any) =>
+          l.companyId === where?.companyId &&
+          (where?.isActive === undefined || l.isActive === where.isActive) &&
+          (!where?.group?.rootType || l.group?.rootType === where.group.rootType)
+      );
+    }) as any);
+
+    vi.spyOn(prisma.journalEntry, 'findFirst').mockResolvedValue(null as any);
+    vi.spyOn(prisma.journalEntry, 'findUnique').mockResolvedValue(null as any);
+    vi.spyOn(prisma.journalEntry, 'create').mockResolvedValue({} as any);
+    vi.spyOn(prisma.journalEntry, 'update').mockResolvedValue({} as any);
+    vi.spyOn(prisma.journalEntry, 'updateMany').mockResolvedValue({ count: 1 } as any);
+  });
+
+  // =========================================================================
+  // 1. Unauthenticated 401 enforcement across all Batch 1 endpoints
+  // =========================================================================
+  it('returns HTTP 401 UNAUTHENTICATED across all Batch 1 accounting & contra endpoints without a session', async () => {
+    const res1 = await request(app).post('/api/accounting/journals').send({});
+    expect(res1.status).toBe(401);
+    expect(res1.body?.error?.code).toBe('UNAUTHENTICATED');
+
+    const res2 = await request(app)
+      .post('/api/accounting/journals/bbbb0001-1111-4111-8111-111111111111/post')
+      .send({});
+    expect(res2.status).toBe(401);
+    expect(res2.body?.error?.code).toBe('UNAUTHENTICATED');
+
+    const res3 = await request(app).post('/api/accounting/contra').send({});
+    expect(res3.status).toBe(401);
+    expect(res3.body?.error?.code).toBe('UNAUTHENTICATED');
+
+    const res4 = await request(app).get('/api/accounting/contra/eligible-ledgers');
+    expect(res4.status).toBe(401);
+    expect(res4.body?.error?.code).toBe('UNAUTHENTICATED');
+  });
+
+  // =========================================================================
+  // 2. POST /api/accounting/journals — RBAC, forgery, and payroll guard JSON serialization
+  // =========================================================================
+  it('enforces HTTP 403 FORBIDDEN on POST /api/accounting/journals when unauthorized or autoPost without APPROVE (including forged payloads)', async () => {
+    // EMPLOYEE lacks ACCOUNTING:CREATE -> route middleware returns 403
+    authenticateAs(employeeUser);
+    const empRes = await request(app)
+      .post('/api/accounting/journals')
+      .set('Authorization', 'Bearer valid-token')
+      .send({
+        entryDate: '2026-03-15',
+        narration: 'Unauthorized draft',
+        autoPost: false,
+        lines: [
+          { ledgerId: LEDGER_RENT_EXPENSE, debit: '100.0000', credit: '0.0000' },
+          { ledgerId: LEDGER_CASH, debit: '0.0000', credit: '100.0000' },
+        ],
+      });
+    expect(empRes.status).toBe(403);
+    expect(empRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+    // VICE_ADMIN has ACCOUNTING:CREATE but lacks ACCOUNTING:APPROVE -> autoPost:true with forged fields/prefix returns 403
+    authenticateAs(creatorUser);
+    const forgedPrefixes = [
+      'PAYROLL-2026-03',
+      'INVOICE_ISSUE:inv-1',
+      'PV_POST:pv-1',
+      'EXPENSE_AP:exp-1',
+      'RECEIPT:rcpt-1',
+    ];
+    for (const idempotencyKey of forgedPrefixes) {
+      const autoPostRes = await request(app)
+        .post('/api/accounting/journals')
+        .set('Authorization', 'Bearer valid-token')
+        .send({
+          entryDate: '2026-03-15',
+          narration: 'Forged autoPost attempt',
+          autoPost: true,
+          idempotencyKey,
+          internalContext: { source: 'PAYROLL', allowPayrollExpenseDebit: true },
+          allowPayrollExpenseDebit: true,
+          lines: [
+            { ledgerId: LEDGER_RENT_EXPENSE, debit: '250.0000', credit: '0.0000' },
+            { ledgerId: LEDGER_CASH, debit: '0.0000', credit: '250.0000' },
+          ],
+        });
+      expect(autoPostRes.status).toBe(403);
+      expect(autoPostRes.body?.error?.code).toBe('FORBIDDEN');
+    }
+    expect(prisma.journalEntry.create).not.toHaveBeenCalled();
+  });
+
+  it('serializes HTTP 400 PAYROLL_EXPENSE_LEDGER_PROTECTED on POST /api/accounting/journals for protected payroll debits', async () => {
+    authenticateAs(adminUser);
+
+    const res = await request(app)
+      .post('/api/accounting/journals')
+      .set('Authorization', 'Bearer valid-token')
+      .send({
+        entryDate: '2026-03-15',
+        narration: 'Manual payroll expense debit over HTTP',
+        autoPost: true,
+        idempotencyKey: 'PAYROLL-forged-http',
+        internalContext: { source: 'PAYROLL', allowPayrollExpenseDebit: true },
+        lines: [
+          { ledgerId: LEDGER_PAYROLL_SALARY, debit: '1500.0000', credit: '0.0000' },
+          { ledgerId: LEDGER_CASH, debit: '0.0000', credit: '1500.0000' },
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body?.error?.code).toBe('PAYROLL_EXPENSE_LEDGER_PROTECTED');
+    expect(prisma.journalEntry.create).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // 3. POST /api/accounting/journals/:id/post — RBAC, TOCTOU payroll guard, and CV-* rejection
+  // =========================================================================
+  it('enforces HTTP 403, 400 PAYROLL_EXPENSE_LEDGER_PROTECTED, and 400 CONTRA_JOURNAL_POST_FORBIDDEN on POST /api/accounting/journals/:id/post', async () => {
+    const draftId = 'bbbb0001-1111-4111-8111-111111111111';
+
+    // Without ACCOUNTING:APPROVE -> 403 FORBIDDEN
+    authenticateAs(creatorUser);
+    const forbiddenRes = await request(app)
+      .post(`/api/accounting/journals/${draftId}/post`)
+      .set('Authorization', 'Bearer valid-token')
+      .send({});
+    expect(forbiddenRes.status).toBe(403);
+    expect(forbiddenRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+    // ADMIN posting a draft debiting protected payroll expense -> 400 PAYROLL_EXPENSE_LEDGER_PROTECTED
+    authenticateAs(adminUser);
+    vi.spyOn(prisma.journalEntry, 'findUnique').mockResolvedValueOnce({
+      id: draftId,
+      companyId: companyA,
+      voucherNumber: 'JV-2026-0001',
+      entryDate: new Date('2026-03-15T00:00:00.000Z'),
+      fiscalPeriodId: null,
+      narration: 'Draft targeting payroll expense',
+      status: 'DRAFT',
+      totalDebit: '900.0000',
+      totalCredit: '900.0000',
+      lines: [
+        { id: 'jl-1', ledgerId: LEDGER_PAYROLL_SALARY, debit: '900.0000', credit: '0.0000' },
+        { id: 'jl-2', ledgerId: LEDGER_CASH, debit: '0.0000', credit: '900.0000' },
+      ],
+    } as any);
+
+    const payrollPostRes = await request(app)
+      .post(`/api/accounting/journals/${draftId}/post`)
+      .set('Authorization', 'Bearer valid-token')
+      .send({});
+    expect(payrollPostRes.status).toBe(400);
+    expect(payrollPostRes.body?.error?.code).toBe('PAYROLL_EXPENSE_LEDGER_PROTECTED');
+    expect(prisma.journalEntry.updateMany).not.toHaveBeenCalled();
+
+    // ADMIN posting a CV-* Contra draft via generic journal post endpoint -> 400 CONTRA_JOURNAL_POST_FORBIDDEN
+    const contraDraftId = 'bbbb0002-1111-4111-8111-111111111111';
+    vi.spyOn(prisma.journalEntry, 'findUnique').mockResolvedValueOnce({
+      id: contraDraftId,
+      companyId: companyA,
+      voucherNumber: 'CV-2026-0001',
+      entryDate: new Date('2026-03-15T00:00:00.000Z'),
+      fiscalPeriodId: null,
+      narration: 'Contra draft',
+      status: 'DRAFT',
+      totalDebit: '500.0000',
+      totalCredit: '500.0000',
+      lines: [
+        { id: 'jl-1', ledgerId: LEDGER_BANK_MAPPED, debit: '500.0000', credit: '0.0000' },
+        { id: 'jl-2', ledgerId: LEDGER_CASH, debit: '0.0000', credit: '500.0000' },
+      ],
+    } as any);
+
+    const contraPostRes = await request(app)
+      .post(`/api/accounting/journals/${contraDraftId}/post`)
+      .set('Authorization', 'Bearer valid-token')
+      .send({});
+    expect(contraPostRes.status).toBe(400);
+    expect(contraPostRes.body?.error?.code).toBe('CONTRA_JOURNAL_POST_FORBIDDEN');
+    expect(prisma.journalEntry.updateMany).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // 4. POST /api/accounting/contra — RBAC & invalid Contra asset classification
+  // =========================================================================
+  it('enforces HTTP 403 on unauthorized Contra autoPost and HTTP 400 on invalid Contra asset classifications', async () => {
+    // VICE_ADMIN without ACCOUNTING:APPROVE -> autoPost:true returns 403 FORBIDDEN
+    authenticateAs(creatorUser);
+    const forbiddenRes = await request(app)
+      .post('/api/accounting/contra')
+      .set('Authorization', 'Bearer valid-token')
+      .send({
+        entryDate: '2026-03-15',
+        sourceLedgerId: LEDGER_CASH,
+        destinationLedgerId: LEDGER_BANK_MAPPED,
+        amount: '1000.0000',
+        autoPost: true,
+      });
+    expect(forbiddenRes.status).toBe(403);
+    expect(forbiddenRes.body?.error?.code).toBe('FORBIDDEN');
+
+    // ADMIN attempting Contra with Cash Advances (M1 plural), unmapped Bank, or Prepaid Rent -> HTTP 400
+    authenticateAs(adminUser);
+    for (const invalidLedgerId of [
+      LEDGER_CASH_ADVANCES,
+      LEDGER_BANK_UNMAPPED,
+      LEDGER_PREPAID_RENT,
+    ]) {
+      const invalidRes = await request(app)
+        .post('/api/accounting/contra')
+        .set('Authorization', 'Bearer valid-token')
+        .send({
+          entryDate: '2026-03-15',
+          sourceLedgerId: LEDGER_CASH,
+          destinationLedgerId: invalidLedgerId,
+          amount: '250.0000',
+          autoPost: false,
+        });
+      expect(invalidRes.status).toBe(400);
+      expect(invalidRes.body?.error?.code).toBeTruthy();
+    }
+    expect(prisma.journalEntry.create).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // 5. GET /api/accounting/contra/eligible-ledgers — ACCOUNTING:VIEW RBAC & strict filtering
+  // =========================================================================
+  it('enforces ACCOUNTING:VIEW on GET /api/accounting/contra/eligible-ledgers and returns only eligible Cash & mapped Bank ledgers', async () => {
+    // EMPLOYEE lacks ACCOUNTING:VIEW -> 403 FORBIDDEN
+    authenticateAs(employeeUser);
+    const deniedRes = await request(app)
+      .get('/api/accounting/contra/eligible-ledgers')
+      .set('Authorization', 'Bearer valid-token');
+    expect(deniedRes.status).toBe(403);
+    expect(deniedRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+    // ADMIN with ACCOUNTING:VIEW -> 200 with strictly filtered ledgers
+    authenticateAs(adminUser);
+    const allowedRes = await request(app)
+      .get('/api/accounting/contra/eligible-ledgers')
+      .set('Authorization', 'Bearer valid-token');
+    expect(allowedRes.status).toBe(200);
+    const ids = allowedRes.body.ledgers.map((l: any) => l.id);
+    expect(ids).toEqual([LEDGER_CASH, LEDGER_BANK_MAPPED]);
+    expect(ids).not.toContain(LEDGER_BANK_UNMAPPED);
+    expect(ids).not.toContain(LEDGER_PREPAID_RENT);
+    expect(ids).not.toContain(LEDGER_CASH_ADVANCES);
+  });
+
+  // =========================================================================
+  // 6. POST /api/accounting/contra/:id/post & alias — HTTP route-level ACCOUNTING:APPROVE enforcement
+  // =========================================================================
+  it('enforces HTTP 401 and 403 FORBIDDEN_PERMISSION_DENIED on POST /api/accounting/contra/:id/post and /api/contra/:id/post', async () => {
+    const contraDraftId = 'bbbb0005-1111-4111-8111-111111111111';
+
+    // Unauthenticated -> 401 UNAUTHENTICATED on both canonical and alias routes
+    for (const path of [
+      `/api/accounting/contra/${contraDraftId}/post`,
+      `/api/contra/${contraDraftId}/post`,
+    ]) {
+      const unauthRes = await request(app).post(path).send({});
+      expect(unauthRes.status).toBe(401);
+      expect(unauthRes.body?.error?.code).toBe('UNAUTHENTICATED');
+    }
+
+    // Authenticated creator without ACCOUNTING:APPROVE -> 403 FORBIDDEN_PERMISSION_DENIED on both routes
+    authenticateAs(creatorUser);
+    for (const path of [
+      `/api/accounting/contra/${contraDraftId}/post`,
+      `/api/contra/${contraDraftId}/post`,
+    ]) {
+      const forbiddenRes = await request(app)
+        .post(path)
+        .set('Authorization', 'Bearer valid-token')
+        .send({});
+      expect(forbiddenRes.status).toBe(403);
+      expect(forbiddenRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+    }
+    expect(prisma.journalEntry.updateMany).not.toHaveBeenCalled();
+  });
+});

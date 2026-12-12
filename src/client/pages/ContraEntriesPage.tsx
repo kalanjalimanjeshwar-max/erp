@@ -22,10 +22,11 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import {
+  AccountLedgerItem,
+  ContraEligibleLedgerItem,
   ContraEntryItem,
   ContraTransferType,
   JournalStatus,
-  AccountLedgerItem,
   AuthUser,
   CreateContraEntryRequest,
   CompanyProfile,
@@ -42,12 +43,56 @@ interface ContraEntriesPageProps {
   onNavigateToLedger?: (ledgerId: string) => void;
 }
 
+/**
+ * Preview-mode eligible ledger filter aligned with production ContraService.classifyAccountType
+ * singular & plural non-cash exclusions (strict Cash allowlist + explicit Bank keywords; no default-to-BANK).
+ */
+export function filterPreviewContraEligibleLedgers(
+  ledgers: AccountLedgerItem[]
+): ContraEligibleLedgerItem[] {
+  const previewEligible: ContraEligibleLedgerItem[] = [];
+  for (const l of ledgers) {
+    if (!l.isActive || l.rootType !== 'ASSET') continue;
+    if (l.paymentClassification != null) continue;
+    const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
+    if (
+      /\b(receivables?|debtors?|inventories|inventory|stocks?|prepaids?|advances?|security\s*deposits?|deposits?|equipment|machinery|buildings?|furniture|vehicles?|asset\s*clearing|fixed\s*assets?|clearing|suspense|intangibles?|investments?|loans?|tax(?:es)?|tds|gst|vat)\b/i.test(
+        text
+      )
+    ) {
+      continue;
+    }
+    if (/\b(cash|vault|till|drawer|petty)\b/i.test(text)) {
+      previewEligible.push({
+        id: l.id,
+        code: l.code ?? null,
+        name: l.name,
+        groupId: l.groupId,
+        groupName: l.groupName || 'Assets',
+        rootType: l.rootType,
+        category: 'CASH',
+      });
+    } else if (/\b(bank|checking|savings|current account|treasury)\b/i.test(text)) {
+      previewEligible.push({
+        id: l.id,
+        code: l.code ?? null,
+        name: l.name,
+        groupId: l.groupId,
+        groupName: l.groupName || 'Assets',
+        rootType: l.rootType,
+        category: 'BANK',
+      });
+    }
+  }
+  return previewEligible;
+}
+
 export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   currentUser,
   companyProfile,
 }) => {
   const [contraEntries, setContraEntries] = useState<ContraEntryItem[]>([]);
-  const [ledgers, setLedgers] = useState<AccountLedgerItem[]>([]);
+  const [eligibleLedgers, setEligibleLedgers] = useState<ContraEligibleLedgerItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -77,59 +122,42 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
 
   const isPreview = Boolean(currentUser?.isPreview);
-
-  // Filter ledgers to Cash & Bank accounts
-  const cashAndBankLedgers = useMemo(() => {
-    return ledgers.filter((l) => {
-      if (l.rootType !== 'ASSET') return false;
-      const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
-      // Exclude trade receivables and non-liquid assets
-      if (
-        /\b(receivable|debtor|inventory|stock|equipment|machinery|building|furniture|vehicle|asset\s*clearing|fixed\s*asset)\b/i.test(
-          text
-        )
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [ledgers]);
-
-  // Helper to categorize account as Cash or Bank
-  const getAccountCategory = (l: AccountLedgerItem): 'CASH' | 'BANK' => {
-    const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
-    if (/\b(cash|vault|till|drawer|petty)\b/i.test(text)) {
-      return 'CASH';
-    }
-    return 'BANK';
-  };
+  const canApproveAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.APPROVE === true ||
+      (currentUser?.effectivePermissions === undefined && currentUser?.role === 'ADMIN')
+  );
 
   const cashAccounts = useMemo(
-    () => cashAndBankLedgers.filter((l) => getAccountCategory(l) === 'CASH'),
-    [cashAndBankLedgers]
+    () => eligibleLedgers.filter((l) => l.category === 'CASH'),
+    [eligibleLedgers]
   );
   const bankAccounts = useMemo(
-    () => cashAndBankLedgers.filter((l) => getAccountCategory(l) === 'BANK'),
-    [cashAndBankLedgers]
+    () => eligibleLedgers.filter((l) => l.category === 'BANK'),
+    [eligibleLedgers]
+  );
+
+  const eligibleLedgerIds = useMemo(
+    () => new Set(eligibleLedgers.map((l) => l.id)),
+    [eligibleLedgers]
   );
 
   // Pre-select accounts when transfer type preset changes
   const handleTransferTypeChange = (type: ContraTransferType) => {
     setContraType(type);
     if (type === 'CASH_TO_BANK') {
-      if (cashAccounts.length > 0) setSourceLedgerId(cashAccounts[0].id);
-      if (bankAccounts.length > 0) setDestinationLedgerId(bankAccounts[0].id);
+      setSourceLedgerId(cashAccounts[0]?.id || '');
+      setDestinationLedgerId(bankAccounts[0]?.id || '');
     } else if (type === 'BANK_TO_CASH') {
-      if (bankAccounts.length > 0) setSourceLedgerId(bankAccounts[0].id);
-      if (cashAccounts.length > 0) setDestinationLedgerId(cashAccounts[0].id);
+      setSourceLedgerId(bankAccounts[0]?.id || '');
+      setDestinationLedgerId(cashAccounts[0]?.id || '');
     } else if (type === 'BANK_TO_BANK') {
-      if (bankAccounts.length > 0) setSourceLedgerId(bankAccounts[0].id);
-      if (bankAccounts.length > 1) setDestinationLedgerId(bankAccounts[1].id);
-      else if (bankAccounts.length > 0) setDestinationLedgerId('');
+      setSourceLedgerId(bankAccounts[0]?.id || '');
+      setDestinationLedgerId(bankAccounts[1]?.id || '');
     } else if (type === 'CASH_TO_CASH') {
-      if (cashAccounts.length > 0) setSourceLedgerId(cashAccounts[0].id);
-      if (cashAccounts.length > 1) setDestinationLedgerId(cashAccounts[1].id);
-      else if (cashAccounts.length > 0) setDestinationLedgerId('');
+      setSourceLedgerId(cashAccounts[0]?.id || '');
+      setDestinationLedgerId(cashAccounts[1]?.id || '');
     }
   };
 
@@ -137,7 +165,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
     setIsLoading(true);
     setErrorMessage(null);
 
-    // Preview Mode handling
+    // Preview Mode handling (strict Cash / explicit Bank classification; no default-to-BANK)
     if (isPreview) {
       const filtered = previewStore.getContraEntries({
         status: statusFilter,
@@ -145,24 +173,25 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
         fromDate,
         toDate,
       });
+      const previewEligible = filterPreviewContraEligibleLedgers(PREVIEW_ACCOUNT_LEDGERS);
       setContraEntries(filtered);
-      setLedgers(PREVIEW_ACCOUNT_LEDGERS);
+      setEligibleLedgers(previewEligible);
       setIsLoading(false);
       return;
     }
 
     try {
-      const [entriesData, ledgersData] = await Promise.all([
+      const [entriesData, eligibleData] = await Promise.all([
         api.getContraEntries({
           status: statusFilter === 'ALL' ? undefined : statusFilter,
           search: search.trim() || undefined,
           fromDate: fromDate || undefined,
           toDate: toDate || undefined,
         }),
-        api.getAccountLedgers({ isActive: true }),
+        api.getContraEligibleLedgers(),
       ]);
       setContraEntries(entriesData);
-      setLedgers(ledgersData);
+      setEligibleLedgers(eligibleData.ledgers);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
@@ -193,8 +222,22 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
 
+    if (autoPost && !canApproveAccounting) {
+      setErrorMessage(
+        'You do not have ACCOUNTING:APPROVE permission to auto-post contra entries. Save as Draft instead.'
+      );
+      return;
+    }
+
     if (!sourceLedgerId || !destinationLedgerId) {
       setErrorMessage('Please select both a source and destination account.');
+      return;
+    }
+
+    if (!eligibleLedgerIds.has(sourceLedgerId) || !eligibleLedgerIds.has(destinationLedgerId)) {
+      setErrorMessage(
+        'Only active Cash ledgers and active mapped Company Bank Account ledgers are eligible for Contra transfers.'
+      );
       return;
     }
 
@@ -321,12 +364,12 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
 
   // Selected ledger objects for create modal
   const selectedSource = useMemo(
-    () => ledgers.find((l) => l.id === sourceLedgerId),
-    [ledgers, sourceLedgerId]
+    () => eligibleLedgers.find((l) => l.id === sourceLedgerId),
+    [eligibleLedgers, sourceLedgerId]
   );
   const selectedDest = useMemo(
-    () => ledgers.find((l) => l.id === destinationLedgerId),
-    [ledgers, destinationLedgerId]
+    () => eligibleLedgers.find((l) => l.id === destinationLedgerId),
+    [eligibleLedgers, destinationLedgerId]
   );
 
   const getContraTypeBadge = (type: ContraTransferType) => {
@@ -658,7 +701,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                           <Eye className="w-4 h-4" />
                         </button>
 
-                        {entry.status === 'DRAFT' && (
+                        {entry.status === 'DRAFT' && canApproveAccounting && (
                           <button
                             onClick={() => handlePostEntry(entry)}
                             disabled={actionLoadingId === entry.id}
@@ -830,6 +873,11 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
               </div>
 
               {/* Account Selection */}
+              {eligibleLedgers.length < 2 && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
+                  At least two eligible accounts are required for Contra transfers. Bank accounts must be active and linked to a ledger in Company Bank Accounts, and Cash ledgers must be active Cash asset accounts.
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Source Account (Credit) */}
                 <div>
@@ -844,14 +892,15 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                     className="w-full bg-slate-950 border border-rose-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-rose-500"
                   >
                     <option value="">-- Select Source Cash/Bank Ledger --</option>
-                    {cashAndBankLedgers.map((l) => (
+                    {eligibleLedgers.map((l) => (
                       <option key={l.id} value={l.id}>
-                        {l.name} [{l.code || 'Ledger'}] ({getAccountCategory(l)})
+                        {l.name} [{l.code || 'Ledger'}] ({l.category}
+                        {l.bankName ? ` • ${l.bankName}` : ''})
                       </option>
                     ))}
                   </select>
                   <p className="text-[10px] text-slate-500 mt-1">
-                    Funds will be deducted from this active asset ledger.
+                    Funds will be deducted from this eligible Cash or mapped Bank ledger.
                   </p>
                 </div>
 
@@ -868,14 +917,15 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                     className="w-full bg-slate-950 border border-emerald-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
                     <option value="">-- Select Destination Cash/Bank Ledger --</option>
-                    {cashAndBankLedgers.map((l) => (
+                    {eligibleLedgers.map((l) => (
                       <option key={l.id} value={l.id}>
-                        {l.name} [{l.code || 'Ledger'}] ({getAccountCategory(l)})
+                        {l.name} [{l.code || 'Ledger'}] ({l.category}
+                        {l.bankName ? ` • ${l.bankName}` : ''})
                       </option>
                     ))}
                   </select>
                   <p className="text-[10px] text-slate-500 mt-1">
-                    Funds will be deposited into this active asset ledger.
+                    Funds will be deposited into this eligible Cash or mapped Bank ledger.
                   </p>
                 </div>
               </div>
@@ -955,21 +1005,35 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
 
                 <button
                   type="submit"
-                  disabled={isSubmitting || sourceLedgerId === destinationLedgerId}
+                  disabled={
+                    isSubmitting ||
+                    eligibleLedgers.length < 2 ||
+                    !sourceLedgerId ||
+                    !destinationLedgerId ||
+                    sourceLedgerId === destinationLedgerId
+                  }
                   className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-700/50 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
                 >
                   Save as Draft
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => handleSubmitContra(true)}
-                  disabled={isSubmitting || sourceLedgerId === destinationLedgerId}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer disabled:opacity-50"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{isSubmitting ? 'Posting...' : 'Post Immediately'}</span>
-                </button>
+                {canApproveAccounting && (
+                  <button
+                    type="button"
+                    onClick={() => handleSubmitContra(true)}
+                    disabled={
+                      isSubmitting ||
+                      eligibleLedgers.length < 2 ||
+                      !sourceLedgerId ||
+                      !destinationLedgerId ||
+                      sourceLedgerId === destinationLedgerId
+                    }
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isSubmitting ? 'Posting...' : 'Post Immediately'}</span>
+                  </button>
+                )}
               </div>
             </form>
           </div>

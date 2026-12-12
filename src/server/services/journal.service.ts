@@ -1,5 +1,6 @@
 import { prisma } from '../db/client.js';
 import {
+  AccountRootType,
   AuthUser,
   JournalStatus,
   JournalEntryItem,
@@ -7,8 +8,10 @@ import {
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
+import { checkLedgerProtectedAsPayrollExpense } from '../accounting/payroll-ledger-guard.js';
 import { AuditService } from './audit.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
+import { PermissionService } from './permission.service.js';
 import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
 import {
   isCanonicalUuid,
@@ -17,7 +20,79 @@ import {
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
 
+const TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN = Symbol(
+  'COREERP_TRUSTED_INTERNAL_JOURNAL_CONTEXT'
+);
+
+export type TrustedInternalJournalSource =
+  | 'PAYROLL'
+  | 'BILLING'
+  | 'PAYMENT_VOUCHER'
+  | 'EXPENSE_CLAIM'
+  | 'RECEIPT';
+
+export interface TrustedInternalJournalContext {
+  readonly [TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN]: true;
+  readonly source: TrustedInternalJournalSource;
+  readonly allowPayrollExpenseDebit: boolean;
+}
+
+/**
+ * Server-only factory creating an unforgeable Symbol-authenticated posting context
+ * for authorized internal subledger callers. Never expose through shared client types.
+ */
+export function createTrustedInternalJournalContext(
+  source: TrustedInternalJournalSource
+): TrustedInternalJournalContext {
+  return Object.freeze({
+    [TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN]: true as const,
+    source,
+    allowPayrollExpenseDebit: source === 'PAYROLL',
+  });
+}
+
 export class JournalService {
+  private static verifyTrustedInternalContext(
+    context?: unknown
+  ): TrustedInternalJournalContext | null {
+    if (
+      context &&
+      typeof context === 'object' &&
+      (context as Record<symbol, unknown>)[TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN] === true
+    ) {
+      return context as TrustedInternalJournalContext;
+    }
+    return null;
+  }
+
+  private static async assertNotProtectedPayrollExpenseDebit(
+    tx: any,
+    companyId: string,
+    ledger: {
+      id: string;
+      name: string;
+      group?: { id?: string; name?: string; rootType?: AccountRootType } | null;
+      rootType?: AccountRootType;
+    }
+  ): Promise<void> {
+    const guard = await checkLedgerProtectedAsPayrollExpense({
+      companyId,
+      ledgerId: ledger.id,
+      ledgerName: ledger.name,
+      rootType: (ledger.group?.rootType || ledger.rootType) as AccountRootType,
+      txClient: tx,
+    });
+
+    if (guard.protected) {
+      const err = new Error(
+        `Cannot debit protected Payroll Expense ledger "${ledger.name}" in a General Journal entry. Payroll expenses must only be booked through the Payroll Posting workflow.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'PAYROLL_EXPENSE_LEDGER_PROTECTED';
+      throw err;
+    }
+  }
+
   static isValidUuid(id: string): boolean {
     return isCanonicalUuid(id);
   }
@@ -480,9 +555,30 @@ export class JournalService {
     actor: AuthUser,
     input: CreateJournalEntryRequest,
     correlationId?: string,
-    txClient?: any
+    txClient?: any,
+    internalContext?: TrustedInternalJournalContext
   ): Promise<JournalEntryItem> {
     const actorUserId = actor.id || actor.userId;
+    const verifiedInternalContext = this.verifyTrustedInternalContext(internalContext);
+    const shouldAutoPost = Boolean(input.autoPost);
+
+    // 0. Enforce ACCOUNTING:APPROVE for manual auto-post attempts (untrusted / non-internal)
+    if (shouldAutoPost && !verifiedInternalContext) {
+      const canApprove = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'ACCOUNTING',
+        'APPROVE'
+      );
+      if (!canApprove) {
+        const err = new Error(
+          'Forbidden: ACCOUNTING:APPROVE permission is required to auto-post journal entries.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 403;
+        (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+        throw err;
+      }
+    }
 
     // 1. Validate line count & strict entryDate before starting DB work
     if (!input.lines || input.lines.length < 2) {
@@ -494,7 +590,6 @@ export class JournalService {
     const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
     const entryDate = parsedEntryDate.startOfDayUtc;
     const entryDateStr = parsedEntryDate.dateStr;
-    const shouldAutoPost = Boolean(input.autoPost);
     const now = new Date();
     const idempotencyKey =
       typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
@@ -621,12 +716,15 @@ export class JournalService {
         }
       }
 
-      // Ledger existence & active-status validation inside transaction
+      // Ledger existence, active-status, and payroll-expense guard validation inside transaction
       const ledgerIds = parsedLines.map((l) => l.ledgerId);
       const ledgers = await tx.accountLedger.findMany({
         where: {
           id: { in: ledgerIds },
           companyId: actor.companyId,
+        },
+        include: {
+          group: { select: { id: true, name: true, rootType: true } },
         },
       });
 
@@ -650,6 +748,10 @@ export class JournalService {
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
+        }
+
+        if (AccountingMath.gt(line.debit, 0) && !verifiedInternalContext?.allowPayrollExpenseDebit) {
+          await this.assertNotProtectedPayrollExpenseDebit(tx, actor.companyId, ledger);
         }
       }
 
@@ -778,6 +880,15 @@ export class JournalService {
         throw err;
       }
 
+      if (typeof journal.voucherNumber === 'string' && journal.voucherNumber.startsWith('CV-')) {
+        const err = new Error(
+          `Contra voucher ${journal.voucherNumber} cannot be posted through the General Journal endpoint. Post it through the Contra Entries workflow instead.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'CONTRA_JOURNAL_POST_FORBIDDEN';
+        throw err;
+      }
+
       if (journal.status !== 'DRAFT') {
         const err = new Error(`Only draft journals can be posted. Current status: ${journal.status}.`);
         (err as { statusCode?: number }).statusCode = 400;
@@ -824,12 +935,16 @@ export class JournalService {
         throw err;
       }
 
-      // 3. Revalidate all referenced ledgers belong to this company and remain ACTIVE
+      // 3. Revalidate all referenced ledgers belong to this company, remain ACTIVE,
+      //    and do not violate payroll-expense ledger protection (prevents TOCTOU bypass)
       const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
       const ledgers = await tx.accountLedger.findMany({
         where: {
           id: { in: uniqueLedgerIds },
           companyId: actor.companyId,
+        },
+        include: {
+          group: { select: { id: true, name: true, rootType: true } },
         },
       });
       const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
@@ -849,6 +964,9 @@ export class JournalService {
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
+        }
+        if (AccountingMath.gt(AccountingMath.from(line.debit), 0)) {
+          await this.assertNotProtectedPayrollExpenseDebit(tx, actor.companyId, ledger);
         }
       }
 

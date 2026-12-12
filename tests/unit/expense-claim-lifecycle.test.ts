@@ -67,15 +67,19 @@ vi.mock('../../src/server/services/document-sequence.service.js', () => ({
   },
 }));
 
-vi.mock('../../src/server/services/journal.service.js', () => ({
-  JournalService: {
-    createJournal: vi.fn().mockResolvedValue({
-      id: 'mock-journal-uuid',
-      voucherNumber: 'JV-2026-00001',
-      status: 'POSTED',
-    }),
-  },
-}));
+vi.mock('../../src/server/services/journal.service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/services/journal.service.js')>();
+  return {
+    ...actual,
+    JournalService: {
+      createJournal: vi.fn().mockResolvedValue({
+        id: 'mock-journal-uuid',
+        voucherNumber: 'JV-2026-00001',
+        status: 'POSTED',
+      }),
+    },
+  };
+});
 
 describe('ExpenseClaimService - Lifecycle State Machine & Separation of Duties', () => {
   const companyId = '11111111-1111-1111-1111-111111111111';

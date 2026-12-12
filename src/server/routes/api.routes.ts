@@ -107,6 +107,8 @@ apiRouter.post('/accounting/journals/:id/post', requireAuth, requirePermission('
 apiRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), AccountingController.reverseJournal);
 
 // Contra Entry Vouchers (Internal Cash & Bank Transfers)
+apiRouter.get('/accounting/contra/eligible-ledgers', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.getEligibleLedgers);
+apiRouter.get('/contra/eligible-ledgers', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.getEligibleLedgers);
 apiRouter.get('/accounting/contra', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.list);
 apiRouter.get('/contra', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.list);
 apiRouter.get('/accounting/contra/:id', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.getById);

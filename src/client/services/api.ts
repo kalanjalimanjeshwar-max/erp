@@ -34,6 +34,7 @@ import {
   JournalEntryItem,
   CreateJournalEntryRequest,
   ContraEntryItem,
+  ContraEligibleLedgersResponse,
   CreateContraEntryRequest,
   TrialBalanceReport,
   LedgerStatementReport,
@@ -635,6 +636,8 @@ export const api = {
     ),
 
   // Contra Entries (Cash & Bank Internal Transfers)
+  getContraEligibleLedgers: () =>
+    request<ContraEligibleLedgersResponse>('/api/accounting/contra/eligible-ledgers'),
   getContraEntries: (params?: {
     status?: JournalStatus;
     fromDate?: string;

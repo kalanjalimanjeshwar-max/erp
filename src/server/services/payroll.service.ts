@@ -14,7 +14,10 @@ import { Decimal, AccountingMath } from '../accounting/decimal-math.js';
 import { PayrollCalculationService } from './payroll-calculation.service.js';
 import { UnpaidAbsenceService } from './unpaid-absence.service.js';
 import { LeaveService } from './leave.service.js';
-import { JournalService } from './journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
 import { AuditService } from './audit.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
@@ -2215,7 +2218,8 @@ export class PayrollService {
           })),
         },
         correlationId,
-        tx
+        tx,
+        createTrustedInternalJournalContext('PAYROLL')
       );
 
       createdJournalId = journal.id;

@@ -23,7 +23,9 @@ vi.mock('../../src/server/db/client.js', () => {
   const mockPrisma: any = {
     company: { findUnique: vi.fn() },
     companySetting: { findUnique: vi.fn(), upsert: vi.fn() },
-    customer: { findUnique: vi.fn() },
+    rolePermission: { findUnique: vi.fn() },
+    companyBankAccount: { findMany: vi.fn() },
+    customer: { findUnique: vi.fn(), findMany: vi.fn() },
     employee: { findUnique: vi.fn(), findFirst: vi.fn() },
     accountLedger: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     fiscalPeriod: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), count: vi.fn() },
@@ -89,6 +91,20 @@ describe('Phase 1 Second Remediation (HIGH-A, HIGH-B, HIGH-C, MEDIUM-A, MEDIUM-B
 
   beforeEach(() => {
     vi.clearAllMocks();
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.companyBankAccount.findMany as any).mockImplementation(async ({ where }: any) => {
+      if (where?.companyId !== companyId) return [];
+      return [
+        {
+          id: 'cba-bank-1',
+          ledgerId: bankLedgerId,
+          bankName: 'Operating Bank',
+          accountHolderName: 'CoreERP Test',
+          accountType: 'CURRENT',
+        },
+      ];
+    });
     (prisma.$queryRaw as any).mockResolvedValue([]);
     (prisma.$executeRawUnsafe as any).mockResolvedValue(0);
     (prisma.$transaction as any).mockImplementation(async (cb: any) =>

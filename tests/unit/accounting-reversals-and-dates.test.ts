@@ -37,6 +37,15 @@ vi.mock('../../src/server/db/client.js', () => {
     journalLine: {
       findMany: vi.fn(),
     },
+    rolePermission: {
+      findUnique: vi.fn(),
+    },
+    companyBankAccount: {
+      findMany: vi.fn(),
+    },
+    customer: {
+      findMany: vi.fn(),
+    },
     auditLog: {
       create: vi.fn(),
     },
@@ -296,6 +305,20 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useRealTimers();
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.companyBankAccount.findMany as any).mockImplementation(async ({ where }: any) => {
+      if (where?.companyId !== companyAId) return [];
+      return [
+        {
+          id: 'cba-bank-a',
+          ledgerId: 'ldr-bank-a',
+          bankName: 'Operating Bank',
+          accountHolderName: 'Alpha Corp',
+          accountType: 'CURRENT',
+        },
+      ];
+    });
     ledgers = makeLedgers();
     journals = [];
     companyTimezones = new Map([

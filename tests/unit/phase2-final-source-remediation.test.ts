@@ -3785,7 +3785,8 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           ],
         }),
         undefined,
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ source: 'PAYROLL', allowPayrollExpenseDebit: true })
       );
     });
 
@@ -3995,7 +3996,8 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           ],
         }),
         undefined,
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ source: 'EXPENSE_CLAIM', allowPayrollExpenseDebit: false })
       );
 
       // 4. AUDIT-5C: Concurrent duplicate payment (locked status === PAID) rejected with 409 without posting
@@ -4308,7 +4310,8 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           ],
         }),
         undefined,
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ source: 'EXPENSE_CLAIM', allowPayrollExpenseDebit: false })
       );
 
       // 2. PayrollService.postPeriod rejects deductions ledger mutated to ASSET under AccountLedger FOR UPDATE

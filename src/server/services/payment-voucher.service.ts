@@ -35,7 +35,10 @@ import { AuditService } from './audit.service.js';
 import { CompanyBankAccountService } from './company-bank-account.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
-import { JournalService } from './journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
 import { EncryptionService } from '../security/encryption.service.js';
 import {
   isCanonicalUuid,
@@ -2506,7 +2509,8 @@ export class PaymentVoucherService {
             lines: journalLines,
           },
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('PAYMENT_VOUCHER')
         );
 
         // 9. Conditional atomic state transition APPROVED -> POSTED

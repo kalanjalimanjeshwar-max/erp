@@ -112,7 +112,8 @@ describe('Phase 1 Workstream C: Invoice Issue Hardening & VOID Rejection', () =>
         autoPost: true,
       }),
       'corr-iss-1',
-      prisma // tx propagated!
+      prisma, // tx propagated!
+      expect.objectContaining({ source: 'BILLING', allowPayrollExpenseDebit: false })
     );
     expect(prisma.invoice.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({

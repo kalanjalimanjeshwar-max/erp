@@ -37,6 +37,15 @@ vi.mock('../../src/server/db/client.js', () => ({
       findUnique: vi.fn(),
       upsert: vi.fn(),
     },
+    rolePermission: {
+      findUnique: vi.fn(),
+    },
+    companyBankAccount: {
+      findMany: vi.fn(),
+    },
+    customer: {
+      findMany: vi.fn(),
+    },
     auditLog: {
       create: vi.fn(),
     },
@@ -138,6 +147,27 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
 
   beforeEach(() => {
     vi.clearAllMocks();
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.companyBankAccount.findMany as any).mockImplementation(async ({ where }: any) => {
+      if (where?.companyId !== companyAId) return [];
+      return [
+        {
+          id: 'cba-a-1',
+          ledgerId: bankLedgerA1.id,
+          bankName: 'JPMorgan',
+          accountHolderName: 'Company A',
+          accountType: 'CURRENT',
+        },
+        {
+          id: 'cba-a-2',
+          ledgerId: bankLedgerA2.id,
+          bankName: 'Silicon Valley Bank',
+          accountHolderName: 'Company A',
+          accountType: 'CURRENT',
+        },
+      ];
+    });
     vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockImplementation(
       async (companyId, documentType, opts) => {
         const fy = String(opts?.fiscalYear ?? '2026');
@@ -499,7 +529,7 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
           destinationLedgerId: bankLedgerA1.id,
           amount: '200.0000',
         })
-      ).rejects.toThrow(/is not an eligible Cash or Bank account for Contra transfers/);
+      ).rejects.toThrow(/is not an eligible Cash or (?:active mapped )?Bank account for Contra transfers/);
     });
 
     it('should enforce tenant isolation and reject cross-company ledgers', async () => {

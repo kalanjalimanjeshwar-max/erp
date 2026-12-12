@@ -22,7 +22,9 @@ vi.mock('../../src/server/db/client.js', () => {
   const mockPrisma: any = {
     company: { findUnique: vi.fn() },
     companySetting: { findUnique: vi.fn(), upsert: vi.fn() },
-    customer: { findUnique: vi.fn() },
+    rolePermission: { findUnique: vi.fn() },
+    companyBankAccount: { findMany: vi.fn() },
+    customer: { findUnique: vi.fn(), findMany: vi.fn() },
     accountLedger: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     fiscalPeriod: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), count: vi.fn() },
     invoice: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
@@ -69,6 +71,20 @@ describe('Phase 1 Critical Defect Remediation (CRITICAL-1..3, HIGH-1..2)', () =>
     (prisma.fiscalPeriod.findMany as any).mockResolvedValue([]);
     (prisma.fiscalPeriod.count as any).mockResolvedValue(0);
     (prisma.auditLog.create as any).mockResolvedValue({ id: 'aud-1' });
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.companyBankAccount.findMany as any).mockImplementation(async ({ where }: any) => {
+      if (where?.companyId !== companyId) return [];
+      return [
+        {
+          id: 'cba-bank-1',
+          ledgerId: bankLedgerId,
+          bankName: 'Operating Bank',
+          accountHolderName: 'CoreERP Test',
+          accountType: 'CURRENT',
+        },
+      ];
+    });
   });
 
   afterEach(() => {

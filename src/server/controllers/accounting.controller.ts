@@ -3,6 +3,7 @@ import { CoaService } from '../services/coa.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { JournalService } from '../services/journal.service.js';
 import { AccountingReportService } from '../services/accounting-report.service.js';
+import { PermissionService } from '../services/permission.service.js';
 import {
   AccountRootType,
   JournalStatus,
@@ -209,14 +210,51 @@ export class AccountingController {
   static async createJournal(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const actor = req.user!;
-      const input = req.body as CreateJournalEntryRequest;
+      const raw = (req.body || {}) as Partial<CreateJournalEntryRequest>;
 
       const idempotencyKey =
-        (req.headers['idempotency-key'] as string) || input.idempotencyKey;
+        (req.headers['idempotency-key'] as string) || raw.idempotencyKey;
+
+      const sanitizedInput: CreateJournalEntryRequest = {
+        entryDate: raw.entryDate as string,
+        fiscalPeriodId: raw.fiscalPeriodId ?? null,
+        narration: raw.narration as string,
+        reference: raw.reference ?? null,
+        idempotencyKey: idempotencyKey ?? null,
+        lines: Array.isArray(raw.lines)
+          ? raw.lines.map((line) => ({
+              ledgerId: line.ledgerId,
+              debit: line.debit,
+              credit: line.credit,
+              description: line.description ?? null,
+            }))
+          : [],
+        autoPost: Boolean(raw.autoPost),
+      };
+
+      if (sanitizedInput.autoPost) {
+        const canApprove = await PermissionService.hasPermission(
+          actor.companyId,
+          actor.role,
+          'ACCOUNTING',
+          'APPROVE'
+        );
+        if (!canApprove) {
+          res.status(403).json({
+            error: {
+              code: 'FORBIDDEN',
+              message:
+                'Forbidden: ACCOUNTING:APPROVE permission is required to auto-post journal entries.',
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+      }
 
       const journal = await JournalService.createJournal(
         actor,
-        { ...input, idempotencyKey },
+        sanitizedInput,
         req.correlationId
       );
 

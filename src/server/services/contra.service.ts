@@ -1,6 +1,9 @@
 import { prisma } from '../db/client.js';
 import {
+  AccountRootType,
   AuthUser,
+  ContraEligibleLedgerItem,
+  ContraEligibleLedgersResponse,
   ContraEntryItem,
   CreateContraEntryRequest,
   ContraTransferType,
@@ -11,6 +14,7 @@ import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { AuditService } from './audit.service.js';
 import { JournalService } from './journal.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
+import { PermissionService } from './permission.service.js';
 import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
 import { isPgUniqueViolation, runWithPgTransactionRetry } from '../db/tx-safety.js';
 
@@ -30,34 +34,231 @@ export class ContraService {
   }
 
   /**
-   * Helper to check whether an asset account is a cash or bank ledger
+   * Loads tenant-scoped authoritative Contra eligibility context:
+   * - Active same-company CompanyBankAccount.ledgerId mappings (sole authoritative source for BANK)
+   * - Same-company Customer.receivableLedgerId links (hard exclusion)
    */
-  static classifyAccountType(ledgerName: string, groupName?: string): 'CASH' | 'BANK' | 'OTHER_ASSET' {
+  private static async loadContraEligibilityContext(
+    companyId: string,
+    txClient: any = prisma
+  ): Promise<{
+    mappedBankLedgerIds: Set<string>;
+    bankAccountByLedgerId: Map<
+      string,
+      {
+        id: string;
+        bankName: string;
+        accountHolderName: string;
+        accountType: string | null;
+      }
+    >;
+    customerReceivableLedgerIds: Set<string>;
+  }> {
+    const [bankAccounts, customers] = await Promise.all([
+      typeof txClient.companyBankAccount?.findMany === 'function'
+        ? txClient.companyBankAccount.findMany({
+            where: {
+              companyId,
+              isActive: true,
+              ledgerId: { not: null },
+            },
+            select: {
+              id: true,
+              ledgerId: true,
+              bankName: true,
+              accountHolderName: true,
+              accountType: true,
+            },
+          })
+        : Promise.resolve([]),
+      typeof txClient.customer?.findMany === 'function'
+        ? txClient.customer.findMany({
+            where: {
+              companyId,
+              receivableLedgerId: { not: null },
+            },
+            select: {
+              receivableLedgerId: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const mappedBankLedgerIds = new Set<string>();
+    const bankAccountByLedgerId = new Map<
+      string,
+      {
+        id: string;
+        bankName: string;
+        accountHolderName: string;
+        accountType: string | null;
+      }
+    >();
+
+    for (const acc of bankAccounts || []) {
+      if (acc?.ledgerId) {
+        mappedBankLedgerIds.add(acc.ledgerId);
+        if (!bankAccountByLedgerId.has(acc.ledgerId)) {
+          bankAccountByLedgerId.set(acc.ledgerId, {
+            id: acc.id,
+            bankName: acc.bankName,
+            accountHolderName: acc.accountHolderName,
+            accountType: acc.accountType ?? null,
+          });
+        }
+      }
+    }
+
+    const customerReceivableLedgerIds = new Set<string>();
+    for (const c of customers || []) {
+      if (c?.receivableLedgerId) {
+        customerReceivableLedgerIds.add(c.receivableLedgerId);
+      }
+    }
+
+    return {
+      mappedBankLedgerIds,
+      bankAccountByLedgerId,
+      customerReceivableLedgerIds,
+    };
+  }
+
+  /**
+   * Strict Contra account classification:
+   * - BANK: ONLY when backed by an active, same-company CompanyBankAccount.ledgerId mapping
+   *   (and not a payment-classified/customer-receivable ledger). Unmapped bank-named ledgers
+   *   are NOT treated as BANK.
+   * - CASH: ONLY when passing strict asset exclusions and matching the approved Cash name/group
+   *   allowlist (`cash|vault|till|drawer|petty`).
+   * - Everything else returns `OTHER_ASSET` and is rejected for Contra.
+   */
+  static classifyAccountType(
+    ledgerName: string,
+    groupName?: string,
+    options?: {
+      isMappedActiveBank?: boolean;
+      paymentClassification?: string | null;
+      isCustomerReceivable?: boolean;
+    }
+  ): 'CASH' | 'BANK' | 'OTHER_ASSET' {
+    if (options?.paymentClassification != null) {
+      return 'OTHER_ASSET';
+    }
+
+    if (options?.isCustomerReceivable) {
+      return 'OTHER_ASSET';
+    }
+
     const text = `${ledgerName} ${groupName || ''}`.toLowerCase();
 
-    // Restricted asset types that can NEVER be used for Contra (Internal Transfer)
+    // Receivables / debtors can never be Contra Cash or Bank accounts
+    if (/\b(receivables?|debtors?)\b/i.test(text)) {
+      return 'OTHER_ASSET';
+    }
+
+    // Strict Bank rule: active, same-company CompanyBankAccount.ledgerId mapping ONLY
+    if (options?.isMappedActiveBank === true) {
+      return 'BANK';
+    }
+
+    // Strict restricted asset exclusions for non-bank-mapped ledgers (singular and plural forms)
     if (
-      /\b(receivable|debtor|inventory|stock|equipment|machinery|building|furniture|vehicle|asset\s*clearing|fixed\s*asset)\b/i.test(
+      /\b(inventories|inventory|stocks?|prepaids?|advances?|security\s*deposits?|deposits?|equipment|machinery|buildings?|furniture|vehicles?|asset\s*clearing|fixed\s*assets?|clearing|suspense|intangibles?|investments?|loans?|tax(?:es)?|tds|gst|vat)\b/i.test(
         text
       )
     ) {
       return 'OTHER_ASSET';
     }
 
+    // Approved Cash name/group allowlist
     if (/\b(cash|vault|till|drawer|petty)\b/i.test(text)) {
       return 'CASH';
     }
 
-    if (
-      /\b(bank|checking|savings|deposit|current account|treasury|wire|jpmorgan|chase|bofa|citi|wells|barclays|hsbc|svb)\b/i.test(
-        text
-      )
-    ) {
-      return 'BANK';
+    return 'OTHER_ASSET';
+  }
+
+  /**
+   * Returns all tenant-scoped active ASSET ledgers eligible for Contra transfers:
+   * - Strictly mapped active Bank accounts (via active same-company CompanyBankAccount.ledgerId)
+   * - Eligible active Cash ledgers (via approved Cash allowlist + strict asset exclusions)
+   */
+  static async getEligibleLedgers(companyId: string): Promise<ContraEligibleLedgersResponse> {
+    const [eligibilityCtx, activeAssetLedgers] = await Promise.all([
+      this.loadContraEligibilityContext(companyId, prisma),
+      prisma.accountLedger.findMany({
+        where: {
+          companyId,
+          isActive: true,
+          group: {
+            rootType: 'ASSET',
+          },
+        },
+        include: {
+          group: {
+            select: {
+              id: true,
+              name: true,
+              rootType: true,
+            },
+          },
+        },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      }),
+    ]);
+
+    const ledgers: ContraEligibleLedgerItem[] = [];
+    const cashLedgers: ContraEligibleLedgerItem[] = [];
+    const bankLedgers: ContraEligibleLedgerItem[] = [];
+
+    for (const ledger of activeAssetLedgers) {
+      if (!ledger.isActive || ledger.companyId !== companyId || ledger.group?.rootType !== 'ASSET') {
+        continue;
+      }
+
+      const isMappedActiveBank = eligibilityCtx.mappedBankLedgerIds.has(ledger.id);
+      const isCustomerReceivable = eligibilityCtx.customerReceivableLedgerIds.has(ledger.id);
+      const category = this.classifyAccountType(ledger.name, ledger.group?.name, {
+        isMappedActiveBank,
+        paymentClassification: ledger.paymentClassification ?? null,
+        isCustomerReceivable,
+      });
+
+      if (category === 'OTHER_ASSET') {
+        continue;
+      }
+
+      const bankMeta = isMappedActiveBank
+        ? eligibilityCtx.bankAccountByLedgerId.get(ledger.id)
+        : undefined;
+
+      const item: ContraEligibleLedgerItem = {
+        id: ledger.id,
+        code: ledger.code ?? null,
+        name: ledger.name,
+        groupId: ledger.groupId,
+        groupName: ledger.group.name,
+        rootType: ledger.group.rootType as AccountRootType,
+        category,
+        bankAccountId: bankMeta?.id ?? null,
+        bankName: bankMeta?.bankName ?? null,
+        accountHolderName: bankMeta?.accountHolderName ?? null,
+        accountType: bankMeta?.accountType ?? null,
+      };
+
+      ledgers.push(item);
+      if (category === 'CASH') {
+        cashLedgers.push(item);
+      } else {
+        bankLedgers.push(item);
+      }
     }
 
-    // Default to BANK if in liquid asset group, or allow as general cash/bank
-    return 'BANK';
+    return {
+      ledgers,
+      cashLedgers,
+      bankLedgers,
+    };
   }
 
   /**
@@ -77,7 +278,10 @@ export class ContraService {
   /**
    * Maps a database JournalEntry to ContraEntryItem
    */
-  private static mapToContraItem(j: any): ContraEntryItem {
+  private static mapToContraItem(
+    j: any,
+    mappedBankLedgerIds?: Set<string>
+  ): ContraEntryItem {
     // In a contra voucher:
     // Destination account is Debited (debit > 0)
     // Source account is Credited (credit > 0)
@@ -94,11 +298,13 @@ export class ContraService {
 
     const sourceType = this.classifyAccountType(
       sourceLedgerName,
-      creditLine?.ledger?.group?.name
+      creditLine?.ledger?.group?.name,
+      { isMappedActiveBank: mappedBankLedgerIds?.has(sourceLedgerId) }
     );
     const destType = this.classifyAccountType(
       destinationLedgerName,
-      debitLine?.ledger?.group?.name
+      debitLine?.ledger?.group?.name,
+      { isMappedActiveBank: mappedBankLedgerIds?.has(destinationLedgerId) }
     );
     const contraType = this.determineContraType(sourceType, destType);
 
@@ -191,21 +397,34 @@ export class ContraService {
       ];
     }
 
-    const entries = await prisma.journalEntry.findMany({
-      where,
-      orderBy: [{ entryDate: 'desc' }, { voucherNumber: 'desc' }],
-      include: {
-        createdByUser: { select: { fullName: true } },
-        postedByUser: { select: { fullName: true } },
-        reversedByUser: { select: { fullName: true } },
-        lines: {
-          include: { ledger: { select: { code: true, name: true } } },
-          orderBy: { lineNumber: 'asc' },
+    const [eligibilityCtx, entries] = await Promise.all([
+      this.loadContraEligibilityContext(companyId, prisma),
+      prisma.journalEntry.findMany({
+        where,
+        orderBy: [{ entryDate: 'desc' }, { voucherNumber: 'desc' }],
+        include: {
+          createdByUser: { select: { fullName: true } },
+          postedByUser: { select: { fullName: true } },
+          reversedByUser: { select: { fullName: true } },
+          lines: {
+            include: {
+              ledger: {
+                select: {
+                  code: true,
+                  name: true,
+                  group: { select: { name: true } },
+                },
+              },
+            },
+            orderBy: { lineNumber: 'asc' },
+          },
         },
-      },
-    });
+      }),
+    ]);
 
-    return entries.map((entry) => this.mapToContraItem(entry));
+    return entries.map((entry) =>
+      this.mapToContraItem(entry, eligibilityCtx.mappedBankLedgerIds)
+    );
   }
 
   /**
@@ -213,18 +432,29 @@ export class ContraService {
    */
   static async getContraEntryById(companyId: string, id: string, tx?: any): Promise<ContraEntryItem> {
     const client = (tx || prisma) as typeof prisma;
-    const j = await client.journalEntry.findUnique({
-      where: { id },
-      include: {
-        createdByUser: { select: { fullName: true } },
-        postedByUser: { select: { fullName: true } },
-        reversedByUser: { select: { fullName: true } },
-        lines: {
-          include: { ledger: { select: { code: true, name: true } } },
-          orderBy: { lineNumber: 'asc' },
+    const [eligibilityCtx, j] = await Promise.all([
+      this.loadContraEligibilityContext(companyId, client),
+      client.journalEntry.findUnique({
+        where: { id },
+        include: {
+          createdByUser: { select: { fullName: true } },
+          postedByUser: { select: { fullName: true } },
+          reversedByUser: { select: { fullName: true } },
+          lines: {
+            include: {
+              ledger: {
+                select: {
+                  code: true,
+                  name: true,
+                  group: { select: { name: true } },
+                },
+              },
+            },
+            orderBy: { lineNumber: 'asc' },
+          },
         },
-      },
-    });
+      }),
+    ]);
 
     if (!j || j.companyId !== companyId) {
       const err = new Error('Contra voucher not found in this company.');
@@ -238,7 +468,7 @@ export class ContraService {
       throw err;
     }
 
-    return this.mapToContraItem(j);
+    return this.mapToContraItem(j, eligibilityCtx.mappedBankLedgerIds);
   }
 
   private static normalizeOptionalText(value?: string | null): string | null {
@@ -265,7 +495,8 @@ export class ContraService {
       autoPost: boolean;
       reference?: string | null;
       narration?: string | null;
-    }
+    },
+    mappedBankLedgerIds?: Set<string>
   ): void {
     const isContra =
       typeof existing?.voucherNumber === 'string' && existing.voucherNumber.startsWith('CV-');
@@ -310,8 +541,12 @@ export class ContraService {
       const destName = debitLine?.ledger?.name || '';
       const destGroupName = debitLine?.ledger?.group?.name;
       const contraType = this.determineContraType(
-        this.classifyAccountType(sourceName, sourceGroupName),
-        this.classifyAccountType(destName, destGroupName)
+        this.classifyAccountType(sourceName, sourceGroupName, {
+          isMappedActiveBank: mappedBankLedgerIds?.has(creditLine?.ledgerId),
+        }),
+        this.classifyAccountType(destName, destGroupName, {
+          isMappedActiveBank: mappedBankLedgerIds?.has(debitLine?.ledgerId),
+        })
       );
       const canonicalDefaultNarration = `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceName} to ${destName}`;
       sameNarration = existingNarration === canonicalDefaultNarration;
@@ -348,6 +583,25 @@ export class ContraService {
   ): Promise<ContraEntryItem> {
     const idempotencyKey =
       typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+    const shouldAutoPost = Boolean(input.autoPost);
+
+    // 0. Enforce ACCOUNTING:APPROVE for manual Contra auto-post attempts
+    if (shouldAutoPost) {
+      const canApprove = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'ACCOUNTING',
+        'APPROVE'
+      );
+      if (!canApprove) {
+        const err = new Error(
+          'Forbidden: ACCOUNTING:APPROVE permission is required to auto-post contra entries.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 403;
+        (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+        throw err;
+      }
+    }
 
     // 1. Validate accounts are different (pure input checks before DB transaction)
     if (!input.sourceLedgerId || !input.destinationLedgerId) {
@@ -376,7 +630,6 @@ export class ContraService {
     const entryDateStr = parsedEntryDate.dateStr;
 
     const actorUserId = actor.id || actor.userId;
-    const shouldAutoPost = Boolean(input.autoPost);
     const now = new Date();
     const amountStr = AccountingMath.format(transferAmount);
 
@@ -411,6 +664,8 @@ export class ContraService {
 
     // 4. Atomic Double-Entry Transaction (idempotency check + ledger validation + sequence + insert)
     const executeTx = async (tx: any) => {
+      const eligibilityCtx = await this.loadContraEligibilityContext(actor.companyId, tx);
+
       // 4a. Idempotency check INSIDE the transaction with strict payload verification
       if (idempotencyKey) {
         const existing = await tx.journalEntry.findUnique({
@@ -446,12 +701,16 @@ export class ContraService {
             input.fiscalPeriodId,
             tx
           );
-          this.assertContraIdempotentPayloadMatches(existing, {
-            ...expectedIdempotentPayload,
-            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
-            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
-          });
-          return existing;
+          this.assertContraIdempotentPayloadMatches(
+            existing,
+            {
+              ...expectedIdempotentPayload,
+              fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+              ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+            },
+            eligibilityCtx.mappedBankLedgerIds
+          );
+          return { journal: existing, mappedBankLedgerIds: eligibilityCtx.mappedBankLedgerIds };
         }
       }
 
@@ -512,13 +771,21 @@ export class ContraService {
         throw err;
       }
 
-      // 4d. Verify not a non-cash/bank asset (e.g. Accounts Receivable, Inventory, Fixed Assets)
-      const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name);
-      const destType = this.classifyAccountType(destLedger.name, destLedger.group.name);
+      // 4d. Strict eligibility verification: Cash (allowlist + exclusions) or active mapped Bank only
+      const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name, {
+        isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(sourceLedger.id),
+        paymentClassification: sourceLedger.paymentClassification ?? null,
+        isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(sourceLedger.id),
+      });
+      const destType = this.classifyAccountType(destLedger.name, destLedger.group.name, {
+        isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(destLedger.id),
+        paymentClassification: destLedger.paymentClassification ?? null,
+        isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(destLedger.id),
+      });
 
       if (sourceType === 'OTHER_ASSET') {
         const err = new Error(
-          `Source account "${sourceLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+          `Source account "${sourceLedger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
         );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
@@ -526,7 +793,7 @@ export class ContraService {
 
       if (destType === 'OTHER_ASSET') {
         const err = new Error(
-          `Destination account "${destLedger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+          `Destination account "${destLedger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
         );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
@@ -609,19 +876,19 @@ export class ContraService {
         tx
       );
 
-      return journal;
+      return { journal, mappedBankLedgerIds: eligibilityCtx.mappedBankLedgerIds };
     };
 
     if (txClient) {
-      const createdJournal = await executeTx(txClient);
-      return this.mapToContraItem(createdJournal);
+      const result = await executeTx(txClient);
+      return this.mapToContraItem(result.journal, result.mappedBankLedgerIds);
     }
 
     try {
-      const createdJournal = await runWithPgTransactionRetry(() =>
+      const result = await runWithPgTransactionRetry(() =>
         prisma.$transaction(executeTx)
       );
-      return this.mapToContraItem(createdJournal);
+      return this.mapToContraItem(result.journal, result.mappedBankLedgerIds);
     } catch (err: any) {
       if (isPgUniqueViolation(err) && idempotencyKey) {
         const existing = await prisma.journalEntry.findUnique({
@@ -634,18 +901,25 @@ export class ContraService {
           include: contraInclude,
         });
         if (existing) {
-          const canonicalPeriod = await JournalService.resolveCanonicalFiscalPeriodIdForReplay(
-            actor.companyId,
-            entryDate,
-            input.fiscalPeriodId,
-            prisma
+          const [eligibilityCtx, canonicalPeriod] = await Promise.all([
+            this.loadContraEligibilityContext(actor.companyId, prisma),
+            JournalService.resolveCanonicalFiscalPeriodIdForReplay(
+              actor.companyId,
+              entryDate,
+              input.fiscalPeriodId,
+              prisma
+            ),
+          ]);
+          this.assertContraIdempotentPayloadMatches(
+            existing,
+            {
+              ...expectedIdempotentPayload,
+              fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
+              ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
+            },
+            eligibilityCtx.mappedBankLedgerIds
           );
-          this.assertContraIdempotentPayloadMatches(existing, {
-            ...expectedIdempotentPayload,
-            fiscalPeriodId: canonicalPeriod.fiscalPeriodId,
-            ambiguousFiscalPeriod: canonicalPeriod.ambiguous,
-          });
-          return this.mapToContraItem(existing);
+          return this.mapToContraItem(existing, eligibilityCtx.mappedBankLedgerIds);
         }
       }
       throw err;
@@ -735,15 +1009,18 @@ export class ContraService {
         throw err;
       }
 
-      // Revalidate referenced ledgers belong to this company, remain ACTIVE, and remain eligible Cash/Bank ASSET accounts
+      // Revalidate referenced ledgers belong to this company, remain ACTIVE, and remain eligible Cash or active mapped Bank ASSET accounts
       const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
-      const ledgers = await tx.accountLedger.findMany({
-        where: {
-          id: { in: uniqueLedgerIds },
-          companyId: actor.companyId,
-        },
-        include: { group: true },
-      });
+      const [eligibilityCtx, ledgers] = await Promise.all([
+        this.loadContraEligibilityContext(actor.companyId, tx),
+        tx.accountLedger.findMany({
+          where: {
+            id: { in: uniqueLedgerIds },
+            companyId: actor.companyId,
+          },
+          include: { group: true },
+        }),
+      ]);
       const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
 
       for (const line of journal.lines) {
@@ -769,10 +1046,14 @@ export class ContraService {
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
         }
-        const acctType = this.classifyAccountType(ledger.name, ledger.group?.name);
+        const acctType = this.classifyAccountType(ledger.name, ledger.group?.name, {
+          isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(ledger.id),
+          paymentClassification: ledger.paymentClassification ?? null,
+          isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(ledger.id),
+        });
         if (acctType === 'OTHER_ASSET') {
           const err = new Error(
-            `Account "${ledger.name}" is not an eligible Cash or Bank account for Contra transfers.`
+            `Account "${ledger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
@@ -975,7 +1256,15 @@ export class ContraService {
           postedByUser: { select: { fullName: true } },
           reversedByUser: { select: { fullName: true } },
           lines: {
-            include: { ledger: { select: { code: true, name: true } } },
+            include: {
+              ledger: {
+                select: {
+                  code: true,
+                  name: true,
+                  group: { select: { name: true } },
+                },
+              },
+            },
             orderBy: { lineNumber: 'asc' },
           },
         },
@@ -1000,11 +1289,14 @@ export class ContraService {
         tx
       );
 
-      const originalItem = await this.getContraEntryById(actor.companyId, original.id, tx);
+      const [eligibilityCtx, originalItem] = await Promise.all([
+        this.loadContraEligibilityContext(actor.companyId, tx),
+        this.getContraEntryById(actor.companyId, original.id, tx),
+      ]);
 
       return {
         original: originalItem,
-        reversal: this.mapToContraItem(reversalJournal),
+        reversal: this.mapToContraItem(reversalJournal, eligibilityCtx.mappedBankLedgerIds),
       };
       })
     );
