@@ -3,7 +3,10 @@ import { PaymentVoucherService } from '../../src/server/services/payment-voucher
 import { PaymentVoucherController } from '../../src/server/controllers/payment-voucher.controller.js';
 import { CoaService } from '../../src/server/services/coa.service.js';
 import { PermissionService } from '../../src/server/services/permission.service.js';
-import { JournalService } from '../../src/server/services/journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from '../../src/server/services/journal.service.js';
 import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
 import { CompanyBankAccountService } from '../../src/server/services/company-bank-account.service.js';
 import { CompanyService } from '../../src/server/services/company.service.js';
@@ -484,6 +487,10 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     (prisma as any).expenseClaim = txMock.expenseClaim;
     (prisma as any).paymentVoucher = txMock.paymentVoucher;
     (prisma as any).payslip = { findMany: vi.fn(async () => []) };
+    (prisma as any).rolePermission = {
+      findMany: vi.fn(async () => []),
+      findUnique: vi.fn(async () => null),
+    };
 
     vi.spyOn(JournalService, 'validateFiscalPeriodForDate').mockResolvedValue(FISCAL_PERIOD_ID);
     vi.spyOn(CompanyBankAccountService, 'validateBankLedgerMapping').mockImplementation(
@@ -862,7 +869,8 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       JOURNAL_ID,
       expect.stringContaining('Duplicate cheque issued'),
       undefined,
-      txMock
+      txMock,
+      createTrustedInternalJournalContext('PAYMENT_VOUCHER')
     );
 
     await expect(
@@ -951,7 +959,10 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     );
 
     // RBAC defaults for PAYMENT_VOUCHER
-    (prisma as any).rolePermission = { findMany: vi.fn(async () => []) };
+    (prisma as any).rolePermission = {
+      findMany: vi.fn(async () => []),
+      findUnique: vi.fn(async () => null),
+    };
     const adminPerms = await PermissionService.getEffectivePermissionsForRole(COMPANY_A, 'ADMIN');
     const empPerms = await PermissionService.getEffectivePermissionsForRole(COMPANY_A, 'EMPLOYEE');
     const vicePerms = await PermissionService.getEffectivePermissionsForRole(COMPANY_A, 'VICE_ADMIN');

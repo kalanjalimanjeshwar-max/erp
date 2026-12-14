@@ -939,6 +939,22 @@ export class ContraService {
   ): Promise<ContraEntryItem> {
     const actorUserId = actor.id || actor.userId;
 
+    // Enforce ACCOUNTING:APPROVE at service boundary (fail-closed)
+    const canApprove = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'APPROVE'
+    );
+    if (!canApprove) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:APPROVE permission is required to post contra entries.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const executeTx = async (tx: any): Promise<ContraEntryItem> => {
       const now = new Date();
       await JournalService.lockJournalRowForUpdate(tx, actor.companyId, id);
@@ -1131,6 +1147,23 @@ export class ContraService {
     correlationId?: string
   ): Promise<{ original: ContraEntryItem; reversal: ContraEntryItem }> {
     const actorUserId = actor.id || actor.userId;
+
+    // Enforce ACCOUNTING:APPROVE at service boundary (fail-closed)
+    const canApprove = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'APPROVE'
+    );
+    if (!canApprove) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:APPROVE permission is required to reverse contra entries.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const now = new Date();
 
     return runWithPgTransactionRetry(() =>

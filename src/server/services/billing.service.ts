@@ -1142,7 +1142,8 @@ export class BillingService {
           invoice.journalEntryId,
           `Invoice ${invoice.invoiceNumber} voided: ${trimmedReason}`,
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('BILLING')
         );
       }
 

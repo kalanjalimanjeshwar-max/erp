@@ -873,6 +873,22 @@ export class JournalService {
   ): Promise<JournalEntryItem> {
     const actorUserId = actor.id || actor.userId;
 
+    // Enforce ACCOUNTING:APPROVE at service boundary (fail-closed)
+    const canApprove = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'APPROVE'
+    );
+    if (!canApprove) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:APPROVE permission is required to post journal entries.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const executeTx = async (tx: any): Promise<JournalEntryItem> => {
       const now = new Date();
       // 1. Lock the target journal row to serialize concurrent post attempts
@@ -1057,9 +1073,31 @@ export class JournalService {
     journalId: string,
     reason: string,
     correlationId?: string,
-    txClient?: any
+    txClient?: any,
+    internalContext?: TrustedInternalJournalContext
   ): Promise<{ original: JournalEntryItem; reversal: JournalEntryItem }> {
     const actorUserId = actor.id || actor.userId;
+    const verifiedInternalContext = this.verifyTrustedInternalContext(internalContext);
+
+    // Enforce ACCOUNTING:APPROVE for user-initiated journal reversals (fail-closed).
+    // Only genuinely Symbol-verified internal subledger callers may bypass ACCOUNTING:APPROVE.
+    if (!verifiedInternalContext) {
+      const canApprove = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'ACCOUNTING',
+        'APPROVE'
+      );
+      if (!canApprove) {
+        const err = new Error(
+          'Forbidden: ACCOUNTING:APPROVE permission is required to reverse journal entries.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 403;
+        (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+        throw err;
+      }
+    }
+
     const now = new Date();
 
     const executeTx = async (tx: any): Promise<{ original: JournalEntryItem; reversal: JournalEntryItem }> => {
@@ -1098,10 +1136,10 @@ export class JournalService {
         throw err;
       }
 
-      // 1b. HIGH-4 & AUDIT-HIGH-1: Block direct reversal of subledger-owned and Contra journals
-      //     when invoked outside an owning module's workflow transaction
-      //     (e.g. POST /api/accounting/journals/:id/reverse).
-      if (!txClient) {
+      // 1b. HIGH-4, AUDIT-HIGH-1 & M-01B: Block direct reversal of subledger-owned and Contra
+      //     journals unless invoked with a Symbol-verified TrustedInternalJournalContext
+      //     (mere presence of txClient is never treated as trusted internal authorization).
+      if (!verifiedInternalContext) {
         const throwSubledgerReversalError = (moduleLabel: string, refLabel: string, workflowHint: string): never => {
           const err = new Error(
             `Journal ${original.voucherNumber} is owned by ${moduleLabel} (${refLabel}) and cannot be reversed directly. ${workflowHint}`

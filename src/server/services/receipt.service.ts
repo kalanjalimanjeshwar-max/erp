@@ -838,7 +838,8 @@ export class ReceiptService {
           receipt.journalEntryId,
           `Customer receipt ${receipt.receiptNumber} voided: ${trimmedReason}`,
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('RECEIPT')
         );
       }
 

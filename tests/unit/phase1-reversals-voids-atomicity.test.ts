@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { prisma } from '../../src/server/db/client.js';
-import { JournalService } from '../../src/server/services/journal.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from '../../src/server/services/journal.service.js';
 import { ReceiptService } from '../../src/server/services/receipt.service.js';
 import { BillingService } from '../../src/server/services/billing.service.js';
 import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
@@ -41,6 +44,9 @@ vi.mock('../../src/server/db/client.js', () => {
     },
     auditLog: {
       create: vi.fn(),
+    },
+    rolePermission: {
+      findUnique: vi.fn(),
     },
     $queryRaw: vi.fn(),
     $transaction: vi.fn(async (cb: any) => (typeof cb === 'function' ? cb(mockPrisma) : cb)),
@@ -119,6 +125,7 @@ describe('Phase 1 Workstream D: Journal Reversal & Receipt/Invoice Void Atomicit
     (prisma.fiscalPeriod.findMany as any).mockResolvedValue([]);
     (prisma.fiscalPeriod.count as any).mockResolvedValue(0);
     (prisma.auditLog.create as any).mockResolvedValue({ id: 'aud-1' });
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
     vi.spyOn(BrandingAssetService, 'getDocumentSnapshot').mockResolvedValue(null as any);
     vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockResolvedValue({
       formattedNumber: 'JV-2026-00011',
@@ -171,7 +178,8 @@ describe('Phase 1 Workstream D: Journal Reversal & Receipt/Invoice Void Atomicit
         journalId,
         'Voided receipt',
         'corr-rev-1',
-        customTx
+        customTx,
+        createTrustedInternalJournalContext('RECEIPT')
       );
 
       // Must NOT start a nested prisma.$transaction when txClient is supplied
@@ -314,13 +322,14 @@ describe('Phase 1 Workstream D: Journal Reversal & Receipt/Invoice Void Atomicit
       expect(result.status).toBe('VOID');
       // 1 receipt lock + 2 invoice locks = 3 FOR UPDATE queries
       expect(prisma.$queryRaw).toHaveBeenCalledTimes(3);
-      // JournalService.reverseJournal MUST receive tx as 5th argument
+      // JournalService.reverseJournal MUST receive tx as 5th argument and trusted internal context as 6th
       expect(reverseSpy).toHaveBeenCalledWith(
         actor,
         journalId,
         expect.stringContaining('REC-2026-00001'),
         'corr-void-r1',
-        prisma
+        prisma,
+        createTrustedInternalJournalContext('RECEIPT')
       );
       // Invoice A restored to ISSUED (0 paid, 300 due); Invoice B restored to PARTIALLY_PAID (300 paid, 700 due)
       expect(prisma.invoice.update).toHaveBeenCalledWith(
@@ -410,7 +419,8 @@ describe('Phase 1 Workstream D: Journal Reversal & Receipt/Invoice Void Atomicit
         journalId,
         expect.stringContaining('INV-2026-00001'),
         'corr-void-i1',
-        prisma
+        prisma,
+        createTrustedInternalJournalContext('BILLING')
       );
       expect(auditSpy).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'INVOICE_VOID', entityId: invoiceIdA }),

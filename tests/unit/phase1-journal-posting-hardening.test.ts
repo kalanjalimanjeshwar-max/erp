@@ -28,6 +28,9 @@ vi.mock('../../src/server/db/client.js', () => {
     auditLog: {
       create: vi.fn(),
     },
+    rolePermission: {
+      findUnique: vi.fn(),
+    },
     $queryRaw: vi.fn(),
     $transaction: vi.fn(async (cb: any) => (typeof cb === 'function' ? cb(mockPrisma) : cb)),
   };
@@ -106,6 +109,7 @@ describe('Phase 1 Workstream A & G-core: Journal/Contra Posting Hardening, Fisca
     (prisma.fiscalPeriod.findUnique as any).mockResolvedValue(null);
     (prisma.fiscalPeriod.count as any).mockResolvedValue(0);
     (prisma.auditLog.create as any).mockResolvedValue({ id: 'audit-1' });
+    (prisma.rolePermission.findUnique as any).mockResolvedValue(null);
     (prisma.accountLedger.findMany as any).mockResolvedValue([
       {
         id: ledgerCashId,

@@ -106,7 +106,7 @@ apiRouter.get('/accounting/journals', requireAuth, requirePermission('ACCOUNTING
 apiRouter.post('/accounting/journals', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), AccountingController.createJournal);
 apiRouter.get('/accounting/journals/:id', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getJournal);
 apiRouter.post('/accounting/journals/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), AccountingController.postJournal);
-apiRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), AccountingController.reverseJournal);
+apiRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), AccountingController.reverseJournal);
 
 // Contra Entry Vouchers (Internal Cash & Bank Transfers)
 apiRouter.get('/accounting/contra/eligible-ledgers', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.getEligibleLedgers);
@@ -119,8 +119,8 @@ apiRouter.post('/accounting/contra', requireAuth, requirePermission('ACCOUNTING'
 apiRouter.post('/contra', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), ContraController.create);
 apiRouter.post('/accounting/contra/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.post);
 apiRouter.post('/contra/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.post);
-apiRouter.post('/accounting/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), ContraController.reverse);
-apiRouter.post('/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), ContraController.reverse);
+apiRouter.post('/accounting/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);
+apiRouter.post('/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);
 
 // Accounting Reports & Opening Balances
 apiRouter.get('/accounting/opening-balances/validate', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.validateOpeningBalances);

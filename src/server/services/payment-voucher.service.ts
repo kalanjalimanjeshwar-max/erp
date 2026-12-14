@@ -2631,7 +2631,8 @@ export class PaymentVoucherService {
           voucher.journalEntryId,
           `Payment Voucher ${voucher.voucherNumber} Reversal: ${trimmedReason}`,
           correlationId,
-          tx
+          tx,
+          createTrustedInternalJournalContext('PAYMENT_VOUCHER')
         );
 
         const updated = await tx.paymentVoucher.updateMany({
