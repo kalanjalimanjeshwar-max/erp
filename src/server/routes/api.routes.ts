@@ -60,6 +60,8 @@ apiRouter.get('/company/profile', requireAuth, requirePermission('COMPANY', 'VIE
 apiRouter.patch('/company/profile', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateProfile);
 apiRouter.get('/company/print-settings', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getPrintSettings);
 apiRouter.put('/company/print-settings', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updatePrintSettings);
+apiRouter.get('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getDefaultEmployeeLedgerGroup);
+apiRouter.put('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateDefaultEmployeeLedgerGroup);
 apiRouter.get('/company/change-requests', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.listChangeRequests);
 apiRouter.post('/company/change-requests/:id/approve', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.approveChangeRequest);
 apiRouter.post('/company/change-requests/:id/reject', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.rejectChangeRequest);

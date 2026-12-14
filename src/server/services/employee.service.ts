@@ -19,7 +19,12 @@ import {
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
 import { BiometricMappingService } from './biometric-mapping.service.js';
-import { CompanyService } from './company.service.js';
+import { CoaService } from './coa.service.js';
+import {
+  CompanyService,
+  DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+  selectDefaultEmployeeLiabilityGroup,
+} from './company.service.js';
 import { PermissionService } from './permission.service.js';
 import { PunchReconciliationService } from './punch-reconciliation.service.js';
 import {
@@ -513,89 +518,227 @@ export class EmployeeService {
       throw err;
     }
 
-    // Single database transaction
-    const created = await prisma.$transaction(async (tx) => {
-      const emp = await tx.employee.create({
-        data: {
-          companyId: actor.companyId,
-          employeeCode: trimmedCode,
-          fullName: trimmedName,
-          email: input.email?.trim() || null,
-          phone: input.phone?.trim() || null,
-          address: input.address?.trim() || null,
-          photoUrl,
-          dateOfBirth: birthDate,
-          dateOfJoining: joiningDate,
-          departmentId: input.departmentId || null,
-          designationId: input.designationId || null,
-          shiftId: shiftIdToAssign,
-          ...(dailyWorkingHoursToAssign !== null ? { dailyWorkingHours: dailyWorkingHoursToAssign } : {}),
-          ...(monthlyLeaveAllowanceToAssign !== null ? { monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign } : {}),
-          employmentType: input.employmentType || 'FULL_TIME',
-          status: initialStatus,
-          notes: input.notes?.trim() || null,
-          biometricDeviceId: input.biometricDeviceId?.trim() || null,
-        },
-      });
+    // Validate Employee Main Ledger naming/code column limits upfront (VarChar(32) & VarChar(128))
+    const plannedLedgerName = `${trimmedName} (${trimmedCode})`;
+    const plannedLedgerCode = `EMP-${trimmedCode}`;
+    if (plannedLedgerCode.length > 32) {
+      const err = new Error(
+        `Employee code '${trimmedCode}' produces ledger code '${plannedLedgerCode}' exceeding the 32-character limit.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CODE_TOO_LONG';
+      throw err;
+    }
+    if (plannedLedgerName.length > 128) {
+      const err = new Error(
+        `Employee full name and code produce ledger name exceeding the 128-character limit.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NAME_TOO_LONG';
+      throw err;
+    }
 
-      await WorkPolicyService.createInitialRevisionTx(tx, {
-        companyId: actor.companyId,
-        employeeId: emp.id,
-        dateOfJoining: joiningDate,
-        ...(policyEffectiveFromDate !== undefined ? { effectiveFrom: policyEffectiveFromDate } : {}),
-        shiftId: shiftIdToAssign,
-        dailyWorkingHours: dailyWorkingHoursToAssign,
-        monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign,
-        createdByUserId: actor.userId || actor.id,
-      });
-
-      if (initialSalaryDecimal) {
-        await tx.salaryRevision.create({
+    // Single atomic database transaction:
+    // Employee + Initial Work Policy + Optional Initial Salary + Optional Biometric Mappings
+    // + Employee Main Ledger (LIABILITY / EMPLOYEE_PAYABLE / openingBalance=0 / CREDIT)
+    // + Employee.ledgerId binding + Transactional Audit Logs
+    // CRITICAL: Creates ZERO JournalEntry and ZERO JournalLine records.
+    let created: any;
+    try {
+      created = await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx) => {
+          const emp = await tx.employee.create({
           data: {
             companyId: actor.companyId,
-            employeeId: emp.id,
-            fixedSalary: initialSalaryDecimal,
-            effectiveFrom: joiningDate,
-            effectiveTo: null,
-            revisionReason: 'Initial salary upon joining',
-            notes: 'Established on employee creation',
-            createdByUserId: actor.userId || actor.id,
+            employeeCode: trimmedCode,
+            fullName: trimmedName,
+            email: input.email?.trim() || null,
+            phone: input.phone?.trim() || null,
+            address: input.address?.trim() || null,
+            photoUrl,
+            dateOfBirth: birthDate,
+            dateOfJoining: joiningDate,
+            departmentId: input.departmentId || null,
+            designationId: input.designationId || null,
+            shiftId: shiftIdToAssign,
+            ...(dailyWorkingHoursToAssign !== null ? { dailyWorkingHours: dailyWorkingHoursToAssign } : {}),
+            ...(monthlyLeaveAllowanceToAssign !== null ? { monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign } : {}),
+            employmentType: input.employmentType || 'FULL_TIME',
+            status: initialStatus,
+            notes: input.notes?.trim() || null,
+            biometricDeviceId: input.biometricDeviceId?.trim() || null,
           },
         });
-      }
 
-      if (Array.isArray(input.biometricMappings) && input.biometricMappings.length > 0) {
-        await BiometricMappingService.replaceEmployeeMappings(
-          actor,
-          emp.id,
-          input.biometricMappings,
+        await WorkPolicyService.createInitialRevisionTx(tx, {
+          companyId: actor.companyId,
+          employeeId: emp.id,
+          dateOfJoining: joiningDate,
+          ...(policyEffectiveFromDate !== undefined ? { effectiveFrom: policyEffectiveFromDate } : {}),
+          shiftId: shiftIdToAssign,
+          dailyWorkingHours: dailyWorkingHoursToAssign,
+          monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign,
+          createdByUserId: actor.userId || actor.id,
+        });
+
+        if (initialSalaryDecimal) {
+          await tx.salaryRevision.create({
+            data: {
+              companyId: actor.companyId,
+              employeeId: emp.id,
+              fixedSalary: initialSalaryDecimal,
+              effectiveFrom: joiningDate,
+              effectiveTo: null,
+              revisionReason: 'Initial salary upon joining',
+              notes: 'Established on employee creation',
+              createdByUserId: actor.userId || actor.id,
+            },
+          });
+        }
+
+        if (Array.isArray(input.biometricMappings) && input.biometricMappings.length > 0) {
+          await BiometricMappingService.replaceEmployeeMappings(
+            actor,
+            emp.id,
+            input.biometricMappings,
+            {
+              tx,
+              correlationId,
+              skipAudit: true,
+              syncEmployeeBiometricField: true,
+            }
+          );
+        }
+
+        const provisioned = await this.provisionEmployeeMainLedgerTx(tx, {
+          companyId: actor.companyId,
+          employee: {
+            id: emp.id,
+            employeeCode: emp.employeeCode,
+            fullName: emp.fullName,
+            ledgerId: emp.ledgerId ?? null,
+          },
+          actorUserId: actor.userId || actor.id,
+          correlationId,
+          operation: 'REGISTRATION',
+        });
+
+        await AuditService.log(
           {
-            tx,
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'EMPLOYEE_MAIN_LEDGER_CREATED',
+            entity: 'AccountLedger',
+            entityId: provisioned.ledger.id,
             correlationId,
-            skipAudit: true,
-            syncEmployeeBiometricField: true,
-          }
+            details: {
+              operation: 'EMPLOYEE_REGISTRATION',
+              employeeId: emp.id,
+              employeeCode: emp.employeeCode,
+              fullName: emp.fullName,
+              ledgerId: provisioned.ledger.id,
+              ledgerCode: provisioned.ledger.code,
+              ledgerName: provisioned.ledger.name,
+              ledgerGroupId: provisioned.group.id,
+              ledgerGroupCode: provisioned.group.code,
+              ledgerGroupName: provisioned.group.name,
+              ledgerGroupSource: provisioned.groupSource,
+              rootType: provisioned.group.rootType,
+              paymentClassification: 'EMPLOYEE_PAYABLE',
+              openingBalance: '0.0000',
+              openingBalanceType: provisioned.ledger.openingBalanceType,
+            },
+          },
+          tx
         );
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'EMPLOYEE_CREATE',
+            entity: 'Employee',
+            entityId: emp.id,
+            correlationId,
+            details: {
+              operation: 'EMPLOYEE_REGISTRATION',
+              employeeCode: emp.employeeCode,
+              fullName: emp.fullName,
+              status: emp.status,
+              hasInitialSalary: !!initialSalaryDecimal,
+              biometricMappingsCount: Array.isArray(input.biometricMappings) ? input.biometricMappings.length : 0,
+              ledgerId: provisioned.ledger.id,
+              ledgerCode: provisioned.ledger.code,
+              ledgerName: provisioned.ledger.name,
+              ledgerGroupId: provisioned.group.id,
+              ledgerGroupName: provisioned.group.name,
+              paymentClassification: 'EMPLOYEE_PAYABLE',
+            },
+          },
+          tx
+        );
+
+        return {
+          ...emp,
+          ledgerId: provisioned.ledger.id,
+        };
+      })
+      );
+    } catch (err: any) {
+      if (isRetryablePgTransactionError(err)) {
+        const conflictErr = new Error(
+          'A concurrent transaction conflicted during employee registration. Please refresh and retry.'
+        );
+        (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (conflictErr as { statusCode?: number; code?: string }).code =
+          'CONCURRENT_TRANSACTION_CONFLICT';
+        throw conflictErr;
       }
-
-      return emp;
-    });
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId || actor.id,
-      action: 'EMPLOYEE_CREATE',
-      entity: 'Employee',
-      entityId: created.id,
-      correlationId,
-      details: {
-        employeeCode: created.employeeCode,
-        fullName: created.fullName,
-        status: created.status,
-        hasInitialSalary: !!initialSalaryDecimal,
-        biometricMappingsCount: Array.isArray(input.biometricMappings) ? input.biometricMappings.length : 0,
-      },
-    });
+      if (isPgUniqueViolation(err)) {
+        const targetMeta = Array.isArray(err?.meta?.target)
+          ? err.meta.target.join(',').toLowerCase()
+          : String(err?.meta?.target || err?.message || '').toLowerCase();
+        if (targetMeta.includes('employeecode')) {
+          const dupErr = new Error(
+            `Employee code '${trimmedCode}' already exists in this company.`
+          );
+          (dupErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (dupErr as { statusCode?: number; code?: string }).code = 'DUPLICATE_EMPLOYEE_CODE';
+          throw dupErr;
+        }
+        if (targetMeta.includes('code')) {
+          const codeErr = new Error(
+            `Cannot create Employee Main Ledger: ledger code "${plannedLedgerCode}" is already in use in this company.`
+          );
+          (codeErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (codeErr as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CODE_CONFLICT';
+          throw codeErr;
+        }
+        if (targetMeta.includes('name')) {
+          const nameErr = new Error(
+            `Cannot create Employee Main Ledger: ledger name "${plannedLedgerName}" is already in use in this company.`
+          );
+          (nameErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (nameErr as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NAME_CONFLICT';
+          throw nameErr;
+        }
+        if (targetMeta.includes('employeeid') || targetMeta.includes('ledgerid')) {
+          const linkErr = new Error(
+            'Employee Main Ledger uniqueness conflict detected during registration. Please refresh and retry.'
+          );
+          (linkErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (linkErr as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_LINK_CONFLICT';
+          throw linkErr;
+        }
+        const conflictErr = new Error(
+          'A unique constraint conflict occurred during employee registration. Please refresh and retry.'
+        );
+        (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+        (conflictErr as { statusCode?: number; code?: string }).code = 'EMPLOYEE_REGISTRATION_CONFLICT';
+        throw conflictErr;
+      }
+      throw err;
+    }
 
     const employeeItem = await this.getEmployeeById(actor.companyId, created.id);
 
@@ -1179,30 +1322,525 @@ export class EmployeeService {
     name: string;
     rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
   } | null {
-    const employeePayrollGroupPattern =
-      /\b(?:employee(?:s)?|payroll|staff|salar(?:y|ies)|wages?)\b/i;
-    const excludedLiabilityGroupPattern =
-      /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|statutory|loan(?:s)?|borrowing(?:s)?|mortgage|deferred|unearned|deposit(?:s)?|customer)\b/i;
+    return selectDefaultEmployeeLiabilityGroup(candidates, companyId);
+  }
 
-    const sortedValid = (candidates || [])
-      .filter(
-        (g) =>
-          g &&
-          g.rootType === 'LIABILITY' &&
-          (g.companyId === undefined || g.companyId === companyId)
-      )
-      .sort((a, b) => {
-        const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
-        if (codeCmp !== 0) return codeCmp;
-        return String(a.name || '').localeCompare(String(b.name || ''));
+  /**
+   * Resolves the company-scoped Default Employee Ledger Group (Approved Option A):
+   * - If `options.explicitGroupId` is supplied (manual link override), validates same-company + LIABILITY.
+   * - Step 1: Checks CompanySetting `DEFAULT_EMPLOYEE_LEDGER_GROUP_ID`. If present, validates
+   *   same-company ownership + `rootType === 'LIABILITY'`. Fails closed if invalid/missing/cross-company/non-LIABILITY.
+   * - Step 2: If no explicit setting exists, initializes standard COA groups if company has 0 groups,
+   *   then selects `2100 — Employees & Payroll` (or deterministic Employee/Payroll LIABILITY group).
+   *   Fails closed with `400 MISSING_LIABILITY_GROUP` if no qualifying LIABILITY group exists.
+   */
+  static async resolveDefaultEmployeeLedgerGroupTx(
+    tx: any,
+    companyId: string,
+    options?: { explicitGroupId?: string | null }
+  ): Promise<{
+    group: {
+      id: string;
+      companyId: string;
+      code: string;
+      name: string;
+      rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+    };
+    source: 'EXPLICIT_OVERRIDE' | 'EXPLICIT_SETTING' | 'DEFAULT_FALLBACK';
+  }> {
+    const groupDelegate =
+      typeof tx?.accountGroup?.findMany === 'function' ||
+      typeof tx?.accountGroup?.findUnique === 'function' ||
+      typeof tx?.accountGroup?.findFirst === 'function'
+        ? tx.accountGroup
+        : prisma.accountGroup;
+
+    const lookupGroupByIdScoped = async (groupId: string) => {
+      if (typeof groupDelegate?.findFirst === 'function') {
+        return groupDelegate.findFirst({
+          where: { id: groupId, companyId },
+        });
+      }
+      if (typeof groupDelegate?.findUnique === 'function') {
+        return groupDelegate.findUnique({
+          where: { id: groupId },
+        });
+      }
+      return null;
+    };
+
+    const explicitOverrideId =
+      typeof options?.explicitGroupId === 'string' ? options.explicitGroupId.trim() : '';
+
+    if (explicitOverrideId) {
+      const group = await lookupGroupByIdScoped(explicitOverrideId);
+      if (!group || group.companyId !== companyId) {
+        const err = new Error('Target account group not found in this company.');
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+      if (group.rootType !== 'LIABILITY') {
+        const err = new Error(
+          `Employee payable ledger must belong to a LIABILITY account group (found ${group.rootType}).`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+      return { group, source: 'EXPLICIT_OVERRIDE' };
+    }
+
+    // Step 1: Explicit CompanySetting DEFAULT_EMPLOYEE_LEDGER_GROUP_ID
+    let configuredGroupId: string | null = null;
+    if (typeof tx?.companySetting?.findUnique === 'function') {
+      const setting = await tx.companySetting.findUnique({
+        where: {
+          companyId_key: {
+            companyId,
+            key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+          },
+        },
+        select: { value: true },
       });
+      if (setting?.value !== undefined && setting?.value !== null) {
+        const trimmed = String(setting.value).trim();
+        configuredGroupId = trimmed.length > 0 ? trimmed : null;
+      }
+    } else if (typeof tx?.companySetting?.findFirst === 'function') {
+      const setting = await tx.companySetting.findFirst({
+        where: {
+          companyId,
+          key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+        },
+        select: { value: true },
+      });
+      if (setting?.value !== undefined && setting?.value !== null) {
+        const trimmed = String(setting.value).trim();
+        configuredGroupId = trimmed.length > 0 ? trimmed : null;
+      }
+    }
 
-    const matched = sortedValid.find((g) => {
-      const name = typeof g.name === 'string' ? g.name.trim() : '';
-      return employeePayrollGroupPattern.test(name) && !excludedLiabilityGroupPattern.test(name);
-    });
+    if (configuredGroupId) {
+      const configuredGroup = await lookupGroupByIdScoped(configuredGroupId);
+      if (!configuredGroup || configuredGroup.companyId !== companyId) {
+        const err = new Error(
+          `Invalid accounting configuration: Configured Default Employee Ledger Group (${configuredGroupId}) was not found in this company. Update DEFAULT_EMPLOYEE_LEDGER_GROUP_ID to a valid LIABILITY Account Group.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code =
+          'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+      if (configuredGroup.rootType !== 'LIABILITY') {
+        const err = new Error(
+          `Invalid accounting configuration: Configured Default Employee Ledger Group "${configuredGroup.name}" has root classification ${configuredGroup.rootType}, but Employee Main Ledgers require LIABILITY.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code =
+          'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+      return { group: configuredGroup, source: 'EXPLICIT_SETTING' };
+    }
 
-    return matched || null;
+    // Step 2: Missing configuration -> Option A safe fallback
+    // If company has zero AccountGroups, initialize standard COA groups safely in-tx
+    if (typeof groupDelegate?.create === 'function') {
+      let existingGroupCount = -1;
+      if (typeof groupDelegate?.count === 'function') {
+        existingGroupCount = await groupDelegate.count({ where: { companyId } });
+      }
+      if (existingGroupCount === 0) {
+        await CoaService.ensureDefaultGroupsTx(tx, companyId);
+      }
+    }
+
+    let candidateGroups: any[] = [];
+    if (typeof groupDelegate?.findMany === 'function') {
+      const rows = await groupDelegate.findMany({
+        where: {
+          companyId,
+          rootType: 'LIABILITY',
+        },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      });
+      if (Array.isArray(rows)) {
+        candidateGroups = rows;
+      }
+    } else if (typeof groupDelegate?.findFirst === 'function') {
+      const single = await groupDelegate.findFirst({
+        where: {
+          companyId,
+          rootType: 'LIABILITY',
+        },
+      });
+      if (single) {
+        candidateGroups = [single];
+      }
+    }
+
+    const resolvedGroup = this.selectDefaultEmployeeLiabilityGroup(candidateGroups, companyId);
+    if (!resolvedGroup || resolvedGroup.rootType !== 'LIABILITY') {
+      const err = new Error(
+        'Missing accounting configuration: No Employee/Payroll LIABILITY Account Group was found. Please create an Employee/Payroll LIABILITY group (e.g. "Employees & Payroll") or configure DEFAULT_EMPLOYEE_LEDGER_GROUP_ID.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'MISSING_LIABILITY_GROUP';
+      throw err;
+    }
+
+    return { group: resolvedGroup, source: 'DEFAULT_FALLBACK' };
+  }
+
+  /**
+   * Reusable transactional provisioning helper guaranteeing exactly ONE Employee Main Ledger
+   * per employee (LIABILITY, EMPLOYEE_PAYABLE, openingBalance = 0.0000, openingBalanceType = CREDIT).
+   * Shared by:
+   * - Employee registration (`createEmployee`)
+   * - Manual ledger creation (`linkEmployeeLedger({ createLedger: true })`)
+   * - Legacy employee ledger backfill (`EmployeeLedgerBackfillService`)
+   *
+   * FAIL-CLOSED on code/name collisions with unrelated ledgers (never overwrites, renames,
+   * reuses, suffixes, or steals an unrelated ledger).
+   * CRITICAL: Creates ZERO JournalEntry and ZERO JournalLine records.
+   */
+  static async provisionEmployeeMainLedgerTx(
+    tx: any,
+    params: {
+      companyId: string;
+      employee: {
+        id: string;
+        employeeCode: string;
+        fullName: string;
+        ledgerId?: string | null;
+      };
+      actorUserId?: string | null;
+      correlationId?: string | null;
+      explicitGroupId?: string | null;
+      operation: 'REGISTRATION' | 'MANUAL_LINK' | 'BACKFILL';
+    }
+  ): Promise<{
+    ledger: {
+      id: string;
+      companyId: string;
+      groupId: string;
+      code: string | null;
+      name: string;
+      currency: string;
+      isActive: boolean;
+      openingBalance: any;
+      openingBalanceType: 'DEBIT' | 'CREDIT';
+      paymentClassification: 'EMPLOYEE_PAYABLE' | string | null;
+      employeeId: string | null;
+    };
+    group: {
+      id: string;
+      companyId: string;
+      code: string;
+      name: string;
+      rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+    };
+    groupSource: 'EXPLICIT_OVERRIDE' | 'EXPLICIT_SETTING' | 'DEFAULT_FALLBACK' | 'EXISTING_LEDGER';
+    createdLedger: boolean;
+  }> {
+    const { companyId, employee, explicitGroupId, operation } = params;
+
+    if (employee.ledgerId) {
+      const err = new Error(
+        `Employee "${employee.fullName}" already has a linked payable ledger (${employee.ledgerId}). Unlinking or re-linking an existing employee ledger is not supported automatically.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
+      throw err;
+    }
+
+    const ledgerName = `${employee.fullName} (${employee.employeeCode})`;
+    const ledgerCode = `EMP-${employee.employeeCode}`;
+
+    if (ledgerCode.length > 32) {
+      const err = new Error(
+        `Employee code '${employee.employeeCode}' produces ledger code '${ledgerCode}' exceeding the 32-character limit.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CODE_TOO_LONG';
+      throw err;
+    }
+    if (ledgerName.length > 128) {
+      const err = new Error(
+        `Employee full name and code produce ledger name exceeding the 128-character limit.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NAME_TOO_LONG';
+      throw err;
+    }
+
+    const ledgerDelegate =
+      typeof tx?.accountLedger?.findFirst === 'function' ||
+      typeof tx?.accountLedger?.findUnique === 'function' ||
+      typeof tx?.accountLedger?.create === 'function'
+        ? tx.accountLedger
+        : prisma.accountLedger;
+
+    const throwUnrelatedCollisionError = (conflicting: any): never => {
+      const codeMatches =
+        conflicting?.code &&
+        String(conflicting.code).toUpperCase() === ledgerCode.toUpperCase();
+      if (codeMatches) {
+        const err = new Error(
+          `Cannot create Employee Main Ledger: ledger code "${ledgerCode}" is already used by existing ledger "${conflicting.name}". Resolve the conflict in Chart of Accounts before proceeding.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CODE_CONFLICT';
+        throw err;
+      }
+      const err = new Error(
+        `Cannot create Employee Main Ledger: ledger name "${ledgerName}" is already used by an existing ledger. Resolve the conflict in Chart of Accounts before proceeding.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NAME_CONFLICT';
+      throw err;
+    };
+
+    // Single pre-check query detecting existing employee ownership OR code/name collision.
+    // Runs BEFORE default-group resolution so valid one-sided repairs in MANUAL_LINK / BACKFILL
+    // do not unnecessarily resolve or initialize default COA groups, and unrelated collisions
+    // fail closed immediately.
+    const duplicate =
+      typeof ledgerDelegate?.findFirst === 'function'
+        ? await ledgerDelegate.findFirst({
+            where: {
+              companyId,
+              OR: [
+                { employeeId: employee.id },
+                { name: ledgerName },
+                { code: ledgerCode },
+              ],
+            },
+            include: { group: { select: { id: true, code: true, name: true, rootType: true } } },
+          })
+        : null;
+
+    let resolvedGroup: {
+      id: string;
+      companyId: string;
+      code: string;
+      name: string;
+      rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+    };
+    let groupSource: 'EXPLICIT_OVERRIDE' | 'EXPLICIT_SETTING' | 'DEFAULT_FALLBACK' | 'EXISTING_LEDGER';
+    let targetLedger: any = null;
+    let createdLedger = false;
+
+    if (duplicate) {
+      if (duplicate.employeeId === employee.id) {
+        if (operation === 'REGISTRATION') {
+          const err = new Error(
+            `Employee "${employee.fullName}" already owns a ledger (${duplicate.id}).`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
+          throw err;
+        }
+        // Validate ownership and classification before repairing link in MANUAL_LINK / BACKFILL
+        const configuredPayrollPayableLedgerId = await this.loadConfiguredPayrollPayableLedgerId(
+          tx,
+          companyId
+        );
+        this.validateEmployeePayableLedgerState(duplicate, companyId, employee.id, {
+          configuredPayrollPayableLedgerId,
+        });
+        targetLedger = duplicate;
+
+        let existingGroup = duplicate.group;
+        if (!existingGroup && duplicate.groupId) {
+          const groupDelegate =
+            typeof tx?.accountGroup?.findFirst === 'function'
+              ? tx.accountGroup
+              : prisma.accountGroup;
+          if (typeof groupDelegate?.findFirst === 'function') {
+            existingGroup = await groupDelegate.findFirst({
+              where: { id: duplicate.groupId, companyId },
+              select: { id: true, companyId: true, code: true, name: true, rootType: true },
+            });
+          }
+        }
+        resolvedGroup = {
+          id: existingGroup?.id || duplicate.groupId,
+          companyId,
+          code: existingGroup?.code || '',
+          name: existingGroup?.name || '',
+          rootType: (existingGroup?.rootType || 'LIABILITY') as
+            | 'ASSET'
+            | 'LIABILITY'
+            | 'EQUITY'
+            | 'INCOME'
+            | 'EXPENSE',
+        };
+        groupSource = 'EXISTING_LEDGER';
+      } else {
+        // Unrelated ledger already owns this code or name -> ALWAYS FAIL CLOSED
+        throwUnrelatedCollisionError(duplicate);
+      }
+    } else {
+      const resolved = await this.resolveDefaultEmployeeLedgerGroupTx(tx, companyId, {
+        explicitGroupId,
+      });
+      resolvedGroup = resolved.group;
+      groupSource = resolved.source;
+
+      const derivedNature = getDefaultAccountNature(resolvedGroup);
+      const baseCurrency = await CompanyService.getBaseCurrency(
+        companyId,
+        typeof tx?.company?.findUnique === 'function' ? tx : prisma
+      );
+      const createWork = () =>
+        ledgerDelegate.create({
+          data: {
+            companyId,
+            groupId: resolvedGroup.id,
+            code: ledgerCode,
+            name: ledgerName,
+            description: `Employee ledger for ${employee.fullName} (${employee.employeeCode})`,
+            currency: baseCurrency,
+            isActive: true,
+            openingBalance: new Decimal(0),
+            openingBalanceType: derivedNature,
+            paymentClassification: 'EMPLOYEE_PAYABLE',
+            employeeId: employee.id,
+          },
+        });
+
+      // AUDIT-1: Always execute createWork via executeInPgSavepoint inside tx so a
+      // transaction client without $executeRawUnsafe returns rolledBack: false and
+      // never issues follow-up queries on a potentially aborted PostgreSQL transaction (25P02).
+      const outcome = await executeInPgSavepoint<any>(
+        tx,
+        'sp_employee_ledger_create',
+        createWork
+      );
+
+      if (outcome.ok) {
+        targetLedger = outcome.value;
+        createdLedger = true;
+      } else {
+        if (
+          isRetryablePgTransactionError(outcome.error) ||
+          !isPgUniqueViolation(outcome.error) ||
+          !outcome.rolledBack
+        ) {
+          throw outcome.error;
+        }
+
+        const recovered =
+          typeof ledgerDelegate?.findFirst === 'function'
+            ? await ledgerDelegate.findFirst({
+                where: {
+                  companyId,
+                  OR: [
+                    { employeeId: employee.id },
+                    { name: ledgerName },
+                    { code: ledgerCode },
+                  ],
+                },
+                include: { group: { select: { id: true, code: true, name: true, rootType: true } } },
+              })
+            : null;
+
+        if (!recovered) {
+          throw outcome.error;
+        }
+
+        // Only recover if the conflicting ledger belongs to THIS employee (never steal unrelated ledgers!)
+        if (recovered.employeeId !== employee.id) {
+          throwUnrelatedCollisionError(recovered);
+        }
+
+        if (operation === 'REGISTRATION') {
+          const err = new Error(
+            `Employee "${employee.fullName}" already has a provisioned ledger (${recovered.id}).`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
+          throw err;
+        }
+
+        targetLedger = recovered;
+      }
+    }
+
+    // For REGISTRATION, bind Employee.ledgerId conditionally in the same transaction
+    // (MANUAL_LINK performs canonical AccountLedger FOR UPDATE -> bind below so lock order is preserved)
+    if (operation === 'REGISTRATION' || operation === 'BACKFILL') {
+      if (operation === 'BACKFILL') {
+        await lockAccountingRowForUpdate(tx, 'AccountLedger', companyId, targetLedger.id);
+        const configuredPayrollPayableLedgerId = await this.loadConfiguredPayrollPayableLedgerId(
+          tx,
+          companyId
+        );
+        const authoritativeLedger =
+          typeof ledgerDelegate?.findFirst === 'function'
+            ? await ledgerDelegate.findFirst({
+                where: { id: targetLedger.id, companyId },
+                include: { group: { select: { id: true, code: true, name: true, rootType: true } } },
+              })
+            : targetLedger;
+        this.validateEmployeePayableLedgerState(authoritativeLedger, companyId, employee.id, {
+          configuredPayrollPayableLedgerId,
+        });
+        await this.assertLedgerNotReferencedByOtherEmployees(
+          tx,
+          companyId,
+          employee.id,
+          authoritativeLedger
+        );
+        targetLedger = authoritativeLedger;
+      }
+
+      if (typeof tx?.employee?.updateMany === 'function') {
+        const empUpdate = await tx.employee.updateMany({
+          where: {
+            id: employee.id,
+            companyId,
+            OR: [{ ledgerId: null }, { ledgerId: targetLedger.id }],
+          },
+          data: { ledgerId: targetLedger.id },
+        });
+        if (empUpdate.count !== 1) {
+          const err = new Error(
+            `Employee "${employee.fullName}" could not be bound to Employee Main Ledger (${targetLedger.id}) due to a concurrent update or existing ledger link.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_LINK_CONFLICT';
+          throw err;
+        }
+      } else if (typeof tx?.employee?.update === 'function') {
+        await tx.employee.update({
+          where: { id: employee.id },
+          data: { ledgerId: targetLedger.id },
+        });
+      }
+    }
+
+    return {
+      ledger: {
+        id: targetLedger.id,
+        companyId: targetLedger.companyId || companyId,
+        groupId: targetLedger.groupId || resolvedGroup.id,
+        code: targetLedger.code ?? ledgerCode,
+        name: targetLedger.name ?? ledgerName,
+        currency: targetLedger.currency || 'USD',
+        isActive: targetLedger.isActive ?? true,
+        openingBalance: targetLedger.openingBalance ?? new Decimal(0),
+        openingBalanceType:
+          targetLedger.openingBalanceType || getDefaultAccountNature(resolvedGroup),
+        paymentClassification: targetLedger.paymentClassification ?? 'EMPLOYEE_PAYABLE',
+        employeeId: targetLedger.employeeId ?? employee.id,
+      },
+      group: resolvedGroup,
+      groupSource,
+      createdLedger,
+    };
   }
 
   /**
@@ -1411,13 +2049,264 @@ export class EmployeeService {
   }
 
   /**
+   * Transaction-scoped guard executed under `Employee FOR UPDATE -> AccountLedger FOR UPDATE`
+   * before normalizing a legacy unclassified (`paymentClassification === null`) LIABILITY ledger
+   * to `EMPLOYEE_PAYABLE`.
+   * Fails closed if the ledger is referenced by any non-employee accounting workflow or setting:
+   * - PaymentVoucher (`paidToLedgerId`, `advanceLedgerId`, `paymentFromLedgerId`)
+   * - CompanyBankAccount (`ledgerId`)
+   * - Customer (`receivableLedgerId`)
+   * - JournalLine (`ledgerId`)
+   * - ExpenseClaim (`bankLedgerId`)
+   * - CustomerReceipt (`receivingLedgerId`, `receivableLedgerId`)
+   * - InvoiceLine (`revenueLedgerId`, tenant-scoped via `invoice: { companyId }`)
+   * - ExpenseClaimLine (`expenseLedgerId`)
+   * - CompanySetting (`DEFAULT_TAX_PAYABLE_LEDGER_ID`, `DEFAULT_RECEIVABLES_LEDGER_ID`,
+   *   `DEFAULT_REVENUE_LEDGER_ID`, `PAYROLL_EXPENSE_LEDGER_ID`)
+   */
+  private static async assertUnclassifiedLedgerNotReferencedByNonEmployeeWorkflows(
+    tx: any,
+    companyId: string,
+    ledger: { id: string; name?: string }
+  ): Promise<void> {
+    const ledgerLabel = ledger.name || ledger.id;
+    const throwReferenced = (message: string): never => {
+      const err = new Error(message);
+      (err as { statusCode?: number; code?: string }).statusCode = 409;
+      (err as { statusCode?: number; code?: string }).code =
+        'LEDGER_REFERENCED_BY_NON_EMPLOYEE_WORKFLOW';
+      throw err;
+    };
+    const throwDelegateUnavailable = (delegateName: string): never => {
+      const err = new Error(
+        `${delegateName} delegate unavailable for non-employee ledger reference validation.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 500;
+      (err as { statusCode?: number; code?: string }).code = 'LEDGER_REFERENCE_CHECK_UNAVAILABLE';
+      throw err;
+    };
+
+    // 1. PaymentVoucher (paidToLedgerId, advanceLedgerId, paymentFromLedgerId)
+    if (typeof tx?.paymentVoucher?.findFirst === 'function') {
+      const paymentVoucherRef = await tx.paymentVoucher.findFirst({
+        where: {
+          companyId,
+          OR: [
+            { paidToLedgerId: ledger.id },
+            { advanceLedgerId: ledger.id },
+            { paymentFromLedgerId: ledger.id },
+          ],
+        },
+        select: {
+          id: true,
+          voucherNumber: true,
+          paidToLedgerId: true,
+          advanceLedgerId: true,
+          paymentFromLedgerId: true,
+        },
+      });
+      if (paymentVoucherRef) {
+        const refField =
+          paymentVoucherRef.paidToLedgerId === ledger.id
+            ? 'paidToLedgerId'
+            : paymentVoucherRef.advanceLedgerId === ledger.id
+              ? 'advanceLedgerId'
+              : 'paymentFromLedgerId';
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced by Payment Voucher ${paymentVoucherRef.voucherNumber || paymentVoucherRef.id} (${refField}) and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('PaymentVoucher');
+    }
+
+    // 2. CompanyBankAccount (ledgerId)
+    if (typeof tx?.companyBankAccount?.findFirst === 'function') {
+      const bankAccountRef = await tx.companyBankAccount.findFirst({
+        where: {
+          companyId,
+          ledgerId: ledger.id,
+        },
+        select: { id: true, bankName: true },
+      });
+      if (bankAccountRef) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is mapped to Company Bank Account "${bankAccountRef.bankName || bankAccountRef.id}" and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('CompanyBankAccount');
+    }
+
+    // 3. Customer (receivableLedgerId)
+    if (typeof tx?.customer?.findFirst === 'function') {
+      const customerRef = await tx.customer.findFirst({
+        where: {
+          companyId,
+          receivableLedgerId: ledger.id,
+        },
+        select: { id: true, code: true, name: true },
+      });
+      if (customerRef) {
+        const customerLabel = customerRef.code
+          ? `${customerRef.name || customerRef.id} (${customerRef.code})`
+          : customerRef.name || customerRef.id;
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is assigned as Customer receivable ledger for "${customerLabel}" and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('Customer');
+    }
+
+    // 4. JournalLine (ledgerId) — blocks reclassifying ledgers already posted in journals
+    if (typeof tx?.journalLine?.findFirst === 'function') {
+      const journalLineRef = await tx.journalLine.findFirst({
+        where: {
+          companyId,
+          ledgerId: ledger.id,
+        },
+        select: { id: true, journalId: true },
+      });
+      if (journalLineRef) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced by Journal Line ${journalLineRef.id} (Journal ${journalLineRef.journalId}) and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('JournalLine');
+    }
+
+    // 5. ExpenseClaim (bankLedgerId) — blocks reclassifying reimbursement funding accounts
+    if (typeof tx?.expenseClaim?.findFirst === 'function') {
+      const expenseClaimBankRef = await tx.expenseClaim.findFirst({
+        where: {
+          companyId,
+          bankLedgerId: ledger.id,
+        },
+        select: { id: true, claimNumber: true },
+      });
+      if (expenseClaimBankRef) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced as bank funding ledger on Expense Claim ${expenseClaimBankRef.claimNumber || expenseClaimBankRef.id} and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('ExpenseClaim');
+    }
+
+    // 6. CustomerReceipt (receivingLedgerId, receivableLedgerId)
+    if (typeof tx?.customerReceipt?.findFirst === 'function') {
+      const receiptRef = await tx.customerReceipt.findFirst({
+        where: {
+          companyId,
+          OR: [{ receivingLedgerId: ledger.id }, { receivableLedgerId: ledger.id }],
+        },
+        select: {
+          id: true,
+          receiptNumber: true,
+          receivingLedgerId: true,
+          receivableLedgerId: true,
+        },
+      });
+      if (receiptRef) {
+        const refField =
+          receiptRef.receivingLedgerId === ledger.id ? 'receivingLedgerId' : 'receivableLedgerId';
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced by Customer Receipt ${receiptRef.receiptNumber || receiptRef.id} (${refField}) and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('CustomerReceipt');
+    }
+
+    // 7. InvoiceLine (revenueLedgerId, tenant-scoped via parent invoice.companyId)
+    if (typeof tx?.invoiceLine?.findFirst === 'function') {
+      const invoiceLineRef = await tx.invoiceLine.findFirst({
+        where: {
+          revenueLedgerId: ledger.id,
+          invoice: { companyId },
+        },
+        select: { id: true, invoiceId: true },
+      });
+      if (invoiceLineRef) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced as revenue ledger on Invoice Line ${invoiceLineRef.id} and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('InvoiceLine');
+    }
+
+    // 8. ExpenseClaimLine (expenseLedgerId)
+    if (typeof tx?.expenseClaimLine?.findFirst === 'function') {
+      const expenseClaimLineRef = await tx.expenseClaimLine.findFirst({
+        where: {
+          companyId,
+          expenseLedgerId: ledger.id,
+        },
+        select: { id: true, claimId: true },
+      });
+      if (expenseClaimLineRef) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is referenced as expense ledger on Expense Claim Line ${expenseClaimLineRef.id} and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('ExpenseClaimLine');
+    }
+
+    // 9. CompanySetting default non-employee ledger mappings
+    const NON_EMPLOYEE_LEDGER_SETTING_KEYS = [
+      'DEFAULT_TAX_PAYABLE_LEDGER_ID',
+      'DEFAULT_RECEIVABLES_LEDGER_ID',
+      'DEFAULT_REVENUE_LEDGER_ID',
+      'PAYROLL_EXPENSE_LEDGER_ID',
+    ];
+    if (typeof tx?.companySetting?.findMany === 'function') {
+      const settingRows = await tx.companySetting.findMany({
+        where: {
+          companyId,
+          key: { in: NON_EMPLOYEE_LEDGER_SETTING_KEYS },
+        },
+        select: { key: true, value: true },
+      });
+      const matchedSetting = Array.isArray(settingRows)
+        ? settingRows.find((row: any) => typeof row?.value === 'string' && row.value.trim() === ledger.id)
+        : undefined;
+      if (matchedSetting) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is configured in Company Setting "${matchedSetting.key}" and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (typeof tx?.companySetting?.findFirst === 'function') {
+      const matchedSetting = await tx.companySetting.findFirst({
+        where: {
+          companyId,
+          key: { in: NON_EMPLOYEE_LEDGER_SETTING_KEYS },
+          value: ledger.id,
+        },
+        select: { key: true, value: true },
+      });
+      if (matchedSetting) {
+        throwReferenced(
+          `Ledger "${ledgerLabel}" is configured in Company Setting "${matchedSetting.key}" and cannot be reclassified as an employee payable ledger.`
+        );
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      throwDelegateUnavailable('CompanySetting');
+    }
+  }
+
+  /**
    * Links or creates an accounting ledger for an employee atomically inside a single transaction.
-   * Enforces 1-to-1 company-scoped employee-ledger relationship under AccountLedger FOR UPDATE
-   * locking, deterministic Employee/Payroll LIABILITY group selection, shared control ledger
-   * protection, savepoint-safe P2002 recovery, conditional update guards, and in-transaction
-   * AuditService logging (NEW-10 & RE-AUDIT-5).
-   * CRITICAL: Does NOT create journal entries, never mutates existing ledger groupId or
-   * classification, and never silently unlinks an employee's already-linked ledger.
+   * Enforces 1-to-1 company-scoped employee-ledger relationship under canonical Employee -> AccountLedger
+   * FOR UPDATE locking, deterministic Employee/Payroll LIABILITY group selection, shared control ledger
+   * protection, non-employee workflow reference validation, savepoint-safe P2002 recovery, conditional
+   * update guards, and in-transaction AuditService logging (NEW-10, RE-AUDIT-5, L-5, NEW-2).
+   * CRITICAL: Does NOT create journal entries, never mutates existing ledger groupId, only normalizes
+   * verified unreferenced unclassified (null) LIABILITY ledgers to EMPLOYEE_PAYABLE under lock, and
+   * never silently unlinks an employee's already-linked ledger.
    */
   static async linkEmployeeLedger(
     actor: AuthUser,
@@ -1451,12 +2340,6 @@ export class EmployeeService {
         prisma.$transaction(async (tx: any) => {
           const employeeDelegate =
             typeof tx?.employee?.findUnique === 'function' ? tx.employee : prisma.employee;
-          const groupDelegate =
-            typeof tx?.accountGroup?.findMany === 'function' ||
-            typeof tx?.accountGroup?.findUnique === 'function' ||
-            typeof tx?.accountGroup?.findFirst === 'function'
-              ? tx.accountGroup
-              : prisma.accountGroup;
           const ledgerDelegate =
             typeof tx?.accountLedger?.findFirst === 'function' ||
             typeof tx?.accountLedger?.findUnique === 'function' ||
@@ -1484,172 +2367,21 @@ export class EmployeeService {
           let createdLedger = false;
 
           if (input.createLedger) {
-            // Deterministic business rule: an already-linked employee cannot be silently
-            // re-linked or assigned a second subledger without an explicit unlink workflow.
-            if (employee.ledgerId) {
-              const err = new Error(
-                `Employee "${employee.fullName}" already has a linked payable ledger (${employee.ledgerId}). Unlinking or re-linking an existing employee ledger is not supported automatically.`
-              );
-              (err as { statusCode?: number; code?: string }).statusCode = 409;
-              (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_HAS_LEDGER';
-              throw err;
-            }
-
-            const requestedGroupId =
-              typeof input.groupId === 'string' ? input.groupId.trim() : '';
-            let resolvedGroup: {
-              id: string;
-              companyId: string;
-              code: string;
-              name: string;
-              rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
-            } | null = null;
-
-            if (requestedGroupId) {
-              const group =
-                typeof groupDelegate?.findUnique === 'function'
-                  ? await groupDelegate.findUnique({
-                      where: { id: requestedGroupId },
-                    })
-                  : typeof groupDelegate?.findFirst === 'function'
-                    ? await groupDelegate.findFirst({
-                        where: { id: requestedGroupId, companyId: actor.companyId },
-                      })
-                    : null;
-
-              if (!group || group.companyId !== actor.companyId) {
-                const err = new Error('Target account group not found in this company.');
-                (err as { statusCode?: number; code?: string }).statusCode = 400;
-                (err as { statusCode?: number; code?: string }).code =
-                  'INVALID_EMPLOYEE_LEDGER_GROUP';
-                throw err;
-              }
-              if (group.rootType !== 'LIABILITY') {
-                const err = new Error(
-                  `Employee payable ledger must belong to a LIABILITY account group (found ${group.rootType}).`
-                );
-                (err as { statusCode?: number; code?: string }).statusCode = 400;
-                (err as { statusCode?: number; code?: string }).code =
-                  'INVALID_EMPLOYEE_LEDGER_GROUP';
-                throw err;
-              }
-              resolvedGroup = group;
-            } else {
-              // Deterministic Employee/Payroll LIABILITY group lookup (RE-AUDIT-5D)
-              let candidateGroups: any[] = [];
-              if (typeof groupDelegate?.findMany === 'function') {
-                const rows = await groupDelegate.findMany({
-                  where: {
-                    companyId: actor.companyId,
-                    rootType: 'LIABILITY',
-                  },
-                  orderBy: [{ code: 'asc' }, { name: 'asc' }],
-                });
-                if (Array.isArray(rows)) {
-                  candidateGroups = rows;
-                }
-              } else if (typeof groupDelegate?.findFirst === 'function') {
-                const single = await groupDelegate.findFirst({
-                  where: {
-                    companyId: actor.companyId,
-                    rootType: 'LIABILITY',
-                  },
-                });
-                if (single) {
-                  candidateGroups = [single];
-                }
-              }
-
-              resolvedGroup = this.selectDefaultEmployeeLiabilityGroup(
-                candidateGroups,
-                actor.companyId
-              );
-            }
-
-            if (!resolvedGroup || resolvedGroup.rootType !== 'LIABILITY') {
-              const err = new Error(
-                'Missing accounting configuration: No Employee/Payroll LIABILITY Account Group was found. Please create an Employee/Payroll LIABILITY group (e.g. "Employees & Payroll") or explicitly specify a LIABILITY groupId.'
-              );
-              (err as { statusCode?: number; code?: string }).statusCode = 400;
-              (err as { statusCode?: number; code?: string }).code = 'MISSING_LIABILITY_GROUP';
-              throw err;
-            }
-
-            const ledgerName = `${employee.fullName} (${employee.employeeCode})`;
-            const ledgerCode = `EMP-${employee.employeeCode}`;
-
-            const duplicate =
-              typeof ledgerDelegate?.findFirst === 'function'
-                ? await ledgerDelegate.findFirst({
-                    where: {
-                      companyId: actor.companyId,
-                      OR: [{ name: ledgerName }, { code: ledgerCode }],
-                    },
-                    include: { group: { select: { rootType: true } } },
-                  })
-                : null;
-
-            if (duplicate) {
-              this.validateEmployeePayableLedgerState(duplicate, actor.companyId, employee.id);
-              targetLedgerId = duplicate.id;
-            } else {
-              const derivedNature = getDefaultAccountNature(resolvedGroup);
-              const baseCurrency = await CompanyService.getBaseCurrency(
-                actor.companyId,
-                typeof tx?.company?.findUnique === 'function' ? tx : prisma
-              );
-              const createWork = () =>
-                ledgerDelegate.create({
-                  data: {
-                    companyId: actor.companyId,
-                    groupId: resolvedGroup!.id,
-                    code: ledgerCode,
-                    name: ledgerName,
-                    description: `Employee ledger for ${employee.fullName} (${employee.employeeCode})`,
-                    currency: baseCurrency,
-                    isActive: true,
-                    openingBalance: new Decimal(0),
-                    openingBalanceType: derivedNature,
-                    paymentClassification: 'EMPLOYEE_PAYABLE',
-                    employeeId: employee.id,
-                  },
-                });
-
-              // AUDIT-1: Always execute createWork via executeInPgSavepoint inside tx so a
-              // transaction client without $executeRawUnsafe returns rolledBack: false and
-              // never issues follow-up queries on a potentially aborted PostgreSQL transaction (25P02).
-              const outcome = await executeInPgSavepoint<{ id: string }>(
-                tx,
-                'sp_employee_ledger_create',
-                createWork
-              );
-              if (outcome.ok) {
-                targetLedgerId = outcome.value.id;
-                createdLedger = true;
-              } else {
-                if (
-                  isRetryablePgTransactionError(outcome.error) ||
-                  !isPgUniqueViolation(outcome.error) ||
-                  !outcome.rolledBack
-                ) {
-                  throw outcome.error;
-                }
-                const recovered =
-                  typeof ledgerDelegate?.findFirst === 'function'
-                    ? await ledgerDelegate.findFirst({
-                        where: {
-                          companyId: actor.companyId,
-                          OR: [{ name: ledgerName }, { code: ledgerCode }],
-                        },
-                        include: { group: { select: { rootType: true } } },
-                      })
-                    : null;
-                if (!recovered) {
-                  throw outcome.error;
-                }
-                targetLedgerId = recovered.id;
-              }
-            }
+            const provisioned = await this.provisionEmployeeMainLedgerTx(tx, {
+              companyId: actor.companyId,
+              employee: {
+                id: employee.id,
+                employeeCode: employee.employeeCode,
+                fullName: employee.fullName,
+                ledgerId: employee.ledgerId ?? null,
+              },
+              actorUserId: actor.userId || actor.id,
+              correlationId,
+              explicitGroupId: typeof input.groupId === 'string' ? input.groupId.trim() : null,
+              operation: 'MANUAL_LINK',
+            });
+            targetLedgerId = provisioned.ledger.id;
+            createdLedger = provisioned.createdLedger;
           } else {
             const trimmedLedgerId = typeof input.ledgerId === 'string' ? input.ledgerId.trim() : '';
             if (!trimmedLedgerId) {
@@ -1703,7 +2435,20 @@ export class EmployeeService {
             lockedLedger
           );
 
+          const normalizedPaymentClassification =
+            (lockedLedger?.paymentClassification ?? null) !== 'EMPLOYEE_PAYABLE';
+
+          if (normalizedPaymentClassification) {
+            await this.assertUnclassifiedLedgerNotReferencedByNonEmployeeWorkflows(
+              tx,
+              actor.companyId,
+              lockedLedger
+            );
+          }
+
           // Conditional tenant-scoped update prevents silently overwriting another employee's link
+          // and atomically enforces the EMPLOYEE_PAYABLE classification invariant when linking
+          // a verified, unclaimed legacy LIABILITY ledger with null paymentClassification (L-5).
           if (typeof tx?.accountLedger?.updateMany === 'function') {
             const ledgerBind = await tx.accountLedger.updateMany({
               where: {
@@ -1712,7 +2457,10 @@ export class EmployeeService {
                 isActive: true,
                 OR: [{ employeeId: null }, { employeeId: employee.id }],
               },
-              data: { employeeId: employee.id },
+              data: {
+                employeeId: employee.id,
+                paymentClassification: 'EMPLOYEE_PAYABLE',
+              },
             });
             if (ledgerBind.count !== 1) {
               const err = new Error(
@@ -1726,7 +2474,10 @@ export class EmployeeService {
           } else {
             await tx.accountLedger.update({
               where: { id: targetLedgerId },
-              data: { employeeId: employee.id },
+              data: {
+                employeeId: employee.id,
+                paymentClassification: 'EMPLOYEE_PAYABLE',
+              },
             });
           }
 
@@ -1779,7 +2530,17 @@ export class EmployeeService {
               entity: 'Employee',
               entityId: employeeId,
               correlationId,
-              details: { ledgerId: targetLedgerId, createdLedger },
+              details: {
+                ledgerId: targetLedgerId,
+                createdLedger,
+                paymentClassification: 'EMPLOYEE_PAYABLE',
+                ...(normalizedPaymentClassification
+                  ? {
+                      normalizedPaymentClassification: true,
+                      previousPaymentClassification: lockedLedger?.paymentClassification ?? null,
+                    }
+                  : {}),
+              },
             },
             tx
           );

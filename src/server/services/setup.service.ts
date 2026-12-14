@@ -4,6 +4,7 @@ import { checkPostgresHealth } from '../db/health.js';
 import { InitialSetupInput } from '../validation/setup.schema.js';
 import { InitialSetupResult, SetupStatusResponse } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
+import { CoaService } from './coa.service.js';
 
 export class SetupService {
   /**
@@ -174,6 +175,9 @@ export class SetupService {
           input.company.brandingAssetIds
         );
       }
+
+      // 3c. Initialize standard Chart of Accounts root groups & 2100 Employees & Payroll group
+      await CoaService.ensureDefaultGroupsTx(tx, company.id);
 
       // 4. Record Audit Log for system bootstrap
       await tx.auditLog.create({

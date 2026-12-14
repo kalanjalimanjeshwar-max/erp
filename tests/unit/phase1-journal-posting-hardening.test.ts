@@ -294,7 +294,13 @@ describe('Phase 1 Workstream A & G-core: Journal/Contra Posting Hardening, Fisca
       const result = await JournalService.postJournal(actor, journalId, 'corr-1');
 
       expect(result.status).toBe('POSTED');
-      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      // 1 JournalEntry FOR UPDATE lock + 2 AccountLedger FOR SHARE locks (AUDIT-NEW-3)
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(3);
+      const rawSqlCalls = (prisma.$queryRaw as any).mock.calls.map((c: any[]) =>
+        Array.isArray(c[0]) ? c[0].join(' ') : String(c[0])
+      );
+      expect(rawSqlCalls.filter((s: string) => s.includes('FROM "JournalEntry"') && s.includes('FOR UPDATE'))).toHaveLength(1);
+      expect(rawSqlCalls.filter((s: string) => s.includes('FROM "AccountLedger"') && s.includes('FOR SHARE'))).toHaveLength(2);
       expect(prisma.journalEntry.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { id: journalId, companyId, status: 'DRAFT' },

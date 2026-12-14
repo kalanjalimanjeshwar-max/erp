@@ -513,7 +513,12 @@ describe('Phase 1 Second Remediation (HIGH-A, HIGH-B, HIGH-C, MEDIUM-A, MEDIUM-B
       });
 
       expect(replayed.id).toBe(receiptId);
-      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      // No Invoice FOR UPDATE locks taken for allocations: []; 2 AccountLedger FOR SHARE locks acquired (AUDIT-NEW-3)
+      const rawSqlCalls = (prisma.$queryRaw as any).mock.calls.map((c: any[]) =>
+        Array.isArray(c[0]) ? c[0].join(' ') : String(c[0])
+      );
+      expect(rawSqlCalls.filter((s: string) => s.includes('FROM "Invoice"') && s.includes('FOR UPDATE'))).toHaveLength(0);
+      expect(rawSqlCalls.filter((s: string) => s.includes('FROM "AccountLedger"') && s.includes('FOR SHARE'))).toHaveLength(2);
       // Sequence call happened inside rolled-back tx before JournalService threw, no receipt created
       expect(seqSpy).toHaveBeenCalledTimes(1);
       expect(prisma.customerReceipt.create).not.toHaveBeenCalled();

@@ -144,6 +144,9 @@ import {
   CompanyBrandingAssetItem,
   CompanyBrandingAssetsState,
   BrandingAssetMutationResponse,
+  DefaultEmployeeLedgerGroupConfigResponse,
+  DefaultEmployeeLedgerGroupMutationResponse,
+  UpdateDefaultEmployeeLedgerGroupRequest,
 } from '../../shared/types.ts';
 import {
   MAX_BRANDING_FILE_SIZE_BYTES,
@@ -442,6 +445,13 @@ export const api = {
   getDocumentPrintSettings: () => request<DocumentPrintSettings>('/api/company/print-settings'),
   updateDocumentPrintSettings: (data: DocumentPrintSettings) =>
     request<DocumentPrintSettingsUpdateResponse>('/api/company/print-settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  getDefaultEmployeeLedgerGroup: () =>
+    request<DefaultEmployeeLedgerGroupConfigResponse>('/api/company/employee-ledger-group'),
+  updateDefaultEmployeeLedgerGroup: (data: UpdateDefaultEmployeeLedgerGroupRequest) =>
+    request<DefaultEmployeeLedgerGroupMutationResponse>('/api/company/employee-ledger-group', {
       method: 'PUT',
       body: JSON.stringify(data),
     }),

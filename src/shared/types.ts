@@ -371,6 +371,35 @@ export interface DocumentPrintSettingsUpdateResponse {
   changeRequest?: CompanySettingsChangeRequestItem;
 }
 
+export interface EmployeeLedgerGroupOption {
+  id: string;
+  code: string;
+  name: string;
+  rootType: AccountRootType;
+  isSystem?: boolean;
+}
+
+export interface DefaultEmployeeLedgerGroupConfigResponse {
+  configuredGroupId: string | null;
+  configuredGroup: EmployeeLedgerGroupOption | null;
+  effectiveGroup: EmployeeLedgerGroupOption | null;
+  effectiveSource: 'EXPLICIT_SETTING' | 'DEFAULT_FALLBACK' | 'NONE';
+  configurationError?: string | null;
+  eligibleGroups: EmployeeLedgerGroupOption[];
+  pendingApproval: boolean;
+  pendingChangeRequest?: CompanySettingsChangeRequestItem | null;
+}
+
+export interface UpdateDefaultEmployeeLedgerGroupRequest {
+  groupId: string | null;
+  reason?: string | null;
+}
+
+export interface DefaultEmployeeLedgerGroupMutationResponse
+  extends DefaultEmployeeLedgerGroupConfigResponse {
+  changeRequest?: CompanySettingsChangeRequestItem;
+}
+
 export interface LoginRequest {
   email: string;
   password: string;

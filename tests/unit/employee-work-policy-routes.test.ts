@@ -1046,7 +1046,18 @@ describe('Employee APIs, Work Policy Endpoints, RBAC, Tenant Isolation & Company
       let createdEmp: any = null;
 
       vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
-      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ timezone: 'UTC' } as any);
+      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ timezone: 'UTC', currency: 'INR' } as any);
+      vi.spyOn(prisma.accountGroup, 'count').mockResolvedValue(1);
+      vi.spyOn(prisma.accountGroup, 'findMany').mockResolvedValue([
+        { id: 'grp-emp-routes', companyId: companyA, code: '2100', name: 'Employees & Payroll', rootType: 'LIABILITY', isSystem: true },
+      ] as any);
+      vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue(null);
+      vi.spyOn(prisma.accountLedger, 'create').mockImplementation((async ({ data }: any) => ({
+        id: `ledger-${data.employeeId}`,
+        ...data,
+      })) as any);
+      vi.spyOn(prisma.employee, 'updateMany').mockResolvedValue({ count: 1 } as any);
+      vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValue(0 as any);
       vi.spyOn(prisma, '$transaction').mockImplementation((async (cb: any) => cb(prisma)) as any);
       vi.spyOn(prisma.employee, 'findUnique').mockImplementation((async (args: any) => {
         if (args.where?.companyId_employeeCode) return null;

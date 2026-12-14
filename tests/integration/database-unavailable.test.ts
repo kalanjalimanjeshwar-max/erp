@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import type { PrismaClient } from '@prisma/client';
 import {
   checkPostgresHealth,
   parseHostAndPort,
@@ -19,18 +20,37 @@ describe('PostgreSQL Exclusivity & Unavailable Database Handling', () => {
   });
 
   it('should return disconnected status and safe diagnostics when database is unreachable', async () => {
-    const health = await checkPostgresHealth();
+    const targetUrl =
+      'postgresql://erp_test_user:secret_unreachable_pwd@localhost:5433/core_erp_test?schema=public';
+    const connectionError = Object.assign(
+      new Error(
+        `Can't reach database server at localhost:5433 (${targetUrl})`
+      ),
+      { code: 'P1001' }
+    );
+    const mockClient = {
+      $queryRawUnsafe: vi.fn().mockRejectedValue(connectionError),
+    } as unknown as PrismaClient;
 
-    // In a test container without a local Postgres daemon, health.status will be 'disconnected'
-    // It must return database: 'PostgreSQL' and must not throw an unhandled crash
+    const health = await checkPostgresHealth({
+      client: mockClient,
+      targetUrl,
+      skipPortCheck: true,
+    });
+
+    expect(mockClient.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+    expect(mockClient.$queryRawUnsafe).toHaveBeenCalledWith('SELECT 1 AS alive');
     expect(health.database).toBe('PostgreSQL');
-    expect(['connected', 'disconnected']).toContain(health.status);
-    if (health.status === 'disconnected') {
-      expect(health.error).toBeDefined();
-      expect(typeof health.error).toBe('string');
-      // Ensure error doesn't expose database credentials
-      expect(health.error).not.toMatch(/password/i);
-    }
+    expect(health.status).toBe('disconnected');
+    expect(health.category).toBe('network');
+    expect(health.code).toBe('P1001');
+    expect(health.error).toBeDefined();
+    expect(typeof health.error).toBe('string');
+    expect(health.error).toContain('localhost:5433');
+    // Ensure sanitized diagnostic never exposes database credentials or raw connection strings
+    expect(health.error).not.toContain('secret_unreachable_pwd');
+    expect(health.error).not.toMatch(/password/i);
+    expect(health.error).not.toMatch(/postgresql:\/\/[^@\s]+@/i);
   });
 
   it('should accept external PostgreSQL URLs with sslmode and mask sensitive auth details', () => {

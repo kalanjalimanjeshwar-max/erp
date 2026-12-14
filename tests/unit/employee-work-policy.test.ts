@@ -35,6 +35,17 @@ describe('EmployeeService - Work Policy Integration & Safeguards', () => {
     vi.restoreAllMocks();
     vi.spyOn(AuditService, 'log').mockResolvedValue(undefined);
     vi.spyOn(prisma.biometricTerminal, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.accountGroup, 'count').mockResolvedValue(1);
+    vi.spyOn(prisma.accountGroup, 'findMany').mockResolvedValue([
+      { id: 'grp-emp-wp', companyId, code: '2100', name: 'Employees & Payroll', rootType: 'LIABILITY', isSystem: true },
+    ] as any);
+    vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue(null);
+    vi.spyOn(prisma.accountLedger, 'create').mockImplementation((async ({ data }: any) => ({
+      id: `ledger-${data.employeeId}`,
+      ...data,
+    })) as any);
+    vi.spyOn(prisma.employee, 'updateMany').mockResolvedValue({ count: 1 } as any);
+    vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValue(0 as any);
   });
 
   it('creates initial EmployeeWorkPolicyRevision on createEmployee without modifying SalaryRevision logic or triggering reconciliation', async () => {

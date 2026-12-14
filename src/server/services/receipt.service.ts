@@ -18,6 +18,7 @@ import { DocumentSequenceService } from './document-sequence.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
 import {
   isPgUniqueViolation,
+  lockAccountingRowForShare,
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
@@ -448,32 +449,7 @@ export class ReceiptService {
           throw err;
         }
 
-        // 3b. Verify receiving ledger is active ASSET and NOT a Receivable/Debtor ledger
-        const receivingLedger = await tx.accountLedger.findUnique({
-          where: { id: input.receivingLedgerId },
-          include: { group: true },
-        });
-        if (!receivingLedger || receivingLedger.companyId !== actor.companyId || !receivingLedger.isActive) {
-          const err = new Error('Receiving Cash/Bank ledger is invalid or inactive.');
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-        if (receivingLedger.group?.rootType !== 'ASSET') {
-          const err = new Error(
-            `Receiving ledger "${receivingLedger.name}" must be an active ASSET account (found ${receivingLedger.group?.rootType || 'unknown'}).`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-        if (/\b(receivable|debtor)\b/i.test(`${receivingLedger.name} ${receivingLedger.group?.name || ''}`)) {
-          const err = new Error(
-            `Receiving ledger "${receivingLedger.name}" cannot be a Receivable or Debtor account. Select an active Cash or Bank Asset ledger.`
-          );
-          (err as { statusCode?: number }).statusCode = 400;
-          throw err;
-        }
-
-        // 3c. Resolve and validate Accounts Receivable ledger
+        // 3b. Resolve Accounts Receivable ledger ID
         let receivableLedgerId = input.receivableLedgerId || customer.receivableLedgerId;
         if (!receivableLedgerId) {
           const setting = await tx.companySetting.findUnique({
@@ -503,6 +479,73 @@ export class ReceiptService {
           throw err;
         }
 
+        resolvedReceivableLedgerIdForCatch = receivableLedgerId;
+
+        // 3c. Idempotency check inside transaction (returns existing if payload matches, 409 if conflict)
+        const existingReceiptId = await resolveExistingByIdempotencyKey(tx, receivableLedgerId);
+        if (existingReceiptId) {
+          return existingReceiptId;
+        }
+
+        // 3d. Lock all allocated invoice rows in deterministic sorted UUID order (FOR UPDATE)
+        //     FIRST, then re-check idempotency under lock BEFORE validating invoice status or
+        //     fresh balanceDue (HIGH-B).
+        for (let i = 0; i < sortedRequestedAllocations.length; i++) {
+          await lockAccountingRowForUpdate(
+            tx,
+            'Invoice',
+            actor.companyId,
+            sortedRequestedAllocations[i].invoiceId
+          );
+        }
+
+        if (sortedRequestedAllocations.length > 0 && rawClientKey) {
+          const postLockExistingReceiptId = await resolveExistingByIdempotencyKey(
+            tx,
+            receivableLedgerId
+          );
+          if (postLockExistingReceiptId) {
+            return postLockExistingReceiptId;
+          }
+        }
+
+        // 3e. Acquire compatible AccountLedger FOR SHARE locks in deterministic sorted order
+        //     AFTER Invoice FOR UPDATE locks (preserves global lock DAG: Invoice -> AccountLedger)
+        //     so concurrent AccountLedger FOR UPDATE mutations (e.g. manual employee linking) cannot
+        //     race with receipt validation and insertion (AUDIT-NEW-3).
+        const sortedReceiptLedgerIds = Array.from(
+          new Set([input.receivingLedgerId, receivableLedgerId])
+        ).sort();
+        for (const lid of sortedReceiptLedgerIds) {
+          await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+        }
+
+        // 3e-i. Authoritatively validate receiving ledger under FOR SHARE lock
+        const receivingLedger = await tx.accountLedger.findUnique({
+          where: { id: input.receivingLedgerId },
+          include: { group: true },
+        });
+        if (!receivingLedger || receivingLedger.companyId !== actor.companyId || !receivingLedger.isActive) {
+          const err = new Error('Receiving Cash/Bank ledger is invalid or inactive.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        if (receivingLedger.group?.rootType !== 'ASSET') {
+          const err = new Error(
+            `Receiving ledger "${receivingLedger.name}" must be an active ASSET account (found ${receivingLedger.group?.rootType || 'unknown'}).`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        if (/\b(receivable|debtor)\b/i.test(`${receivingLedger.name} ${receivingLedger.group?.name || ''}`)) {
+          const err = new Error(
+            `Receiving ledger "${receivingLedger.name}" cannot be a Receivable or Debtor account. Select an active Cash or Bank Asset ledger.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        // 3e-ii. Authoritatively validate Accounts Receivable ledger under FOR SHARE lock
         const receivableLedger = await tx.accountLedger.findUnique({
           where: { id: receivableLedgerId },
           include: { group: true },
@@ -525,42 +568,6 @@ export class ReceiptService {
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
-        }
-
-        resolvedReceivableLedgerIdForCatch = receivableLedger.id;
-
-        // 3d. Idempotency check inside transaction (returns existing if payload matches, 409 if conflict)
-        const existingReceiptId = await resolveExistingByIdempotencyKey(tx, receivableLedger.id);
-        if (existingReceiptId) {
-          return existingReceiptId;
-        }
-
-        // 3e. Lock all allocated invoice rows in deterministic sorted UUID order (FOR UPDATE)
-        //     FIRST, then re-check idempotency under lock BEFORE validating invoice status or
-        //     fresh balanceDue (HIGH-B).
-        //     This guarantees that when two concurrent requests share an idempotencyKey for a
-        //     full-invoice payment (or amount exceeding remaining balance after Tx1 commits),
-        //     Tx2 sees Tx1's committed journal/receipt under READ COMMITTED and either replays
-        //     the existing receipt cleanly or throws 409 IDEMPOTENCY_KEY_CONFLICT — instead of
-        //     failing with a spurious HTTP 400 (invoice already PAID / balance exceeded) or
-        //     allocating a wasted sequence number.
-        for (let i = 0; i < sortedRequestedAllocations.length; i++) {
-          await lockAccountingRowForUpdate(
-            tx,
-            'Invoice',
-            actor.companyId,
-            sortedRequestedAllocations[i].invoiceId
-          );
-        }
-
-        if (sortedRequestedAllocations.length > 0 && rawClientKey) {
-          const postLockExistingReceiptId = await resolveExistingByIdempotencyKey(
-            tx,
-            receivableLedger.id
-          );
-          if (postLockExistingReceiptId) {
-            return postLockExistingReceiptId;
-          }
         }
 
         const lockedAllocations: Array<{

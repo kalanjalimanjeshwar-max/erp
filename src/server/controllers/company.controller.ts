@@ -58,6 +58,44 @@ export class CompanyController {
   }
 
   /**
+   * GET /api/company/employee-ledger-group
+   */
+  static async getDefaultEmployeeLedgerGroup(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.getDefaultEmployeeLedgerGroup(actor);
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * PUT /api/company/employee-ledger-group
+   */
+  static async updateDefaultEmployeeLedgerGroup(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.updateDefaultEmployeeLedgerGroup(
+        actor,
+        req.body,
+        req.correlationId
+      );
+      res.status(result.pendingApproval ? 202 : 200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * GET /api/company/bank-details
    * Query: ?mode=print&docType=INVOICE&docId=...&isDraftPreview=false&previewEnabled=false
    * Default (admin mode): returns masked Account Number and UPI ID.

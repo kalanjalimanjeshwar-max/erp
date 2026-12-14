@@ -29,6 +29,7 @@ import {
   CompanyBankDetailsConfig,
   CompanyProfile,
   CompanySettingsChangeRequestItem,
+  DefaultEmployeeLedgerGroupConfigResponse,
 } from '../../shared/types.ts';
 import { SUPPORTED_CURRENCIES, COMMON_TIMEZONES } from '../../shared/constants.ts';
 import { BrandingAssetCard } from '../components/company/BrandingAssetCard.tsx';
@@ -140,6 +141,56 @@ export const PermittedMonthlyLeaveAllowancesCard: React.FC<
   </div>
 );
 
+const PREVIEW_EMPLOYEE_PAYROLL_LIABILITY_GROUP_PATTERN =
+  /\b(?:employee(?:s)?|payroll|staff|salar(?:y|ies)|wages?)\b/i;
+const PREVIEW_EXCLUDED_EMPLOYEE_LIABILITY_GROUP_PATTERN =
+  /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|statutory|loan(?:s)?|borrowing(?:s)?|mortgage|deferred|unearned|deposit(?:s)?|customer)\b/i;
+
+/**
+ * Deterministic Option A Employee/Payroll LIABILITY group selector for Preview Mode.
+ * Mirrors backend `selectDefaultEmployeeLiabilityGroup` rules exactly:
+ * 1. Eligible LIABILITY group with code `2100`.
+ * 2. Eligible LIABILITY group named `Employees & Payroll`.
+ * 3. First eligible LIABILITY group matching Employee/Payroll keywords (ordered by code, name).
+ * 4. Returns `null` when no eligible group exists (never selects Tax/Statutory/Loan/Deposit/Mortgage/Customer or generic Liabilities).
+ */
+export function selectPreviewDefaultEmployeeLiabilityGroup(
+  groups: DefaultEmployeeLedgerGroupConfigResponse['eligibleGroups']
+): DefaultEmployeeLedgerGroupConfigResponse['eligibleGroups'][number] | null {
+  const sortedValid = (groups || [])
+    .filter((g) => Boolean(g) && g.rootType === 'LIABILITY')
+    .sort((a, b) => {
+      const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+      if (codeCmp !== 0) return codeCmp;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+
+  const isEligibleEmployeeGroup = (
+    g: DefaultEmployeeLedgerGroupConfigResponse['eligibleGroups'][number]
+  ): boolean => {
+    const label = typeof g.name === 'string' ? g.name.trim() : '';
+    if (!label || label.toLowerCase() === 'liabilities') return false;
+    return (
+      PREVIEW_EMPLOYEE_PAYROLL_LIABILITY_GROUP_PATTERN.test(label) &&
+      !PREVIEW_EXCLUDED_EMPLOYEE_LIABILITY_GROUP_PATTERN.test(label)
+    );
+  };
+
+  const preferred2100 = sortedValid.find(
+    (g) => String(g.code || '').trim() === '2100' && isEligibleEmployeeGroup(g)
+  );
+  if (preferred2100) return preferred2100;
+
+  const preferredExactName = sortedValid.find(
+    (g) =>
+      String(g.name || '').trim().toLowerCase() === 'employees & payroll' &&
+      isEligibleEmployeeGroup(g)
+  );
+  if (preferredExactName) return preferredExactName;
+
+  return sortedValid.find((g) => isEligibleEmployeeGroup(g)) || null;
+}
+
 interface CompanyAdminPageProps {
   currentUser?: AuthUser | null;
   onProfileUpdated?: (updated: CompanyProfile) => void;
@@ -193,6 +244,13 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
   const [isSavingBankDetails, setIsSavingBankDetails] = useState(false);
   const [isConfirmingDeleteBank, setIsConfirmingDeleteBank] = useState(false);
 
+  // Configurable Default Employee Ledger Group state (DEFAULT_EMPLOYEE_LEDGER_GROUP_ID)
+  const [employeeLedgerGroupConfig, setEmployeeLedgerGroupConfig] =
+    useState<DefaultEmployeeLedgerGroupConfigResponse | null>(null);
+  const [selectedEmployeeLedgerGroupId, setSelectedEmployeeLedgerGroupId] = useState<string>('');
+  const [isSavingEmployeeLedgerGroup, setIsSavingEmployeeLedgerGroup] = useState(false);
+  const [employeeLedgerGroupError, setEmployeeLedgerGroupError] = useState<string | null>(null);
+
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const canEditBranding = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
   const canEditCompanyBankAccounts =
@@ -200,6 +258,7 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
     (currentUser?.effectivePermissions
       ? Boolean(currentUser.effectivePermissions.COMPANY?.EDIT)
       : currentUser?.role === 'ADMIN');
+  const canEditDefaultEmployeeLedgerGroup = canEditCompanyBankAccounts;
 
   const applyLoadedProfile = (data: CompanyProfile) => {
     setProfile(data);
@@ -239,18 +298,27 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
     setIsConfirmingDeleteBank(false);
   };
 
+  const applyLoadedEmployeeLedgerGroup = (
+    cfg: DefaultEmployeeLedgerGroupConfigResponse | null
+  ) => {
+    setEmployeeLedgerGroupConfig(cfg);
+    setSelectedEmployeeLedgerGroupId(cfg?.configuredGroupId || '');
+  };
+
   useEffect(() => {
     const loadProfile = async () => {
       setIsLoading(true);
       setErrorMessage(null);
       try {
-        const [data, pendingReqs, bankRes] = await Promise.all([
+        const [data, pendingReqs, bankRes, empGroupRes] = await Promise.all([
           api.getCompanyProfile(),
           api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
           api.getCompanyBankDetails('admin').catch(() => ({ bankDetails: null })),
+          api.getDefaultEmployeeLedgerGroup().catch(() => null),
         ]);
         applyLoadedProfile(data);
         applyLoadedBankDetails(bankRes.bankDetails || null);
+        applyLoadedEmployeeLedgerGroup(empGroupRes);
         setChangeRequests(pendingReqs);
       } catch (err: unknown) {
         if (currentUser?.isPreview) {
@@ -262,6 +330,29 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
           setSalesInvoiceEnabled(true);
           setPermittedMonthlyLeaveAllowances([...STANDARD_MONTHLY_LEAVE_ALLOWANCE_OPTIONS]);
           applyLoadedBankDetails(previewStore.getCompanyBankDetails('admin'));
+          applyLoadedEmployeeLedgerGroup({
+            configuredGroupId: null,
+            configuredGroup: null,
+            effectiveGroup: {
+              id: 'preview-grp-2100',
+              code: '2100',
+              name: 'Employees & Payroll',
+              rootType: 'LIABILITY',
+              isSystem: true,
+            },
+            effectiveSource: 'DEFAULT_FALLBACK',
+            configurationError: null,
+            eligibleGroups: [
+              {
+                id: 'preview-grp-2100',
+                code: '2100',
+                name: 'Employees & Payroll',
+                rootType: 'LIABILITY',
+                isSystem: true,
+              },
+            ],
+            pendingApproval: false,
+          });
         } else if (err instanceof ApiError) {
           setErrorMessage(err.message);
         } else {
@@ -411,20 +502,102 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
     }
   };
 
+  const handleSaveEmployeeLedgerGroup = async () => {
+    if (!canEditDefaultEmployeeLedgerGroup) {
+      return;
+    }
+    setEmployeeLedgerGroupError(null);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setPendingMessage(null);
+
+    const nextGroupId = selectedEmployeeLedgerGroupId.trim() || null;
+
+    if (currentUser?.isPreview) {
+      const eligible = employeeLedgerGroupConfig?.eligibleGroups || [];
+      const matched = nextGroupId ? eligible.find((g) => g.id === nextGroupId) || null : null;
+      const fallback = selectPreviewDefaultEmployeeLiabilityGroup(eligible);
+      applyLoadedEmployeeLedgerGroup({
+        configuredGroupId: matched ? matched.id : null,
+        configuredGroup: matched,
+        effectiveGroup: matched || fallback,
+        effectiveSource: matched ? 'EXPLICIT_SETTING' : fallback ? 'DEFAULT_FALLBACK' : 'NONE',
+        configurationError:
+          !matched && !fallback
+            ? 'No eligible Employee/Payroll LIABILITY Account Group was found.'
+            : null,
+        eligibleGroups: eligible,
+        pendingApproval: false,
+      });
+      setSuccessMessage(
+        'Preview Mode: Default Employee Ledger Group updated in-memory for this session.'
+      );
+      return;
+    }
+
+    setIsSavingEmployeeLedgerGroup(true);
+    try {
+      const updated = await api.updateDefaultEmployeeLedgerGroup({
+        groupId: nextGroupId,
+      });
+      applyLoadedEmployeeLedgerGroup(updated);
+      if (updated.pendingApproval) {
+        setPendingMessage(
+          'Default Employee Ledger Group change submitted for Super Admin maker-checker approval.'
+        );
+        const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
+        setChangeRequests(reqs);
+      } else {
+        setSuccessMessage('Default Employee Ledger Group updated successfully.');
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : 'Failed to update Default Employee Ledger Group.';
+      setEmployeeLedgerGroupError(msg);
+      setErrorMessage(msg);
+    } finally {
+      setIsSavingEmployeeLedgerGroup(false);
+    }
+  };
+
   const handleApproveChangeRequest = async (reqId: string) => {
     setErrorMessage(null);
     setSuccessMessage(null);
+    setPendingMessage(null);
+    setEmployeeLedgerGroupError(null);
     try {
       const res = await api.approveCompanySettingsChangeRequest(reqId);
       applyLoadedProfile(res.profile);
       onProfileUpdated?.(res.profile);
       setSuccessMessage('Settings change request approved and applied.');
-      const [reqs, bankRes] = await Promise.all([
-        api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
-        api.getCompanyBankDetails('admin').catch(() => ({ bankDetails })),
+      const [reqsResult, bankResult, empGroupResult] = await Promise.allSettled([
+        api.getCompanySettingsChangeRequests('PENDING'),
+        api.getCompanyBankDetails('admin'),
+        api.getDefaultEmployeeLedgerGroup(),
       ]);
-      setChangeRequests(reqs);
-      applyLoadedBankDetails(bankRes.bankDetails || null);
+      if (reqsResult.status === 'fulfilled') {
+        setChangeRequests(reqsResult.value);
+      } else {
+        setErrorMessage(
+          reqsResult.reason instanceof ApiError
+            ? reqsResult.reason.message
+            : 'Request approved, but failed to refresh pending governance requests.'
+        );
+      }
+      if (bankResult.status === 'fulfilled') {
+        applyLoadedBankDetails(bankResult.value.bankDetails || null);
+      }
+      if (empGroupResult.status === 'fulfilled') {
+        applyLoadedEmployeeLedgerGroup(empGroupResult.value);
+      } else {
+        setEmployeeLedgerGroupError(
+          empGroupResult.reason instanceof ApiError
+            ? empGroupResult.reason.message
+            : 'Request approved, but failed to refresh Default Employee Ledger Group configuration.'
+        );
+      }
     } catch (err) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Approval failed.');
     }
@@ -433,11 +606,33 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
   const handleRejectChangeRequest = async (reqId: string) => {
     setErrorMessage(null);
     setSuccessMessage(null);
+    setPendingMessage(null);
+    setEmployeeLedgerGroupError(null);
     try {
       await api.rejectCompanySettingsChangeRequest(reqId, 'Rejected during admin review.');
       setSuccessMessage('Settings change request rejected.');
-      const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
-      setChangeRequests(reqs);
+      const [reqsResult, empGroupResult] = await Promise.allSettled([
+        api.getCompanySettingsChangeRequests('PENDING'),
+        api.getDefaultEmployeeLedgerGroup(),
+      ]);
+      if (reqsResult.status === 'fulfilled') {
+        setChangeRequests(reqsResult.value);
+      } else {
+        setErrorMessage(
+          reqsResult.reason instanceof ApiError
+            ? reqsResult.reason.message
+            : 'Request rejected, but failed to refresh pending governance requests.'
+        );
+      }
+      if (empGroupResult.status === 'fulfilled') {
+        applyLoadedEmployeeLedgerGroup(empGroupResult.value);
+      } else {
+        setEmployeeLedgerGroupError(
+          empGroupResult.reason instanceof ApiError
+            ? empGroupResult.reason.message
+            : 'Request rejected, but failed to refresh Default Employee Ledger Group configuration.'
+        );
+      }
     } catch (err) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Rejection failed.');
     }
@@ -787,6 +982,9 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                     type?: string;
                     operation?: string;
                     assetType?: string;
+                    groupId?: string | null;
+                    groupCode?: string | null;
+                    groupName?: string | null;
                     permittedMonthlyLeaveAllowances?: number[];
                     summary?: {
                       accountHolderName?: string;
@@ -802,6 +1000,8 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                       ? `Branding ${payloadObj.operation || 'UPDATE'} (${payloadObj.assetType || 'ASSET'})`
                       : payloadObj?.type === 'COMPANY_BANK_DETAILS'
                       ? `Company Bank Details ${payloadObj.operation === 'DELETE' ? 'REMOVAL' : 'UPDATE'}`
+                      : payloadObj?.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP'
+                      ? 'Default Employee Ledger Group'
                       : String(payloadObj?.type || 'COMPANY_PROFILE').replace(/_/g, ' ');
                   return (
                     <div
@@ -824,6 +1024,14 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                           <div className="text-[11px] text-amber-300 mt-0.5 font-mono">
                             {payloadObj.summary.bankName} · {payloadObj.summary.accountNumberMasked} · IFSC {payloadObj.summary.ifscCode}
                             {payloadObj.summary.upiIdMasked ? ` · UPI ${payloadObj.summary.upiIdMasked}` : ''}
+                          </div>
+                        )}
+                        {payloadObj?.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP' && (
+                          <div className="text-[11px] text-amber-300 mt-0.5">
+                            Proposed group:{' '}
+                            {payloadObj.groupId
+                              ? `${payloadObj.groupCode ? `${payloadObj.groupCode} — ` : ''}${payloadObj.groupName || payloadObj.groupId}`
+                              : 'System Default (2100 — Employees & Payroll fallback)'}
                           </div>
                         )}
                       </div>
@@ -1543,6 +1751,117 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
             isSuperAdmin={isSuperAdmin}
             onToggle={handleTogglePermittedAllowance}
           />
+
+          {/* Default Employee Ledger Group Configuration */}
+          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-slate-200">
+                  Default Employee Ledger Group (LIABILITY)
+                </div>
+                <p className="text-[11px] text-slate-400 max-w-2xl">
+                  Select the LIABILITY Chart of Accounts group used when automatically creating each employee&apos;s Main Ledger (EMPLOYEE_PAYABLE, zero opening balance). When unset, new employees default to system group 2100 — Employees &amp; Payroll.
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                {!canEditDefaultEmployeeLedgerGroup
+                  ? 'Read-only (COMPANY:EDIT permission required)'
+                  : isSuperAdmin
+                  ? 'Super Admin changes apply immediately'
+                  : 'Admin changes require Super Admin approval'}
+              </span>
+            </div>
+
+            {employeeLedgerGroupConfig?.configurationError && (
+              <div className="bg-red-950/50 border border-red-800/60 rounded-lg px-3 py-2 text-[11px] text-red-200 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{employeeLedgerGroupConfig.configurationError}</span>
+              </div>
+            )}
+
+            {employeeLedgerGroupError && (
+              <div className="bg-red-950/50 border border-red-800/60 rounded-lg px-3 py-2 text-[11px] text-red-200 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{employeeLedgerGroupError}</span>
+              </div>
+            )}
+
+            {employeeLedgerGroupConfig?.pendingApproval && (
+              <div className="bg-amber-950/40 border border-amber-700/50 rounded-lg px-3 py-2 text-[11px] text-amber-200 flex items-center gap-2">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  A Default Employee Ledger Group change is awaiting Super Admin approval.
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <div className="flex-1">
+                <label
+                  htmlFor="default-employee-ledger-group-select"
+                  className="block text-[11px] font-medium text-slate-300 mb-1"
+                >
+                  Configured LIABILITY Account Group
+                </label>
+                <select
+                  id="default-employee-ledger-group-select"
+                  disabled={!canEditDefaultEmployeeLedgerGroup || isSavingEmployeeLedgerGroup}
+                  value={selectedEmployeeLedgerGroupId}
+                  onChange={(e) => {
+                    setSelectedEmployeeLedgerGroupId(e.target.value);
+                    setEmployeeLedgerGroupError(null);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
+                >
+                  <option value="">
+                    Use System Default (2100 — Employees &amp; Payroll)
+                  </option>
+                  {(employeeLedgerGroupConfig?.eligibleGroups || []).map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.code} — {g.name} (LIABILITY)
+                    </option>
+                  ))}
+                </select>
+                <div className="text-[11px] text-slate-400 mt-1.5">
+                  Active group:{' '}
+                  <span className="text-slate-200 font-medium">
+                    {employeeLedgerGroupConfig?.effectiveGroup
+                      ? `${employeeLedgerGroupConfig.effectiveGroup.code} — ${employeeLedgerGroupConfig.effectiveGroup.name}`
+                      : 'Not resolved'}
+                  </span>
+                  {employeeLedgerGroupConfig?.effectiveSource === 'EXPLICIT_SETTING' && (
+                    <span className="ml-1.5 text-emerald-400">(Configured)</span>
+                  )}
+                  {employeeLedgerGroupConfig?.effectiveSource === 'DEFAULT_FALLBACK' && (
+                    <span className="ml-1.5 text-indigo-400">(Default Fallback)</span>
+                  )}
+                </div>
+              </div>
+
+              {canEditDefaultEmployeeLedgerGroup && (
+                <button
+                  type="button"
+                  disabled={isSavingEmployeeLedgerGroup}
+                  onClick={handleSaveEmployeeLedgerGroup}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {isSavingEmployeeLedgerGroup ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3.5 h-3.5" />
+                      <span>
+                        {isSuperAdmin ? 'Save Ledger Group' : 'Request Approval'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Save Button */}

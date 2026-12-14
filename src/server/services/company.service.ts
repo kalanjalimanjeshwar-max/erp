@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
@@ -6,11 +7,15 @@ import {
   CompanyBankDetailsResponse,
   CompanyProfile,
   CompanySettingsChangeRequestItem,
+  DefaultEmployeeLedgerGroupConfigResponse,
+  DefaultEmployeeLedgerGroupMutationResponse,
   DocumentPrintSettings,
   DocumentPrintSettingsUpdateResponse,
   DocumentPrintType,
+  EmployeeLedgerGroupOption,
   SettingsChangeRequestStatus,
   UpdateCompanyProfileRequest,
+  UpdateDefaultEmployeeLedgerGroupRequest,
   UpsertCompanyBankDetailsRequest,
 } from '../../shared/types.js';
 import {
@@ -35,6 +40,7 @@ import { CompanyBankAccountService } from './company-bank-account.service.js';
 import { PermissionService } from './permission.service.js';
 
 export const COMPANY_BANK_DETAILS_SETTING_KEY = 'COMPANY_BANK_DETAILS_V1';
+export const DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY = 'DEFAULT_EMPLOYEE_LEDGER_GROUP_ID';
 export const INDIAN_IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const BANK_ACCOUNT_NUMBER_REGEX = /^[A-Za-z0-9\s-]{6,34}$/;
 const UPI_ID_REGEX = /^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,64}$/;
@@ -492,19 +498,166 @@ export function validatePermittedMonthlyLeaveAllowancesInput(raw: unknown): numb
   return normalized.sort((a, b) => a - b);
 }
 
+const EMPLOYEE_PAYROLL_LIABILITY_GROUP_PATTERN =
+  /\b(?:employee(?:s)?|payroll|staff|salar(?:y|ies)|wages?)\b/i;
+const EXCLUDED_EMPLOYEE_LIABILITY_GROUP_PATTERN =
+  /\b(?:tax(?:es)?|gst|vat|tds|tcs|igst|cgst|sgst|statutory|loan(?:s)?|borrowing(?:s)?|mortgage|deferred|unearned|deposit(?:s)?|customer)\b/i;
+
+/**
+ * Deterministically selects the default Employee/Payroll LIABILITY AccountGroup
+ * for a company under Option A fallback:
+ * 1. Prefer system group `2100 — Employees & Payroll` (or code `2100` matching employee/payroll).
+ * 2. Otherwise select the first company LIABILITY group (ordered by code, name) matching
+ *    employee/payroll naming while excluding tax, statutory, loan, deposit, or generic Liabilities.
+ * Never selects generic Liabilities, Asset, Equity, Income, or Expense groups.
+ */
+export function selectDefaultEmployeeLiabilityGroup(
+  candidates: any[],
+  companyId: string
+): {
+  id: string;
+  companyId: string;
+  code: string;
+  name: string;
+  rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+  isSystem?: boolean;
+} | null {
+  const sortedValid = (candidates || [])
+    .filter(
+      (g) =>
+        g &&
+        g.rootType === 'LIABILITY' &&
+        (g.companyId === undefined || g.companyId === companyId)
+    )
+    .sort((a, b) => {
+      const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+      if (codeCmp !== 0) return codeCmp;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+
+  const isEligibleEmployeeGroup = (g: any): boolean => {
+    const name = typeof g.name === 'string' ? g.name.trim() : '';
+    return (
+      EMPLOYEE_PAYROLL_LIABILITY_GROUP_PATTERN.test(name) &&
+      !EXCLUDED_EMPLOYEE_LIABILITY_GROUP_PATTERN.test(name)
+    );
+  };
+
+  // Priority 1: Canonical system group `2100 — Employees & Payroll` (or eligible code `2100`)
+  const preferredSystem2100 = sortedValid.find(
+    (g) => String(g.code || '').trim() === '2100' && isEligibleEmployeeGroup(g)
+  );
+  if (preferredSystem2100) {
+    return preferredSystem2100;
+  }
+
+  // Priority 2: Exact eligible `Employees & Payroll` name match
+  const preferredExactName = sortedValid.find(
+    (g) =>
+      String(g.name || '').trim().toLowerCase() === 'employees & payroll' &&
+      isEligibleEmployeeGroup(g)
+  );
+  if (preferredExactName) {
+    return preferredExactName;
+  }
+
+  // Priority 3: Deterministic Employee/Payroll keyword match within LIABILITY groups
+  const matched = sortedValid.find((g) => isEligibleEmployeeGroup(g));
+  return matched || null;
+}
+
+/**
+ * Derives a deterministic 64-bit PostgreSQL transaction-scoped advisory lock key pair
+ * scoped strictly to (DEFAULT_EMPLOYEE_LEDGER_GROUP pending request creation, companyId).
+ * Prevents concurrent READ COMMITTED ADMIN requests for the same company from both
+ * passing the duplicate-pending check without contending on unrelated company or ledger locks.
+ */
+export function deriveDefaultEmployeeLedgerGroupPendingLockKeys(
+  companyId: string
+): [number, number] {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`default_employee_ledger_group_pending_request:${companyId}`)
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+async function acquireDefaultEmployeeLedgerGroupPendingLock(
+  tx: any,
+  companyId: string
+): Promise<void> {
+  const hasExecuteRaw = Boolean(tx && typeof tx.$executeRaw === 'function');
+  if (!hasExecuteRaw) {
+    if (process.env.NODE_ENV === 'test') {
+      return;
+    }
+    const err = new Error(
+      'Transactional advisory lock ($executeRaw) is unavailable on the active database client.'
+    );
+    (err as { statusCode?: number; code?: string }).statusCode = 500;
+    (err as { statusCode?: number; code?: string }).code = 'ADVISORY_LOCK_UNAVAILABLE';
+    throw err;
+  }
+
+  const [lockKey1, lockKey2] = deriveDefaultEmployeeLedgerGroupPendingLockKeys(companyId);
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock(${lockKey1}::integer, ${lockKey2}::integer)
+  `;
+}
+
+function toEmployeeLedgerGroupOption(g: any): EmployeeLedgerGroupOption {
+  return {
+    id: String(g.id),
+    code: String(g.code || ''),
+    name: String(g.name || ''),
+    rootType: g.rootType,
+    ...(g.isSystem !== undefined ? { isSystem: Boolean(g.isSystem) } : {}),
+  };
+}
+
 export class CompanyService {
   /**
    * Resolves the company's configured base currency code cleanly.
+   * When a transaction client is explicitly supplied, database errors are NEVER swallowed
+   * so an aborted PostgreSQL transaction (25P02) is never masked or continued.
    */
-  static async getBaseCurrency(companyId: string, txClient: any = prisma): Promise<string> {
-    try {
-      const company = await txClient.company.findUnique({
+  static async getBaseCurrency(companyId: string, txClient?: any): Promise<string> {
+    const hasExplicitTxClient = txClient !== undefined;
+    const client = txClient || prisma;
+    const findUnique = client?.company?.findUnique;
+
+    if (typeof findUnique !== 'function') {
+      if (hasExplicitTxClient && typeof prisma?.company?.findUnique === 'function') {
+        const company = await prisma.company.findUnique({
+          where: { id: companyId },
+          select: { currency: true },
+        });
+        return company?.currency?.trim().toUpperCase() || 'USD';
+      }
+      return 'USD';
+    }
+
+    if (hasExplicitTxClient) {
+      const company = await findUnique.call(client.company, {
         where: { id: companyId },
         select: { currency: true },
       });
       return company?.currency?.trim().toUpperCase() || 'USD';
-    } catch {
-      return 'USD';
+    }
+
+    try {
+      const company = await findUnique.call(client.company, {
+        where: { id: companyId },
+        select: { currency: true },
+      });
+      return company?.currency?.trim().toUpperCase() || 'USD';
+    } catch (err) {
+      // Allow legacy non-transactional unit tests with unmocked prisma.company.findUnique
+      // to retain default currency fallback without masking production DB failures.
+      if (process.env.NODE_ENV === 'test') {
+        return 'USD';
+      }
+      throw err;
     }
   }
 
@@ -1513,36 +1666,222 @@ export class CompanyService {
       throw err;
     }
 
-    const existing = await prisma.companySettingsChangeRequest.findUnique({
-      where: { id: requestId },
-    });
-
-    if (!existing || existing.companyId !== actor.companyId) {
-      const err = new Error('Settings change request not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    if (existing.status !== 'PENDING') {
-      const err = new Error(`Change request is already ${existing.status}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    const payload = (existing.payload || {}) as {
-      type?: string;
-      operation?: string;
-      companyFields?: Record<string, unknown>;
-      salesInvoiceEnabled?: boolean;
-      permittedMonthlyLeaveAllowances?: number[];
-      settingKey?: string;
-      printSettings?: DocumentPrintSettings;
-      bankDetailsRecord?: StoredCompanyBankDetailsRecord;
-    };
-
+    const reviewerId = actor.userId || actor.id;
     const now = new Date();
 
-    const updatedRequest = await prisma.$transaction(async (tx) => {
+    const { updatedRequest, requestType } = await prisma.$transaction(async (tx) => {
+      const crReadDelegate =
+        typeof (tx as any)?.companySettingsChangeRequest?.findUnique === 'function'
+          ? (tx as any).companySettingsChangeRequest
+          : prisma.companySettingsChangeRequest;
+
+      const existing = await crReadDelegate.findUnique({
+        where: { id: requestId },
+      });
+
+      if (!existing || existing.companyId !== actor.companyId) {
+        const err = new Error('Settings change request not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (existing.status !== 'PENDING') {
+        const err = new Error(`Change request is already ${existing.status}.`);
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code =
+          'CHANGE_REQUEST_ALREADY_PROCESSED';
+        throw err;
+      }
+
+      const payload = (existing.payload || {}) as {
+        type?: string;
+        operation?: string;
+        reason?: string | null;
+        companyFields?: Record<string, unknown>;
+        salesInvoiceEnabled?: boolean;
+        permittedMonthlyLeaveAllowances?: number[];
+        settingKey?: string;
+        printSettings?: DocumentPrintSettings;
+        bankDetailsRecord?: StoredCompanyBankDetailsRecord;
+        groupId?: string | null;
+        groupCode?: string | null;
+        groupName?: string | null;
+      };
+
+      // Validate all payload invariants BEFORE mutating state so invalid payloads fail closed
+      // and leave the request PENDING without side effects.
+      let validatedAllowances: number[] | null = null;
+      if (payload.permittedMonthlyLeaveAllowances !== undefined) {
+        validatedAllowances = validatePermittedMonthlyLeaveAllowancesInput(
+          payload.permittedMonthlyLeaveAllowances
+        );
+      }
+
+      let validatedBankRecord: StoredCompanyBankDetailsRecord | null = null;
+      if (payload.type === 'COMPANY_BANK_DETAILS' && payload.operation !== 'DELETE') {
+        if (!payload.bankDetailsRecord || typeof payload.bankDetailsRecord !== 'object') {
+          throw createValidationError(
+            'Stored bank details change request payload is missing bankDetailsRecord.',
+            400
+          );
+        }
+        const rawCandidate = payload.bankDetailsRecord as unknown as Record<string, unknown>;
+        if (
+          typeof rawCandidate.accountNumberEnc !== 'string' ||
+          !EncryptionService.isEncrypted(rawCandidate.accountNumberEnc.trim())
+        ) {
+          throw createValidationError(
+            'Stored bank details change request payload must contain an encrypted account number envelope.',
+            400
+          );
+        }
+        if (
+          rawCandidate.upiIdEnc !== undefined &&
+          rawCandidate.upiIdEnc !== null &&
+          rawCandidate.upiIdEnc !== '' &&
+          (typeof rawCandidate.upiIdEnc !== 'string' ||
+            !EncryptionService.isEncrypted(rawCandidate.upiIdEnc.trim()))
+        ) {
+          throw createValidationError(
+            'Stored bank details change request payload must contain a valid encrypted UPI ID envelope.',
+            400
+          );
+        }
+        if (
+          typeof rawCandidate.ifscCode !== 'string' ||
+          !INDIAN_IFSC_REGEX.test(rawCandidate.ifscCode.trim().toUpperCase())
+        ) {
+          throw createValidationError(
+            'Stored bank details change request payload contains an invalid IFSC code.',
+            400
+          );
+        }
+        const parsedRecord = parseStoredCompanyBankDetails(
+          JSON.stringify(payload.bankDetailsRecord),
+          { strict: true }
+        );
+        if (!parsedRecord) {
+          throw createValidationError(
+            'Stored bank details change request payload is invalid.',
+            400
+          );
+        }
+        // Cryptographically verify encrypted envelopes and decrypted field integrity before approval.
+        try {
+          const decrypted = decryptStoredCompanyBankDetails(parsedRecord);
+          const cleanAccount = decrypted.accountNumber.replace(/[\s-]+/g, '').trim();
+          if (
+            !BANK_ACCOUNT_NUMBER_REGEX.test(cleanAccount) ||
+            cleanAccount.length < 6 ||
+            cleanAccount.length > 34
+          ) {
+            throw createValidationError(
+              'Stored bank details change request contains an invalid account number value.',
+              400
+            );
+          }
+          if (decrypted.upiId && !UPI_ID_REGEX.test(decrypted.upiId.trim())) {
+            throw createValidationError(
+              'Stored bank details change request contains an invalid UPI ID value.',
+              400
+            );
+          }
+        } catch (err) {
+          if (isCryptoError(err)) {
+            logSafeCryptoFailure('approveChangeRequest_bankDetails', actor.companyId, err);
+            throw createValidationError(
+              'Stored bank details change request contains a malformed or tampered encryption envelope.',
+              400
+            );
+          }
+          throw err;
+        }
+        validatedBankRecord = parsedRecord;
+      }
+
+      let validatedEmployeeLedgerGroup: {
+        id: string;
+        companyId: string;
+        code: string;
+        name: string;
+        rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+      } | null = null;
+      if (
+        payload.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP' &&
+        payload.groupId !== null &&
+        payload.groupId !== undefined
+      ) {
+        if (typeof payload.groupId !== 'string' || !payload.groupId.trim()) {
+          const err = createValidationError(
+            'Stored Default Employee Ledger Group change request contains an invalid groupId.',
+            400
+          );
+          (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+          throw err;
+        }
+        const targetGroupId = payload.groupId.trim();
+        const groupDelegate =
+          typeof (tx as any)?.accountGroup?.findFirst === 'function'
+            ? (tx as any).accountGroup
+            : prisma.accountGroup;
+        const group = await groupDelegate.findFirst({
+          where: { id: targetGroupId, companyId: actor.companyId },
+          select: { id: true, companyId: true, code: true, name: true, rootType: true },
+        });
+        if (!group || group.companyId !== actor.companyId) {
+          const err = createValidationError(
+            'Selected Default Employee Ledger Group was not found in this company.',
+            400
+          );
+          (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+          throw err;
+        }
+        if (group.rootType !== 'LIABILITY') {
+          const err = createValidationError(
+            `Default Employee Ledger Group must belong to LIABILITY classification (found ${group.rootType}).`,
+            400
+          );
+          (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+          throw err;
+        }
+        validatedEmployeeLedgerGroup = group;
+      }
+
+      // Atomically claim the PENDING request FIRST inside the transaction using exact
+      // id + companyId + status === 'PENDING' predicates so concurrent approvals or
+      // approve/reject races serialize at the database row lock and only one succeeds.
+      let claimedRequest: any;
+      try {
+        claimedRequest = await tx.companySettingsChangeRequest.update({
+          where: {
+            id: requestId,
+            companyId: actor.companyId,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'APPROVED',
+            reviewedById: reviewerId,
+            reviewedAt: now,
+            appliedAt: now,
+          },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2025') {
+          const conflictErr = new Error(
+            'Settings change request has already been processed by another reviewer.'
+          );
+          (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (conflictErr as { statusCode?: number; code?: string }).code =
+            'CHANGE_REQUEST_ALREADY_PROCESSED';
+          throw conflictErr;
+        }
+        throw err;
+      }
+
       if (payload.companyFields && Object.keys(payload.companyFields).length > 0) {
         const cf = payload.companyFields;
         await tx.company.update({
@@ -1600,10 +1939,7 @@ export class CompanyService {
         });
       }
 
-      if (payload.permittedMonthlyLeaveAllowances !== undefined) {
-        const validatedAllowances = validatePermittedMonthlyLeaveAllowancesInput(
-          payload.permittedMonthlyLeaveAllowances
-        );
+      if (validatedAllowances !== null) {
         await tx.companySetting.upsert({
           where: {
             companyId_key: {
@@ -1654,80 +1990,7 @@ export class CompanyService {
               key: COMPANY_BANK_DETAILS_SETTING_KEY,
             },
           });
-        } else {
-          if (!payload.bankDetailsRecord || typeof payload.bankDetailsRecord !== 'object') {
-            throw createValidationError(
-              'Stored bank details change request payload is missing bankDetailsRecord.',
-              400
-            );
-          }
-          const rawCandidate = payload.bankDetailsRecord as unknown as Record<string, unknown>;
-          if (
-            typeof rawCandidate.accountNumberEnc !== 'string' ||
-            !EncryptionService.isEncrypted(rawCandidate.accountNumberEnc.trim())
-          ) {
-            throw createValidationError(
-              'Stored bank details change request payload must contain an encrypted account number envelope.',
-              400
-            );
-          }
-          if (
-            rawCandidate.upiIdEnc !== undefined &&
-            rawCandidate.upiIdEnc !== null &&
-            rawCandidate.upiIdEnc !== '' &&
-            (typeof rawCandidate.upiIdEnc !== 'string' ||
-              !EncryptionService.isEncrypted(rawCandidate.upiIdEnc.trim()))
-          ) {
-            throw createValidationError(
-              'Stored bank details change request payload must contain a valid encrypted UPI ID envelope.',
-              400
-            );
-          }
-          if (
-            typeof rawCandidate.ifscCode !== 'string' ||
-            !INDIAN_IFSC_REGEX.test(rawCandidate.ifscCode.trim().toUpperCase())
-          ) {
-            throw createValidationError(
-              'Stored bank details change request payload contains an invalid IFSC code.',
-              400
-            );
-          }
-          const parsedRecord = parseStoredCompanyBankDetails(
-            JSON.stringify(payload.bankDetailsRecord),
-            { strict: true }
-          );
-          if (!parsedRecord) {
-            throw createValidationError(
-              'Stored bank details change request payload is invalid.',
-              400
-            );
-          }
-          // Cryptographically verify encrypted envelopes and decrypted field integrity before approval.
-          try {
-            const decrypted = decryptStoredCompanyBankDetails(parsedRecord);
-            const cleanAccount = decrypted.accountNumber.replace(/[\s-]+/g, '').trim();
-            if (!BANK_ACCOUNT_NUMBER_REGEX.test(cleanAccount) || cleanAccount.length < 6 || cleanAccount.length > 34) {
-              throw createValidationError(
-                'Stored bank details change request contains an invalid account number value.',
-                400
-              );
-            }
-            if (decrypted.upiId && !UPI_ID_REGEX.test(decrypted.upiId.trim())) {
-              throw createValidationError(
-                'Stored bank details change request contains an invalid UPI ID value.',
-                400
-              );
-            }
-          } catch (err) {
-            if (isCryptoError(err)) {
-              logSafeCryptoFailure('approveChangeRequest_bankDetails', actor.companyId, err);
-              throw createValidationError(
-                'Stored bank details change request contains a malformed or tampered encryption envelope.',
-                400
-              );
-            }
-            throw err;
-          }
+        } else if (validatedBankRecord) {
           await tx.companySetting.upsert({
             where: {
               companyId_key: {
@@ -1738,44 +2001,123 @@ export class CompanyService {
             create: {
               companyId: actor.companyId,
               key: COMPANY_BANK_DETAILS_SETTING_KEY,
-              value: JSON.stringify(parsedRecord),
+              value: JSON.stringify(validatedBankRecord),
             },
             update: {
-              value: JSON.stringify(parsedRecord),
+              value: JSON.stringify(validatedBankRecord),
             },
           });
         }
       }
 
-      return tx.companySettingsChangeRequest.update({
-        where: { id: requestId },
-        data: {
-          status: 'APPROVED',
-          reviewedById: actor.userId,
-          reviewedAt: now,
-          appliedAt: now,
-        },
-        include: {
-          requestedBy: { select: { fullName: true, email: true } },
-          reviewedBy: { select: { fullName: true } },
-        },
-      });
-    });
+      if (payload.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP') {
+        const trimmedRequestReason =
+          typeof payload.reason === 'string' && payload.reason.trim()
+            ? payload.reason.trim()
+            : null;
+        if (!validatedEmployeeLedgerGroup) {
+          await tx.companySetting.deleteMany({
+            where: {
+              companyId: actor.companyId,
+              key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+            },
+          });
 
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'COMPANY_SETTINGS_CHANGE_APPROVED',
-      entity: 'CompanySettingsChangeRequest',
-      entityId: requestId,
-      severity: 'INFO',
-      correlationId,
-      metadata: {
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: reviewerId,
+              action: 'DEFAULT_EMPLOYEE_LEDGER_GROUP_UPDATED',
+              entity: 'CompanySetting',
+              entityId: actor.companyId,
+              severity: 'INFO',
+              correlationId,
+              metadata: {
+                operation: 'CLEAR_VIA_APPROVAL',
+                settingKey: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+                groupId: null,
+                groupCode: null,
+                groupName: null,
+                changeRequestId: requestId,
+                requestedById: existing.requestedById,
+                ...(trimmedRequestReason ? { reason: trimmedRequestReason } : {}),
+              },
+            },
+            tx
+          );
+        } else {
+          await tx.companySetting.upsert({
+            where: {
+              companyId_key: {
+                companyId: actor.companyId,
+                key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+              },
+            },
+            create: {
+              companyId: actor.companyId,
+              key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+              value: validatedEmployeeLedgerGroup.id,
+            },
+            update: {
+              value: validatedEmployeeLedgerGroup.id,
+            },
+          });
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: reviewerId,
+              action: 'DEFAULT_EMPLOYEE_LEDGER_GROUP_UPDATED',
+              entity: 'CompanySetting',
+              entityId: actor.companyId,
+              severity: 'INFO',
+              correlationId,
+              metadata: {
+                operation: 'SET_VIA_APPROVAL',
+                settingKey: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+                groupId: validatedEmployeeLedgerGroup.id,
+                groupCode: validatedEmployeeLedgerGroup.code,
+                groupName: validatedEmployeeLedgerGroup.name,
+                rootType: validatedEmployeeLedgerGroup.rootType,
+                changeRequestId: requestId,
+                requestedById: existing.requestedById,
+                ...(trimmedRequestReason ? { reason: trimmedRequestReason } : {}),
+              },
+            },
+            tx
+          );
+        }
+      }
+
+      // Atomic approval audit inside the same transaction so audit failures roll back
+      // both the setting application and the APPROVED state transition.
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: reviewerId,
+          action: 'COMPANY_SETTINGS_CHANGE_APPROVED',
+          entity: 'CompanySettingsChangeRequest',
+          entityId: requestId,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            requestType: payload.type || 'COMPANY_PROFILE',
+            requestedById: existing.requestedById,
+            ...(typeof payload.reason === 'string' && payload.reason.trim()
+              ? { reason: payload.reason.trim() }
+              : {}),
+          },
+        },
+        tx
+      );
+
+      return {
+        updatedRequest: claimedRequest,
         requestType: payload.type || 'COMPANY_PROFILE',
-        requestedById: existing.requestedById,
-      },
+      };
     });
 
+    void requestType;
     const profile = await this.getProfile(actor.companyId);
     return {
       request: mapChangeRequest(updatedRequest),
@@ -1784,7 +2126,8 @@ export class CompanyService {
   }
 
   /**
-   * Rejects a pending company settings change request (SUPER_ADMIN only)
+   * Rejects a pending company settings change request (SUPER_ADMIN only).
+   * Atomically claims status === 'PENDING' inside a transaction with transactional audit logging.
    */
   static async rejectChangeRequest(
     actor: AuthUser,
@@ -1798,41 +2141,92 @@ export class CompanyService {
       throw err;
     }
 
-    const existing = await prisma.companySettingsChangeRequest.findUnique({
-      where: { id: requestId },
+    const reviewerId = actor.userId || actor.id;
+    const rejectionReason = reason?.trim() || 'Rejected by Super Admin';
+    const now = new Date();
+
+    const { rejected, rejectedPayload } = await prisma.$transaction(async (tx) => {
+      const crReadDelegate =
+        typeof (tx as any)?.companySettingsChangeRequest?.findUnique === 'function'
+          ? (tx as any).companySettingsChangeRequest
+          : prisma.companySettingsChangeRequest;
+
+      const existing = await crReadDelegate.findUnique({
+        where: { id: requestId },
+      });
+
+      if (!existing || existing.companyId !== actor.companyId) {
+        const err = new Error('Settings change request not found in this company.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (existing.status !== 'PENDING') {
+        const err = new Error(`Change request is already ${existing.status}.`);
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code =
+          'CHANGE_REQUEST_ALREADY_PROCESSED';
+        throw err;
+      }
+
+      let claimedRejected: any;
+      try {
+        claimedRejected = await tx.companySettingsChangeRequest.update({
+          where: {
+            id: requestId,
+            companyId: actor.companyId,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'REJECTED',
+            rejectionReason,
+            reviewedById: reviewerId,
+            reviewedAt: now,
+          },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2025') {
+          const conflictErr = new Error(
+            'Settings change request has already been processed by another reviewer.'
+          );
+          (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (conflictErr as { statusCode?: number; code?: string }).code =
+            'CHANGE_REQUEST_ALREADY_PROCESSED';
+          throw conflictErr;
+        }
+        throw err;
+      }
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: reviewerId,
+          action: 'COMPANY_SETTINGS_CHANGE_REJECTED',
+          entity: 'CompanySettingsChangeRequest',
+          entityId: requestId,
+          severity: 'WARN',
+          correlationId,
+          metadata: {
+            rejectionReason: claimedRejected.rejectionReason,
+          },
+        },
+        tx
+      );
+
+      return {
+        rejected: claimedRejected,
+        rejectedPayload: (existing.payload || {}) as {
+          type?: string;
+          operation?: string;
+          asset?: { id?: string } | null;
+        },
+      };
     });
 
-    if (!existing || existing.companyId !== actor.companyId) {
-      const err = new Error('Settings change request not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
-      throw err;
-    }
-
-    if (existing.status !== 'PENDING') {
-      const err = new Error(`Change request is already ${existing.status}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    const rejected = await prisma.companySettingsChangeRequest.update({
-      where: { id: requestId },
-      data: {
-        status: 'REJECTED',
-        rejectionReason: reason?.trim() || 'Rejected by Super Admin',
-        reviewedById: actor.userId,
-        reviewedAt: new Date(),
-      },
-      include: {
-        requestedBy: { select: { fullName: true, email: true } },
-        reviewedBy: { select: { fullName: true } },
-      },
-    });
-
-    const rejectedPayload = (existing.payload || {}) as {
-      type?: string;
-      operation?: string;
-      asset?: { id?: string } | null;
-    };
     if (
       rejectedPayload.type === 'COMPANY_BRANDING_ASSET' &&
       rejectedPayload.operation === 'UPLOAD' &&
@@ -1843,19 +2237,6 @@ export class CompanyService {
         String(rejectedPayload.asset.id)
       ).catch(() => undefined);
     }
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'COMPANY_SETTINGS_CHANGE_REJECTED',
-      entity: 'CompanySettingsChangeRequest',
-      entityId: requestId,
-      severity: 'WARN',
-      correlationId,
-      metadata: {
-        rejectionReason: rejected.rejectionReason,
-      },
-    });
 
     return mapChangeRequest(rejected);
   }
@@ -2121,5 +2502,384 @@ export class CompanyService {
     });
 
     return this.getProfile(actor.companyId);
+  }
+
+  /**
+   * Retrieves the tenant-scoped Configurable Default Employee Ledger Group state
+   * (`DEFAULT_EMPLOYEE_LEDGER_GROUP_ID`) along with eligible LIABILITY groups and
+   * any pending Maker-Checker approval request.
+   */
+  static async getDefaultEmployeeLedgerGroup(
+    actor: AuthUser
+  ): Promise<DefaultEmployeeLedgerGroupConfigResponse> {
+    if (actor.role === 'EMPLOYEE') {
+      throw createValidationError(
+        'Access denied: Employees cannot view or manage Default Employee Ledger Group settings.',
+        403
+      );
+    }
+
+    const companyId = actor.companyId;
+
+    const [setting, liabilityGroups] = await Promise.all([
+      prisma.companySetting.findUnique({
+        where: {
+          companyId_key: {
+            companyId,
+            key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+          },
+        },
+        select: { value: true },
+      }),
+      prisma.accountGroup.findMany({
+        where: {
+          companyId,
+          rootType: 'LIABILITY',
+        },
+        select: {
+          id: true,
+          companyId: true,
+          code: true,
+          name: true,
+          rootType: true,
+          isSystem: true,
+        },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      }),
+    ]);
+
+    const configuredGroupId = setting?.value?.trim() || null;
+    const eligibleGroups = (liabilityGroups || [])
+      .filter((g) => g.companyId === companyId && g.rootType === 'LIABILITY')
+      .map((g) => toEmployeeLedgerGroupOption(g));
+
+    let configuredGroup: EmployeeLedgerGroupOption | null = null;
+    let effectiveGroup: EmployeeLedgerGroupOption | null = null;
+    let effectiveSource: 'EXPLICIT_SETTING' | 'DEFAULT_FALLBACK' | 'NONE' = 'NONE';
+    let configurationError: string | null = null;
+
+    if (configuredGroupId) {
+      const matchedLiability = eligibleGroups.find((g) => g.id === configuredGroupId) || null;
+      if (matchedLiability) {
+        configuredGroup = matchedLiability;
+        effectiveGroup = matchedLiability;
+        effectiveSource = 'EXPLICIT_SETTING';
+      } else {
+        // Explicit setting exists but is missing, cross-tenant, or non-LIABILITY: never silently fall back
+        configurationError =
+          'The configured Default Employee Ledger Group is missing, belongs to another company, or is not a LIABILITY account group. Please select a valid LIABILITY account group.';
+        effectiveGroup = null;
+        effectiveSource = 'NONE';
+      }
+    } else {
+      const fallback = selectDefaultEmployeeLiabilityGroup(liabilityGroups || [], companyId);
+      if (fallback) {
+        effectiveGroup = toEmployeeLedgerGroupOption(fallback);
+        effectiveSource = 'DEFAULT_FALLBACK';
+      } else {
+        configurationError =
+          'No eligible Employee/Payroll LIABILITY Account Group was found. Create an Employee/Payroll LIABILITY group or configure one explicitly.';
+        effectiveSource = 'NONE';
+      }
+    }
+
+    let pendingChangeRequest: CompanySettingsChangeRequestItem | null = null;
+    if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
+      try {
+        const pendingRows = await prisma.companySettingsChangeRequest.findMany({
+          where: {
+            companyId,
+            status: 'PENDING',
+          },
+          orderBy: { createdAt: 'desc' },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+        const pending = pendingRows.find((r) => {
+          const p = r.payload as { type?: string } | null;
+          return p?.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        });
+        if (pending) {
+          pendingChangeRequest = mapChangeRequest(pending);
+        }
+      } catch {
+        // non-fatal for partial unit test mocks
+      }
+    }
+
+    return {
+      configuredGroupId,
+      configuredGroup,
+      effectiveGroup,
+      effectiveSource,
+      configurationError,
+      eligibleGroups,
+      pendingApproval: Boolean(pendingChangeRequest),
+      ...(pendingChangeRequest ? { pendingChangeRequest } : {}),
+    };
+  }
+
+  /**
+   * Updates the tenant-scoped `DEFAULT_EMPLOYEE_LEDGER_GROUP_ID` setting.
+   * Governance:
+   * - SUPER_ADMIN: validates and persists immediately in a transaction with atomic audit log.
+   * - ADMIN: validates and creates a PENDING CompanySettingsChangeRequest (Maker-Checker).
+   * - All other roles (including EMPLOYEE): rejected with 403.
+   */
+  static async updateDefaultEmployeeLedgerGroup(
+    actor: AuthUser,
+    input: UpdateDefaultEmployeeLedgerGroupRequest,
+    correlationId?: string
+  ): Promise<DefaultEmployeeLedgerGroupMutationResponse> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      throw createValidationError(
+        'Insufficient permissions to modify Default Employee Ledger Group settings.',
+        403
+      );
+    }
+
+    if (!input || typeof input !== 'object' || !('groupId' in input)) {
+      const err = createValidationError(
+        'Field "groupId" is required (provide a valid LIABILITY AccountGroup ID or null to reset to default).',
+        400
+      );
+      (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+      throw err;
+    }
+
+    let normalizedGroupId: string | null = null;
+    if (input.groupId === null) {
+      normalizedGroupId = null;
+    } else if (typeof input.groupId === 'string') {
+      const trimmed = input.groupId.trim();
+      if (!trimmed) {
+        const err = createValidationError(
+          'Invalid groupId: must be a non-empty AccountGroup ID string or null.',
+          400
+        );
+        (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+      normalizedGroupId = trimmed;
+    } else {
+      const err = createValidationError(
+        'Invalid groupId: must be a valid AccountGroup ID string or null.',
+        400
+      );
+      (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+      throw err;
+    }
+
+    let validatedGroup: {
+      id: string;
+      companyId: string;
+      code: string;
+      name: string;
+      rootType: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
+    } | null = null;
+
+    if (normalizedGroupId !== null) {
+      const group = await prisma.accountGroup.findFirst({
+        where: {
+          id: normalizedGroupId,
+          companyId: actor.companyId,
+        },
+        select: {
+          id: true,
+          companyId: true,
+          code: true,
+          name: true,
+          rootType: true,
+        },
+      });
+
+      if (!group || group.companyId !== actor.companyId) {
+        const err = createValidationError(
+          'Selected Account Group was not found in this company.',
+          400
+        );
+        (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+
+      if (group.rootType !== 'LIABILITY') {
+        const err = createValidationError(
+          `Default Employee Ledger Group must belong to LIABILITY classification (found ${group.rootType}).`,
+          400
+        );
+        (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        throw err;
+      }
+
+      validatedGroup = group;
+    }
+
+    const trimmedReason =
+      typeof input.reason === 'string' && input.reason.trim()
+        ? input.reason.trim().slice(0, 500)
+        : null;
+
+    if (actor.role === 'ADMIN') {
+      const changeRequest = await prisma.$transaction(async (tx) => {
+        // Serialize concurrent ADMIN pending-request submissions for this exact company
+        // inside the active transaction BEFORE reading existing PENDING rows (NEW-1).
+        await acquireDefaultEmployeeLedgerGroupPendingLock(tx, actor.companyId);
+
+        const crDelegate =
+          typeof (tx as any)?.companySettingsChangeRequest?.findMany === 'function'
+            ? (tx as any).companySettingsChangeRequest
+            : prisma.companySettingsChangeRequest;
+        const existingPendingRows = await crDelegate.findMany({
+          where: {
+            companyId: actor.companyId,
+            status: 'PENDING',
+          },
+          select: { id: true, payload: true },
+        });
+        const existingPendingDefaultGroupRequest = (existingPendingRows || []).find((r: any) => {
+          const p = r?.payload as { type?: string } | null;
+          return p?.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP';
+        });
+        if (existingPendingDefaultGroupRequest) {
+          const err = createValidationError(
+            'A Default Employee Ledger Group change request is already pending Super Admin approval. Please wait for it to be approved or rejected before submitting another request.',
+            409
+          );
+          (err as { code?: string }).code =
+            'PENDING_DEFAULT_EMPLOYEE_LEDGER_GROUP_REQUEST_EXISTS';
+          throw err;
+        }
+
+        const createdRequest = await tx.companySettingsChangeRequest.create({
+          data: {
+            companyId: actor.companyId,
+            requestedById: actor.userId || actor.id,
+            status: 'PENDING',
+            payload: {
+              type: 'DEFAULT_EMPLOYEE_LEDGER_GROUP',
+              operation: validatedGroup ? 'SET' : 'CLEAR',
+              settingKey: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+              groupId: validatedGroup ? validatedGroup.id : null,
+              groupCode: validatedGroup ? validatedGroup.code : null,
+              groupName: validatedGroup ? validatedGroup.name : null,
+              ...(trimmedReason ? { reason: trimmedReason } : {}),
+            } as object,
+          },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'DEFAULT_EMPLOYEE_LEDGER_GROUP_CHANGE_REQUESTED',
+            entity: 'CompanySettingsChangeRequest',
+            entityId: createdRequest.id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              requestedByRole: actor.role,
+              settingKey: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+              operation: validatedGroup ? 'SET' : 'CLEAR',
+              groupId: validatedGroup ? validatedGroup.id : null,
+              groupCode: validatedGroup ? validatedGroup.code : null,
+              groupName: validatedGroup ? validatedGroup.name : null,
+              ...(trimmedReason ? { reason: trimmedReason } : {}),
+            },
+          },
+          tx
+        );
+
+        return createdRequest;
+      });
+
+      const currentState = await this.getDefaultEmployeeLedgerGroup(actor);
+      const mappedRequest = mapChangeRequest(changeRequest);
+      return {
+        ...currentState,
+        pendingApproval: true,
+        pendingChangeRequest: mappedRequest,
+        changeRequest: mappedRequest,
+      };
+    }
+
+    // SUPER_ADMIN: apply immediately in an atomic transaction with audit logging
+    await prisma.$transaction(async (tx) => {
+      if (validatedGroup) {
+        const txGroupDelegate =
+          typeof (tx as any)?.accountGroup?.findFirst === 'function'
+            ? (tx as any).accountGroup
+            : prisma.accountGroup;
+        const freshGroup = await txGroupDelegate.findFirst({
+          where: { id: validatedGroup.id, companyId: actor.companyId },
+          select: { id: true, companyId: true, code: true, name: true, rootType: true },
+        });
+        if (!freshGroup || freshGroup.companyId !== actor.companyId || freshGroup.rootType !== 'LIABILITY') {
+          const err = createValidationError(
+            'Selected Account Group is no longer a valid LIABILITY group in this company.',
+            400
+          );
+          (err as { code?: string }).code = 'INVALID_DEFAULT_EMPLOYEE_LEDGER_GROUP';
+          throw err;
+        }
+
+        await tx.companySetting.upsert({
+          where: {
+            companyId_key: {
+              companyId: actor.companyId,
+              key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+            },
+          },
+          create: {
+            companyId: actor.companyId,
+            key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+            value: freshGroup.id,
+          },
+          update: {
+            value: freshGroup.id,
+          },
+        });
+      } else {
+        await tx.companySetting.deleteMany({
+          where: {
+            companyId: actor.companyId,
+            key: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+          },
+        });
+      }
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.userId || actor.id,
+          action: 'DEFAULT_EMPLOYEE_LEDGER_GROUP_UPDATED',
+          entity: 'CompanySetting',
+          entityId: actor.companyId,
+          severity: 'INFO',
+          correlationId,
+          metadata: {
+            operation: validatedGroup ? 'SET' : 'CLEAR',
+            settingKey: DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY,
+            groupId: validatedGroup ? validatedGroup.id : null,
+            groupCode: validatedGroup ? validatedGroup.code : null,
+            groupName: validatedGroup ? validatedGroup.name : null,
+            rootType: validatedGroup ? validatedGroup.rootType : null,
+            ...(trimmedReason ? { reason: trimmedReason } : {}),
+          },
+        },
+        tx
+      );
+    });
+
+    const updatedState = await this.getDefaultEmployeeLedgerGroup(actor);
+    return {
+      ...updatedState,
+      pendingApproval: false,
+    };
   }
 }

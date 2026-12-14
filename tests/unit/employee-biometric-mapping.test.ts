@@ -132,7 +132,18 @@ describe('Employee Biometric Enrollment Mapping, Activation & Targeted Reconcili
       timezone: 'Asia/Kolkata',
       currency: 'INR',
     })) as any);
+    vi.spyOn(prisma.accountGroup, 'count').mockResolvedValue(1);
+    vi.spyOn(prisma.accountGroup, 'findMany').mockResolvedValue([
+      { id: 'grp-emp-bio', companyId: companyAlphaId, code: '2100', name: 'Employees & Payroll', rootType: 'LIABILITY', isSystem: true },
+    ] as any);
+    vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue(null);
+    vi.spyOn(prisma.accountLedger, 'create').mockImplementation((async ({ data }: any) => ({
+      id: `ledger-${data.employeeId}`,
+      ...data,
+    })) as any);
+    vi.spyOn(prisma.employee, 'updateMany').mockResolvedValue({ count: 1 } as any);
     vi.spyOn(prisma, '$queryRaw').mockResolvedValue([] as any);
+    vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValue(0 as any);
     vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => {
       if (typeof cb === 'function') {
         return cb(prisma);

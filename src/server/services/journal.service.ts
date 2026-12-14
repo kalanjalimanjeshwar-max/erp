@@ -16,6 +16,7 @@ import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.servic
 import {
   isCanonicalUuid,
   isPgUniqueViolation,
+  lockAccountingRowForShare,
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
@@ -716,8 +717,16 @@ export class JournalService {
         }
       }
 
+      // Acquire compatible AccountLedger FOR SHARE locks in deterministic sorted order
+      // BEFORE validating ledgers and inserting JournalLine rows (AUDIT-NEW-3).
+      // Preserves the global lock DAG (Parent Doc -> AccountLedger [sorted UUID] -> CompanyBankAccount)
+      // and serializes against concurrent AccountLedger FOR UPDATE mutations (e.g. manual employee linking).
+      const ledgerIds = Array.from(new Set(parsedLines.map((l) => l.ledgerId))).sort();
+      for (const lid of ledgerIds) {
+        await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+      }
+
       // Ledger existence, active-status, and payroll-expense guard validation inside transaction
-      const ledgerIds = parsedLines.map((l) => l.ledgerId);
       const ledgers = await tx.accountLedger.findMany({
         where: {
           id: { in: ledgerIds },
@@ -935,9 +944,15 @@ export class JournalService {
         throw err;
       }
 
-      // 3. Revalidate all referenced ledgers belong to this company, remain ACTIVE,
-      //    and do not violate payroll-expense ledger protection (prevents TOCTOU bypass)
-      const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
+      // 3. Lock referenced AccountLedger rows FOR SHARE in deterministic sorted order
+      //    AFTER JournalEntry FOR UPDATE (AUDIT-NEW-3), then revalidate they belong to this company,
+      //    remain ACTIVE, and do not violate payroll-expense ledger protection (prevents TOCTOU bypass)
+      const uniqueLedgerIds: string[] = Array.from(
+        new Set<string>(journal.lines.map((l: any) => String(l.ledgerId)))
+      ).sort();
+      for (const lid of uniqueLedgerIds) {
+        await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+      }
       const ledgers = await tx.accountLedger.findMany({
         where: {
           id: { in: uniqueLedgerIds },

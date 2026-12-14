@@ -219,7 +219,13 @@ describe('Phase 1 Workstream B & G: Receipt Creation Hardening, Idempotency & Ca
     );
 
     expect(res.id).toBe(createdReceiptId);
-    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1); // FOR UPDATE lock on invId1
+    // 1 Invoice FOR UPDATE lock on invId1 + 2 AccountLedger FOR SHARE locks (AUDIT-NEW-3)
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(3);
+    const rawSqlCalls = (prisma.$queryRaw as any).mock.calls.map((c: any[]) =>
+      Array.isArray(c[0]) ? c[0].join(' ') : String(c[0])
+    );
+    expect(rawSqlCalls.filter((s: string) => s.includes('FROM "Invoice"') && s.includes('FOR UPDATE'))).toHaveLength(1);
+    expect(rawSqlCalls.filter((s: string) => s.includes('FROM "AccountLedger"') && s.includes('FOR SHARE'))).toHaveLength(2);
     expect(journalSpy).toHaveBeenCalledWith(
       actor,
       expect.objectContaining({

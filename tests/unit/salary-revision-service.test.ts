@@ -325,6 +325,24 @@ describe('EmployeeService — Salary Revision Service & Route Regression Suite',
 
     vi.spyOn(prisma.employee, 'findUnique').mockImplementation(employeeFindUnique as any);
     vi.spyOn(prisma.employee, 'create').mockImplementation(employeeCreate as any);
+    vi.spyOn(prisma.employee, 'updateMany').mockImplementation((async (args: any) => {
+      const emp = employees.find((e) => e.id === args?.where?.id && e.companyId === args?.where?.companyId);
+      if (!emp) return { count: 0 };
+      if (args?.data?.ledgerId !== undefined) emp.ledgerId = args.data.ledgerId;
+      return { count: 1 };
+    }) as any);
+    vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({ id: companyA, currency: 'INR', timezone: 'UTC' } as any);
+    vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
+    vi.spyOn(prisma.accountGroup, 'count').mockResolvedValue(1);
+    vi.spyOn(prisma.accountGroup, 'findMany').mockResolvedValue([
+      { id: 'grp-emp-a', companyId: companyA, code: '2100', name: 'Employees & Payroll', rootType: 'LIABILITY', isSystem: true },
+    ] as any);
+    vi.spyOn(prisma.accountLedger, 'findFirst').mockResolvedValue(null);
+    vi.spyOn(prisma.accountLedger, 'create').mockImplementation((async ({ data }: any) => ({
+      id: `ledger-${data.employeeId}`,
+      ...data,
+    })) as any);
+    vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValue(0 as any);
     vi.spyOn(prisma.salaryRevision, 'findFirst').mockImplementation(salaryFindFirst as any);
     vi.spyOn(prisma.salaryRevision, 'findMany').mockImplementation(salaryFindMany as any);
     vi.spyOn(prisma.salaryRevision, 'create').mockImplementation(salaryCreate as any);

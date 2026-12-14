@@ -28,6 +28,8 @@ import {
   validateLedgerCodeForGroup,
 } from '../../shared/account-code.js';
 import {
+  executeInPgSavepoint,
+  isPgUniqueViolation,
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
@@ -68,30 +70,55 @@ function getUniqueConstraintTarget(err: { meta?: { target?: unknown } }): string
 
 export class CoaService {
   /**
-   * Initializes standard root account groups for a company if they do not exist
-   * Includes standard root types and the Employees parent group requested in Phase 4 Section 2
+   * Standard system AccountGroup definitions shared across COA initialization and
+   * Option A fresh-tenant fallback.
    */
-  static async ensureDefaultGroups(companyId: string): Promise<void> {
-    const existingCount = await prisma.accountGroup.count({
-      where: { companyId },
-    });
+  private static readonly DEFAULT_ROOT_GROUPS: ReadonlyArray<{
+    code: string;
+    name: string;
+    rootType: AccountRootType;
+  }> = [
+    { code: '1000', name: 'Assets', rootType: 'ASSET' },
+    { code: '2000', name: 'Liabilities', rootType: 'LIABILITY' },
+    { code: '3000', name: 'Equity', rootType: 'EQUITY' },
+    { code: '4000', name: 'Income', rootType: 'INCOME' },
+    { code: '5000', name: 'Expenses', rootType: 'EXPENSE' },
+  ];
+
+  /**
+   * Transaction-aware, idempotent initialization of standard root AccountGroups and the
+   * system `2100 — Employees & Payroll` LIABILITY sub-group for a company.
+   * Uses a savepoint when available so concurrent initialization P2002 races do not abort
+   * an enclosing PostgreSQL transaction.
+   */
+  static async ensureDefaultGroupsTx(tx: any, companyId: string): Promise<void> {
+    if (!companyId || typeof companyId !== 'string') {
+      throw new Error('companyId is required to initialize default account groups.');
+    }
+
+    const groupDelegate = tx?.accountGroup;
+    if (!groupDelegate || typeof groupDelegate.create !== 'function') {
+      return;
+    }
+
+    let existingCount = 0;
+    if (typeof groupDelegate.count === 'function') {
+      existingCount = await groupDelegate.count({ where: { companyId } });
+    } else if (typeof groupDelegate.findMany === 'function') {
+      const existing = await groupDelegate.findMany({
+        where: { companyId },
+        take: 1,
+      });
+      existingCount = Array.isArray(existing) ? existing.length : 0;
+    }
 
     if (existingCount > 0) return;
 
-    // Create 5 standard root groups + Employees sub-group
-    const rootGroups: Array<{ code: string; name: string; rootType: AccountRootType }> = [
-      { code: '1000', name: 'Assets', rootType: 'ASSET' },
-      { code: '2000', name: 'Liabilities', rootType: 'LIABILITY' },
-      { code: '3000', name: 'Equity', rootType: 'EQUITY' },
-      { code: '4000', name: 'Income', rootType: 'INCOME' },
-      { code: '5000', name: 'Expenses', rootType: 'EXPENSE' },
-    ];
-
-    await prisma.$transaction(async (tx) => {
+    const createAllDefaults = async () => {
       const createdGroups = new Map<string, string>();
 
-      for (const g of rootGroups) {
-        const created = await tx.accountGroup.create({
+      for (const g of this.DEFAULT_ROOT_GROUPS) {
+        const created = await groupDelegate.create({
           data: {
             companyId,
             code: g.code,
@@ -103,10 +130,10 @@ export class CoaService {
         createdGroups.set(g.name, created.id);
       }
 
-      // Prepare Employees parent group under Liabilities (for future payroll payable and advances)
+      // Prepare Employees parent group under Liabilities (for employee main ledgers and payroll)
       const liabilitiesId = createdGroups.get('Liabilities');
       if (liabilitiesId) {
-        await tx.accountGroup.create({
+        await groupDelegate.create({
           data: {
             companyId,
             code: '2100',
@@ -117,6 +144,36 @@ export class CoaService {
           },
         });
       }
+    };
+
+    const outcome = await executeInPgSavepoint<void>(
+      tx,
+      'sp_coa_ensure_default_groups',
+      createAllDefaults
+    );
+
+    if (!outcome.ok) {
+      if (isPgUniqueViolation(outcome.error) && outcome.rolledBack) {
+        // Concurrent request already initialized this company's default groups.
+        return;
+      }
+      throw outcome.error;
+    }
+  }
+
+  /**
+   * Initializes standard root account groups for a company if they do not exist
+   * Includes standard root types and the Employees parent group requested in Phase 4 Section 2
+   */
+  static async ensureDefaultGroups(companyId: string): Promise<void> {
+    const existingCount = await prisma.accountGroup.count({
+      where: { companyId },
+    });
+
+    if (existingCount > 0) return;
+
+    await prisma.$transaction(async (tx) => {
+      await this.ensureDefaultGroupsTx(tx, companyId);
     });
   }
 
