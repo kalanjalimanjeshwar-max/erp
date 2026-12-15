@@ -406,16 +406,17 @@ describe('PostgreSQL 16 Integration Test: Batch 5B Continuous Employee Main Ledg
       `SELECT conname FROM pg_constraint WHERE conrelid = '"PaymentVoucher"'::regclass AND contype = 'c';`
     );
     const conNames = constraints.map((c) => c.conname);
-    expect(conNames).toContain('pv_amount_positive');
-    expect(conNames).toContain('pv_settlement_non_negative');
-    expect(conNames).toContain('pv_excess_non_negative');
+    expect(conNames).toContain('PaymentVoucher_amount_positive_chk');
+    expect(conNames).toContain('PaymentVoucher_settlement_nonneg_chk');
+    expect(conNames).toContain('PaymentVoucher_excess_nonneg_chk');
 
     const indexes = await db.$queryRawUnsafe<Array<{ indexname: string }>>(
       `SELECT indexname FROM pg_indexes WHERE tablename = 'PaymentVoucher';`
     );
     const idxNames = indexes.map((i) => i.indexname);
-    expect(idxNames).toContain('pv_active_idempotency_key_uniq');
-    expect(idxNames).toContain('pv_posted_journal_uniq');
+    expect(idxNames).toContain('PaymentVoucher_companyId_idempotencyKey_key');
+    expect(idxNames).toContain('PaymentVoucher_journalEntryId_unique_not_null');
+    expect(idxNames).toContain('PaymentVoucher_reversalJournalEntryId_unique_not_null');
 
     // Create two consecutive continuous DEBIT salary payments so the second persists a negative outstandingBalanceSnapshot
     const { ledger } = await createIsolatedEmployeeWithLedger(db, '11');
@@ -446,7 +447,7 @@ describe('PostgreSQL 16 Integration Test: Batch 5B Continuous Employee Main Ledg
 
     expect(posted2.status).toBe('POSTED');
     expect(posted2.outstandingBalanceSnapshot).toBe('-1200.0000');
-    expect(posted2.outstandingBalanceSnapshotType).toBe('DR');
+    expect(posted2.outstandingBalanceSnapshotType).toBe('DEBIT');
     expect(posted2.settlementAmount).toBe('300.0000');
     expect(posted2.excessAdvanceAmount).toBe('0.0000');
   });

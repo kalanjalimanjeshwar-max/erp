@@ -41,3 +41,53 @@ jobs:
 
       - name: Build production bundle (prebuild regenerates Prisma Client)
         run: npm run build
+
+  postgres-integration:
+    name: PostgreSQL 16 Integration Tests (Batch 5B & Payment Vouchers)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: erp_integration_user
+          POSTGRES_PASSWORD: erp_integration_ci_password
+          POSTGRES_DB: core_erp_integration_test
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U erp_integration_user -d core_erp_integration_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Clean install dependencies (triggers postinstall -> prisma generate)
+        run: npm ci
+
+      - name: Deploy Prisma migrations to disposable PostgreSQL 16 test database
+        env:
+          # Disposable CI-only service container credentials; scoped strictly to this step
+          DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+        run: npx prisma migrate deploy
+
+      - name: Run Batch 5B and Phase 2 Payment Voucher PostgreSQL 16 integration tests
+        env:
+          # DATABASE_URL intentionally omitted; run-integration-tests.mjs enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
+          TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+        run: >-
+          node scripts/run-integration-tests.mjs
+          tests/integration/batch5b-employee-ledger-pg.test.ts
+          tests/integration/phase2-payment-voucher-concurrency.test.ts
+
