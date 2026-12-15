@@ -266,6 +266,7 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261206030000_phase1_critical_integrity_safeguards',
       '20261206040000_phase2_payment_voucher_enums',
       '20261206050000_phase2_payment_voucher_schema',
+      '20261215000000_batch5b_expense_claim_credited_to_ledger',
     ]);
   });
 

@@ -55,12 +55,110 @@ export const formatIsoDateTime = (d: any): string => {
 
 export class ExpenseClaimService {
   /**
+   * Returns true only for ADMIN or SUPER_ADMIN roles.
+   * Batch 5B Decision 4: Expense Claim Accounts Review (APPROVE, REJECT, RETURN) is Admin-only.
+   */
+  private static isAdminRole(role: AuthUser['role']): boolean {
+    return role === 'ADMIN' || role === 'SUPER_ADMIN';
+  }
+
+  /**
+   * Validates that a fetched AccountLedger is a valid active Employee Main Ledger
+   * for the specified claimant using Batch 5B null-tolerant ownership:
+   * - Same company, active, LIABILITY rootType, paymentClassification === 'EMPLOYEE_PAYABLE'
+   * - Not the pooled company-level PAYROLL_PAYABLE_LEDGER_ID
+   * - AccountLedger.employeeId is NULL or equals the claimant's employeeId
+   */
+  private static async validateEmployeeMainLedgerRecord(params: {
+    companyId: string;
+    employeeId: string;
+    expectedLedgerId: string;
+    ledger: any;
+    db?: any;
+  }): Promise<void> {
+    const { companyId, employeeId, expectedLedgerId, ledger, db = prisma } = params;
+
+    if (!ledger || ledger.companyId !== companyId || ledger.id !== expectedLedgerId) {
+      const err = new Error(
+        'Claimant Employee Main Ledger was not found in this company. Link an active EMPLOYEE_PAYABLE Liability ledger to the employee before approving expense claims.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 422;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NOT_LINKED';
+      throw err;
+    }
+
+    if (!ledger.isActive) {
+      const err = new Error(
+        `Employee Main Ledger "${ledger.name}" is inactive. Reactivate the employee's Main Ledger before approving expense claims.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 422;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_INACTIVE';
+      throw err;
+    }
+
+    const rootType = ledger.group?.rootType;
+    if (rootType !== 'LIABILITY') {
+      const err = new Error(
+        `Employee Main Ledger "${ledger.name}" must belong to a LIABILITY account group (found ${rootType || 'UNKNOWN'}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 422;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_PAYABLE_LEDGER';
+      throw err;
+    }
+
+    if (ledger.paymentClassification !== 'EMPLOYEE_PAYABLE') {
+      const err = new Error(
+        `Employee Main Ledger "${ledger.name}" must be classified as EMPLOYEE_PAYABLE in Chart of Accounts.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 422;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_EMPLOYEE_PAYABLE_LEDGER';
+      throw err;
+    }
+
+    // Null-tolerant ownership (Decision 5):
+    // Employee.ledgerId already matches ledger.id; AccountLedger.employeeId may be NULL or must equal employeeId.
+    if (ledger.employeeId && ledger.employeeId !== employeeId) {
+      const err = new Error(
+        `Account ledger "${ledger.name}" belongs to a different employee and cannot be credited for this expense claim.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'PAYABLE_LEDGER_EMPLOYEE_MISMATCH';
+      throw err;
+    }
+
+    // Never allow crediting the pooled company-level Payroll Payable control ledger as an individual Employee Main Ledger
+    if (typeof db?.companySetting?.findUnique === 'function') {
+      const pooledPayrollSetting = await db.companySetting
+        .findUnique({
+          where: {
+            companyId_key: {
+              companyId,
+              key: 'PAYROLL_PAYABLE_LEDGER_ID',
+            },
+          },
+          select: { value: true },
+        })
+        .catch(() => null);
+
+      const pooledPayrollLedgerId = pooledPayrollSetting?.value?.trim() || null;
+      if (pooledPayrollLedgerId && pooledPayrollLedgerId === ledger.id) {
+        const err = new Error(
+          `Pooled company-level Payroll Payable ledger "${ledger.name}" cannot be used as an individual Employee Main Ledger.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'PAYABLE_LEDGER_EMPLOYEE_MISMATCH';
+        throw err;
+      }
+    }
+  }
+
+  /**
    * Resolves effective RBAC capabilities and employee identity for the Expenses UI
    */
   static async getCapabilities(actor: AuthUser): Promise<ExpenseCapabilitiesResponse> {
     const [
       canManagerApprove,
-      canAccountsApprove,
+      hasAccountingApprove,
       canViewAccounting,
       canViewCompanyBankAccounts,
       canViewEmployeesPerm,
@@ -74,9 +172,13 @@ export class ExpenseClaimService {
       this.getEmployeeForUser(actor.companyId, actor.userId || actor.id),
     ]);
 
+    const canAccountsApprove = this.isAdminRole(actor.role) && hasAccountingApprove;
+    const canRecordLegacyPayment = hasAccountingApprove;
+
     return {
       canManagerApprove,
       canAccountsApprove,
+      canRecordLegacyPayment,
       canViewAccounting,
       canViewCompanyBankAccounts,
       canViewEmployees: canViewEmployeesPerm && actor.role !== 'EMPLOYEE',
@@ -1923,6 +2025,32 @@ export class ExpenseClaimService {
     input: ReviewExpenseClaimRequest,
     correlationId?: string
   ): Promise<ExpenseClaimItem> {
+    // Batch 5B Decision 4: Accounts Review (APPROVE, REJECT, RETURN) is strictly ADMIN / SUPER_ADMIN only,
+    // while preserving explicit DB DENY overrides via PermissionService (ACCOUNTING:APPROVE).
+    if (!this.isAdminRole(actor.role)) {
+      const err = new Error(
+        'Only Admin or Super Admin users may approve, reject, or return expense claims in Accounts Review.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'ADMIN_APPROVAL_REQUIRED';
+      throw err;
+    }
+
+    const hasAccountingApprove = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'APPROVE'
+    );
+    if (!hasAccountingApprove) {
+      const err = new Error(
+        'You do not have ACCOUNTING:APPROVE permission to perform Expense Claim Accounts Review.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const existing = await prisma.expenseClaim.findUnique({
       where: { id: claimId },
       include: {
@@ -2170,17 +2298,49 @@ export class ExpenseClaimService {
       // 1. Verify fiscal period covering original expense date is open and not locked
       await this.verifyFiscalPeriodOpen(actor.companyId, existing.originalExpenseDate);
 
-      // 2. Fast-fail validate all explicitly provided ledgers BEFORE opening the transaction (ZERO ledger creation side effects)
-      let explicitPayableLedgerId: string | null = null;
-      if (input.payableLedgerId) {
-        const explicitPayable = await this.requireValidLedger(
-          actor.companyId,
-          input.payableLedgerId,
-          'LIABILITY',
-          'payableLedgerId'
+      // 2. Batch 5B mandatory Employee Main Ledger routing (NO shared company-level payable fallback)
+      const employeeLedgerId = existing.employee?.ledgerId || null;
+      if (!employeeLedgerId) {
+        const err = new Error(
+          `Employee "${existing.employee?.fullName || existing.employeeId}" does not have a linked Employee Main Ledger. Link an active EMPLOYEE_PAYABLE Liability ledger to the employee before approving expense claims.`
         );
-        explicitPayableLedgerId = explicitPayable.id;
+        (err as { statusCode?: number; code?: string }).statusCode = 422;
+        (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NOT_LINKED';
+        throw err;
       }
+
+      const requestedPayableLedgerId =
+        typeof input.payableLedgerId === 'string' && input.payableLedgerId.trim() !== ''
+          ? input.payableLedgerId.trim()
+          : null;
+      if (requestedPayableLedgerId && requestedPayableLedgerId !== employeeLedgerId) {
+        const err = new Error(
+          'Expense claims must be credited strictly to the claimant\'s own Employee Main Ledger. Shared or alternate payable ledgers are not permitted.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'PAYABLE_LEDGER_EMPLOYEE_MISMATCH';
+        throw err;
+      }
+
+      // Fast-fail validate claimant's Employee Main Ledger BEFORE opening the transaction (ZERO side effects)
+      const preEmployeeLedger =
+        typeof (prisma as any)?.accountLedger?.findUnique === 'function'
+          ? await prisma.accountLedger.findUnique({
+              where: { id: employeeLedgerId },
+              include: { group: true },
+            })
+          : await prisma.accountLedger.findFirst({
+              where: { id: employeeLedgerId, companyId: actor.companyId },
+              include: { group: true },
+            });
+
+      await this.validateEmployeeMainLedgerRecord({
+        companyId: actor.companyId,
+        employeeId: existing.employeeId,
+        expectedLedgerId: employeeLedgerId,
+        ledger: preEmployeeLedger,
+        db: prisma,
+      });
 
       let explicitExpenseLedgerId: string | null = null;
       if (input.expenseLedgerId) {
@@ -2205,13 +2365,13 @@ export class ExpenseClaimService {
         }
       }
 
-      const needsDefaultPayable = !explicitPayableLedgerId;
-
-      // Atomically lock ExpenseClaim (Level 1), re-read authoritative claim + lines under lock
-      // to eliminate stale pre-tx ABA snapshots (AUDIT-5), resolve/create any missing default ledgers
-      // INSIDE the transaction (RE-AUDIT-4B), lock ALL referenced AccountLedgers (Level 2, sorted
-      // canonical UUID order), re-verify active rootType and Payroll Salary Expense isolation under lock,
-      // transition claim, post idempotent double-entry accrual journal, and record audit trail.
+      // Atomically lock ExpenseClaim (Level 1), re-read authoritative claim + employee + lines under lock
+      // to eliminate stale pre-tx ABA snapshots (AUDIT-5), resolve any missing default expense ledger
+      // INSIDE the transaction (NEVER creating/falling back to a shared payable ledger), lock ALL
+      // referenced AccountLedgers (Level 2, sorted canonical UUID order), re-verify active Employee Main
+      // Ledger ownership/classification and Payroll Salary Expense isolation under lock, transition claim
+      // to CREDITED_TO_LEDGER, post idempotent double-entry journal, and record audit trail.
+      // Note: Approval is permitted even if the employee currently carries a net DEBIT balance.
       await runWithPgTransactionRetry(() =>
         prisma.$transaction(async (tx: any) => {
           // Level 1 canonical lock: ExpenseClaim FOR UPDATE (before AccountLedger)
@@ -2235,6 +2395,25 @@ export class ExpenseClaimService {
             lockedClaim,
             'Expense claim has already been approved or modified concurrently.'
           );
+
+          const lockedEmployeeLedgerId =
+            lockedClaim.employee?.ledgerId ?? existing.employee?.ledgerId ?? null;
+          if (!lockedEmployeeLedgerId) {
+            const err = new Error(
+              'Claimant Employee Main Ledger is not linked. Link an active EMPLOYEE_PAYABLE Liability ledger before approving.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 422;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NOT_LINKED';
+            throw err;
+          }
+          if (lockedEmployeeLedgerId !== employeeLedgerId) {
+            const err = new Error(
+              'Claimant Employee Main Ledger mapping changed concurrently. Please review and retry.'
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CHANGED';
+            throw err;
+          }
 
           const txClaimLines = Array.isArray(lockedClaim.lines) ? lockedClaim.lines : existing.lines;
           if (!txClaimLines || txClaimLines.length === 0) {
@@ -2260,26 +2439,26 @@ export class ExpenseClaimService {
               ? tx
               : prisma;
 
-          const defaults =
-            needsDefaultPayable || txNeedsDefaultExpense
-              ? await this.getOrCreateDefaultLedgers(
-                  actor.companyId,
-                  actor,
-                  {
-                    needPayable: needsDefaultPayable,
-                    needExpense: txNeedsDefaultExpense,
-                  },
-                  defaultLedgerDb
-                )
-              : { payableLedger: null, expenseLedger: null };
+          // Batch 5B: NEVER request or fall back to a shared company-level payable ledger (needPayable: false)
+          const defaults = txNeedsDefaultExpense
+            ? await this.getOrCreateDefaultLedgers(
+                actor.companyId,
+                actor,
+                {
+                  needPayable: false,
+                  needExpense: true,
+                },
+                defaultLedgerDb
+              )
+            : { payableLedger: null, expenseLedger: null };
 
-          const payableLedgerId = explicitPayableLedgerId || defaults.payableLedger?.id || '';
+          const payableLedgerId = lockedEmployeeLedgerId;
           const fallbackExpenseLedgerId =
             explicitExpenseLedgerId || defaults.expenseLedger?.id || '';
 
           // 3. Prepare double-entry journal lines strictly from the locked in-tx claim lines:
           // - Debit: Specific Expense Ledger(s)
-          // - Credit: Accounts Payable Liability Ledger
+          // - Credit: Claimant's Employee Main Ledger (LIABILITY / EMPLOYEE_PAYABLE)
           const journalLines: Array<{
             ledgerId: string;
             debit: string;
@@ -2309,12 +2488,12 @@ export class ExpenseClaimService {
           const lockedEmployeeFullName =
             lockedClaim.employee?.fullName || existing.employee.fullName;
 
-          // Credit: Accounts Payable Liability Ledger
+          // Credit: Claimant's Employee Main Ledger
           journalLines.push({
             ledgerId: payableLedgerId,
             debit: '0.0000',
             credit: AccountingMath.format(totalDebit),
-            description: `Payable for ${lockedClaimNumber} (${lockedEmployeeFullName})`,
+            description: `Employee Main Ledger credit for ${lockedClaimNumber} (${lockedEmployeeFullName})`,
           });
 
           const expenseLedgerIds = Array.from(
@@ -2338,22 +2517,13 @@ export class ExpenseClaimService {
               where: { id: payableLedgerId, companyId: actor.companyId },
               include: { group: true },
             });
-            if (!lockedPayableLedger || !lockedPayableLedger.isActive) {
-              const err = new Error(
-                'Selected payable ledger is inactive or no longer exists in this company.'
-              );
-              (err as { statusCode?: number; code?: string }).statusCode = 400;
-              (err as { statusCode?: number; code?: string }).code = 'INACTIVE_PAYABLE_LEDGER';
-              throw err;
-            }
-            if (lockedPayableLedger.group?.rootType && lockedPayableLedger.group.rootType !== 'LIABILITY') {
-              const err = new Error(
-                `Selected payable ledger "${lockedPayableLedger.name}" must belong to a LIABILITY account group (found ${lockedPayableLedger.group.rootType}).`
-              );
-              (err as { statusCode?: number; code?: string }).statusCode = 400;
-              (err as { statusCode?: number; code?: string }).code = 'INVALID_PAYABLE_LEDGER';
-              throw err;
-            }
+            await this.validateEmployeeMainLedgerRecord({
+              companyId: actor.companyId,
+              employeeId: lockedClaim.employeeId || existing.employeeId,
+              expectedLedgerId: payableLedgerId,
+              ledger: lockedPayableLedger,
+              db: tx,
+            });
 
             // Re-fetch and revalidate every locked expense ledger under AccountLedger FOR UPDATE
             for (const expLedgerId of expenseLedgerIds) {
@@ -2402,7 +2572,7 @@ export class ExpenseClaimService {
           const transition = await tx.expenseClaim.updateMany({
             where: { id: claimId, companyId: actor.companyId, status: 'MANAGER_APPROVED' },
             data: {
-              status: 'ACCOUNTS_APPROVED',
+              status: 'CREDITED_TO_LEDGER',
               accountsApprovedAt: new Date(),
               accountsApprovedById: actor.userId || actor.id,
               payableLedgerId,
@@ -2418,57 +2588,59 @@ export class ExpenseClaimService {
           }
 
           const journal = await JournalService.createJournal(
-          actor,
-          {
-            entryDate: new Date(txOriginalExpenseDate).toISOString().slice(0, 10),
-            fiscalPeriodId: txFiscalPeriod?.id || null,
-            narration: `Approved expense reimbursement claim ${lockedClaimNumber}: ${lockedClaimTitle}`,
-            reference: lockedClaimNumber,
-            idempotencyKey: `EXPENSE_AP:${claimId}`,
-            lines: journalLines,
-            autoPost: true,
-          },
-          correlationId,
-          tx,
-          createTrustedInternalJournalContext('EXPENSE_CLAIM')
-        );
-
-        await tx.expenseClaim.update({
-          where: { id: claimId },
-          data: {
-            journalEntryId: journal.id,
-          },
-        });
-
-        await tx.expenseClaimEvent.create({
-          data: {
-            companyId: actor.companyId,
-            claimId,
-            action: 'ACCOUNTS_APPROVED',
-            fromStatus: 'MANAGER_APPROVED',
-            toStatus: 'ACCOUNTS_APPROVED',
-            actorUserId: actor.userId || actor.id,
-            notes: `Accounts approved. Posted Journal Voucher: ${journal.voucherNumber}`,
-          },
-        });
-
-        await AuditService.log(
-          {
-            companyId: actor.companyId,
-            userId: actor.userId || actor.id,
-            action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
-            entity: 'ExpenseClaim',
-            entityId: claimId,
-            correlationId,
-            details: {
-              claimNumber: lockedClaimNumber,
-              decision: input.decision,
-              journalEntryId: journal.id,
-              voucherNumber: journal.voucherNumber,
+            actor,
+            {
+              entryDate: new Date(txOriginalExpenseDate).toISOString().slice(0, 10),
+              fiscalPeriodId: txFiscalPeriod?.id || null,
+              narration: `Approved company expense claim ${lockedClaimNumber} credited to Employee Main Ledger: ${lockedClaimTitle}`,
+              reference: lockedClaimNumber,
+              idempotencyKey: `EXPENSE_AP:${claimId}`,
+              lines: journalLines,
+              autoPost: true,
             },
-          },
-          tx
-        );
+            correlationId,
+            tx,
+            createTrustedInternalJournalContext('EXPENSE_CLAIM')
+          );
+
+          await tx.expenseClaim.update({
+            where: { id: claimId },
+            data: {
+              journalEntryId: journal.id,
+            },
+          });
+
+          await tx.expenseClaimEvent.create({
+            data: {
+              companyId: actor.companyId,
+              claimId,
+              action: 'ACCOUNTS_APPROVED',
+              fromStatus: 'MANAGER_APPROVED',
+              toStatus: 'CREDITED_TO_LEDGER',
+              actorUserId: actor.userId || actor.id,
+              notes: `Admin approved and credited to Employee Main Ledger (settled with salary). Posted Journal Voucher: ${journal.voucherNumber}`,
+            },
+          });
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actor.userId || actor.id,
+              action: `EXPENSE_CLAIM_ACCOUNTS_${input.decision}`,
+              entity: 'ExpenseClaim',
+              entityId: claimId,
+              correlationId,
+              details: {
+                claimNumber: lockedClaimNumber,
+                decision: input.decision,
+                status: 'CREDITED_TO_LEDGER',
+                payableLedgerId,
+                journalEntryId: journal.id,
+                voucherNumber: journal.voucherNumber,
+              },
+            },
+            tx
+          );
         })
       );
     } else {
@@ -2505,8 +2677,17 @@ export class ExpenseClaimService {
       throw err;
     }
 
+    if (existing.status === 'CREDITED_TO_LEDGER') {
+      const err = new Error(
+        'This expense claim has been credited directly to the employee\'s Main Ledger and is settled together with monthly salary via Payment Vouchers. Separate reimbursement payout is not permitted.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'EXPENSE_SETTLED_VIA_EMPLOYEE_LEDGER';
+      throw err;
+    }
+
     if (existing.status !== 'ACCOUNTS_APPROVED') {
-      const err = new Error(`Only ACCOUNTS_APPROVED claims can be reimbursed. Current status: ${existing.status}.`);
+      const err = new Error(`Only legacy ACCOUNTS_APPROVED claims can be reimbursed separately. Current status: ${existing.status}.`);
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
@@ -2573,6 +2754,15 @@ export class ExpenseClaimService {
         if (!lockedClaim || lockedClaim.companyId !== actor.companyId) {
           const err = new Error('Expense claim not found.');
           (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (lockedClaim.status === 'CREDITED_TO_LEDGER') {
+          const err = new Error(
+            'This expense claim has been credited directly to the employee\'s Main Ledger and is settled together with monthly salary via Payment Vouchers. Separate reimbursement payout is not permitted.'
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'EXPENSE_SETTLED_VIA_EMPLOYEE_LEDGER';
           throw err;
         }
 
@@ -2961,7 +3151,10 @@ export class ExpenseClaimService {
           orderBy: { createdAt: 'desc' },
         },
         employee: {
-          include: { department: true },
+          include: {
+            department: true,
+            ledger: { select: { id: true, code: true, name: true } },
+          },
         },
         manager: true,
         payableLedger: true,
@@ -3009,8 +3202,14 @@ export class ExpenseClaimService {
       managerApprovedById: claim.managerApprovedById,
       accountsApprovedAt: claim.accountsApprovedAt ? formatIsoDateTime(claim.accountsApprovedAt) : null,
       accountsApprovedById: claim.accountsApprovedById,
+      employeeLedgerId: (claim.employee as any)?.ledger?.id ?? (claim.employee as any)?.ledgerId ?? null,
+      employeeLedgerCode: (claim.employee as any)?.ledger?.code ?? null,
+      employeeLedgerName: (claim.employee as any)?.ledger?.name ?? null,
       payableLedgerId: claim.payableLedgerId,
+      payableLedgerCode: (claim.payableLedger as any)?.code ?? null,
       payableLedgerName: claim.payableLedger?.name,
+      isSettledViaEmployeeLedger: claim.status === 'CREDITED_TO_LEDGER',
+      canRecordLegacyReimbursement: claim.status === 'ACCOUNTS_APPROVED',
       journalEntryId: claim.journalEntryId,
       journalVoucherNumber: claim.journalEntry?.voucherNumber,
       paidAt: claim.paidAt ? formatIsoDateTime(claim.paidAt) : null,
@@ -3131,22 +3330,29 @@ export class ExpenseClaimService {
         where.employeeId = filters.employeeId;
       }
     } else if (filters.queue === 'accounts') {
-      const canAccountsApprove = await PermissionService.hasPermission(
+      const hasAccountingApprove = await PermissionService.hasPermission(
         actor.companyId,
         actor.role,
         'ACCOUNTING',
         'APPROVE'
       );
-      if (!canAccountsApprove) {
+      if (!hasAccountingApprove) {
         const err = new Error('You do not have permission to access the Accounts & Payout queue.');
         (err as { statusCode?: number }).statusCode = 403;
         throw err;
       }
 
+      const isAdmin = this.isAdminRole(actor.role);
+      const allowedAccountsQueueStatuses: ExpenseClaimStatus[] = isAdmin
+        ? ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED', 'CREDITED_TO_LEDGER', 'PAID']
+        : ['ACCOUNTS_APPROVED', 'PAID'];
+
       where.status =
-        filters.status && ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED', 'PAID'].includes(filters.status)
+        filters.status && allowedAccountsQueueStatuses.includes(filters.status)
           ? filters.status
-          : { in: ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED'] };
+          : isAdmin
+            ? { in: ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED'] }
+            : 'ACCOUNTS_APPROVED';
       if (filters.employeeId) {
         where.employeeId = filters.employeeId;
       }
@@ -3209,7 +3415,12 @@ export class ExpenseClaimService {
           orderBy: { createdAt: 'desc' },
           take: 3,
         },
-        employee: { include: { department: true } },
+        employee: {
+          include: {
+            department: true,
+            ledger: { select: { id: true, code: true, name: true } },
+          },
+        },
         manager: true,
         payableLedger: true,
         journalEntry: true,
@@ -3238,8 +3449,14 @@ export class ExpenseClaimService {
       managerApprovedById: claim.managerApprovedById,
       accountsApprovedAt: claim.accountsApprovedAt ? formatIsoDateTime(claim.accountsApprovedAt) : null,
       accountsApprovedById: claim.accountsApprovedById,
+      employeeLedgerId: (claim.employee as any)?.ledger?.id ?? (claim.employee as any)?.ledgerId ?? null,
+      employeeLedgerCode: (claim.employee as any)?.ledger?.code ?? null,
+      employeeLedgerName: (claim.employee as any)?.ledger?.name ?? null,
       payableLedgerId: claim.payableLedgerId,
+      payableLedgerCode: (claim.payableLedger as any)?.code ?? null,
       payableLedgerName: claim.payableLedger?.name,
+      isSettledViaEmployeeLedger: claim.status === 'CREDITED_TO_LEDGER',
+      canRecordLegacyReimbursement: claim.status === 'ACCOUNTS_APPROVED',
       journalEntryId: claim.journalEntryId,
       journalVoucherNumber: claim.journalEntry?.voucherNumber,
       paidAt: claim.paidAt ? formatIsoDateTime(claim.paidAt) : null,
@@ -3323,10 +3540,12 @@ export class ExpenseClaimService {
           submittedCount: 0,
           managerApprovedCount: 0,
           accountsApprovedCount: 0,
+          creditedToLedgerCount: 0,
           paidCount: 0,
           rejectedCount: 0,
           totalPendingAmount: 0,
           totalApprovedUnpaidAmount: 0,
+          totalCreditedToLedgerAmount: 0,
           totalReimbursedAmount: 0,
           byCategory: [],
           byDepartment: [],
@@ -3347,11 +3566,13 @@ export class ExpenseClaimService {
     let submittedCount = 0;
     let managerApprovedCount = 0;
     let accountsApprovedCount = 0;
+    let creditedToLedgerCount = 0;
     let paidCount = 0;
     let rejectedCount = 0;
 
     let totalPendingAmount = new Decimal(0);
     let totalApprovedUnpaidAmount = new Decimal(0);
+    let totalCreditedToLedgerAmount = new Decimal(0);
     let totalReimbursedAmount = new Decimal(0);
 
     const categoryMap = new Map<ExpenseCategory, { amount: Decimal; count: number }>();
@@ -3375,6 +3596,10 @@ export class ExpenseClaimService {
         case 'ACCOUNTS_APPROVED':
           accountsApprovedCount++;
           totalApprovedUnpaidAmount = totalApprovedUnpaidAmount.plus(amt);
+          break;
+        case 'CREDITED_TO_LEDGER':
+          creditedToLedgerCount++;
+          totalCreditedToLedgerAmount = totalCreditedToLedgerAmount.plus(amt);
           break;
         case 'PAID':
           paidCount++;
@@ -3409,10 +3634,12 @@ export class ExpenseClaimService {
       submittedCount,
       managerApprovedCount,
       accountsApprovedCount,
+      creditedToLedgerCount,
       paidCount,
       rejectedCount,
       totalPendingAmount: totalPendingAmount.toNumber(),
       totalApprovedUnpaidAmount: totalApprovedUnpaidAmount.toNumber(),
+      totalCreditedToLedgerAmount: totalCreditedToLedgerAmount.toNumber(),
       totalReimbursedAmount: totalReimbursedAmount.toNumber(),
       byCategory: Array.from(categoryMap.entries()).map(([cat, stat]) => ({
         category: cat,

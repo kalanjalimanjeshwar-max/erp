@@ -117,6 +117,7 @@ describe('Expense Routes RBAC, Capabilities & Attachment Payload Limit', () => {
     expect(capsRes.body).toEqual({
       canManagerApprove: true,
       canAccountsApprove: true,
+      canRecordLegacyPayment: true,
       canViewAccounting: true,
       canViewCompanyBankAccounts: true,
       canViewEmployees: true,
@@ -174,5 +175,67 @@ describe('Expense Routes RBAC, Capabilities & Attachment Payload Limit', () => {
 
     expect(oversizedClaimRes.status).toBe(413);
     expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it('6. should restrict accounts-review (APPROVE/REJECT/RETURN) to ADMIN/SUPER_ADMIN while preserving canRecordLegacyPayment and DB DENY overrides', async () => {
+    // VICE_ADMIN with explicit ACCOUNTING:APPROVE DB grant:
+    // - canAccountsApprove MUST be false (Admin-only)
+    // - canRecordLegacyPayment MUST be true (legacy ACCOUNTS_APPROVED payouts)
+    // - accounts-review MUST fail with 403 ADMIN_APPROVAL_REQUIRED across APPROVE, REJECT, RETURN
+    authenticateAs(viceAdminUser);
+    vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async (args: any) => {
+      const k = args?.where?.companyId_role_module_action;
+      if (k?.role === 'VICE_ADMIN' && k?.module === 'ACCOUNTING' && k?.action === 'APPROVE') {
+        return { isGranted: true } as any;
+      }
+      return null;
+    }) as any);
+
+    const viceCaps = await request(app)
+      .get('/api/expenses/capabilities')
+      .set('Authorization', 'Bearer valid-token');
+    expect(viceCaps.status).toBe(200);
+    expect(viceCaps.body.canAccountsApprove).toBe(false);
+    expect(viceCaps.body.canRecordLegacyPayment).toBe(true);
+
+    for (const decision of ['APPROVE', 'REJECT', 'RETURN'] as const) {
+      const res = await request(app)
+        .post('/api/expenses/claims/88888888-8888-4888-8888-888888888801/accounts-review')
+        .set('Authorization', 'Bearer valid-token')
+        .send({ decision, reason: decision === 'APPROVE' ? undefined : 'Audit check' });
+      expect(res.status).toBe(403);
+      expect(res.body.error?.code).toBe('ADMIN_APPROVAL_REQUIRED');
+    }
+
+    // ADMIN with explicit ACCOUNTING:APPROVE DB DENY override:
+    // - Both canAccountsApprove and canRecordLegacyPayment MUST be false
+    // - Both accounts-review and pay MUST fail with 403
+    authenticateAs(adminUser);
+    vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async (args: any) => {
+      const k = args?.where?.companyId_role_module_action;
+      if (k?.role === 'ADMIN' && k?.module === 'ACCOUNTING' && k?.action === 'APPROVE') {
+        return { isGranted: false } as any;
+      }
+      return null;
+    }) as any);
+
+    const deniedAdminCaps = await request(app)
+      .get('/api/expenses/capabilities')
+      .set('Authorization', 'Bearer valid-token');
+    expect(deniedAdminCaps.status).toBe(200);
+    expect(deniedAdminCaps.body.canAccountsApprove).toBe(false);
+    expect(deniedAdminCaps.body.canRecordLegacyPayment).toBe(false);
+
+    const deniedAccRes = await request(app)
+      .post('/api/expenses/claims/88888888-8888-4888-8888-888888888801/accounts-review')
+      .set('Authorization', 'Bearer valid-token')
+      .send({ decision: 'APPROVE' });
+    expect(deniedAccRes.status).toBe(403);
+
+    const deniedPayRes = await request(app)
+      .post('/api/expenses/claims/claim-1/pay')
+      .set('Authorization', 'Bearer valid-token')
+      .send({ paymentMethod: 'BANK_TRANSFER' });
+    expect(deniedPayRes.status).toBe(403);
   });
 });

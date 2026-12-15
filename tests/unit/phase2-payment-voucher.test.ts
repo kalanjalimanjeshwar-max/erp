@@ -103,6 +103,7 @@ function buildLedgerCatalog() {
       openingBalance: '0.0000',
       openingBalanceType: 'CREDIT' as const,
       employeeId: 'emp-1',
+      employee: { id: 'emp-1', companyId: COMPANY_A, ledgerId: EMP_PAYABLE_ID },
       paymentClassification: 'EMPLOYEE_PAYABLE' as const,
       group: { name: 'Employee Payables', rootType: 'LIABILITY' as const },
     },
@@ -298,6 +299,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       findMany: vi.fn(async () => [
         { key: 'PAYROLL_EXPENSE_LEDGER_ID', value: PAYROLL_EXPENSE_ID },
       ]),
+      findUnique: vi.fn(async () => null),
     },
     companyBankAccount: {
       findMany: vi.fn(async () => [{ ledgerId: BANK_GL_ID }]),
@@ -1673,19 +1675,20 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     });
   });
 
-  it('19. FINDING-2A & 2B: reviewAsAccounts locks AccountLedger; excess payment with explicit advanceLedgerId caps payable at available (4,000), routes 500 to Advance, and preserves 1,000 reserved Expense Claim', async () => {
-    // Part A: Defect 2B exact scenario:
-    // GL payable = 5,000; Open Expense Claim reservation = 1,000; Available payable = 4,000;
-    // Payment amount = 4,500; Explicit valid advanceLedgerId = EMP_ADVANCE_ID
+  it('19. FINDING-2A & 2B: reviewAsAccounts locks AccountLedger; SALARY_EMPLOYEE rejects advanceLedgerId while respecting legacy claim reservations, and SUPPLIER_VENDOR excess splits to VENDOR_ADVANCE', async () => {
+    // Part A1: Legacy ACCOUNTS_APPROVED claim reservation still blocks overlapping SALARY_EMPLOYEE payout (409)
+    // and SALARY_EMPLOYEE rejects advanceLedgerId (400 ADVANCE_LEDGER_NOT_APPLICABLE — decoupled from EMPLOYEE_ADVANCE)
     payableCreditsByLedgerId.set(EMP_PAYABLE_ID, { debit: '0.0000', credit: '5000.0000' });
     (txMock.expenseClaim as any).aggregate = vi.fn(async ({ where }: any) => {
-      if (where.payableLedgerId === EMP_PAYABLE_ID && where.status === 'ACCOUNTS_APPROVED') {
+      if (
+        (where.payableLedgerId === EMP_PAYABLE_ID || where.payableLedgerId === SUPPLIER_PAYABLE_ID) &&
+        where.status === 'ACCOUNTS_APPROVED'
+      ) {
         return { _sum: { totalAmount: '1000.0000' }, _count: { _all: 1 } };
       }
       return { _sum: { totalAmount: null }, _count: { _all: 0 } };
     });
 
-    // Without advanceLedgerId -> still rejected with 409 EXPENSE_CLAIM_PAYABLE_RESERVED
     await expect(
       PaymentVoucherService.createPaymentVoucher(creatorUser, {
         voucherDate: '2026-12-06',
@@ -1694,11 +1697,27 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
         bankAccountId: BANK_ACC_MAPPED_ID,
         amount: '4500',
         paymentMethod: 'BANK_TRANSFER',
-        narration: 'No advance ledger supplied',
+        narration: 'Overlaps reserved legacy expense claim',
       })
     ).rejects.toMatchObject({ statusCode: 409, code: 'EXPENSE_CLAIM_PAYABLE_RESERVED' });
 
-    // With explicit valid advanceLedgerId -> succeeds, Dr Payable 4,000 / Dr Advance 500 / Cr Bank 4,500
+    await expect(
+      PaymentVoucherService.createPaymentVoucher(creatorUser, {
+        voucherDate: '2026-12-06',
+        category: 'SALARY_EMPLOYEE',
+        paidToLedgerId: EMP_PAYABLE_ID,
+        advanceLedgerId: EMP_ADVANCE_ID,
+        bankAccountId: BANK_ACC_MAPPED_ID,
+        amount: '4500',
+        paymentMethod: 'BANK_TRANSFER',
+        narration: 'Deprecated advance ledger on SALARY_EMPLOYEE',
+      })
+    ).rejects.toMatchObject({ statusCode: 400, code: 'ADVANCE_LEDGER_NOT_APPLICABLE' });
+
+    // Part A2: Non-salary payable (SUPPLIER_VENDOR) with 5,000 GL payable, 1,000 reserved, 4,000 available,
+    // and explicit VENDOR_ADVANCE_ID caps payable at 4,000 and routes 500 to Vendor Advance
+    payableCreditsByLedgerId.set(SUPPLIER_PAYABLE_ID, { debit: '0.0000', credit: '5000.0000' });
+
     const createJournalSpy = vi.spyOn(JournalService, 'createJournal').mockResolvedValue({
       id: JOURNAL_ID,
       companyId: COMPANY_A,
@@ -1715,13 +1734,13 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
 
     const draft = await PaymentVoucherService.createPaymentVoucher(creatorUser, {
       voucherDate: '2026-12-06',
-      category: 'SALARY_EMPLOYEE',
-      paidToLedgerId: EMP_PAYABLE_ID,
-      advanceLedgerId: EMP_ADVANCE_ID,
+      category: 'SUPPLIER_VENDOR',
+      paidToLedgerId: SUPPLIER_PAYABLE_ID,
+      advanceLedgerId: VENDOR_ADVANCE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '4500',
       paymentMethod: 'BANK_TRANSFER',
-      narration: 'Salary settlement plus employee advance while 1000 claim is reserved',
+      narration: 'Supplier settlement plus advance while 1000 claim is reserved',
     });
     await PaymentVoucherService.approvePaymentVoucher(approverUser, draft.id);
     const posted = await PaymentVoucherService.postPaymentVoucher(approverUser, draft.id);
@@ -1734,8 +1753,8 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       approverUser,
       expect.objectContaining({
         lines: expect.arrayContaining([
-          expect.objectContaining({ ledgerId: EMP_PAYABLE_ID, debit: '4000.0000', credit: '0.0000' }),
-          expect.objectContaining({ ledgerId: EMP_ADVANCE_ID, debit: '500.0000', credit: '0.0000' }),
+          expect.objectContaining({ ledgerId: SUPPLIER_PAYABLE_ID, debit: '4000.0000', credit: '0.0000' }),
+          expect.objectContaining({ ledgerId: VENDOR_ADVANCE_ID, debit: '500.0000', credit: '0.0000' }),
           expect.objectContaining({ ledgerId: BANK_GL_ID, debit: '0.0000', credit: '4500.0000' }),
         ]),
       }),
@@ -1756,7 +1775,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       originalExpenseDate: new Date('2026-12-01T00:00:00Z'),
       totalAmount: '1000.0000',
       payableLedgerId: EMP_PAYABLE_ID,
-      employee: { id: 'emp-1', userId: 'other-emp-user', fullName: 'Alice' },
+      employee: { id: 'emp-1', userId: 'other-emp-user', fullName: 'Alice', ledgerId: EMP_PAYABLE_ID },
       lines: [
         {
           id: 'line-1',
@@ -1770,6 +1789,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     (txMock as any).expenseClaimEvent = { create: vi.fn(async () => ({})) };
     (txMock.expenseClaim as any).updateMany = vi.fn(async () => ({ count: 1 }));
     (txMock.expenseClaim as any).update = vi.fn(async () => ({}));
+    (prisma as any).rolePermission = { findUnique: vi.fn(async () => null) };
     (prisma as any).expenseClaim = {
       ...txMock.expenseClaim,
       findUnique: vi.fn(async () => claimRecord),
@@ -1788,7 +1808,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
     });
     vi.spyOn(ExpenseClaimService, 'getClaimById').mockResolvedValue({
       id: CLAIM_REVIEW_ID,
-      status: 'ACCOUNTS_APPROVED',
+      status: 'CREDITED_TO_LEDGER',
     } as any);
 
     rawLockQueries = [];
@@ -2835,10 +2855,10 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       claimNumber: 'EXP-2026-0002',
       title: 'Team expense',
       status: 'MANAGER_APPROVED',
-      employeeId: 'emp-other',
+      employeeId: 'emp-1',
       originalExpenseDate: new Date('2026-04-10'),
       totalAmount: '300.0000',
-      employee: { id: 'emp-other', userId: 'other-user', fullName: 'Bob' },
+      employee: { id: 'emp-1', userId: 'other-user', fullName: 'Alice', ledgerId: EMP_PAYABLE_ID },
       lines: [
         {
           id: 'line-1',
@@ -2850,6 +2870,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       ],
     };
 
+    (prisma as any).rolePermission = { findUnique: vi.fn(async () => null) };
     (prisma as any).expenseClaim = {
       findUnique: vi.fn(async () => claimRecord),
     };

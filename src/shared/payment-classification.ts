@@ -15,13 +15,15 @@ export const PAYMENT_LEDGER_CLASSIFICATIONS: ReadonlyArray<{
     value: 'EMPLOYEE_PAYABLE',
     label: 'Employee Payable',
     allowedRootTypes: ['LIABILITY'],
-    description: 'Salary & employee reimbursement liability ledger settled via Salary / Employee Payment.',
+    description:
+      'Continuous Employee Main Ledger for posted salaries, approved company expenses, and salary settlements.',
   },
   {
     value: 'EMPLOYEE_ADVANCE',
     label: 'Employee Advance (Asset)',
     allowedRootTypes: ['ASSET'],
-    description: 'Employee advance / loan receivable asset ledger (separate from payable and expense).',
+    description:
+      'Standalone non-salary employee advance / loan receivable asset ledger (retained for historical and non-salary advances).',
   },
   {
     value: 'SUPPLIER_PAYABLE',
@@ -105,8 +107,10 @@ export const PAYMENT_VOUCHER_CATEGORIES: ReadonlyArray<{
     value: 'SALARY_EMPLOYEE',
     label: 'Salary / Employee Payment',
     shortLabel: 'Salary / Employee',
-    description: 'Settle posted Employee Payable balances (salaries & approved reimbursements).',
-    accountingHint: 'Dr Employee Payable / Cr Bank-Cash (excess -> Dr Employee Advance Asset)',
+    description:
+      'Pay employees directly against their continuous Employee Main Ledger (salaries & credited company expenses). Excess paid carries forward as a DEBIT balance.',
+    accountingHint:
+      'Dr Employee Main Ledger / Cr Bank-Cash (direct continuous debit; no Employee Advance split)',
   },
   {
     value: 'SUPPLIER_VENDOR',
@@ -133,7 +137,8 @@ export const PAYMENT_VOUCHER_CATEGORIES: ReadonlyArray<{
     value: 'EMPLOYEE_ADVANCE',
     label: 'Employee Advance',
     shortLabel: 'Employee Advance',
-    description: 'Issue an advance to an Employee Advance asset ledger.',
+    description:
+      'Issue a standalone non-salary advance to an Employee Advance asset ledger (retained for historical & non-salary advances).',
     accountingHint: 'Dr Employee Advance Asset / Cr Bank-Cash (Outstanding Balance: N/A)',
   },
   {

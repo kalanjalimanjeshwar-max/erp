@@ -141,6 +141,35 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
           advanceLedgers: [],
         } satisfies PaymentVoucherEligibleLedgersResponse;
       }
+      if (cat === 'SUPPLIER_VENDOR') {
+        return {
+          category: 'SUPPLIER_VENDOR',
+          ledgers: [
+            {
+              id: '44444444-4444-4444-8444-444444444413',
+              code: '2201',
+              name: 'Acme Vendor Payable',
+              groupId: 'grp-liab',
+              groupName: 'Accounts Payable',
+              rootType: 'LIABILITY',
+              currency: 'USD',
+              paymentClassification: 'SUPPLIER_PAYABLE',
+              supportsOutstandingBalance: true,
+              outstandingBalance: '2000.0000',
+              outstandingBalanceLabel: '2000.0000',
+            },
+          ],
+          advanceLedgers: [
+            {
+              id: '44444444-4444-4444-8444-444444444414',
+              code: '1205',
+              name: 'Vendor Advance Asset',
+              groupName: 'Current Assets',
+              paymentClassification: 'VENDOR_ADVANCE',
+            },
+          ],
+        } satisfies PaymentVoucherEligibleLedgersResponse;
+      }
       return {
         category: cat,
         ledgers: [
@@ -152,21 +181,19 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
             groupName: 'Employee Payables',
             rootType: 'LIABILITY',
             currency: 'USD',
+            employeeId: 'emp-1',
             paymentClassification: 'EMPLOYEE_PAYABLE',
             supportsOutstandingBalance: true,
+            isEmployeeMainLedger: true,
+            allowsContinuousDebit: true,
             outstandingBalance: '2000.0000',
-            outstandingBalanceLabel: '2000.0000',
+            outstandingBalanceLabel: '2000.0000 CR',
+            netPayableBalance: '2000.0000',
+            currentBalance: '2000.0000',
+            currentBalanceType: 'CREDIT',
           },
         ],
-        advanceLedgers: [
-          {
-            id: '44444444-4444-4444-8444-444444444412',
-            code: '1201',
-            name: 'Staff Advance Asset',
-            groupName: 'Current Assets',
-            paymentClassification: 'EMPLOYEE_ADVANCE',
-          },
-        ],
+        advanceLedgers: [],
       } satisfies PaymentVoucherEligibleLedgersResponse;
     });
   });
@@ -239,7 +266,8 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
       expect(screen.getByLabelText(/1\. Payment Category/i)).toBeTruthy();
     });
 
-    // Select Alice Employee Payable (outstanding 2000) and enter 2500 -> Excess panel appears
+    // 1. SALARY_EMPLOYEE on individual Employee Main Ledger (2,000 CR) with 2,500 payment:
+    //    Shows continuous settlement preview with projected 500 DR carry-forward (NO pv-excess-panel / EMPLOYEE_ADVANCE prompt)
     const ledgerSelect = screen.getByLabelText(/2\. Paid To Ledger/i);
     await waitFor(() => {
       expect(ledgerSelect.textContent).toContain('Alice Employee Payable');
@@ -249,17 +277,33 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     });
 
     expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('2,000');
+    expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('CR');
 
     const amountInput = screen.getByLabelText(/Payment Amount/i);
     fireEvent.change(amountInput, { target: { value: '2500' } });
 
     await waitFor(() => {
+      const continuousPanel = screen.getByTestId('pv-continuous-settlement-panel');
+      expect(continuousPanel.textContent).toContain('500');
+      expect(continuousPanel.textContent).toContain('DR');
+      expect(screen.queryByTestId('pv-excess-panel')).toBeNull();
+    });
+
+    // 2. SUPPLIER_VENDOR (2,000 outstanding) with 2,500 payment -> Excess panel + Advance Asset Ledger prompt appears
+    const categorySelect = screen.getByLabelText(/1\. Payment Category/i);
+    fireEvent.change(categorySelect, { target: { value: 'SUPPLIER_VENDOR' } });
+    await waitFor(() => {
+      expect(ledgerSelect.textContent).toContain('Acme Vendor Payable');
+    });
+    fireEvent.change(ledgerSelect, {
+      target: { value: '44444444-4444-4444-8444-444444444413' },
+    });
+    await waitFor(() => {
       expect(screen.getByTestId('pv-excess-panel')).toBeTruthy();
       expect(screen.getByLabelText(/Advance \/ On Account Asset Ledger/i)).toBeTruthy();
     });
 
-    // Switch category to EXPENSE_PAYMENT -> Outstanding shows "Not Applicable"
-    const categorySelect = screen.getByLabelText(/1\. Payment Category/i);
+    // 3. Switch category to EXPENSE_PAYMENT -> Outstanding shows "Not Applicable"
     fireEvent.change(categorySelect, { target: { value: 'EXPENSE_PAYMENT' } });
 
     await waitFor(() => {
@@ -270,7 +314,7 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     });
     expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('Not Applicable');
 
-    // Select unmapped bank account -> blocks submit button
+    // 4. Select unmapped bank account -> blocks submit button
     const bankSelect = screen.getByLabelText(/3\. Payment From Bank \/ Cash Account/i);
     fireEvent.change(bankSelect, { target: { value: sampleBanks[1].id } });
 

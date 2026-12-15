@@ -2671,6 +2671,7 @@ export type ExpenseClaimStatus =
   | 'SUBMITTED'
   | 'MANAGER_APPROVED'
   | 'ACCOUNTS_APPROVED'
+  | 'CREDITED_TO_LEDGER'
   | 'PAID'
   | 'REJECTED'
   | 'CANCELLED';
@@ -2751,8 +2752,14 @@ export interface ExpenseClaimItem {
   accountsApprovedAt?: string | null;
   accountsApprovedById?: string | null;
   accountsApprovedByName?: string | null;
+  employeeLedgerId?: string | null;
+  employeeLedgerCode?: string | null;
+  employeeLedgerName?: string | null;
   payableLedgerId?: string | null;
+  payableLedgerCode?: string | null;
   payableLedgerName?: string | null;
+  isSettledViaEmployeeLedger?: boolean;
+  canRecordLegacyReimbursement?: boolean;
   journalEntryId?: string | null;
   journalVoucherNumber?: string | null;
   paidAt?: string | null;
@@ -2821,10 +2828,12 @@ export interface ExpenseSummaryReport {
   submittedCount: number;
   managerApprovedCount: number;
   accountsApprovedCount: number;
+  creditedToLedgerCount: number;
   paidCount: number;
   rejectedCount: number;
   totalPendingAmount: number;
   totalApprovedUnpaidAmount: number;
+  totalCreditedToLedgerAmount: number;
   totalReimbursedAmount: number;
   byCategory: Array<{ category: ExpenseCategory; amount: number; count: number }>;
   byDepartment: Array<{ departmentId: string; departmentName: string; amount: number; count: number }>;
@@ -2833,6 +2842,7 @@ export interface ExpenseSummaryReport {
 export interface ExpenseCapabilitiesResponse {
   canManagerApprove: boolean;
   canAccountsApprove: boolean;
+  canRecordLegacyPayment: boolean;
   canViewAccounting: boolean;
   canViewCompanyBankAccounts: boolean;
   canViewEmployees: boolean;
@@ -2867,10 +2877,15 @@ export interface PaymentVoucherEligibleLedgerItem {
   rootType: AccountRootType;
   currency: string;
   employeeId?: string | null;
+  isEmployeeMainLedger?: boolean;
+  allowsContinuousDebit?: boolean;
   paymentClassification?: PaymentLedgerClassification | null;
   supportsOutstandingBalance: boolean;
   outstandingBalance: string | null;
   outstandingBalanceLabel: string;
+  netPayableBalance?: string | null;
+  currentBalance?: string | null;
+  currentBalanceType?: 'CREDIT' | 'DEBIT' | 'ZERO';
   reservedExpenseClaimAmount?: string | null;
 }
 
@@ -2897,6 +2912,8 @@ export interface PaymentVoucherItem {
   paidToLedgerName: string;
   paidToLedgerRootType?: AccountRootType;
   paidToLedgerClassification?: PaymentLedgerClassification | null;
+  paidToLedgerEmployeeId?: string | null;
+  isContinuousEmployeeLedger?: boolean;
   advanceLedgerId?: string | null;
   advanceLedgerCode?: string | null;
   advanceLedgerName?: string | null;
@@ -2910,7 +2927,10 @@ export interface PaymentVoucherItem {
   amount: string;
   supportsOutstandingBalance: boolean;
   outstandingBalanceSnapshot?: string | null;
+  outstandingBalanceSnapshotType?: 'CREDIT' | 'DEBIT' | 'ZERO';
   currentOutstandingBalance?: string | null;
+  currentSignedBalance?: string | null;
+  currentBalanceType?: 'CREDIT' | 'DEBIT' | 'ZERO';
   settlementAmount?: string | null;
   excessAdvanceAmount?: string | null;
   paymentMethod: PaymentMethod;

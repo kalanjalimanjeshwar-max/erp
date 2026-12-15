@@ -68,6 +68,7 @@ const CATEGORIES: Array<{ value: ExpenseCategory; label: string }> = [
 const DEFAULT_CAPABILITIES: ExpenseCapabilitiesResponse = {
   canManagerApprove: false,
   canAccountsApprove: false,
+  canRecordLegacyPayment: false,
   canViewAccounting: false,
   canViewCompanyBankAccounts: false,
   canViewEmployees: false,
@@ -132,7 +133,6 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
   const [selectedClaim, setSelectedClaim] = useState<ExpenseClaimItem | null>(null);
   const [actionNotes, setActionNotes] = useState<string>('');
   const [selectedExpenseLedgerId, setSelectedExpenseLedgerId] = useState<string>('');
-  const [selectedPayableLedgerId, setSelectedPayableLedgerId] = useState<string>('');
   const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>('');
   const [selectedBankLedgerId, setSelectedBankLedgerId] = useState<string>('');
   const [payoutMethod, setPayoutMethod] = useState<ExpensePaymentMethod>('BANK_TRANSFER');
@@ -191,7 +191,11 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
   useEffect(() => {
     if (activeQueue === 'manager' && !capabilities.canManagerApprove) {
       setActiveQueue('my');
-    } else if (activeQueue === 'accounts' && !capabilities.canAccountsApprove) {
+    } else if (
+      activeQueue === 'accounts' &&
+      !capabilities.canAccountsApprove &&
+      !capabilities.canRecordLegacyPayment
+    ) {
       setActiveQueue('my');
     }
   }, [activeQueue, capabilities]);
@@ -502,12 +506,10 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
         decision,
         reason: actionNotes.trim() || undefined,
         expenseLedgerId: selectedExpenseLedgerId || undefined,
-        payableLedgerId: selectedPayableLedgerId || undefined,
       });
       setSelectedClaim(updated);
       setActionNotes('');
       setSelectedExpenseLedgerId('');
-      setSelectedPayableLedgerId('');
       await loadClaims();
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : `Failed to ${decision.toLowerCase()} claim.`);
@@ -588,16 +590,22 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
             <Check className="w-3 h-3 text-blue-400" /> Manager Approved (Accounts Review)
           </span>
         );
+      case 'CREDITED_TO_LEDGER':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/10 text-teal-300 border border-teal-500/30">
+            <CheckCircle2 className="w-3 h-3 text-teal-400" /> Credited to Employee Ledger
+          </span>
+        );
       case 'ACCOUNTS_APPROVED':
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
-            <CheckCircle2 className="w-3 h-3 text-indigo-400" /> Accounts Approved (Pending Payout)
+            <CheckCircle2 className="w-3 h-3 text-indigo-400" /> Accounts Approved (Legacy Payout Pending)
           </span>
         );
       case 'PAID':
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-            <CheckCircle2 className="w-3 h-3 text-emerald-400" /> Reimbursed / Paid
+            <CheckCircle2 className="w-3 h-3 text-emerald-400" /> Reimbursed / Paid (Legacy)
           </span>
         );
       case 'REJECTED':
@@ -656,17 +664,19 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
 
           <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
             <div>
-              <div className="text-xs text-indigo-400 uppercase tracking-wider font-semibold">
-                Approved Unpaid (AP)
+              <div className="text-xs text-teal-400 uppercase tracking-wider font-semibold">
+                Credited to Employee Ledger
               </div>
               <div className="text-2xl font-bold text-white mt-1 tabular-nums">
-                {formatMoney(summaryReport.totalApprovedUnpaidAmount, baseCurrency, { decimals: roundingPrecision })}
+                {formatMoney(summaryReport.totalCreditedToLedgerAmount ?? 0, baseCurrency, {
+                  decimals: roundingPrecision,
+                })}
               </div>
-              <div className="text-[11px] text-indigo-400/80 mt-0.5">
-                {summaryReport.accountsApprovedCount} awaiting payout
+              <div className="text-[11px] text-teal-400/80 mt-0.5">
+                {summaryReport.creditedToLedgerCount ?? 0} claims settled with salary
               </div>
             </div>
-            <div className="w-10 h-10 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+            <div className="w-10 h-10 rounded-lg bg-teal-500/10 text-teal-400 flex items-center justify-center">
               <DollarSign className="w-5 h-5" />
             </div>
           </div>
@@ -674,13 +684,20 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
           <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
             <div>
               <div className="text-xs text-emerald-400 uppercase tracking-wider font-semibold">
-                Total Reimbursed
+                Legacy Reimbursements
               </div>
               <div className="text-2xl font-bold text-white mt-1 tabular-nums">
                 {formatMoney(summaryReport.totalReimbursedAmount, baseCurrency, { decimals: roundingPrecision })}
               </div>
               <div className="text-[11px] text-emerald-400/80 mt-0.5">
-                {summaryReport.paidCount} claims settled
+                {summaryReport.paidCount} paid
+                {summaryReport.accountsApprovedCount > 0
+                  ? ` • ${summaryReport.accountsApprovedCount} unpaid (${formatMoney(
+                      summaryReport.totalApprovedUnpaidAmount,
+                      baseCurrency,
+                      { decimals: roundingPrecision }
+                    )})`
+                  : ''}
               </div>
             </div>
             <div className="w-10 h-10 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
@@ -722,7 +739,7 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
             </button>
           )}
 
-          {capabilities.canAccountsApprove && (
+          {(capabilities.canAccountsApprove || capabilities.canRecordLegacyPayment) && (
             <button
               onClick={() => setActiveQueue('accounts')}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
@@ -731,12 +748,19 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                   : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
               }`}
             >
-              <span>Accounts & Payout Queue</span>
-              {summaryReport && summaryReport.accountsApprovedCount > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-950 text-emerald-300 font-bold border border-emerald-600/40">
-                  {summaryReport.accountsApprovedCount}
-                </span>
-              )}
+              <span>
+                {capabilities.canAccountsApprove ? 'Accounts & Payout Queue' : 'Legacy Payout Queue'}
+              </span>
+              {summaryReport &&
+                (capabilities.canAccountsApprove
+                  ? summaryReport.managerApprovedCount + summaryReport.accountsApprovedCount
+                  : summaryReport.accountsApprovedCount) > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-950 text-emerald-300 font-bold border border-emerald-600/40">
+                    {capabilities.canAccountsApprove
+                      ? summaryReport.managerApprovedCount + summaryReport.accountsApprovedCount
+                      : summaryReport.accountsApprovedCount}
+                  </span>
+                )}
             </button>
           )}
         </div>
@@ -788,8 +812,9 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
             <option value="DRAFT">Draft</option>
             <option value="SUBMITTED">Submitted</option>
             <option value="MANAGER_APPROVED">Manager Approved</option>
-            <option value="ACCOUNTS_APPROVED">Accounts Approved</option>
-            <option value="PAID">Paid / Reimbursed</option>
+            <option value="CREDITED_TO_LEDGER">Credited to Employee Ledger</option>
+            <option value="ACCOUNTS_APPROVED">Accounts Approved (Legacy Payout)</option>
+            <option value="PAID">Paid / Reimbursed (Legacy)</option>
             <option value="REJECTED">Rejected</option>
             <option value="CANCELLED">Cancelled</option>
           </select>
@@ -883,7 +908,6 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                         setActionNotes('');
                         setIsConfirmingCancel(false);
                         setSelectedExpenseLedgerId('');
-                        setSelectedPayableLedgerId(claim.payableLedgerId || '');
                         setSelectedBankAccountId(claim.bankAccountId || '');
                         setSelectedBankLedgerId('');
                       }}
@@ -1475,18 +1499,18 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                   </div>
                 )}
 
-              {/* Accounts Review Actions (Status: MANAGER_APPROVED, strictly enforcing SoD) */}
+              {/* Accounts Review Actions (Status: MANAGER_APPROVED, Admin-only + SoD) */}
               {selectedClaim.status === 'MANAGER_APPROVED' &&
                 capabilities.canAccountsApprove &&
                 selectedClaim.employeeId !== capabilities.currentEmployeeId &&
                 selectedClaim.managerApprovedById !== (currentUser.userId || currentUser.id) && (
                   <div className="space-y-3">
                     <div className="text-[11px] text-slate-400">
-                      Accounts approval will automatically post a double-entry Journal Voucher debiting the Expense account(s) and crediting Accounts Payable liability.
+                      Admin approval posts a double-entry Journal Voucher debiting the Expense account(s) and crediting the claimant&apos;s Employee Main Ledger. Approved expenses remain in the Employee Main Ledger and settle together with monthly salary (even if the employee currently has a net DEBIT balance).
                     </div>
 
-                    {ledgers.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {ledgers.length > 0 && (
                         <div>
                           <label className="block text-slate-400 mb-1 text-[11px]">
                             Expense Ledger (Fallback for Unassigned Lines)
@@ -1506,28 +1530,30 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                               ))}
                           </select>
                         </div>
+                      )}
 
-                        <div>
-                          <label className="block text-slate-400 mb-1 text-[11px]">
-                            Accounts Payable Liability Ledger
-                          </label>
-                          <select
-                            value={selectedPayableLedgerId}
-                            onChange={(e) => setSelectedPayableLedgerId(e.target.value)}
-                            className="w-full bg-slate-900 border border-slate-800 text-slate-200 rounded-lg p-2 focus:border-indigo-500 focus:outline-none"
+                      <div>
+                        <label className="block text-slate-400 mb-1 text-[11px]">
+                          Credit Target: Employee Main Ledger (Auto-Routed)
+                        </label>
+                        {selectedClaim.employeeLedgerId ? (
+                          <div
+                            data-testid="expense-employee-ledger-target"
+                            className="w-full bg-slate-900/80 border border-teal-700/50 text-teal-200 rounded-lg px-3 py-2 text-xs font-mono"
                           >
-                            <option value="">Default Employee Reimbursements Payable</option>
-                            {ledgers
-                              .filter((l) => l.rootType === 'LIABILITY')
-                              .map((l) => (
-                                <option key={l.id} value={l.id}>
-                                  {l.code ? `${l.code} - ` : ''}{l.name}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
+                            {selectedClaim.employeeLedgerCode ? `[${selectedClaim.employeeLedgerCode}] ` : ''}
+                            {selectedClaim.employeeLedgerName || selectedClaim.employeeLedgerId}
+                          </div>
+                        ) : (
+                          <div
+                            data-testid="expense-employee-ledger-missing"
+                            className="w-full bg-rose-950/50 border border-rose-700/60 text-rose-200 rounded-lg px-3 py-2 text-[11px]"
+                          >
+                            Employee has no linked active Employee Main Ledger. Link one in Employee Management before approving.
+                          </div>
+                        )}
                       </div>
-                    )}
+                    </div>
 
                     <input
                       type="text"
@@ -1539,11 +1565,11 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         onClick={() => handleAccountsReview('APPROVE')}
-                        disabled={isActionLoading}
-                        className="flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold shadow-sm shadow-indigo-600/30"
+                        disabled={isActionLoading || !selectedClaim.employeeLedgerId}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold shadow-sm shadow-indigo-600/30"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Approve & Post to Accounts Payable</span>
+                        <span>Approve &amp; Credit Employee Ledger</span>
                       </button>
                       <button
                         onClick={() => handleAccountsReview('RETURN')}
@@ -1565,13 +1591,14 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                   </div>
                 )}
 
-              {/* Reimbursement Disbursement Actions (Status: ACCOUNTS_APPROVED, strictly enforcing SoD) */}
+              {/* Legacy Reimbursement Disbursement Actions (Status: ACCOUNTS_APPROVED only, strictly enforcing SoD) */}
               {selectedClaim.status === 'ACCOUNTS_APPROVED' &&
-                capabilities.canAccountsApprove &&
+                capabilities.canRecordLegacyPayment &&
+                selectedClaim.canRecordLegacyReimbursement !== false &&
                 selectedClaim.employeeId !== capabilities.currentEmployeeId && (
                   <div className="space-y-3">
                     <div className="text-[11px] text-slate-400">
-                      Record reimbursement payout. This debits Accounts Payable liability and credits the selected company Cash/Bank asset account.
+                      Record legacy reimbursement payout for a pre-Batch 5B Accounts Approved claim. This debits the claim&apos;s recorded payable ledger and credits the selected company Cash/Bank asset account.
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       {bankAccounts.length > 0 && (
@@ -1653,6 +1680,27 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                     </button>
                   </div>
                 )}
+
+              {/* Status: CREDITED_TO_LEDGER display */}
+              {selectedClaim.status === 'CREDITED_TO_LEDGER' && (
+                <div
+                  data-testid="expense-credited-to-ledger-banner"
+                  className="p-3 bg-teal-950/40 border border-teal-700/50 rounded-xl space-y-1 text-teal-200"
+                >
+                  <div className="flex items-center gap-2 font-semibold text-teal-300">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>
+                      Approved &amp; Credited to Employee Main Ledger
+                      {selectedClaim.payableLedgerName
+                        ? ` (${selectedClaim.payableLedgerCode ? `[${selectedClaim.payableLedgerCode}] ` : ''}${selectedClaim.payableLedgerName})`
+                        : ''}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-teal-200/80">
+                    This expense is included in the employee&apos;s continuous Main Ledger balance and settles together with monthly salary via Payment Vouchers. Separate reimbursement payout is not applicable.
+                  </p>
+                </div>
+              )}
 
               {/* Status: PAID display */}
               {selectedClaim.status === 'PAID' && (

@@ -79,11 +79,14 @@ const VALID_STATUSES = new Set<PaymentVoucherStatus>([
   'CANCELLED',
 ]);
 
+const LEDGER_ELIGIBILITY_INCLUDE = {
+  group: { select: { name: true, rootType: true } },
+  employee: { select: { id: true, companyId: true, ledgerId: true } },
+} as const;
+
 const PAYMENT_VOUCHER_INCLUDE = {
   paidToLedger: {
-    include: {
-      group: { select: { name: true, rootType: true } },
-    },
+    include: LEDGER_ELIGIBILITY_INCLUDE,
   },
   advanceLedger: {
     include: {
@@ -138,6 +141,12 @@ interface EligibilityContext {
   customerReceivableLedgerIds: Set<string>;
 }
 
+interface CandidateLedgerEmployeeRef {
+  id: string;
+  companyId?: string;
+  ledgerId?: string | null;
+}
+
 interface CandidateLedgerRecord {
   id: string;
   companyId: string;
@@ -149,6 +158,7 @@ interface CandidateLedgerRecord {
   openingBalance: any;
   openingBalanceType: 'DEBIT' | 'CREDIT';
   employeeId: string | null;
+  employee?: CandidateLedgerEmployeeRef | null;
   paymentClassification?: PaymentLedgerClassification | null;
   group: {
     name: string;
@@ -326,10 +336,101 @@ export class PaymentVoucherService {
   }
 
   /**
+   * Returns CREDIT / DEBIT / ZERO classification for a signed LIABILITY balance
+   * where positive = CREDIT payable and negative = DEBIT carry-forward.
+   */
+  public static getSignedBalanceType(balance: Decimal): 'CREDIT' | 'DEBIT' | 'ZERO' {
+    if (AccountingMath.gt(balance, 0)) return 'CREDIT';
+    if (AccountingMath.lt(balance, 0)) return 'DEBIT';
+    return 'ZERO';
+  }
+
+  /**
+   * Batch 5B Decisions 2 & 5 — Null-tolerant individual Employee Main Ledger ownership verifier.
+   *
+   * An AccountLedger qualifies as an individual Employee Main Ledger eligible for continuous
+   * direct DEBIT settlement ONLY when:
+   * - Same company, active, group.rootType === 'LIABILITY', paymentClassification === 'EMPLOYEE_PAYABLE'
+   * - NOT the pooled company-level Payroll Payable control ledger (ctx.payrollPayableLedgerId)
+   * - Linked Employee relation exists with Employee.ledgerId === AccountLedger.id and same companyId
+   * - AccountLedger.employeeId is NULL OR equals Employee.id (rejects cross-employee conflicts)
+   */
+  public static evaluateEmployeeMainLedgerOwnership(
+    ledger: CandidateLedgerRecord,
+    ctx: EligibilityContext
+  ): {
+    isIndividualEmployeeMainLedger: boolean;
+    ownerEmployeeId: string | null;
+    conflictReason?: string;
+  } {
+    const linkedEmployee = ledger.employee ?? null;
+
+    if (linkedEmployee) {
+      if (linkedEmployee.companyId !== undefined && linkedEmployee.companyId !== ctx.companyId) {
+        return {
+          isIndividualEmployeeMainLedger: false,
+          ownerEmployeeId: null,
+          conflictReason: `Ledger "${ledger.name}" is linked to an employee from another company.`,
+        };
+      }
+      if (linkedEmployee.ledgerId !== undefined && linkedEmployee.ledgerId !== ledger.id) {
+        return {
+          isIndividualEmployeeMainLedger: false,
+          ownerEmployeeId: null,
+          conflictReason: `Ledger "${ledger.name}" has an inconsistent Employee.ledgerId linkage.`,
+        };
+      }
+      if (ledger.employeeId && ledger.employeeId !== linkedEmployee.id) {
+        return {
+          isIndividualEmployeeMainLedger: false,
+          ownerEmployeeId: null,
+          conflictReason: `Ledger "${ledger.name}" has a cross-employee ownership conflict between AccountLedger.employeeId and Employee.ledgerId.`,
+        };
+      }
+
+      const isPooledControlLedger =
+        ctx.payrollPayableLedgerId !== null && ledger.id === ctx.payrollPayableLedgerId;
+      if (
+        ledger.companyId === ctx.companyId &&
+        ledger.isActive &&
+        ledger.group?.rootType === 'LIABILITY' &&
+        ledger.paymentClassification === 'EMPLOYEE_PAYABLE' &&
+        !isPooledControlLedger
+      ) {
+        return {
+          isIndividualEmployeeMainLedger: true,
+          ownerEmployeeId: linkedEmployee.id,
+        };
+      }
+
+      return {
+        isIndividualEmployeeMainLedger: false,
+        ownerEmployeeId: linkedEmployee.id,
+      };
+    }
+
+    // No Employee row has Employee.ledgerId === ledger.id.
+    // If AccountLedger.employeeId is populated without a matching Employee.ledgerId, reject as cross-employee/orphaned linkage.
+    if (ledger.employeeId) {
+      return {
+        isIndividualEmployeeMainLedger: false,
+        ownerEmployeeId: null,
+        conflictReason: `Ledger "${ledger.name}" has AccountLedger.employeeId set without a matching Employee.ledgerId ownership link.`,
+      };
+    }
+
+    // Pooled company-level Payroll Payable or legacy shared company-level EMPLOYEE_PAYABLE ledger (NOT an individual Employee Main Ledger)
+    return {
+      isIndividualEmployeeMainLedger: false,
+      ownerEmployeeId: null,
+    };
+  }
+
+  /**
    * Explicit, deterministic eligibility evaluator (ZERO ledger-name substring matching).
    * Uses only explicit schema attributes: `isActive`, `companyId`, `group.rootType`,
-   * `employeeId`, `paymentClassification`, `CompanySetting` payroll ledger links,
-   * `CompanyBankAccount.ledgerId`, and `Customer.receivableLedgerId`.
+   * `employee` relation (`Employee.ledgerId`), `employeeId`, `paymentClassification`,
+   * `CompanySetting` payroll ledger links, `CompanyBankAccount.ledgerId`, and `Customer.receivableLedgerId`.
    */
   public static evaluateLedgerEligibility(
     ledger: CandidateLedgerRecord,
@@ -384,14 +485,25 @@ export class PaymentVoucherService {
             reason: `Salary / Employee Payment requires an active Employee Payable LIABILITY ledger (selected ledger "${ledger.name}" is ${rootType}). Do not debit Expense ledgers for salary payments.`,
           };
         }
-        const isEmployeePayable =
-          Boolean(ledger.employeeId) ||
-          classification === 'EMPLOYEE_PAYABLE' ||
-          (ctx.payrollPayableLedgerId !== null && ledger.id === ctx.payrollPayableLedgerId);
-        if (!isEmployeePayable) {
+        const ownership = this.evaluateEmployeeMainLedgerOwnership(ledger, ctx);
+        if (ownership.conflictReason) {
           return {
             eligible: false,
-            reason: `Ledger "${ledger.name}" is not linked to an employee or classified as EMPLOYEE_PAYABLE in Chart of Accounts.`,
+            reason: ownership.conflictReason,
+          };
+        }
+        const isPooledPayrollPayable =
+          ctx.payrollPayableLedgerId !== null && ledger.id === ctx.payrollPayableLedgerId;
+        const isSharedEmployeePayable =
+          classification === 'EMPLOYEE_PAYABLE' && !ledger.employee && !ledger.employeeId;
+        if (
+          !ownership.isIndividualEmployeeMainLedger &&
+          !isPooledPayrollPayable &&
+          !isSharedEmployeePayable
+        ) {
+          return {
+            eligible: false,
+            reason: `Ledger "${ledger.name}" is not a valid active EMPLOYEE_PAYABLE Employee Main Ledger or configured Payroll Payable ledger.`,
           };
         }
         return { eligible: true };
@@ -506,13 +618,13 @@ export class PaymentVoucherService {
 
     const classification = ledger.paymentClassification ?? null;
     if (category === 'SALARY_EMPLOYEE') {
-      if (classification !== 'EMPLOYEE_ADVANCE') {
-        return {
-          eligible: false,
-          reason: `Excess Salary / Employee payment must be recorded to an active ASSET ledger classified as EMPLOYEE_ADVANCE.`,
-        };
-      }
-      return { eligible: true };
+      // Batch 5B Decision 3: EMPLOYEE_ADVANCE is completely decoupled from SALARY_EMPLOYEE.
+      // Salary payments debit the Employee Main Ledger directly without an Employee Advance split ledger.
+      return {
+        eligible: false,
+        reason:
+          'Salary / Employee payments post directly to the Employee Main Ledger without an Employee Advance split ledger. Use standalone Employee Advance only for non-salary advances.',
+      };
     }
 
     if (classification !== 'VENDOR_ADVANCE' && classification !== 'OTHER_PAYMENT_ELIGIBLE') {
@@ -525,11 +637,11 @@ export class PaymentVoucherService {
   }
 
   /**
-   * Computes authoritative payable outstanding balance (LIABILITY credit balance) for a ledger
-   * strictly from openingBalance + POSTED/REVERSED journal lines (matches AccountingReportService).
-   * Never mutates balances outside posted accounting entries.
+   * Computes exact signed LIABILITY payable balance for a ledger strictly from
+   * openingBalance + POSTED/REVERSED journal lines (positive = CREDIT payable,
+   * negative = DEBIT carry-forward, zero = settled).
    */
-  public static async getLedgerOutstandingBalance(
+  public static async getLedgerSignedPayableBalance(
     companyId: string,
     ledgerId: string,
     txClient: any = prisma
@@ -590,8 +702,20 @@ export class PaymentVoucherService {
       }
     }
 
-    // For LIABILITY (normal CREDIT): net credit payable = (openingCredit + totalCredit) - (openingDebit + totalDebit)
-    const netCredit = openingCredit.plus(sumCredit).minus(openingDebit.plus(sumDebit));
+    // For LIABILITY (normal CREDIT): signed net credit = (openingCredit + totalCredit) - (openingDebit + totalDebit)
+    return openingCredit.plus(sumCredit).minus(openingDebit.plus(sumDebit)).toDecimalPlaces(4);
+  }
+
+  /**
+   * Computes authoritative non-negative payable outstanding balance (LIABILITY credit balance)
+   * strictly from openingBalance + POSTED/REVERSED journal lines (clamped to >= 0).
+   */
+  public static async getLedgerOutstandingBalance(
+    companyId: string,
+    ledgerId: string,
+    txClient: any = prisma
+  ): Promise<Decimal> {
+    const netCredit = await this.getLedgerSignedPayableBalance(companyId, ledgerId, txClient);
     if (AccountingMath.lte(netCredit, 0)) {
       return new Decimal(0);
     }
@@ -599,9 +723,10 @@ export class PaymentVoucherService {
   }
 
   /**
-   * Computes authoritative outstanding payable balances for a batch of ledger IDs in one aggregate query.
+   * Computes exact signed payable balances for a batch of ledger IDs in one aggregate query.
+   * Positive = CREDIT payable, negative = DEBIT carry-forward, zero = settled.
    */
-  private static async getBatchPayableBalances(
+  private static async getBatchSignedPayableBalances(
     companyId: string,
     ledgers: CandidateLedgerRecord[],
     txClient: any = prisma
@@ -663,8 +788,8 @@ export class PaymentVoucherService {
       const openCr = l.openingBalanceType === 'CREDIT' ? opening : new Decimal(0);
       const dr = debitMap.get(l.id) || new Decimal(0);
       const cr = creditMap.get(l.id) || new Decimal(0);
-      const netCredit = openCr.plus(cr).minus(openDr.plus(dr));
-      result.set(l.id, AccountingMath.lte(netCredit, 0) ? new Decimal(0) : netCredit.toDecimalPlaces(4));
+      const netCredit = openCr.plus(cr).minus(openDr.plus(dr)).toDecimalPlaces(4);
+      result.set(l.id, netCredit);
     }
 
     return result;
@@ -787,7 +912,7 @@ export class PaymentVoucherService {
 
     const allActiveLedgers = (await prisma.accountLedger.findMany({
       where: { companyId, isActive: true },
-      include: { group: { select: { name: true, rootType: true } } },
+      include: LEDGER_ELIGIBILITY_INCLUDE,
       orderBy: [{ code: 'asc' }, { name: 'asc' }],
     })) as CandidateLedgerRecord[];
 
@@ -798,8 +923,8 @@ export class PaymentVoucherService {
     const payableLedgers = eligibleLedgers.filter((l) =>
       this.supportsOutstandingBalance(category, l.group.rootType, l.paymentClassification ?? null)
     );
-    const [balanceMap, reservedClaimMap] = await Promise.all([
-      this.getBatchPayableBalances(companyId, payableLedgers, prisma),
+    const [signedBalanceMap, reservedClaimMap] = await Promise.all([
+      this.getBatchSignedPayableBalances(companyId, payableLedgers, prisma),
       this.getBatchOpenExpenseClaimReservedAmounts(
         companyId,
         payableLedgers.map((l) => l.id),
@@ -813,14 +938,37 @@ export class PaymentVoucherService {
         l.group.rootType,
         l.paymentClassification ?? null
       );
-      const glBal = supportsOutstanding ? balanceMap.get(l.id) ?? new Decimal(0) : null;
+      const ownership = this.evaluateEmployeeMainLedgerOwnership(l, ctx);
+      const isEmployeeMainLedger = ownership.isIndividualEmployeeMainLedger;
+      const allowsContinuousDebit = category === 'SALARY_EMPLOYEE' && isEmployeeMainLedger;
+
+      const signedGl = supportsOutstanding ? signedBalanceMap.get(l.id) ?? new Decimal(0) : null;
       const reserved = supportsOutstanding ? reservedClaimMap.get(l.id) ?? new Decimal(0) : new Decimal(0);
+      const effectiveSigned =
+        signedGl !== null ? signedGl.minus(reserved).toDecimalPlaces(4) : null;
       const availableBal =
-        glBal !== null
-          ? AccountingMath.gt(glBal, reserved)
-            ? glBal.minus(reserved).toDecimalPlaces(4)
+        effectiveSigned !== null
+          ? AccountingMath.gt(effectiveSigned, 0)
+            ? effectiveSigned
             : new Decimal(0)
           : null;
+      const balanceType = effectiveSigned !== null ? this.getSignedBalanceType(effectiveSigned) : undefined;
+      const absBal = effectiveSigned !== null ? effectiveSigned.abs().toDecimalPlaces(4) : null;
+
+      let outstandingBalanceLabel = 'Not Applicable';
+      if (supportsOutstanding && effectiveSigned !== null && absBal !== null) {
+        if (allowsContinuousDebit) {
+          outstandingBalanceLabel =
+            balanceType === 'DEBIT'
+              ? `${AccountingMath.format(absBal)} DR`
+              : balanceType === 'CREDIT'
+                ? `${AccountingMath.format(absBal)} CR`
+                : '0.0000';
+        } else {
+          outstandingBalanceLabel = AccountingMath.format(availableBal ?? new Decimal(0));
+        }
+      }
+
       return {
         id: l.id,
         code: l.code,
@@ -829,12 +977,16 @@ export class PaymentVoucherService {
         groupName: l.group.name,
         rootType: l.group.rootType,
         currency: l.currency,
-        employeeId: l.employeeId,
+        employeeId: ownership.ownerEmployeeId ?? l.employeeId,
+        isEmployeeMainLedger,
+        allowsContinuousDebit,
         paymentClassification: l.paymentClassification ?? null,
         supportsOutstandingBalance: supportsOutstanding,
         outstandingBalance: availableBal !== null ? AccountingMath.format(availableBal) : null,
-        outstandingBalanceLabel:
-          availableBal !== null ? AccountingMath.format(availableBal) : 'Not Applicable',
+        outstandingBalanceLabel,
+        netPayableBalance: effectiveSigned !== null ? AccountingMath.format(effectiveSigned) : null,
+        currentBalance: absBal !== null ? AccountingMath.format(absBal) : null,
+        currentBalanceType: balanceType,
         reservedExpenseClaimAmount: AccountingMath.gt(reserved, 0)
           ? AccountingMath.format(reserved)
           : null,
@@ -1048,6 +1200,83 @@ export class PaymentVoucherService {
       };
     }
 
+    // Batch 5B Decisions 2 & 3: SALARY_EMPLOYEE continuous Employee Main Ledger settlement
+    // - Completely decoupled from EMPLOYEE_ADVANCE (never split excess to an Advance Asset ledger)
+    // - Individual Employee Main Ledgers permit direct continuous DEBIT (including excess over credit / zero / already-DEBIT)
+    // - Pooled company-level Payroll Payable & shared legacy ledgers NEVER permit continuous DEBIT
+    // - Legacy open ACCOUNTS_APPROVED Expense Claims remain reserved so they cannot be double-paid
+    if (category === 'SALARY_EMPLOYEE') {
+      const normalizedSalaryAdvanceId = this.normalizeOptionalText(advanceLedgerId);
+      if (normalizedSalaryAdvanceId) {
+        throw createHttpError(
+          'Salary / Employee payments post directly to the Employee Main Ledger and do not use an Employee Advance split ledger. Use standalone Employee Advance only for non-salary advances.',
+          400,
+          'ADVANCE_LEDGER_NOT_APPLICABLE'
+        );
+      }
+
+      const [signedGlBalance, { reservedAmount: reservedExpenseClaimAmount, openClaimCount }] =
+        await Promise.all([
+          this.getLedgerSignedPayableBalance(companyId, paidToLedger.id, txClient),
+          this.getOpenExpenseClaimReservedAmount(companyId, paidToLedger.id, txClient),
+        ]);
+
+      const ownership = this.evaluateEmployeeMainLedgerOwnership(paidToLedger, ctx);
+      const availableNonClaimCredit = AccountingMath.gt(signedGlBalance, reservedExpenseClaimAmount)
+        ? signedGlBalance.minus(reservedExpenseClaimAmount).toDecimalPlaces(4)
+        : new Decimal(0);
+
+      if (ownership.isIndividualEmployeeMainLedger) {
+        // Preserve reservation ONLY for legacy open ACCOUNTS_APPROVED claims that can still be
+        // separately reimbursed via ExpenseClaimService.recordPayment().
+        // Batch 5B CREDITED_TO_LEDGER claims have reservedExpenseClaimAmount === 0 and settle together with salary.
+        if (
+          AccountingMath.gt(reservedExpenseClaimAmount, 0) &&
+          AccountingMath.gt(amount, availableNonClaimCredit)
+        ) {
+          throw createHttpError(
+            `Ledger "${paidToLedger.name}" has ${AccountingMath.format(reservedExpenseClaimAmount)} reserved across ${openClaimCount || 1} open legacy ACCOUNTS_APPROVED Expense Claim(s). Settle legacy Expense Claims through Expense Claims → Record Payment before paying above the available non-claim balance (${AccountingMath.format(availableNonClaimCredit)}).`,
+            409,
+            'EXPENSE_CLAIM_PAYABLE_RESERVED'
+          );
+        }
+
+        const signedSnapshot = signedGlBalance.minus(reservedExpenseClaimAmount).toDecimalPlaces(4);
+        return {
+          supportsOutstanding: true,
+          outstandingBalance: signedSnapshot,
+          settlementAmount: amount,
+          excessAdvanceAmount: new Decimal(0),
+          validatedAdvanceLedgerId: null,
+        };
+      }
+
+      // Pooled company-level Payroll Payable control ledger or shared legacy EMPLOYEE_PAYABLE ledger:
+      // NEVER permit continuous DEBIT (excess over available credit balance is strictly blocked).
+      if (AccountingMath.gt(amount, availableNonClaimCredit)) {
+        if (AccountingMath.gt(reservedExpenseClaimAmount, 0)) {
+          throw createHttpError(
+            `Ledger "${paidToLedger.name}" has ${AccountingMath.format(reservedExpenseClaimAmount)} reserved across ${openClaimCount || 1} open legacy ACCOUNTS_APPROVED Expense Claim(s). Settle approved Expense Claims through Expense Claims → Record Payment. Available non-claim payable balance: ${AccountingMath.format(availableNonClaimCredit)}.`,
+            409,
+            'EXPENSE_CLAIM_PAYABLE_RESERVED'
+          );
+        }
+        throw createHttpError(
+          `Payment amount (${AccountingMath.format(amount)}) exceeds the available credit balance (${AccountingMath.format(availableNonClaimCredit)}) on pooled/shared Payroll Payable ledger "${paidToLedger.name}". Continuous debit balances are permitted only on individual Employee Main Ledgers.`,
+          400,
+          'POOLED_PAYROLL_DEBIT_NOT_ALLOWED'
+        );
+      }
+
+      return {
+        supportsOutstanding: true,
+        outstandingBalance: availableNonClaimCredit,
+        settlementAmount: amount,
+        excessAdvanceAmount: new Decimal(0),
+        validatedAdvanceLedgerId: null,
+      };
+    }
+
     const glOutstandingBalance = await this.getLedgerOutstandingBalance(
       companyId,
       paidToLedger.id,
@@ -1186,7 +1415,8 @@ export class PaymentVoucherService {
    */
   private static mapVoucher(
     record: any,
-    liveOutstandingBalance?: Decimal | null
+    liveOutstandingBalance?: Decimal | null,
+    liveSignedBalance?: Decimal | null
   ): PaymentVoucherItem {
     const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
     const classification = (record.paidToLedger?.paymentClassification ?? null) as
@@ -1198,6 +1428,22 @@ export class PaymentVoucherService {
       : rootType
         ? this.supportsOutstandingBalance(record.category, rootType, classification)
         : record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined;
+
+    const linkedEmployee = record.paidToLedger?.employee ?? null;
+    const ownerEmployeeId =
+      linkedEmployee && (!record.paidToLedger?.employeeId || record.paidToLedger.employeeId === linkedEmployee.id)
+        ? linkedEmployee.id
+        : record.paidToLedger?.employeeId ?? null;
+    const isContinuousEmployeeLedger =
+      record.category === 'SALARY_EMPLOYEE' &&
+      rootType === 'LIABILITY' &&
+      classification === 'EMPLOYEE_PAYABLE' &&
+      Boolean(linkedEmployee && linkedEmployee.ledgerId === record.paidToLedgerId);
+
+    const snapshotDecimal =
+      record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
+        ? AccountingMath.from(record.outstandingBalanceSnapshot).toDecimalPlaces(4)
+        : null;
 
     return {
       id: record.id,
@@ -1213,6 +1459,8 @@ export class PaymentVoucherService {
       paidToLedgerName: record.paidToLedger?.name || '',
       paidToLedgerRootType: rootType,
       paidToLedgerClassification: classification,
+      paidToLedgerEmployeeId: ownerEmployeeId,
+      isContinuousEmployeeLedger,
       advanceLedgerId: record.advanceLedgerId ?? null,
       advanceLedgerCode: record.advanceLedger?.code ?? null,
       advanceLedgerName: record.advanceLedger?.name ?? null,
@@ -1225,14 +1473,21 @@ export class PaymentVoucherService {
       currency: record.currency,
       amount: AccountingMath.format(record.amount),
       supportsOutstandingBalance: supportsOutstanding,
-      outstandingBalanceSnapshot:
-        record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
-          ? AccountingMath.format(record.outstandingBalanceSnapshot)
-          : null,
+      outstandingBalanceSnapshot: snapshotDecimal !== null ? AccountingMath.format(snapshotDecimal) : null,
+      outstandingBalanceSnapshotType:
+        snapshotDecimal !== null ? this.getSignedBalanceType(snapshotDecimal) : undefined,
       currentOutstandingBalance:
         supportsOutstanding && liveOutstandingBalance !== undefined && liveOutstandingBalance !== null
           ? AccountingMath.format(liveOutstandingBalance)
           : null,
+      currentSignedBalance:
+        supportsOutstanding && liveSignedBalance !== undefined && liveSignedBalance !== null
+          ? AccountingMath.format(liveSignedBalance)
+          : null,
+      currentBalanceType:
+        supportsOutstanding && liveSignedBalance !== undefined && liveSignedBalance !== null
+          ? this.getSignedBalanceType(liveSignedBalance)
+          : undefined,
       settlementAmount:
         record.settlementAmount !== null && record.settlementAmount !== undefined
           ? AccountingMath.format(record.settlementAmount)
@@ -1414,6 +1669,7 @@ export class PaymentVoucherService {
     }
 
     let liveOutstanding: Decimal | null = null;
+    let liveSigned: Decimal | null = null;
     const isHistorical = record.status === 'POSTED' || record.status === 'REVERSED';
     const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
     const shouldLoadLiveBalance = isHistorical
@@ -1427,16 +1683,15 @@ export class PaymentVoucherService {
             )
         );
     if (shouldLoadLiveBalance) {
-      const [glBal, { reservedAmount }] = await Promise.all([
-        this.getLedgerOutstandingBalance(companyId, record.paidToLedgerId, txClient),
+      const [signedGlBal, { reservedAmount }] = await Promise.all([
+        this.getLedgerSignedPayableBalance(companyId, record.paidToLedgerId, txClient),
         this.getOpenExpenseClaimReservedAmount(companyId, record.paidToLedgerId, txClient),
       ]);
-      liveOutstanding = AccountingMath.gt(glBal, reservedAmount)
-        ? glBal.minus(reservedAmount).toDecimalPlaces(4)
-        : new Decimal(0);
+      liveSigned = signedGlBal.minus(reservedAmount).toDecimalPlaces(4);
+      liveOutstanding = AccountingMath.gt(liveSigned, 0) ? liveSigned : new Decimal(0);
     }
 
-    return this.mapVoucher(record, liveOutstanding);
+    return this.mapVoucher(record, liveOutstanding, liveSigned);
   }
 
   /**
@@ -1531,7 +1786,7 @@ export class PaymentVoucherService {
           const ctx = await this.loadEligibilityContext(actor.companyId, tx);
           const paidToLedger = (await tx.accountLedger.findFirst({
             where: { id: input.paidToLedgerId, companyId: actor.companyId },
-            include: { group: { select: { name: true, rootType: true } } },
+            include: LEDGER_ELIGIBILITY_INCLUDE,
           })) as CandidateLedgerRecord | null;
 
           if (!paidToLedger) {
@@ -1783,7 +2038,7 @@ export class PaymentVoucherService {
         const ctx = await this.loadEligibilityContext(actor.companyId, tx);
         const paidToLedger = (await tx.accountLedger.findFirst({
           where: { id: nextPaidToLedgerId, companyId: actor.companyId },
-          include: { group: { select: { name: true, rootType: true } } },
+          include: LEDGER_ELIGIBILITY_INCLUDE,
         })) as CandidateLedgerRecord | null;
 
         if (!paidToLedger) {
@@ -1818,15 +2073,17 @@ export class PaymentVoucherService {
           throw retryErr;
         }
 
-        // MEDIUM-1: Auto-clear stale advanceLedgerId when a PATCH switches a draft to a non-payable
-        // category/ledger without explicitly resending advanceLedgerId.
+        // MEDIUM-1 & Batch 5B: Auto-clear stale advanceLedgerId when a PATCH switches a draft to a
+        // non-payable category/ledger OR to SALARY_EMPLOYEE (which is decoupled from EMPLOYEE_ADVANCE)
+        // without explicitly resending advanceLedgerId.
         const nextSupportsOutstanding = this.supportsOutstandingBalance(
           nextCategory,
           paidToLedger.group.rootType,
           paidToLedger.paymentClassification ?? null
         );
         const effectiveAdvanceLedgerId =
-          input.advanceLedgerId === undefined && !nextSupportsOutstanding
+          input.advanceLedgerId === undefined &&
+          (!nextSupportsOutstanding || nextCategory === 'SALARY_EMPLOYEE')
             ? null
             : nextAdvanceLedgerId;
 
@@ -1953,7 +2210,7 @@ export class PaymentVoucherService {
         // Re-fetch Paid To Ledger AFTER acquiring locks (never rely on stale pre-lock relation)
         const freshPaidToLedger = (await tx.accountLedger.findFirst({
           where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
-          include: { group: { select: { name: true, rootType: true } } },
+          include: LEDGER_ELIGIBILITY_INCLUDE,
         })) as CandidateLedgerRecord | null;
 
         if (!freshPaidToLedger) {
@@ -2352,7 +2609,7 @@ export class PaymentVoucherService {
         //    Never rely on pre-lock voucher.paidToLedger relations loaded prior to locking.
         const freshPaidToLedger = (await tx.accountLedger.findFirst({
           where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
-          include: { group: { select: { name: true, rootType: true } } },
+          include: LEDGER_ELIGIBILITY_INCLUDE,
         })) as CandidateLedgerRecord | null;
 
         if (!freshPaidToLedger) {

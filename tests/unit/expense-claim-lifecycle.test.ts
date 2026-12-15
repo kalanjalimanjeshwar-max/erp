@@ -20,6 +20,9 @@ vi.mock('../../src/server/db/client.js', () => {
       fiscalPeriod: {
         findFirst: vi.fn(),
       },
+      companySetting: {
+        findUnique: vi.fn().mockResolvedValue(null),
+      },
       expenseClaim: {
         create: vi.fn(),
         findUnique: vi.fn(),
@@ -1061,8 +1064,14 @@ describe('ExpenseClaimService - Lifecycle State Machine & Separation of Duties',
     ).rejects.toMatchObject({ statusCode: 404 });
   });
 
-  it('24. should reject updateClaim in MANAGER_APPROVED, ACCOUNTS_APPROVED, PAID, and REJECTED states (400)', async () => {
-    const lockedStatuses = ['MANAGER_APPROVED', 'ACCOUNTS_APPROVED', 'PAID', 'REJECTED'] as const;
+  it('24. should reject updateClaim in MANAGER_APPROVED, CREDITED_TO_LEDGER, ACCOUNTS_APPROVED, PAID, and REJECTED states (400)', async () => {
+    const lockedStatuses = [
+      'MANAGER_APPROVED',
+      'CREDITED_TO_LEDGER',
+      'ACCOUNTS_APPROVED',
+      'PAID',
+      'REJECTED',
+    ] as const;
 
     (prisma.employee.findFirst as any).mockResolvedValue({
       id: 'emp-01',
@@ -1090,6 +1099,58 @@ describe('ExpenseClaimService - Lifecycle State Machine & Separation of Duties',
     }
 
     expect(prisma.expenseClaim.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('25. should enforce ADMIN/SUPER_ADMIN role AND ACCOUNTING:APPROVE permission (respecting DB DENY) across APPROVE, REJECT, and RETURN in reviewAsAccounts', async () => {
+    const viceAdminUser: AuthUser = {
+      id: 'user-vice-01',
+      userId: 'user-vice-01',
+      companyId,
+      email: 'vice@company.com',
+      fullName: 'Victor ViceAdmin',
+      role: 'VICE_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+    };
+
+    (prisma.expenseClaim.findUnique as any).mockResolvedValue({
+      id: 'claim-admin-only',
+      companyId,
+      claimNumber: 'EXP-2026-00200',
+      employeeId: 'emp-01',
+      status: 'MANAGER_APPROVED',
+      managerApprovedById: managerUser.id,
+      employee: { id: 'emp-01', userId: employeeUser.id, fullName: 'Alice', ledgerId: 'ledger-emp-1' },
+      lines: [{ id: 'l-1', amount: 100 }],
+    });
+
+    // Grant ACCOUNTING:APPROVE in DB to VICE_ADMIN — still MUST be rejected by Admin-only rule
+    (prisma.rolePermission.findUnique as any).mockResolvedValue({ isGranted: true });
+    for (const decision of ['APPROVE', 'REJECT', 'RETURN'] as const) {
+      await expect(
+        ExpenseClaimService.reviewAsAccounts(viceAdminUser, 'claim-admin-only', {
+          decision,
+          reason: decision === 'APPROVE' ? undefined : 'Attempted review',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: 'ADMIN_APPROVAL_REQUIRED',
+      });
+    }
+
+    // Explicit DB DENY override for ADMIN — MUST be rejected with 403 FORBIDDEN
+    (prisma.rolePermission.findUnique as any).mockResolvedValue({ isGranted: false });
+    for (const decision of ['APPROVE', 'REJECT', 'RETURN'] as const) {
+      await expect(
+        ExpenseClaimService.reviewAsAccounts(accountsUser, 'claim-admin-only', {
+          decision,
+          reason: decision === 'APPROVE' ? undefined : 'Denied admin review',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+      });
+    }
   });
 });
 

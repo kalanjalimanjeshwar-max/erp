@@ -166,6 +166,24 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     [baseCurrency]
   );
 
+  const formatSignedBalance = useCallback(
+    (
+      signedBalance: string | number | null | undefined,
+      balanceType: 'DEBIT' | 'CREDIT' | 'ZERO' | null | undefined,
+      currency?: string
+    ) => {
+      if (signedBalance === null || signedBalance === undefined || signedBalance === '') return '—';
+      const num = typeof signedBalance === 'number' ? signedBalance : parseFloat(signedBalance);
+      if (!Number.isFinite(num)) return '—';
+      const absFormatted = formatCurrencyAmount(Math.abs(num), currency || baseCurrency);
+      const resolvedType =
+        balanceType || (Math.abs(num) < 0.00005 ? 'ZERO' : num > 0 ? 'CREDIT' : 'DEBIT');
+      if (resolvedType === 'ZERO') return `${absFormatted} (Settled)`;
+      return `${absFormatted} ${resolvedType === 'CREDIT' ? 'CR' : 'DR'}`;
+    },
+    [baseCurrency]
+  );
+
   const fetchVouchersAndBanks = useCallback(async () => {
     if (isPreview) {
       setVouchers([]);
@@ -247,9 +265,20 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     return Number.isFinite(num) && num > 0 ? num : 0;
   }, [amount]);
 
+  const isContinuousEmployeeLedger = Boolean(selectedLedger?.allowsContinuousDebit);
+  const isSalaryPooledLedger = Boolean(
+    category === 'SALARY_EMPLOYEE' && selectedLedger && !selectedLedger.allowsContinuousDebit
+  );
+
   const excessBreakdown = useMemo(() => {
-    if (!selectedLedger || !selectedLedger.supportsOutstandingBalance) {
-      return { isExcess: false, outstanding: 0, settlement: parsedAmount, excess: 0 };
+    if (
+      !selectedLedger ||
+      !selectedLedger.supportsOutstandingBalance ||
+      isContinuousEmployeeLedger ||
+      category === 'SALARY_EMPLOYEE'
+    ) {
+      const outstanding = parseFloat(selectedLedger?.outstandingBalance || '0') || 0;
+      return { isExcess: false, outstanding, settlement: parsedAmount, excess: 0 };
     }
     const outstanding = parseFloat(selectedLedger.outstandingBalance || '0') || 0;
     if (parsedAmount > outstanding) {
@@ -262,7 +291,41 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       };
     }
     return { isExcess: false, outstanding, settlement: parsedAmount, excess: 0 };
-  }, [selectedLedger, parsedAmount]);
+  }, [selectedLedger, parsedAmount, isContinuousEmployeeLedger, category]);
+
+  const pooledSalaryOverpay = useMemo(() => {
+    if (!isSalaryPooledLedger || !selectedLedger) return null;
+    const outstanding = parseFloat(selectedLedger.outstandingBalance || '0') || 0;
+    if (parsedAmount > outstanding) {
+      return {
+        outstanding,
+        excess: Number((parsedAmount - outstanding).toFixed(4)),
+      };
+    }
+    return null;
+  }, [isSalaryPooledLedger, selectedLedger, parsedAmount]);
+
+  const continuousEmployeePreview = useMemo(() => {
+    if (!isContinuousEmployeeLedger || !selectedLedger) return null;
+    const rawSigned =
+      selectedLedger.netPayableBalance !== null && selectedLedger.netPayableBalance !== undefined
+        ? parseFloat(selectedLedger.netPayableBalance)
+        : parseFloat(selectedLedger.outstandingBalance || '0');
+    const currentSigned = Number.isFinite(rawSigned) ? rawSigned : 0;
+    const projectedSigned = Number((currentSigned - parsedAmount).toFixed(4));
+    const currentType: 'DEBIT' | 'CREDIT' | 'ZERO' =
+      selectedLedger.currentBalanceType ||
+      (Math.abs(currentSigned) < 0.00005 ? 'ZERO' : currentSigned > 0 ? 'CREDIT' : 'DEBIT');
+    const projectedType: 'DEBIT' | 'CREDIT' | 'ZERO' =
+      Math.abs(projectedSigned) < 0.00005 ? 'ZERO' : projectedSigned > 0 ? 'CREDIT' : 'DEBIT';
+    return {
+      currentSigned,
+      currentType,
+      projectedSigned,
+      projectedType,
+      createsOrIncreasesDebit: parsedAmount > 0 && projectedSigned < -0.00005,
+    };
+  }, [isContinuousEmployeeLedger, selectedLedger, parsedAmount]);
 
   const isSelectedBankUnmapped = Boolean(selectedBankAccount && !selectedBankAccount.ledgerId);
   const isEditingInactiveBank = Boolean(
@@ -346,12 +409,21 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       setFormError('Narration is required.');
       return;
     }
+    if (pooledSalaryOverpay) {
+      setFormError(
+        `Payment amount exceeds the pooled Payroll Payable balance (${formatMoney(pooledSalaryOverpay.outstanding)}). Continuous DEBIT is only permitted on an individual Employee Main Ledger.`
+      );
+      return;
+    }
     if (excessBreakdown.isExcess && !advanceLedgerId) {
       setFormError(
         `Payment amount exceeds the current outstanding balance by ${formatMoney(excessBreakdown.excess)}. Please select an Advance / On Account Asset ledger.`
       );
       return;
     }
+
+    const effectiveAdvanceLedgerId =
+      category === 'SALARY_EMPLOYEE' ? null : advanceLedgerId || null;
 
     setIsSubmitting(true);
     try {
@@ -360,7 +432,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
           voucherDate,
           category,
           paidToLedgerId,
-          advanceLedgerId: advanceLedgerId || null,
+          advanceLedgerId: effectiveAdvanceLedgerId,
           bankAccountId,
           amount,
           paymentMethod,
@@ -373,7 +445,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
           voucherDate,
           category,
           paidToLedgerId,
-          advanceLedgerId: advanceLedgerId || null,
+          advanceLedgerId: effectiveAdvanceLedgerId,
           bankAccountId,
           amount,
           paymentMethod,
@@ -1087,7 +1159,13 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                     <option key={l.id} value={l.id}>
                       {l.code ? `[${l.code}] ` : ''}
                       {l.name} ({l.groupName})
-                      {l.supportsOutstandingBalance
+                      {l.allowsContinuousDebit
+                        ? ` — Balance: ${formatSignedBalance(
+                            l.netPayableBalance ?? l.outstandingBalance,
+                            l.currentBalanceType,
+                            l.currency
+                          )}`
+                        : l.supportsOutstandingBalance
                         ? ` — Outstanding: ${formatMoney(l.outstandingBalance, l.currency)}`
                         : ' — Direct / N/A'}
                     </option>
@@ -1117,7 +1195,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                     </div>
                   )}
 
-                {/* Outstanding Balance Readout */}
+                {/* Outstanding / Continuous Employee Balance Readout */}
                 {selectedLedger && (
                   <div
                     data-testid="pv-outstanding-panel"
@@ -1125,19 +1203,49 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <span className="text-slate-400">Available Payable Balance: </span>
-                        {selectedLedger.supportsOutstandingBalance ? (
-                          <strong className="font-mono text-emerald-300">
-                            {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
-                          </strong>
+                        {isContinuousEmployeeLedger && continuousEmployeePreview ? (
+                          <>
+                            <span className="text-slate-400">Employee Main Ledger Balance: </span>
+                            <strong
+                              className={`font-mono ${
+                                continuousEmployeePreview.currentType === 'DEBIT'
+                                  ? 'text-amber-300'
+                                  : continuousEmployeePreview.currentType === 'CREDIT'
+                                  ? 'text-emerald-300'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {formatSignedBalance(
+                                continuousEmployeePreview.currentSigned,
+                                continuousEmployeePreview.currentType,
+                                selectedLedger.currency
+                              )}
+                            </strong>
+                          </>
                         ) : (
-                          <strong className="text-slate-300">Not Applicable</strong>
+                          <>
+                            <span className="text-slate-400">Available Payable Balance: </span>
+                            {selectedLedger.supportsOutstandingBalance ? (
+                              <strong className="font-mono text-emerald-300">
+                                {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
+                              </strong>
+                            ) : (
+                              <strong className="text-slate-300">Not Applicable</strong>
+                            )}
+                          </>
                         )}
                       </div>
                       <div className="text-[11px] text-slate-400">
                         Root Type: <span className="font-mono text-slate-200">{selectedLedger.rootType}</span>
                       </div>
                     </div>
+
+                    {isContinuousEmployeeLedger && (
+                      <div className="text-[11px] text-sky-300/90">
+                        Continuous Employee Main Ledger: full salary payment directly debits this ledger (mid-month or excess payments carry forward as a DEBIT balance to reduce next month&apos;s payable salary).
+                      </div>
+                    )}
+
                     {selectedLedger.reservedExpenseClaimAmount &&
                       Number(selectedLedger.reservedExpenseClaimAmount) > 0 && (
                         <div
@@ -1151,8 +1259,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                               selectedLedger.currency
                             )}
                           </strong>{' '}
-                          (settle approved claims via Expense Claims → Record Payment; excess above
-                          available payable requires an Advance / On Account ledger).
+                          {category === 'SALARY_EMPLOYEE'
+                            ? '(legacy Accounts Approved claims must be settled via Expense Claims → Record Payment).'
+                            : '(settle approved claims via Expense Claims → Record Payment; excess above available payable requires an Advance / On Account ledger).'}
                         </div>
                       )}
                   </div>
@@ -1204,7 +1313,67 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                 </div>
               </div>
 
-              {/* Excess Payment Split Notice & Advance Ledger Selector */}
+              {/* Continuous Employee Main Ledger Settlement Preview (SALARY_EMPLOYEE individual ledger) */}
+              {isContinuousEmployeeLedger && continuousEmployeePreview && parsedAmount > 0 && (
+                <div
+                  data-testid="pv-continuous-settlement-panel"
+                  className="p-3.5 bg-sky-950/35 border border-sky-700/50 rounded-xl space-y-2"
+                >
+                  <div className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
+                    <Info className="w-4 h-4 text-sky-400 shrink-0" />
+                    Direct Settlement on Employee Main Ledger (Single Account)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                    <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
+                      <div className="text-slate-400">Direct Debit to Employee Ledger</div>
+                      <div className="text-emerald-300 font-semibold">
+                        {formatMoney(parsedAmount, selectedLedger?.currency)}
+                      </div>
+                    </div>
+                    <div className="bg-slate-950/70 rounded p-2 border border-sky-800/50">
+                      <div className="text-slate-400">Projected Post-Payment Balance</div>
+                      <div
+                        className={`font-semibold ${
+                          continuousEmployeePreview.projectedType === 'DEBIT'
+                            ? 'text-amber-300'
+                            : 'text-emerald-300'
+                        }`}
+                      >
+                        {formatSignedBalance(
+                          continuousEmployeePreview.projectedSigned,
+                          continuousEmployeePreview.projectedType,
+                          selectedLedger?.currency
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {continuousEmployeePreview.createsOrIncreasesDebit && (
+                    <p className="text-[11px] text-amber-200/90">
+                      Payment exceeds current CR balance. The net DEBIT balance will carry forward on the Employee Main Ledger and reduce next month&apos;s payable salary — no separate Employee Advance ledger is required.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Pooled Payroll Payable Overpayment Block */}
+              {pooledSalaryOverpay && (
+                <div
+                  data-testid="pv-pooled-salary-warning"
+                  role="alert"
+                  className="p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-200 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>
+                    Continuous DEBIT is not permitted on the pooled company-level Payroll Payable control ledger (available:{' '}
+                    <strong className="font-mono">
+                      {formatMoney(pooledSalaryOverpay.outstanding, selectedLedger?.currency)}
+                    </strong>
+                    ). Select an individual Employee Main Ledger for mid-month or excess salary payments.
+                  </span>
+                </div>
+              )}
+
+              {/* Excess Payment Split Notice & Advance Ledger Selector (Non-Salary Payable Ledgers) */}
               {excessBreakdown.isExcess && (
                 <div
                   data-testid="pv-excess-panel"
@@ -1449,17 +1618,34 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   {selectedVoucher.paidToLedgerName}
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  Outstanding Balance:{' '}
-                  {selectedVoucher.supportsOutstandingBalance ? (
-                    <span className="font-mono text-emerald-300">
-                      {formatMoney(
-                        selectedVoucher.currentOutstandingBalance ??
-                          selectedVoucher.outstandingBalanceSnapshot,
-                        selectedVoucher.currency
-                      )}
-                    </span>
+                  {selectedVoucher.isContinuousEmployeeLedger ? (
+                    <>
+                      Employee Main Ledger Balance:{' '}
+                      <span className="font-mono text-sky-300">
+                        {formatSignedBalance(
+                          selectedVoucher.currentSignedBalance ??
+                            selectedVoucher.outstandingBalanceSnapshot,
+                          selectedVoucher.currentBalanceType ??
+                            selectedVoucher.outstandingBalanceSnapshotType,
+                          selectedVoucher.currency
+                        )}
+                      </span>
+                    </>
                   ) : (
-                    <span>Not Applicable</span>
+                    <>
+                      Outstanding Balance:{' '}
+                      {selectedVoucher.supportsOutstandingBalance ? (
+                        <span className="font-mono text-emerald-300">
+                          {formatMoney(
+                            selectedVoucher.currentOutstandingBalance ??
+                              selectedVoucher.outstandingBalanceSnapshot,
+                            selectedVoucher.currency
+                          )}
+                        </span>
+                      ) : (
+                        <span>Not Applicable</span>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -1487,11 +1673,17 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                 <div className="text-lg font-bold font-mono text-emerald-300">
                   {formatMoney(selectedVoucher.amount, selectedVoucher.currency)}
                 </div>
-                {parseFloat(selectedVoucher.excessAdvanceAmount || '0') > 0 && (
-                  <div className="text-[11px] text-amber-300 font-mono">
-                    Settlement: {formatMoney(selectedVoucher.settlementAmount, selectedVoucher.currency)} | Excess Advance ({selectedVoucher.advanceLedgerName}):{' '}
-                    {formatMoney(selectedVoucher.excessAdvanceAmount, selectedVoucher.currency)}
+                {selectedVoucher.isContinuousEmployeeLedger ? (
+                  <div className="text-[11px] text-sky-300">
+                    Direct debit to continuous Employee Main Ledger (no separate Employee Advance split).
                   </div>
+                ) : (
+                  parseFloat(selectedVoucher.excessAdvanceAmount || '0') > 0 && (
+                    <div className="text-[11px] text-amber-300 font-mono">
+                      Settlement: {formatMoney(selectedVoucher.settlementAmount, selectedVoucher.currency)} | Excess Advance ({selectedVoucher.advanceLedgerName}):{' '}
+                      {formatMoney(selectedVoucher.excessAdvanceAmount, selectedVoucher.currency)}
+                    </div>
+                  )
                 )}
               </div>
 

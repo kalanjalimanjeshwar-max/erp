@@ -1223,6 +1223,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           fullName: 'Evan Employee',
           employeeCode: 'EMP-001',
           userId: 'user-emp-99',
+          ledgerId: LEDGER_LIABILITY,
         },
         lines: [
           {
@@ -1239,8 +1240,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
       const payableRow = {
         id: LEDGER_LIABILITY,
         companyId: COMPANY_A,
-        name: 'Employee Reimbursements Payable',
+        name: 'Evan Employee (EMP-001)',
         isActive: true,
+        employeeId: EMPLOYEE_ID,
+        paymentClassification: 'EMPLOYEE_PAYABLE',
         group: { rootType: 'LIABILITY' },
       };
       const expenseRow = {
@@ -1268,6 +1271,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
         return expenseRow;
       }) as any);
+      vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
+        return null;
+      }) as any);
 
       const txMock: any = {
         $queryRaw: vi.fn().mockResolvedValue([]),
@@ -1275,6 +1282,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           findFirst: vi.fn().mockImplementation(async (args: any) => {
             if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
             return expenseRow;
+          }),
+          findUnique: vi.fn().mockImplementation(async (args: any) => {
+            if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
+            return null;
           }),
         },
         companySetting: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -1293,7 +1304,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
       } as any);
       vi.spyOn(ExpenseClaimService, 'getClaimById').mockResolvedValue({
         id: CLAIM_ID,
-        status: 'ACCOUNTS_APPROVED',
+        status: 'CREDITED_TO_LEDGER',
       } as any);
 
       await ExpenseClaimService.reviewAsAccounts(approverActor, CLAIM_ID, {
@@ -1321,6 +1332,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           fullName: 'Evan Employee',
           employeeCode: 'EMP-001',
           userId: 'user-emp-99',
+          ledgerId: LEDGER_LIABILITY,
         },
         lines: [
           {
@@ -1334,12 +1346,14 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         ],
       };
 
-      const createdPayable = {
+      const employeeMainPayable = {
         id: LEDGER_LIABILITY,
         companyId: COMPANY_A,
         code: '2110',
-        name: 'Employee Reimbursements Payable',
+        name: 'Evan Employee (EMP-001)',
         isActive: true,
+        employeeId: EMPLOYEE_ID,
+        paymentClassification: 'EMPLOYEE_PAYABLE',
         group: { rootType: 'LIABILITY' },
       };
       const createdExpense = {
@@ -1348,11 +1362,17 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         code: '5100',
         name: 'General Operating & Travel Expenses',
         isActive: true,
+        paymentClassification: 'OPERATING_EXPENSE',
         group: { rootType: 'EXPENSE' },
       };
 
       vi.spyOn(prisma.expenseClaim, 'findUnique').mockResolvedValueOnce(mockClaim as any);
       vi.spyOn(prisma.employee, 'findFirst').mockResolvedValue(null);
+      vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null);
+      vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === LEDGER_LIABILITY) return employeeMainPayable;
+        return null;
+      }) as any);
       vi.spyOn(prisma.fiscalPeriod, 'findFirst').mockResolvedValue({
         id: 'fp-2026-06',
         companyId: COMPANY_A,
@@ -1363,10 +1383,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
 
       const bareCreateSpy = vi.spyOn(prisma.accountLedger, 'create');
 
-      const txCreateSpy = vi
-        .fn()
-        .mockResolvedValueOnce(createdPayable)
-        .mockResolvedValueOnce(createdExpense);
+      const txCreateSpy = vi.fn().mockResolvedValueOnce(createdExpense);
 
       const txMock: any = {
         $queryRaw: vi.fn().mockResolvedValue([]),
@@ -1380,20 +1397,19 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
           findFirst: vi.fn().mockResolvedValue(null),
         },
         accountGroup: {
-          findMany: vi
-            .fn()
-            .mockResolvedValueOnce([
-              { id: 'grp-liab', companyId: COMPANY_A, code: '2100', name: 'Current Liabilities', rootType: 'LIABILITY' },
-            ])
-            .mockResolvedValueOnce([
-              { id: 'grp-exp', companyId: COMPANY_A, code: '5000', name: 'Operating Expenses', rootType: 'EXPENSE' },
-            ]),
+          findMany: vi.fn().mockResolvedValueOnce([
+            { id: 'grp-exp', companyId: COMPANY_A, code: '5000', name: 'Operating Expenses', rootType: 'EXPENSE' },
+          ]),
         },
         accountLedger: {
           findMany: vi.fn().mockResolvedValue([]),
           findFirst: vi.fn().mockImplementation(async (args: any) => {
-            if (args?.where?.id === LEDGER_LIABILITY) return createdPayable;
+            if (args?.where?.id === LEDGER_LIABILITY) return employeeMainPayable;
             if (args?.where?.id === LEDGER_EXPENSE_VALID) return createdExpense;
+            return null;
+          }),
+          findUnique: vi.fn().mockImplementation(async (args: any) => {
+            if (args?.where?.id === LEDGER_LIABILITY) return employeeMainPayable;
             return null;
           }),
           create: txCreateSpy,
@@ -1412,7 +1428,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
 
       // Creation MUST have occurred only on `tx`, never on bare `prisma` before `$transaction`
       expect(bareCreateSpy).not.toHaveBeenCalled();
-      expect(txCreateSpy).toHaveBeenCalledTimes(2);
+      expect(txCreateSpy).toHaveBeenCalledTimes(1);
     });
 
     it('excludes SUPPLIER_PAYABLE, PURCHASE_PAYABLE, and EMPLOYEE_PAYABLE in Priority 2 Accounts Payable & Priority 3 fallback (post-audit Fix 2)', async () => {
@@ -2986,7 +3002,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         managerApprovedById: 'user-manager-99',
         managerApprovedAt: new Date('2026-06-11T09:00:00.000Z'),
         updatedAt: new Date('2026-06-11T09:00:00.000Z'),
-        employee: { id: EMPLOYEE_ID, fullName: 'Evan Employee', userId: 'user-emp-99' },
+        employee: { id: EMPLOYEE_ID, fullName: 'Evan Employee', userId: 'user-emp-99', ledgerId: LEDGER_LIABILITY },
         lines: [
           {
             id: 'line-v1',
@@ -3016,8 +3032,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
       const payableRow = {
         id: LEDGER_LIABILITY,
         companyId: COMPANY_A,
-        name: 'Employee Reimbursements Payable',
+        name: 'Evan Employee (EMP-001)',
         isActive: true,
+        employeeId: EMPLOYEE_ID,
+        paymentClassification: 'EMPLOYEE_PAYABLE',
         group: { rootType: 'LIABILITY' },
       };
       const expenseRow = {
@@ -3044,6 +3062,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
       vi.spyOn(prisma.accountLedger, 'findFirst').mockImplementation((async (args: any) => {
         if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
         return expenseRow;
+      }) as any);
+      vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
+        return null;
       }) as any);
 
       const lockSql: string[] = [];
@@ -4185,7 +4207,7 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         managerApprovedById: 'user-manager-99',
         managerApprovedAt: new Date('2026-06-13T09:00:00.000Z'),
         updatedAt: new Date('2026-06-13T09:00:00.000Z'),
-        employee: { id: EMPLOYEE_ID, fullName: 'Evan Employee', userId: 'user-emp-99' },
+        employee: { id: EMPLOYEE_ID, fullName: 'Evan Employee', userId: 'user-emp-99', ledgerId: LEDGER_LIABILITY },
         lines: [
           {
             id: 'line-pre',
@@ -4211,8 +4233,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
       const payableRow = {
         id: LEDGER_LIABILITY,
         companyId: COMPANY_A,
-        name: 'Employee Reimbursements Payable',
+        name: 'Evan Employee (EMP-001)',
         isActive: true,
+        employeeId: EMPLOYEE_ID,
+        paymentClassification: 'EMPLOYEE_PAYABLE',
         group: { rootType: 'LIABILITY' },
       };
       const expenseRow = {
@@ -4240,9 +4264,13 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
         if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
         return expenseRow;
       }) as any);
+      vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === LEDGER_LIABILITY) return payableRow;
+        return null;
+      }) as any);
       vi.spyOn(ExpenseClaimService, 'getClaimById').mockResolvedValueOnce({
         id: CLAIM_ID,
-        status: 'ACCOUNTS_APPROVED',
+        status: 'CREDITED_TO_LEDGER',
       } as any);
       const approveJournalSpy = vi
         .spyOn(JournalService, 'createJournal')
@@ -4273,6 +4301,10 @@ describe('Phase 2 Payment Voucher — Final Source Remediation (NEW-1 through NE
             findFirst: vi.fn().mockImplementation(async ({ where }: any) => {
               if (where?.id === LEDGER_LIABILITY) return payableRow;
               return expenseRow;
+            }),
+            findUnique: vi.fn().mockImplementation(async ({ where }: any) => {
+              if (where?.id === LEDGER_LIABILITY) return payableRow;
+              return null;
             }),
           },
           companySetting: { findUnique: vi.fn().mockResolvedValue(null) },

@@ -222,7 +222,7 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
 
     it('should return complete structured verification steps reflecting actual migration count', () => {
       const expectedMigrations = getExpectedPrismaMigrations();
-      expect(expectedMigrations.length).toBe(23);
+      expect(expectedMigrations.length).toBe(24);
       expect(expectedMigrations).toContain('20261011000000_init');
       expect(expectedMigrations).toContain('20261126000000_attendance_auto_checkout_system_generated');
       expect(expectedMigrations).toContain('20261206000000_phase1_contra_voucher_enum');
@@ -231,6 +231,7 @@ describe('Staging Verification Safety & Isolation (Phase 8.7A)', () => {
       expect(expectedMigrations).toContain('20261206030000_phase1_critical_integrity_safeguards');
       expect(expectedMigrations).toContain('20261206040000_phase2_payment_voucher_enums');
       expect(expectedMigrations).toContain('20261206050000_phase2_payment_voucher_schema');
+      expect(expectedMigrations).toContain('20261215000000_batch5b_expense_claim_credited_to_ledger');
       expect([...expectedMigrations].sort()).toEqual(expectedMigrations);
 
       const steps = getStagingVerificationSteps();

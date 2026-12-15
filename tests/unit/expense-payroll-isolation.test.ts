@@ -219,7 +219,7 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
         dailyWorkingHours: 8,
         monthlyLeaveAllowance: 4,
         userId: submitterUser.id,
-        ledgerId: null,
+        ledgerId: '33333333-3333-4333-8333-333333333410',
         department: { id: 'dept-1', name: 'Engineering' },
       },
       {
@@ -321,10 +321,24 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
         name: 'Main Operating Bank Account',
         isActive: true,
         openingBalance: new Decimal(0),
+        employeeId: null,
+        paymentClassification: null,
         group: { id: 'grp-asset', rootType: 'ASSET' },
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333410',
+        companyId,
+        code: '2115',
+        name: 'Ravi Submitter (EMP-100)',
+        isActive: true,
+        openingBalance: new Decimal(0),
+        employeeId: 'emp-submitter',
+        paymentClassification: 'EMPLOYEE_PAYABLE',
+        group: { id: 'grp-liab', rootType: 'LIABILITY' },
       },
     ];
 
+    vi.spyOn(prisma.rolePermission, 'findUnique').mockResolvedValue(null);
     vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
     vi.spyOn(CompanyService, 'getBaseCurrency').mockResolvedValue('USD');
     vi.spyOn(DocumentSequenceService, 'allocateNextNumber').mockImplementation(async () => ({
@@ -374,6 +388,11 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
         return ledgers.find((l) => l.group.rootType === 'ASSET') ?? null;
       }
       return ledgers[0];
+    }) as any);
+
+    vi.spyOn(prisma.accountLedger, 'findUnique').mockImplementation((async (args: any) => {
+      const id = args?.where?.id;
+      return ledgers.find((l) => l.id === id) ?? null;
     }) as any);
 
     vi.spyOn(prisma.accountLedger, 'findMany').mockImplementation((async (args: any) => {
@@ -775,24 +794,28 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
     });
     expect(managerApproved.status).toBe('MANAGER_APPROVED');
 
-    // 4. Accounts approves the claim (posts AP journal EXPENSE_AP:<id>)
-    const accountsApproved = await ExpenseClaimService.reviewAsAccounts(accountsUser, draftClaim.id, {
+    // 4. Admin approves the claim -> routes to Ravi's Employee Main Ledger & transitions to CREDITED_TO_LEDGER
+    const creditedClaim = await ExpenseClaimService.reviewAsAccounts(accountsUser, draftClaim.id, {
       decision: 'APPROVE',
     });
-    expect(accountsApproved.status).toBe('ACCOUNTS_APPROVED');
-    expect(accountsApproved.journalEntryId).toBeTruthy();
-
-    // 5. Record reimbursement payout (posts settlement journal EXPENSE_PAY:<id>)
-    const paidClaim = await ExpenseClaimService.recordPayment(accountsUser, draftClaim.id, {
-      paymentDate: '2026-06-18',
-      paymentMethod: 'BANK_TRANSFER',
-      paymentReference: 'UTR-REIMB-2026-0618',
-    });
-    expect(paidClaim.status).toBe('PAID');
-    expect(paidClaim.paymentJournalEntryId).toBeTruthy();
-    expect(journals).toHaveLength(2);
+    expect(creditedClaim.status).toBe('CREDITED_TO_LEDGER');
+    expect(creditedClaim.payableLedgerId).toBe('33333333-3333-4333-8333-333333333410');
+    expect(creditedClaim.journalEntryId).toBeTruthy();
+    expect(journals).toHaveLength(1);
     expect(journals[0].idempotencyKey).toBe(`EXPENSE_AP:${draftClaim.id}`);
-    expect(journals[1].idempotencyKey).toBe(`EXPENSE_PAY:${draftClaim.id}`);
+
+    // 5. Separate reimbursement payout is blocked for CREDITED_TO_LEDGER (settled with monthly salary via Employee Main Ledger)
+    await expect(
+      ExpenseClaimService.recordPayment(accountsUser, draftClaim.id, {
+        paymentDate: '2026-06-18',
+        paymentMethod: 'BANK_TRANSFER',
+        paymentReference: 'UTR-REIMB-2026-0618',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'EXPENSE_SETTLED_VIA_EMPLOYEE_LEDGER',
+    });
+    expect(journals).toHaveLength(1);
 
     // Clear expense query counters before executing payroll to prove PayrollService never queries expense tables
     expenseClaimFindManySpy.mockClear();
@@ -842,7 +865,7 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
     expect(raviRevisions[0].effectiveTo).toBeNull();
   });
 
-  it('keeps payroll payslips unaffected when an employee has an unpaid ACCOUNTS_APPROVED expense claim in the same month', async () => {
+  it('keeps payroll payslips unaffected when an employee has a CREDITED_TO_LEDGER claim in the same month and preserves legacy ACCOUNTS_APPROVED payout isolation', async () => {
     const claim = await ExpenseClaimService.createClaim(submitterUser, {
       title: 'Equipment Purchase',
       originalExpenseDate: '2026-06-22',
@@ -858,11 +881,12 @@ describe('ExpenseClaimService <-> PayrollService Strict Isolation (Shared Mocked
       submitImmediately: true,
     });
     await ExpenseClaimService.reviewAsManager(managerUser, claim.id, { decision: 'APPROVE' });
-    const approvedUnpaid = await ExpenseClaimService.reviewAsAccounts(accountsUser, claim.id, {
+    const creditedClaim = await ExpenseClaimService.reviewAsAccounts(accountsUser, claim.id, {
       decision: 'APPROVE',
     });
-    expect(approvedUnpaid.status).toBe('ACCOUNTS_APPROVED');
-    expect(approvedUnpaid.totalAmount).toBe(325.75);
+    expect(creditedClaim.status).toBe('CREDITED_TO_LEDGER');
+    expect(creditedClaim.payableLedgerId).toBe('33333333-3333-4333-8333-333333333410');
+    expect(creditedClaim.totalAmount).toBe(325.75);
 
     const junePeriod = await PayrollService.createPeriod(payrollAdminUser, {
       year: 2026,
