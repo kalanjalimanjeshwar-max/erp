@@ -209,6 +209,208 @@ export function isCookieCsrfRequestAllowed(req: Request): boolean {
   return validateCookieCsrfRequest(req).allowed;
 }
 
+function hasSessionCookieToken(req: Request): boolean {
+  const rawCookieToken = req.cookies?.[SESSION_COOKIE_NAME];
+  return typeof rawCookieToken === 'string' && rawCookieToken.trim().length > 0;
+}
+
+/**
+ * Pre-body-parser Express middleware mounted on `/api` immediately after `cookieParser()`
+ * and strictly BEFORE all JSON/raw body parsers (`express.json`, `express.raw`).
+ *
+ * Rejects unauthorized cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`)
+ * before the server buffers or parses multi-megabyte request bodies.
+ *
+ * - Safe methods (`GET`, `HEAD`, `OPTIONS`) pass through.
+ * - Requests without a session cookie (Bearer-only API callers, biometric device endpoints,
+ *   and unauthenticated login/setup requests) pass through to downstream route guards.
+ * - Requests carrying a session cookie (including dual Cookie + Bearer) enforce full fail-closed
+ *   `validateCookieCsrfRequest(req)` (Origin/Referer + Sec-Fetch-Site + Option A `X-Requested-With: CoreERP`).
+ */
+export function requireCookieCsrfPreBody(
+  req: Request,
+  res: Response<ApiErrorResponse>,
+  next: NextFunction
+): void {
+  if (!STATE_CHANGING_METHODS.has(req.method.toUpperCase())) {
+    next();
+    return;
+  }
+
+  if (!hasSessionCookieToken(req)) {
+    next();
+    return;
+  }
+
+  const csrfResult = validateCookieCsrfRequest(req);
+  if (!csrfResult.allowed) {
+    res.status(403).json({
+      error: {
+        code: csrfResult.code ?? 'CSRF_ORIGIN_MISMATCH',
+        message:
+          csrfResult.message ??
+          'Cross-origin request rejected. Please refresh the page and try again.',
+        timestamp: new Date().toISOString(),
+      },
+    });
+    return;
+  }
+
+  next();
+}
+
+/**
+ * Origin & Fetch-Metadata validator for unauthenticated state-changing login and initial-setup
+ * endpoints (`/api/auth/login`, `/api/auth/preview-login`, `/api/setup/bootstrap`,
+ * `/api/setup/branding/upload`, `/api/setup/branding/assets/:id`).
+ *
+ * - Rejects invalid, blank, `'null'`, duplicate, malformed, cross-scheme, or unlisted `Origin`
+ *   when present (without falling back to `Referer`).
+ * - When `Origin` is absent, validates `Referer` strictly against `resolveTrustedRequestOrigins(req)`.
+ * - Enforces `Sec-Fetch-Site` when present (`none`/invalid/duplicate rejected; `cross-site` allowed
+ *   ONLY when `Origin` is present and explicitly configured in `ALLOWED_ORIGINS`).
+ * - Preserves explicitly approved headless-client behavior ONLY when `Origin`, `Referer`, and
+ *   `Sec-Fetch-Site` are ALL absent.
+ */
+export function validatePublicMutationOrigin(req: Request): CookieCsrfValidationResult {
+  if (!STATE_CHANGING_METHODS.has(req.method.toUpperCase())) {
+    return { allowed: true };
+  }
+
+  const rawOrigin = req.headers.origin;
+  const originOccurrences = countRawHeaderOccurrences(req, 'origin');
+  const hasOriginHeader = rawOrigin !== undefined || originOccurrences > 0;
+
+  const rawReferer = req.headers.referer;
+  const refererOccurrences = countRawHeaderOccurrences(req, 'referer');
+  const hasRefererHeader = rawReferer !== undefined || refererOccurrences > 0;
+
+  const rawSecFetchSite = req.headers['sec-fetch-site'];
+  const sfsOccurrences = countRawHeaderOccurrences(req, 'sec-fetch-site');
+  const hasSecFetchSiteHeader = rawSecFetchSite !== undefined || sfsOccurrences > 0;
+
+  // Approved headless-client exception: permitted ONLY when all three browser origin metadata headers are absent.
+  if (!hasOriginHeader && !hasRefererHeader && !hasSecFetchSiteHeader) {
+    return { allowed: true };
+  }
+
+  const trustedOrigins = resolveTrustedRequestOrigins(req);
+  if (trustedOrigins.size === 0) {
+    return {
+      allowed: false,
+      code: 'CSRF_ORIGIN_MISMATCH',
+      message: 'Cross-origin request rejected. Please refresh the page and try again.',
+    };
+  }
+
+  let validatedOrigin: string | null = null;
+  let validatedVia: 'origin' | 'referer' | null = null;
+
+  if (hasOriginHeader) {
+    if (originOccurrences > 1 || typeof rawOrigin !== 'string') {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    const normalizedOrigin = normalizeHttpOrigin(rawOrigin);
+    if (!normalizedOrigin || !trustedOrigins.has(normalizedOrigin)) {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    validatedOrigin = normalizedOrigin;
+    validatedVia = 'origin';
+  } else if (hasRefererHeader) {
+    if (refererOccurrences > 1 || typeof rawReferer !== 'string') {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    const normalizedRefererOrigin = normalizeRefererOrigin(rawReferer);
+    if (!normalizedRefererOrigin || !trustedOrigins.has(normalizedRefererOrigin)) {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    validatedOrigin = normalizedRefererOrigin;
+    validatedVia = 'referer';
+  }
+
+  if (hasSecFetchSiteHeader) {
+    if (sfsOccurrences > 1 || typeof rawSecFetchSite !== 'string') {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    const normalizedSfs = rawSecFetchSite.trim().toLowerCase();
+    if (!normalizedSfs || !ALLOWED_SEC_FETCH_SITES.has(normalizedSfs)) {
+      return {
+        allowed: false,
+        code: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-origin request rejected. Please refresh the page and try again.',
+      };
+    }
+
+    if (normalizedSfs === 'cross-site') {
+      const explicitAllowedOrigins = resolveExplicitAllowedOrigins(req);
+      if (
+        validatedVia !== 'origin' ||
+        !validatedOrigin ||
+        !explicitAllowedOrigins.has(validatedOrigin)
+      ) {
+        return {
+          allowed: false,
+          code: 'CSRF_ORIGIN_MISMATCH',
+          message: 'Cross-origin request rejected. Please refresh the page and try again.',
+        };
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Route-level middleware protecting unauthenticated state-changing login and setup endpoints
+ * against cross-site login/setup CSRF.
+ */
+export function requirePublicMutationOrigin(
+  req: Request,
+  res: Response<ApiErrorResponse>,
+  next: NextFunction
+): void {
+  const result = validatePublicMutationOrigin(req);
+  if (!result.allowed) {
+    res.status(403).json({
+      error: {
+        code: result.code ?? 'CSRF_ORIGIN_MISMATCH',
+        message:
+          result.message ??
+          'Cross-origin request rejected. Please refresh the page and try again.',
+        timestamp: new Date().toISOString(),
+      },
+    });
+    return;
+  }
+
+  next();
+}
+
 /**
  * Extracts and verifies session token from HTTP-only cookie or Bearer authorization header
  */

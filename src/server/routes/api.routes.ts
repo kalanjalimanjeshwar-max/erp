@@ -25,7 +25,12 @@ import { PayrollController } from '../controllers/payroll.controller.js';
 import { BiometricController } from '../controllers/biometric.controller.js';
 import { ExpenseClaimController } from '../controllers/expense-claim.controller.js';
 import { DocumentExportController } from '../controllers/document-export.controller.js';
-import { requireAuth, requirePermission, requireAnyPermission } from '../middleware/auth.middleware.js';
+import {
+  requireAuth,
+  requirePermission,
+  requireAnyPermission,
+  requirePublicMutationOrigin,
+} from '../middleware/auth.middleware.js';
 import { requireDeviceAuth } from '../middleware/device-auth.middleware.js';
 
 export const apiRouter = Router();
@@ -36,16 +41,16 @@ apiRouter.get('/ready', HealthController.getReadiness);
 
 // 2. Initial Setup & Bootstrap Endpoints
 apiRouter.get('/setup/status', SetupController.getStatus);
-apiRouter.post('/setup/bootstrap', SetupController.bootstrap);
-apiRouter.post('/setup/branding/upload', SetupController.uploadBrandingAsset);
+apiRouter.post('/setup/bootstrap', requirePublicMutationOrigin, SetupController.bootstrap);
+apiRouter.post('/setup/branding/upload', requirePublicMutationOrigin, SetupController.uploadBrandingAsset);
 apiRouter.get('/setup/branding/assets/:id/file', SetupController.getStagedBrandingAssetFile);
-apiRouter.delete('/setup/branding/assets/:id', SetupController.deleteStagedBrandingAsset);
+apiRouter.delete('/setup/branding/assets/:id', requirePublicMutationOrigin, SetupController.deleteStagedBrandingAsset);
 
 // 3. Authentication Endpoints
-apiRouter.post('/auth/login', AuthController.login);
+apiRouter.post('/auth/login', requirePublicMutationOrigin, AuthController.login);
 apiRouter.post('/auth/logout', AuthController.logout);
 apiRouter.get('/auth/me', requireAuth, AuthController.getMe);
-apiRouter.post('/auth/preview-login', PreviewAuthController.login);
+apiRouter.post('/auth/preview-login', requirePublicMutationOrigin, PreviewAuthController.login);
 apiRouter.get('/auth/preview-status', PreviewAuthController.getStatus);
 
 // 4. User Administration Endpoints (Server-enforced permissions)

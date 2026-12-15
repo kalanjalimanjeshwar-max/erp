@@ -2,6 +2,7 @@ import express, { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { apiRouter } from './routes/api.routes.js';
+import { requireCookieCsrfPreBody } from './middleware/auth.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
 
 import {
@@ -71,6 +72,8 @@ export function createApp(options?: CreateAppOptions): Express {
   app.locals.allowedOrigins = allowedOrigins;
   app.use(createStrictCorsMiddleware(allowedOrigins));
   app.use(cookieParser());
+  // Enforce fail-closed cookie CSRF validation before any JSON/raw body parser buffers payloads
+  app.use('/api', requireCookieCsrfPreBody);
   app.use('/api/expenses/attachments', express.json({ limit: '15mb' }));
   app.use(
     ['/api/company/branding', '/api/setup/branding', '/api/documents/export'],
