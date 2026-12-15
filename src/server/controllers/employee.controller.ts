@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from 'express';
 import { EmployeeService } from '../services/employee.service.js';
+import { EmployeeStatementService } from '../services/employee-statement.service.js';
 import { BiometricMappingService } from '../services/biometric-mapping.service.js';
 import { CompanyService } from '../services/company.service.js';
 import { PermissionService } from '../services/permission.service.js';
@@ -490,6 +491,98 @@ export class EmployeeController {
     } catch (err: unknown) {
       handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
         typedErr.code || 'EMPLOYEE_SELF_NOT_FOUND'
+      );
+    }
+  }
+
+  /**
+   * Self-service Employee Account Statement endpoint: derives identity exclusively from session.
+   * This is the only statement endpoint accessible to EMPLOYEE role users.
+   */
+  static async getSelfStatement(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const rawFrom = req.query?.fromDate;
+      const rawTo = req.query?.toDate;
+
+      if (rawFrom !== undefined && typeof rawFrom !== 'string') {
+        throw validationError('Invalid fromDate query parameter. Expected YYYY-MM-DD calendar date.');
+      }
+      if (rawTo !== undefined && typeof rawTo !== 'string') {
+        throw validationError('Invalid toDate query parameter. Expected YYYY-MM-DD calendar date.');
+      }
+
+      const fromDate = typeof rawFrom === 'string' ? rawFrom : undefined;
+      const toDate = typeof rawTo === 'string' ? rawTo : undefined;
+
+      const statement = await EmployeeStatementService.getSelfEmployeeStatement(
+        actor.companyId,
+        actor.userId || actor.id,
+        {
+          fromDate,
+          toDate,
+        }
+      );
+      res.json(statement);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code || mapErrorCode(status, 'EMPLOYEE_STATEMENT_FAILED')
+      );
+    }
+  }
+
+  /**
+   * Non-employee Employee Account Statement endpoint.
+   * - EMPLOYEE role is always rejected (403) and must use /api/employees/self/statement.
+   * - Non-employee roles require EMPLOYEE:VIEW ONLY (respecting explicit DB RolePermission denies).
+   */
+  static async getStatement(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+
+      if (actor.role === 'EMPLOYEE') {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Employees can only access their own account statement via /api/employees/self/statement.',
+          },
+        });
+        return;
+      }
+
+      if (!(await enforceNonEmployeeViewPermission(actor, res))) {
+        return;
+      }
+
+      const employeeId = req.params.id;
+      if (!employeeId || !employeeId.trim()) {
+        throw validationError('Employee ID is required.');
+      }
+
+      const rawFrom = req.query?.fromDate;
+      const rawTo = req.query?.toDate;
+      if (rawFrom !== undefined && typeof rawFrom !== 'string') {
+        throw validationError('Invalid fromDate query parameter. Expected YYYY-MM-DD calendar date.');
+      }
+      if (rawTo !== undefined && typeof rawTo !== 'string') {
+        throw validationError('Invalid toDate query parameter. Expected YYYY-MM-DD calendar date.');
+      }
+
+      const fromDate = typeof rawFrom === 'string' ? rawFrom : undefined;
+      const toDate = typeof rawTo === 'string' ? rawTo : undefined;
+
+      const statement = await EmployeeStatementService.getEmployeeStatement(
+        actor.companyId,
+        employeeId.trim(),
+        {
+          fromDate,
+          toDate,
+        }
+      );
+      res.json(statement);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code || mapErrorCode(status, 'EMPLOYEE_STATEMENT_FAILED')
       );
     }
   }

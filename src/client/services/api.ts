@@ -71,6 +71,7 @@ import {
   CreateDesignationRequest,
   UpdateDesignationRequest,
   EmployeeItem,
+  EmployeeAccountStatementReport,
   CreateEmployeeRequest,
   UpdateEmployeeRequest,
   CreateEmployeeLoginRequest,
@@ -1011,6 +1012,24 @@ export const api = {
   },
   getEmployee: (id: string) => request<EmployeeItem>(`/api/employees/${id}`),
   getEmployeeSelf: () => request<EmployeeItem>('/api/employees/self'),
+  getMyEmployeeStatement: (params?: { fromDate?: string; toDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    const qs = searchParams.toString();
+    return request<EmployeeAccountStatementReport>(
+      `/api/employees/self/statement${qs ? `?${qs}` : ''}`
+    );
+  },
+  getEmployeeStatement: (employeeId: string, params?: { fromDate?: string; toDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    const qs = searchParams.toString();
+    return request<EmployeeAccountStatementReport>(
+      `/api/employees/${encodeURIComponent(employeeId)}/statement${qs ? `?${qs}` : ''}`
+    );
+  },
   getEmployeeBiometricOptions: () =>
     request<BiometricTerminalEnrollmentOptionsResponse>('/api/employees/biometric-options'),
   createEmployee: (data: CreateEmployeeRequest) =>

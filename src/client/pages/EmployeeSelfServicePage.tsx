@@ -15,11 +15,13 @@ import {
   Layers,
   ShieldAlert,
   Printer,
+  BookOpen,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { EmptyState } from '../components/common/EmptyState.tsx';
 import { ExpenseModuleView } from '../components/expenses/ExpenseModuleView.tsx';
+import { EmployeeAccountStatementView } from '../components/EmployeeAccountStatementView.tsx';
 import {
   AuthUser,
   LeaveRequestItem,
@@ -575,7 +577,7 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
   const roundingPrecision = companyProfile?.roundingPrecision;
   const timezone = companyProfile?.timezone;
   const currencySymbol = getCurrencySymbol(baseCurrency);
-  const [activeTab, setActiveTab] = useState<'leave' | 'payslips' | 'advances' | 'expenses'>('leave');
+  const [activeTab, setActiveTab] = useState<'leave' | 'payslips' | 'statement' | 'advances' | 'expenses'>('leave');
 
   // Filter State (defaulted in company timezone; deterministically UTC if missing/invalid, never browser local)
   const initialCompanyYm = resolveCompanyDefaultYearMonth(timezone);
@@ -1087,6 +1089,18 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
           >
             <DollarSign className="w-4 h-4" />
             My Payslips & Compensation
+          </button>
+
+          <button
+            onClick={() => setActiveTab('statement')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
+              activeTab === 'statement'
+                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-500/30'
+                : 'bg-slate-950/60 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800/80'
+            }`}
+          >
+            <BookOpen className="w-4 h-4" />
+            Account Statement
           </button>
 
           <button
@@ -1691,6 +1705,30 @@ export const EmployeeSelfServicePage: React.FC<EmployeeSelfServicePageProps> = (
       {/* ========================================================================= */}
       {activeTab === 'expenses' && (
         <ExpenseModuleView currentUser={currentUser} companyProfile={companyProfile} />
+      )}
+
+      {/* ========================================================================= */}
+      {/* TAB 5: EMPLOYEE ACCOUNT STATEMENT (SINGLE ACCOUNTING ENGINE)              */}
+      {/* ========================================================================= */}
+      {activeTab === 'statement' && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
+          <div>
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-indigo-400" />
+              My Account Statement
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Official statement of your Employee Main Ledger showing posted salary accruals, settlements, expense ledger movements, and running balance.
+            </p>
+          </div>
+          <EmployeeAccountStatementView
+            mode="self"
+            baseCurrency={baseCurrency}
+            roundingPrecision={roundingPrecision}
+            timezone={timezone}
+            companyName={companyProfile?.name}
+          />
+        </div>
       )}
 
       {/* ========================================================================= */}

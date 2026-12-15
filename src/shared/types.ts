@@ -1538,6 +1538,78 @@ export interface LinkEmployeeLedgerRequest {
   groupId?: string; // If creating new, optional group ID
 }
 
+export type EmployeeStatementSourceType =
+  | 'SALARY_POSTING'
+  | 'SALARY_SETTLEMENT'
+  | 'EXPENSE_CLAIM_ACCRUAL'
+  | 'EXPENSE_CLAIM_PAYMENT'
+  | 'PAYMENT_VOUCHER'
+  | 'REVERSAL'
+  | 'MANUAL_JOURNAL';
+
+export interface EmployeeAccountStatementEmployeeInfo {
+  id: string;
+  companyId: string;
+  employeeCode: string;
+  fullName: string;
+  departmentName: string | null;
+  designationName: string | null;
+  status: EmployeeStatus;
+  dateOfJoining: string;
+}
+
+export interface EmployeeAccountStatementLedgerInfo {
+  id: string;
+  code: string | null;
+  name: string;
+  groupId: string;
+  groupName: string;
+  rootType: AccountRootType;
+  paymentClassification: PaymentLedgerClassification | null;
+  currency: string;
+  isActive: boolean;
+  openingBalance: string;
+  openingBalanceType: BalanceType;
+}
+
+export interface EmployeeAccountStatementLine {
+  lineId: string;
+  journalId: string;
+  lineNumber: number;
+  voucherNumber: string;
+  entryDate: string;
+  sourceType: EmployeeStatementSourceType;
+  sourceLabel: string;
+  narration: string;
+  journalNarration: string;
+  reference: string | null;
+  journalStatus: 'POSTED' | 'REVERSED';
+  isReversedOriginal: boolean;
+  isReversalEntry: boolean;
+  reversalOfId: string | null;
+  debit: string;
+  credit: string;
+  runningBalance: string;
+  runningBalanceType: BalanceType;
+}
+
+export interface EmployeeAccountStatementReport {
+  employee: EmployeeAccountStatementEmployeeInfo;
+  ledger: EmployeeAccountStatementLedgerInfo;
+  fromDate: string;
+  toDate: string;
+  generatedAt: string;
+  currency: string;
+  openingBalance: string;
+  openingBalanceType: BalanceType;
+  lines: EmployeeAccountStatementLine[];
+  totalDebit: string;
+  totalCredit: string;
+  closingBalance: string;
+  closingBalanceType: BalanceType;
+  transactionCount: number;
+}
+
 // ============================================================================
 // PHASE 7: ATTENDANCE, SHIFTS, LEAVE MANAGEMENT & PAYROLL TYPES
 // ============================================================================

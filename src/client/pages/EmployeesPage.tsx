@@ -22,8 +22,10 @@ import {
   RefreshCw,
   Clock,
   Calendar,
+  FileText,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
+import { EmployeeAccountStatementView } from '../components/EmployeeAccountStatementView.tsx';
 import {
   EmployeeItem,
   EmployeeStatus,
@@ -792,7 +794,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
 
   // Detail Modal State
   const [selectedEmployee, setSelectedEmployee] = useState<EmployeeItem | null>(null);
-  const [detailTab, setDetailTab] = useState<'PROFILE' | 'WORK_POLICY' | 'SALARY' | 'LEDGER' | 'LOGIN'>('PROFILE');
+  const [detailTab, setDetailTab] = useState<'PROFILE' | 'WORK_POLICY' | 'SALARY' | 'LEDGER' | 'STATEMENT' | 'LOGIN'>('PROFILE');
   const [salaries, setSalaries] = useState<SalaryRevisionItem[]>([]);
   const [isLoadingSalaries, setIsLoadingSalaries] = useState(false);
   const [workPolicies, setWorkPolicies] = useState<EmployeeWorkPolicyRevisionItem[]>([]);
@@ -2046,6 +2048,15 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                 Accounting Ledger
               </button>
               <button
+                onClick={() => setDetailTab('STATEMENT')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
+                  detailTab === 'STATEMENT' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Account Statement
+              </button>
+              <button
                 onClick={() => setDetailTab('LOGIN')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
                   detailTab === 'LOGIN' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
@@ -2373,6 +2384,18 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {/* Sub-Tab 3b: Employee Account Statement */}
+            {detailTab === 'STATEMENT' && (
+              <EmployeeAccountStatementView
+                mode={showSelfServiceOnly ? 'self' : 'employee'}
+                employeeId={selectedEmployee.id}
+                baseCurrency={baseCurrency}
+                roundingPrecision={roundingPrecision}
+                timezone={companyProfile?.timezone}
+                companyName={companyProfile?.name}
+              />
             )}
 
             {/* Sub-Tab 4: Employee User Login */}

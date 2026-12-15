@@ -208,7 +208,9 @@ apiRouter.post('/designations/:id/deactivate', requireAuth, requirePermission('D
 apiRouter.get('/employees', requireAuth, requirePermission('EMPLOYEE', 'VIEW'), EmployeeController.list);
 apiRouter.get('/employees/biometric-options', requireAuth, requirePermission('EMPLOYEE', 'VIEW'), EmployeeController.getBiometricOptions);
 apiRouter.get('/employees/self', requireAuth, EmployeeController.getSelf);
+apiRouter.get('/employees/self/statement', requireAuth, EmployeeController.getSelfStatement);
 apiRouter.get('/employees/:id', requireAuth, EmployeeController.getById);
+apiRouter.get('/employees/:id/statement', requireAuth, EmployeeController.getStatement);
 apiRouter.post('/employees', requireAuth, requirePermission('EMPLOYEE', 'CREATE'), EmployeeController.create);
 apiRouter.patch('/employees/:id', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.update);
 apiRouter.post('/employees/:id/activate', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.activate);
