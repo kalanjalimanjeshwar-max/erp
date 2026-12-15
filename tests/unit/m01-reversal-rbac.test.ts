@@ -215,6 +215,14 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
     vi.spyOn(WorkPolicyService, 'resolveCompanyTimezone').mockResolvedValue('UTC');
   });
 
+  // Realistic same-origin browser mutation headers required by fail-closed cookie CSRF protection
+  const SAME_ORIGIN_COOKIE_HEADERS = {
+    Host: 'erp.alpha.local',
+    Origin: 'http://erp.alpha.local',
+    'X-Requested-With': 'CoreERP',
+    Cookie: 'coreerp_session=valid',
+  } as const;
+
   // =========================================================================
   // A. ROUTE-LEVEL AUTHORIZATION (M-01A)
   // =========================================================================
@@ -234,7 +242,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       ]) {
         const res = await request(app)
           .post(path)
-          .set('Cookie', 'coreerp_session=valid')
+          .set(SAME_ORIGIN_COOKIE_HEADERS)
           .send({ reason: 'Unauthorized EDIT-only reversal attempt' });
 
         expect(res.status).toBe(403);
@@ -258,7 +266,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       ]) {
         const res = await request(app)
           .post(path)
-          .set('Cookie', 'coreerp_session=valid')
+          .set(SAME_ORIGIN_COOKIE_HEADERS)
           .send({ reason: 'Admin with APPROVE denied' });
 
         expect(res.status).toBe(403);
@@ -280,7 +288,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const jvRes = await request(app)
         .post(`/api/accounting/journals/${JOURNAL_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Approved journal reversal' });
 
       expect(jvRes.status).toBe(200);
@@ -299,7 +307,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const cvRes1 = await request(app)
         .post(`/api/accounting/contra/${CONTRA_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Approved contra reversal' });
 
       expect(cvRes1.status).toBe(200);
@@ -318,7 +326,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const cvRes2 = await request(app)
         .post(`/api/contra/${CONTRA_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Approved contra alias reversal' });
 
       expect(cvRes2.status).toBe(200);
@@ -335,7 +343,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const jvRes = await request(app)
         .post(`/api/accounting/journals/${JOURNAL_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Cross-tenant reversal attempt' });
 
       expect(jvRes.status).toBe(404);
@@ -352,7 +360,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const cvRes = await request(app)
         .post(`/api/contra/${CONTRA_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Cross-tenant contra reversal attempt' });
 
       expect(cvRes.status).toBe(404);
@@ -479,7 +487,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const res = await request(app)
         .post(`/api/receipts/${RECEIPT_ID}/void`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Cheque dishonored' });
 
       expect(res.status).toBe(200);
@@ -536,7 +544,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const res = await request(app)
         .post(`/api/payment-vouchers/${PV_ID}/reverse`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Duplicate payment voucher' });
 
       expect(res.status).toBe(200);
@@ -581,7 +589,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const res = await request(app)
         .post(`/api/invoices/${INVOICE_ID}/void`)
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({ reason: 'Billed to wrong customer' });
 
       expect(res.status).toBe(200);
@@ -658,7 +666,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const draftRes = await request(app)
         .post('/api/accounting/journals')
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({
           entryDate: '2026-06-15',
           narration: 'Manual draft entry',
@@ -674,7 +682,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       createSpy.mockRestore();
       const autoPostRes = await request(app)
         .post('/api/accounting/journals')
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({
           entryDate: '2026-06-15',
           narration: 'Unauthorized autoPost attempt',
@@ -697,7 +705,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
 
       const draftContraRes = await request(app)
         .post('/api/accounting/contra')
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({
           entryDate: '2026-06-15',
           fromLedgerId: LEDGER_CASH,
@@ -711,7 +719,7 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       contraCreateSpy.mockRestore();
       const autoPostContraRes = await request(app)
         .post('/api/accounting/contra')
-        .set('Cookie', 'coreerp_session=valid')
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
         .send({
           entryDate: '2026-06-15',
           fromLedgerId: LEDGER_CASH,

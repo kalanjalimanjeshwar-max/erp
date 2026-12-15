@@ -155,9 +155,14 @@ vi.mock('../../src/server/db/client.js', () => ({
   },
 }));
 
+import type { Request } from 'express';
 import { createApp } from '../../src/server/app.js';
 import { AuthService, SESSION_COOKIE_NAME } from '../../src/server/services/auth.service.js';
-import { enforceCompanyScope } from '../../src/server/middleware/auth.middleware.js';
+import {
+  enforceCompanyScope,
+  validateCookieCsrfRequest,
+} from '../../src/server/middleware/auth.middleware.js';
+import { isHttpsRequest } from '../../src/server/controllers/auth.controller.js';
 import {
   formatHashForTab,
   parseTabFromHash,
@@ -676,6 +681,9 @@ describe('CoreERP Login & Authentication Permanent Fix (DB-Free Unit Suite)', ()
       // 2. Logout over proxied HTTPS
       const logoutRes = await request(app)
         .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Origin', 'https://erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
         .set('X-Forwarded-Proto', 'https')
         .set('Cookie', oldCookie);
       expect(logoutRes.status).toBe(200);
@@ -699,6 +707,9 @@ describe('CoreERP Login & Authentication Permanent Fix (DB-Free Unit Suite)', ()
       // 4. Logout is idempotent even when cookie is already invalid/expired
       const idempotentLogout = await request(app)
         .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Origin', 'http://erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
         .set('Cookie', `${SESSION_COOKIE_NAME}=invalid.expired.token`);
       expect(idempotentLogout.status).toBe(200);
       expect(findSetCookieHeader(idempotentLogout.headers['set-cookie'])).toContain(`${SESSION_COOKIE_NAME}=;`);
@@ -788,19 +799,316 @@ describe('CoreERP Login & Authentication Permanent Fix (DB-Free Unit Suite)', ()
         .post('/api/auth/logout')
         .set('Host', 'erp.alpha.local')
         .set('Origin', 'https://attacker.example.com')
+        .set('X-Requested-With', 'CoreERP')
+        .set('X-Forwarded-Proto', 'https')
         .set('Cookie', cookie);
       expect(csrfLogout.status).toBe(403);
       expect(csrfLogout.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
       // Session must remain intact after blocked CSRF attempt
       expect(mockStore.users.get('user-super-1')?.tokenVersion).toBe(1);
 
-      // Same-origin mutation succeeds
+      // Same-origin mutation with matching scheme and X-Requested-With: CoreERP succeeds
       const sameOriginLogout = await request(app)
         .post('/api/auth/logout')
         .set('Host', 'erp.alpha.local')
         .set('Origin', 'https://erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
+        .set('X-Forwarded-Proto', 'https')
         .set('Cookie', cookie);
       expect(sameOriginLogout.status).toBe(200);
+    });
+
+    it('enforces fail-closed CSRF (missing Origin/Referer, forged X-Forwarded-Host, cross-scheme, Sec-Fetch-Site, Option A header, and Referer fallback)', async () => {
+      const loginRes = await request(app)
+        .post('/api/auth/login')
+        .send({ email: 'super.admin@alpha.local', password: 'SuperAdmin#2026!' });
+      const cookie = extractCookiePair(loginRes.headers['set-cookie']);
+      const token = cookie.split('=')[1];
+
+      // 1. Both Origin and Referer absent -> fail closed with CSRF_ORIGIN_MISSING (even with X-Requested-With: CoreERP)
+      const missingBoth = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(missingBoth.status).toBe(403);
+      expect(missingBoth.body.error.code).toBe('CSRF_ORIGIN_MISSING');
+
+      // 2. Blank or 'null' Origin must NOT fail open or fall back to a valid Referer
+      for (const badOrigin of ['', '   ', 'null', 'https://attacker.example.com']) {
+        const res = await request(app)
+          .post('/api/auth/logout')
+          .set('Host', 'erp.alpha.local')
+          .set('Origin', badOrigin)
+          .set('Referer', 'http://erp.alpha.local/dashboard')
+          .set('X-Requested-With', 'CoreERP')
+          .set('Cookie', cookie);
+        expect(res.status, `Origin "${badOrigin}" must be rejected`).toBe(403);
+        expect(res.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+      }
+
+      // 3. Forged X-Forwarded-Host must NEVER make attacker Origin trusted
+      const forgedXfh = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('X-Forwarded-Host', 'attacker.example.com')
+        .set('X-Forwarded-Proto', 'https')
+        .set('Origin', 'https://attacker.example.com')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(forgedXfh.status).toBe(403);
+      expect(forgedXfh.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // 4. Cross-scheme Origin (https:// on plain HTTP without trusted HTTPS signal) must be rejected
+      const crossScheme = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Origin', 'https://erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(crossScheme.status).toBe(403);
+      expect(crossScheme.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // 5. Forged leftmost X-Forwarded-Proto: https, http must NOT elevate plain HTTP to HTTPS
+      const forgedXfp = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('X-Forwarded-Proto', 'https, http')
+        .set('Origin', 'https://erp.alpha.local')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(forgedXfp.status).toBe(403);
+      expect(forgedXfp.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // 6. Sec-Fetch-Site: none or unlisted cross-site must be rejected
+      for (const badSfs of ['none', 'cross-site', 'invalid-value']) {
+        const res = await request(app)
+          .post('/api/auth/logout')
+          .set('Host', 'erp.alpha.local')
+          .set('Origin', 'http://erp.alpha.local')
+          .set('Sec-Fetch-Site', badSfs)
+          .set('X-Requested-With', 'CoreERP')
+          .set('Cookie', cookie);
+        expect(res.status, `Sec-Fetch-Site "${badSfs}" must be rejected`).toBe(403);
+        expect(res.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+      }
+
+      // 7. Option A: missing, empty, wrong, or duplicate X-Requested-With rejected with CSRF_HEADER_REQUIRED
+      const missingXrw = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Origin', 'http://erp.alpha.local')
+        .set('Cookie', cookie);
+      expect(missingXrw.status).toBe(403);
+      expect(missingXrw.body.error.code).toBe('CSRF_HEADER_REQUIRED');
+
+      for (const badXrw of ['', '   ', 'XMLHttpRequest', 'coreerp', 'CoreERP, CoreERP']) {
+        const res = await request(app)
+          .post('/api/auth/logout')
+          .set('Host', 'erp.alpha.local')
+          .set('Origin', 'http://erp.alpha.local')
+          .set('X-Requested-With', badXrw)
+          .set('Cookie', cookie);
+        expect(res.status, `X-Requested-With "${badXrw}" must be rejected`).toBe(403);
+        expect(res.body.error.code).toBe('CSRF_HEADER_REQUIRED');
+      }
+
+      // 8. Dual Cookie + Bearer still enforces cookie CSRF (cookie precedence)
+      const dualNoOrigin = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Cookie', cookie)
+        .set('Authorization', `Bearer ${token}`);
+      expect(dualNoOrigin.status).toBe(403);
+      expect(dualNoOrigin.body.error.code).toBe('CSRF_ORIGIN_MISSING');
+
+      // 9. Cross-origin Referer when Origin is absent is rejected
+      const crossOriginReferer = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Referer', 'https://attacker.example.com/csrf.html')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(crossOriginReferer.status).toBe(403);
+      expect(crossOriginReferer.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // Session must still be intact after all rejected CSRF attempts
+      expect(mockStore.users.get('user-super-1')?.tokenVersion).toBe(1);
+
+      // 10. Valid same-origin Referer fallback (when Origin is absent) + X-Requested-With: CoreERP succeeds
+      const validRefererLogout = await request(app)
+        .post('/api/auth/logout')
+        .set('Host', 'erp.alpha.local')
+        .set('Referer', 'http://erp.alpha.local/settings')
+        .set('Sec-Fetch-Site', 'same-origin')
+        .set('X-Requested-With', 'CoreERP')
+        .set('Cookie', cookie);
+      expect(validRefererLogout.status).toBe(200);
+      expect(mockStore.users.get('user-super-1')?.tokenVersion).toBe(2);
+
+      // 11. Bearer-only mutation without Origin/Referer/X-Requested-With succeeds
+      const login2 = await request(app)
+        .post('/api/auth/login')
+        .send({ email: 'super.admin@alpha.local', password: 'SuperAdmin#2026!' });
+      const token2 = extractCookiePair(login2.headers['set-cookie']).split('=')[1];
+      const bearerOnlyLogout = await request(app)
+        .post('/api/auth/logout')
+        .set('Authorization', `Bearer ${token2}`);
+      expect(bearerOnlyLogout.status).toBe(200);
+      expect(mockStore.users.get('user-super-1')?.tokenVersion).toBe(3);
+    });
+
+    it('enforces validateCookieCsrfRequest across PUT/PATCH/DELETE, raw duplicate headers, split-origin ALLOWED_ORIGINS, requireAuth routes, and safe auth.controller isHttpsRequest', async () => {
+      const makeMockReq = (overrides: {
+        method: string;
+        headers?: Record<string, string | string[] | undefined>;
+        rawHeaders?: string[];
+        allowedOrigins?: ReadonlySet<string>;
+        trustProxy?: boolean | number;
+      }): Request =>
+        ({
+          method: overrides.method,
+          headers: overrides.headers ?? {},
+          rawHeaders: overrides.rawHeaders ?? [],
+          socket: { encrypted: false } as unknown as Request['socket'],
+          app: {
+            get: (key: string) =>
+              key === 'trust proxy' ? (overrides.trustProxy ?? 1) : undefined,
+            locals: {
+              allowedOrigins: overrides.allowedOrigins ?? new Set<string>(),
+            },
+          },
+        }) as unknown as Request;
+
+      // Safe methods pass without Origin or X-Requested-With
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        expect(validateCookieCsrfRequest(makeMockReq({ method }))).toEqual({ allowed: true });
+      }
+
+      // All state-changing methods enforce missing origin and Option A header
+      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+        expect(
+          validateCookieCsrfRequest(
+            makeMockReq({ method, headers: { host: 'erp.alpha.local' } })
+          )
+        ).toMatchObject({ allowed: false, code: 'CSRF_ORIGIN_MISSING' });
+
+        expect(
+          validateCookieCsrfRequest(
+            makeMockReq({
+              method,
+              headers: {
+                host: 'erp.alpha.local',
+                origin: 'http://erp.alpha.local',
+              },
+            })
+          )
+        ).toMatchObject({ allowed: false, code: 'CSRF_HEADER_REQUIRED' });
+
+        expect(
+          validateCookieCsrfRequest(
+            makeMockReq({
+              method,
+              headers: {
+                host: 'erp.alpha.local',
+                origin: 'http://erp.alpha.local',
+                'x-requested-with': 'CoreERP',
+              },
+            })
+          )
+        ).toEqual({ allowed: true });
+      }
+
+      // Raw duplicate X-Requested-With headers rejected even if headers map holds single value
+      expect(
+        validateCookieCsrfRequest(
+          makeMockReq({
+            method: 'POST',
+            headers: {
+              host: 'erp.alpha.local',
+              origin: 'http://erp.alpha.local',
+              'x-requested-with': 'CoreERP',
+            },
+            rawHeaders: [
+              'Host',
+              'erp.alpha.local',
+              'Origin',
+              'http://erp.alpha.local',
+              'X-Requested-With',
+              'CoreERP',
+              'x-requested-with',
+              'CoreERP',
+            ],
+          })
+        )
+      ).toMatchObject({ allowed: false, code: 'CSRF_HEADER_REQUIRED' });
+
+      // Split-origin Sec-Fetch-Site: cross-site allowed ONLY when Origin is explicitly in ALLOWED_ORIGINS
+      const splitAllowed = new Set(['https://ui.alpha.example']);
+      expect(
+        validateCookieCsrfRequest(
+          makeMockReq({
+            method: 'PUT',
+            allowedOrigins: splitAllowed,
+            headers: {
+              host: 'api.alpha.example',
+              origin: 'https://ui.alpha.example',
+              'sec-fetch-site': 'cross-site',
+              'x-requested-with': 'CoreERP',
+            },
+          })
+        )
+      ).toEqual({ allowed: true });
+
+      // Referer-only with Sec-Fetch-Site: cross-site is rejected even if in ALLOWED_ORIGINS
+      expect(
+        validateCookieCsrfRequest(
+          makeMockReq({
+            method: 'PUT',
+            allowedOrigins: splitAllowed,
+            headers: {
+              host: 'api.alpha.example',
+              referer: 'https://ui.alpha.example/invoices',
+              'sec-fetch-site': 'cross-site',
+              'x-requested-with': 'CoreERP',
+            },
+          })
+        )
+      ).toMatchObject({ allowed: false, code: 'CSRF_ORIGIN_MISMATCH' });
+
+      // auth.controller isHttpsRequest rejects forged leftmost X-Forwarded-Proto
+      expect(
+        isHttpsRequest(
+          makeMockReq({
+            method: 'POST',
+            headers: { 'x-forwarded-proto': 'https, http' },
+            trustProxy: 1,
+          })
+        )
+      ).toBe(false);
+
+      // requireAuth protected mutation enforces structured CSRF error codes before hitting route handlers
+      const loginRes = await request(app)
+        .post('/api/auth/login')
+        .send({ email: 'super.admin@alpha.local', password: 'SuperAdmin#2026!' });
+      const cookie = extractCookiePair(loginRes.headers['set-cookie']);
+
+      const missingOriginProtected = await request(app)
+        .put('/api/company/bank-details')
+        .set('Host', 'erp.alpha.local')
+        .set('Cookie', cookie)
+        .send({ bankName: 'Mutated Bank' });
+      expect(missingOriginProtected.status).toBe(403);
+      expect(missingOriginProtected.body.error.code).toBe('CSRF_ORIGIN_MISSING');
+
+      const missingHeaderProtected = await request(app)
+        .put('/api/company/bank-details')
+        .set('Host', 'erp.alpha.local')
+        .set('Origin', 'http://erp.alpha.local')
+        .set('Cookie', cookie)
+        .send({ bankName: 'Mutated Bank' });
+      expect(missingHeaderProtected.status).toBe(403);
+      expect(missingHeaderProtected.body.error.code).toBe('CSRF_HEADER_REQUIRED');
     });
   });
 });

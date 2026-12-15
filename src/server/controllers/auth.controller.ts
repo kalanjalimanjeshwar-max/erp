@@ -1,24 +1,11 @@
 import { CookieOptions, Request, Response, NextFunction } from 'express';
 import { AuthService, SESSION_COOKIE_NAME, SESSION_DURATION_SECONDS } from '../services/auth.service.js';
 import { CompanyService } from '../services/company.service.js';
-import { isCookieCsrfRequestAllowed } from '../middleware/auth.middleware.js';
+import { validateCookieCsrfRequest } from '../middleware/auth.middleware.js';
+import { isHttpsRequest } from '../security/origin.policy.js';
 import { LoginResponse } from '../../shared/types.js';
 
-/**
- * Determines whether the incoming request arrived over HTTPS (direct TLS or via reverse proxy).
- */
-export function isHttpsRequest(req: Request): boolean {
-  if (req.secure) return true;
-  const forwardedProto = req.headers['x-forwarded-proto'];
-  if (typeof forwardedProto === 'string') {
-    const firstProto = forwardedProto.split(',')[0]?.trim().toLowerCase();
-    return firstProto === 'https';
-  }
-  if (Array.isArray(forwardedProto) && forwardedProto.length > 0) {
-    return forwardedProto[0].trim().toLowerCase() === 'https';
-  }
-  return false;
-}
+export { isHttpsRequest };
 
 /**
  * Builds consistent session cookie options so set-cookie and clear-cookie always match.
@@ -111,15 +98,20 @@ export class AuthController {
   static async logout(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const hasCookie = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string' && req.cookies[SESSION_COOKIE_NAME].trim().length > 0;
-      if (hasCookie && !isCookieCsrfRequestAllowed(req)) {
-        res.status(403).json({
-          error: {
-            code: 'CSRF_ORIGIN_MISMATCH',
-            message: 'Cross-origin request rejected. Please refresh the page and try again.',
-            timestamp: new Date().toISOString(),
-          },
-        });
-        return;
+      if (hasCookie) {
+        const csrfResult = validateCookieCsrfRequest(req);
+        if (!csrfResult.allowed) {
+          res.status(403).json({
+            error: {
+              code: csrfResult.code ?? 'CSRF_ORIGIN_MISMATCH',
+              message:
+                csrfResult.message ??
+                'Cross-origin request rejected. Please refresh the page and try again.',
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
       }
 
       let activeUser = req.user ?? null;
