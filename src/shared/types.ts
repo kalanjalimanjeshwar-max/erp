@@ -647,6 +647,15 @@ export interface JournalLineItem {
   description?: string | null;
 }
 
+export type JournalSourceModule =
+  | 'MANUAL'
+  | 'CONTRA'
+  | 'INVOICE'
+  | 'RECEIPT'
+  | 'PAYMENT_VOUCHER'
+  | 'EXPENSE_CLAIM'
+  | 'PAYROLL';
+
 export interface JournalEntryItem {
   id: string;
   companyId: string;
@@ -664,6 +673,10 @@ export interface JournalEntryItem {
   reversedAt?: string | null;
   reversedByUserName?: string | null;
   reversalOfId?: string | null;
+  reversalOfVoucherNumber?: string | null;
+  reversedByVoucherNumber?: string | null;
+  sourceModule?: JournalSourceModule;
+  isReversibleDirectly?: boolean;
   createdByUserName?: string;
   createdAt: string;
   lines: JournalLineItem[];
@@ -720,6 +733,8 @@ export interface ContraEntryItem {
   reversedAt?: string | null;
   reversedByUserName?: string | null;
   reversalOfId?: string | null;
+  reversalOfVoucherNumber?: string | null;
+  reversedByVoucherNumber?: string | null;
   createdByUserName?: string | null;
   createdAt: string;
   lines: JournalLineItem[];
@@ -759,6 +774,8 @@ export interface ContraEligibleLedgersResponse {
   cashLedgers: ContraEligibleLedgerItem[];
   bankLedgers: ContraEligibleLedgerItem[];
 }
+
+export type ReceiptEligibleLedgersResponse = ContraEligibleLedgersResponse;
 
 export interface TrialBalanceRow {
   ledgerId: string;

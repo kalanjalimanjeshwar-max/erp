@@ -224,6 +224,20 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Accounting Integrity Hardening
       ],
     });
 
+    await client.companyBankAccount.create({
+      data: {
+        companyId,
+        bankName: 'Phase1 Operating Bank',
+        accountHolderName: `Phase1 ${label} Corp`,
+        accountNumber: `P1-${shortId}-001`,
+        accountType: 'CURRENT',
+        currency: 'USD',
+        isDefault: false,
+        isActive: true,
+        ledgerId: bankLedgerId,
+      },
+    });
+
     const customerId = crypto.randomUUID();
     await client.customer.create({
       data: {

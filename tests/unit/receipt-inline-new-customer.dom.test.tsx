@@ -15,6 +15,7 @@ const apiMocks = vi.hoisted(() => ({
   getReceipts: vi.fn(),
   getCustomers: vi.fn(),
   getLedgers: vi.fn(),
+  getReceiptEligibleLedgers: vi.fn(),
   getCompanyBankAccounts: vi.fn(),
   getInvoices: vi.fn(),
   createReceipt: vi.fn(),
@@ -255,6 +256,54 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     apiMocks.getReceipts.mockResolvedValue([]);
     apiMocks.getCustomers.mockResolvedValue([existingCustomer, secondExistingCustomer]);
     apiMocks.getLedgers.mockResolvedValue([bankLedger, cashLedger]);
+    apiMocks.getReceiptEligibleLedgers.mockResolvedValue({
+      ledgers: [
+        {
+          id: bankLedger.id,
+          code: bankLedger.code,
+          name: bankLedger.name,
+          groupId: bankLedger.groupId,
+          groupName: bankLedger.groupName || 'Cash & Bank',
+          rootType: 'ASSET',
+          category: 'BANK',
+          bankAccountId: 'cba-hdfc-1',
+          bankName: 'HDFC Bank',
+        },
+        {
+          id: cashLedger.id,
+          code: cashLedger.code,
+          name: cashLedger.name,
+          groupId: cashLedger.groupId,
+          groupName: cashLedger.groupName || 'Cash & Bank',
+          rootType: 'ASSET',
+          category: 'CASH',
+        },
+      ],
+      cashLedgers: [
+        {
+          id: cashLedger.id,
+          code: cashLedger.code,
+          name: cashLedger.name,
+          groupId: cashLedger.groupId,
+          groupName: cashLedger.groupName || 'Cash & Bank',
+          rootType: 'ASSET',
+          category: 'CASH',
+        },
+      ],
+      bankLedgers: [
+        {
+          id: bankLedger.id,
+          code: bankLedger.code,
+          name: bankLedger.name,
+          groupId: bankLedger.groupId,
+          groupName: bankLedger.groupName || 'Cash & Bank',
+          rootType: 'ASSET',
+          category: 'BANK',
+          bankAccountId: 'cba-hdfc-1',
+          bankName: 'HDFC Bank',
+        },
+      ],
+    });
     apiMocks.getCompanyBankAccounts.mockResolvedValue([]);
     apiMocks.getInvoices.mockImplementation(async (params?: { customerId?: string }) => {
       if (params?.customerId === existingCustomer.id) {

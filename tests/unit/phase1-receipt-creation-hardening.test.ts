@@ -12,7 +12,8 @@ import { AuthUser } from '../../src/shared/types.js';
 
 vi.mock('../../src/server/db/client.js', () => {
   const mockPrisma: any = {
-    customer: { findUnique: vi.fn() },
+    customer: { findUnique: vi.fn(), findMany: vi.fn() },
+    companyBankAccount: { findMany: vi.fn() },
     accountLedger: { findUnique: vi.fn(), findFirst: vi.fn() },
     companySetting: { findUnique: vi.fn() },
     invoice: { findUnique: vi.fn(), update: vi.fn() },
@@ -109,6 +110,17 @@ describe('Phase 1 Workstream B & G: Receipt Creation Hardening, Idempotency & Ca
     (prisma.$queryRaw as any).mockResolvedValue([]);
     (prisma.auditLog.create as any).mockResolvedValue({ id: 'aud-1' });
     (prisma.journalEntry.findUnique as any).mockResolvedValue(null);
+    (prisma.customer.findMany as any).mockResolvedValue([]);
+    (prisma.companyBankAccount.findMany as any).mockResolvedValue([
+      {
+        id: 'cba-bank-1',
+        ledgerId: bankLedgerId,
+        bankName: 'Main Bank Corp',
+        accountHolderName: 'CoreERP Inc',
+        accountType: 'CURRENT',
+        isActive: true,
+      },
+    ]);
     (prisma.customer.findUnique as any).mockResolvedValue({
       id: customerId,
       companyId,

@@ -6,12 +6,23 @@ import { AccountingReportService } from '../services/accounting-report.service.j
 import { PermissionService } from '../services/permission.service.js';
 import {
   AccountRootType,
+  JournalSourceModule,
   JournalStatus,
   CreateAccountGroupRequest,
   CreateAccountLedgerRequest,
   UpdateAccountLedgerRequest,
   CreateJournalEntryRequest,
 } from '../../shared/types.js';
+
+const VALID_JOURNAL_SOURCE_MODULES = new Set<JournalSourceModule>([
+  'MANUAL',
+  'CONTRA',
+  'INVOICE',
+  'RECEIPT',
+  'PAYMENT_VOUCHER',
+  'EXPENSE_CLAIM',
+  'PAYROLL',
+]);
 
 export class AccountingController {
   // ==========================================
@@ -180,12 +191,30 @@ export class AccountingController {
       const toDate = req.query.toDate as string | undefined;
       const ledgerId = req.query.ledgerId as string | undefined;
       const search = req.query.search as string | undefined;
+      const rawSourceModule =
+        typeof req.query.sourceModule === 'string' ? req.query.sourceModule.trim() : undefined;
+
+      let sourceModule: JournalSourceModule | undefined;
+      if (rawSourceModule) {
+        if (!VALID_JOURNAL_SOURCE_MODULES.has(rawSourceModule as JournalSourceModule)) {
+          res.status(400).json({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: `Invalid sourceModule filter "${rawSourceModule}".`,
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+        sourceModule = rawSourceModule as JournalSourceModule;
+      }
 
       const journals = await JournalService.listJournals(companyId, {
         status,
         fromDate,
         toDate,
         ledgerId,
+        sourceModule,
         search,
       });
 
@@ -212,8 +241,25 @@ export class AccountingController {
       const actor = req.user!;
       const raw = (req.body || {}) as Partial<CreateJournalEntryRequest>;
 
-      const idempotencyKey =
-        (req.headers['idempotency-key'] as string) || raw.idempotencyKey;
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key'].trim()
+          : '';
+      const bodyIdempotencyKey =
+        typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey.trim() : '';
+
+      if (headerIdempotencyKey && bodyIdempotencyKey && headerIdempotencyKey !== bodyIdempotencyKey) {
+        res.status(400).json({
+          error: {
+            code: 'IDEMPOTENCY_KEY_MISMATCH',
+            message: 'Idempotency-Key header and request body idempotencyKey must match.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const idempotencyKey = headerIdempotencyKey || bodyIdempotencyKey || undefined;
 
       const sanitizedInput: CreateJournalEntryRequest = {
         entryDate: raw.entryDate as string,

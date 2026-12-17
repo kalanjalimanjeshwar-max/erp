@@ -3,6 +3,7 @@ import { prisma } from '../db/client.js';
 import {
   AuthUser,
   CustomerReceiptItem,
+  ReceiptEligibleLedgersResponse,
   ReceiptStatus,
   CreateCustomerReceiptRequest,
 } from '../../shared/types.js';
@@ -12,6 +13,8 @@ import {
   JournalService,
   createTrustedInternalJournalContext,
 } from './journal.service.js';
+import { ContraService } from './contra.service.js';
+import { PermissionService } from './permission.service.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
@@ -24,6 +27,15 @@ import {
 } from '../db/tx-safety.js';
 
 export class ReceiptService {
+  /**
+   * Returns active Cash and active mapped CompanyBankAccount receiving ledgers
+   * using ContraService as the single authoritative Cash/Bank eligibility source (H1).
+   */
+  static async getEligibleReceivingLedgers(
+    companyId: string
+  ): Promise<ReceiptEligibleLedgersResponse> {
+    return ContraService.getEligibleLedgers(companyId);
+  }
   /**
    * Builds a VarChar(64)-safe deterministic idempotency key for the receipt's journal entry.
    */
@@ -137,6 +149,8 @@ export class ReceiptService {
       OR?: Array<{
         receiptNumber?: { contains: string; mode: 'insensitive' };
         customer?: { name?: { contains: string; mode: 'insensitive' } };
+        referenceNumber?: { contains: string; mode: 'insensitive' };
+        notes?: { contains: string; mode: 'insensitive' };
       }>;
     } = { companyId };
 
@@ -167,6 +181,8 @@ export class ReceiptService {
       where.OR = [
         { receiptNumber: { contains: term, mode: 'insensitive' } },
         { customer: { name: { contains: term, mode: 'insensitive' } } },
+        { referenceNumber: { contains: term, mode: 'insensitive' } },
+        { notes: { contains: term, mode: 'insensitive' } },
       ];
     }
 
@@ -520,11 +536,14 @@ export class ReceiptService {
           await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
         }
 
-        // 3e-i. Authoritatively validate receiving ledger under FOR SHARE lock
-        const receivingLedger = await tx.accountLedger.findUnique({
-          where: { id: input.receivingLedgerId },
-          include: { group: true },
-        });
+        // 3e-i. Authoritatively validate receiving ledger under FOR SHARE lock (H1: Cash or active mapped Bank only)
+        const [receivingLedger, eligibilityCtx] = await Promise.all([
+          tx.accountLedger.findUnique({
+            where: { id: input.receivingLedgerId },
+            include: { group: true },
+          }),
+          ContraService.loadContraEligibilityContext(actor.companyId, tx),
+        ]);
         if (!receivingLedger || receivingLedger.companyId !== actor.companyId || !receivingLedger.isActive) {
           const err = new Error('Receiving Cash/Bank ledger is invalid or inactive.');
           (err as { statusCode?: number }).statusCode = 400;
@@ -540,6 +559,22 @@ export class ReceiptService {
         if (/\b(receivable|debtor)\b/i.test(`${receivingLedger.name} ${receivingLedger.group?.name || ''}`)) {
           const err = new Error(
             `Receiving ledger "${receivingLedger.name}" cannot be a Receivable or Debtor account. Select an active Cash or Bank Asset ledger.`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        const receivingType = ContraService.classifyAccountType(
+          receivingLedger.name,
+          receivingLedger.group?.name,
+          {
+            isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(receivingLedger.id),
+            paymentClassification: receivingLedger.paymentClassification ?? null,
+            isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(receivingLedger.id),
+          }
+        );
+        if (receivingType === 'OTHER_ASSET') {
+          const err = new Error(
+            `Receiving ledger "${receivingLedger.name}" is not an eligible active Cash or mapped Company Bank Account ledger.`
           );
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
@@ -772,6 +807,27 @@ export class ReceiptService {
     reason: string,
     correlationId?: string
   ): Promise<CustomerReceiptItem> {
+    let canApproveReceipt = false;
+    try {
+      canApproveReceipt = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'RECEIPT',
+        'APPROVE'
+      );
+    } catch {
+      canApproveReceipt = false;
+    }
+
+    if (!canApproveReceipt) {
+      const err = new Error(
+        'Forbidden: RECEIPT:APPROVE permission is required to void customer receipts.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const actorUserId = actor.userId || actor.id;
     const now = new Date();
     const trimmedReason = reason.trim();

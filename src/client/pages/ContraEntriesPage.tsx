@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   ArrowLeftRight,
   Plus,
@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Send,
   Eye,
+  Printer,
   X,
   FileSpreadsheet,
   ArrowRight,
@@ -36,6 +37,19 @@ import {
   previewStore,
   PREVIEW_ACCOUNT_LEDGERS,
 } from '../services/previewStore.ts';
+
+const PrintableDocumentView = lazy(() =>
+  import('../components/print/PrintableDocumentView.tsx').then((m) => ({
+    default: m.PrintableDocumentView,
+  }))
+);
+
+function generateClientIdempotencyKey(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 interface ContraEntriesPageProps {
   currentUser: AuthUser | null;
@@ -90,6 +104,7 @@ export function filterPreviewContraEligibleLedgers(
 export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   currentUser,
   companyProfile,
+  onNavigateToLedger,
 }) => {
   const [contraEntries, setContraEntries] = useState<ContraEntryItem[]>([]);
   const [eligibleLedgers, setEligibleLedgers] = useState<ContraEligibleLedgerItem[]>([]);
@@ -105,6 +120,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
 
   // Modals
   const [viewingEntry, setViewingEntry] = useState<ContraEntryItem | null>(null);
+  const [printingEntry, setPrintingEntry] = useState<ContraEntryItem | null>(null);
   const [reversingEntry, setReversingEntry] = useState<ContraEntryItem | null>(null);
   const [reversalReason, setReversalReason] = useState('');
   const [isReversing, setIsReversing] = useState(false);
@@ -120,8 +136,16 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   const [narration, setNarration] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const submissionIdempotencyKeyRef = useRef<{ key: string; autoPost: boolean } | null>(null);
 
   const isPreview = Boolean(currentUser?.isPreview);
+  const canCreateAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.CREATE === true ||
+      (currentUser?.effectivePermissions === undefined &&
+        (currentUser?.role === 'ADMIN' || currentUser?.role === 'VICE_ADMIN'))
+  );
   const canApproveAccounting = Boolean(
     isPreview ||
       currentUser?.role === 'SUPER_ADMIN' ||
@@ -207,7 +231,14 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
     loadData();
   }, [loadData]);
 
+  const handleCloseCreateModal = () => {
+    submissionIdempotencyKeyRef.current = null;
+    setIsCreateModalOpen(false);
+  };
+
   const handleOpenCreateModal = () => {
+    if (!canCreateAccounting) return;
+    submissionIdempotencyKeyRef.current = null;
     setErrorMessage(null);
     setSuccessMessage(null);
     setEntryDate(new Date().toISOString().split('T')[0]);
@@ -221,6 +252,11 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   const handleSubmitContra = async (autoPost: boolean) => {
     setErrorMessage(null);
     setSuccessMessage(null);
+
+    if (!canCreateAccounting) {
+      setErrorMessage('You do not have ACCOUNTING:CREATE permission to record contra entries.');
+      return;
+    }
 
     if (autoPost && !canApproveAccounting) {
       setErrorMessage(
@@ -252,6 +288,16 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
       return;
     }
 
+    if (
+      !submissionIdempotencyKeyRef.current ||
+      submissionIdempotencyKeyRef.current.autoPost !== autoPost
+    ) {
+      submissionIdempotencyKeyRef.current = {
+        key: generateClientIdempotencyKey('cv'),
+        autoPost,
+      };
+    }
+
     setIsSubmitting(true);
     const payload: CreateContraEntryRequest = {
       entryDate,
@@ -262,6 +308,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
       reference: reference.trim() || null,
       narration: narration.trim() || null,
       autoPost,
+      idempotencyKey: submissionIdempotencyKeyRef.current.key,
     };
 
     try {
@@ -280,6 +327,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
           }.`
         );
       }
+      submissionIdempotencyKeyRef.current = null;
       setIsCreateModalOpen(false);
       await loadData();
     } catch (err: unknown) {
@@ -476,13 +524,15 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
             <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
           </button>
 
-          <button
-            onClick={handleOpenCreateModal}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>New Contra Entry</span>
-          </button>
+          {canCreateAccounting && (
+            <button
+              onClick={handleOpenCreateModal}
+              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>New Contra Entry</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -665,7 +715,18 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                     <td className="py-3 px-4 font-sans font-medium text-slate-200">
                       <div className="flex items-center gap-1.5">
                         <span className="w-1.5 h-1.5 rounded-full bg-rose-400"></span>
-                        <span>{entry.sourceLedgerName}</span>
+                        {onNavigateToLedger && entry.sourceLedgerId ? (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToLedger(entry.sourceLedgerId)}
+                            className="text-left text-slate-200 hover:text-indigo-300 hover:underline transition cursor-pointer"
+                            title={`Open ledger statement for ${entry.sourceLedgerName}`}
+                          >
+                            {entry.sourceLedgerName}
+                          </button>
+                        ) : (
+                          <span>{entry.sourceLedgerName}</span>
+                        )}
                       </div>
                       {entry.sourceLedgerCode && (
                         <span className="text-[10px] text-slate-500 font-mono">
@@ -679,7 +740,18 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                     <td className="py-3 px-4 font-sans font-medium text-slate-200">
                       <div className="flex items-center gap-1.5">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                        <span>{entry.destinationLedgerName}</span>
+                        {onNavigateToLedger && entry.destinationLedgerId ? (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToLedger(entry.destinationLedgerId)}
+                            className="text-left text-slate-200 hover:text-indigo-300 hover:underline transition cursor-pointer"
+                            title={`Open ledger statement for ${entry.destinationLedgerName}`}
+                          >
+                            {entry.destinationLedgerName}
+                          </button>
+                        ) : (
+                          <span>{entry.destinationLedgerName}</span>
+                        )}
                       </div>
                       {entry.destinationLedgerCode && (
                         <span className="text-[10px] text-slate-500 font-mono">
@@ -701,6 +773,14 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                           <Eye className="w-4 h-4" />
                         </button>
 
+                        <button
+                          onClick={() => setPrintingEntry(entry)}
+                          title="Print Contra Voucher"
+                          className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 transition cursor-pointer"
+                        >
+                          <Printer className="w-4 h-4" />
+                        </button>
+
                         {entry.status === 'DRAFT' && canApproveAccounting && (
                           <button
                             onClick={() => handlePostEntry(entry)}
@@ -712,7 +792,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                           </button>
                         )}
 
-                        {entry.status === 'POSTED' && (
+                        {entry.status === 'POSTED' && canApproveAccounting && !entry.reversalOfId && (
                           <button
                             onClick={() => {
                               setReversingEntry(entry);
@@ -753,7 +833,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                 </div>
               </div>
               <button
-                onClick={() => setIsCreateModalOpen(false)}
+                onClick={handleCloseCreateModal}
                 className="text-slate-400 hover:text-slate-200 cursor-pointer p-1"
               >
                 <X className="w-5 h-5" />
@@ -996,7 +1076,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
               <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
+                  onClick={handleCloseCreateModal}
                   disabled={isSubmitting}
                   className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition cursor-pointer"
                 >
@@ -1095,6 +1175,23 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                     Created by {viewingEntry.createdByUserName || 'System'}
                   </div>
                 </div>
+
+                {(viewingEntry.reversalOfVoucherNumber || viewingEntry.reversedByVoucherNumber) && (
+                  <div className="col-span-2 pt-2 border-t border-slate-800/80 space-y-1">
+                    {viewingEntry.reversalOfVoucherNumber && (
+                      <div className="text-[11px] text-amber-300">
+                        Reversal of:{' '}
+                        <span className="font-mono font-semibold">{viewingEntry.reversalOfVoucherNumber}</span>
+                      </div>
+                    )}
+                    {viewingEntry.reversedByVoucherNumber && (
+                      <div className="text-[11px] text-rose-300">
+                        Reversed by:{' '}
+                        <span className="font-mono font-semibold">{viewingEntry.reversedByVoucherNumber}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1126,7 +1223,21 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                         <tr key={l.id || l.lineNumber}>
                           <td className="py-2 px-3 text-slate-500">{l.lineNumber}</td>
                           <td className="py-2 px-3 font-sans">
-                            <span className="font-medium text-slate-200">{l.ledgerName}</span>
+                            {onNavigateToLedger && l.ledgerId ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetLedgerId = l.ledgerId;
+                                  setViewingEntry(null);
+                                  onNavigateToLedger(targetLedgerId);
+                                }}
+                                className="font-medium text-indigo-300 hover:text-indigo-200 hover:underline transition cursor-pointer text-left"
+                              >
+                                {l.ledgerName}
+                              </button>
+                            ) : (
+                              <span className="font-medium text-slate-200">{l.ledgerName}</span>
+                            )}
                             {l.ledgerCode && (
                               <span className="text-[10px] text-slate-500 font-mono ml-1.5">
                                 [{l.ledgerCode}]
@@ -1160,7 +1271,15 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
               </div>
             </div>
 
-            <div className="p-4 border-t border-slate-800 flex items-center justify-end">
+            <div className="p-4 border-t border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPrintingEntry(viewingEntry)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Voucher</span>
+              </button>
               <button
                 onClick={() => setViewingEntry(null)}
                 className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer"
@@ -1227,6 +1346,16 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {printingEntry && (
+        <Suspense fallback={null}>
+          <PrintableDocumentView
+            document={{ type: 'CONTRA', data: printingEntry }}
+            companyProfile={companyProfile || null}
+            currentUser={currentUser}
+            onClose={() => setPrintingEntry(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

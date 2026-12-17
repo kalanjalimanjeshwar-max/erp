@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   ContraEntriesPage,
@@ -306,5 +306,79 @@ describe('ContraEntriesPage — Live Eligible Ledgers & ACCOUNTING:APPROVE UI Co
 
     expect(filtered.map((l) => l.id)).toEqual(['cash-1', 'cash-2', 'bank-1']);
     expect(filtered.map((l) => l.category)).toEqual(['CASH', 'CASH', 'BANK']);
+  });
+
+  it('gates Reverse button strictly on ACCOUNTING:APPROVE and non-reversal status, wires onNavigateToLedger, and sends stable client idempotencyKey', async () => {
+    const user = userEvent.setup();
+    const onNavigateToLedger = vi.fn();
+    const postedEntry: ContraEntryItem = {
+      ...draftEntry,
+      id: 'contra-posted-1',
+      voucherNumber: 'CV-2026-0002',
+      status: 'POSTED',
+      reversalOfId: null,
+    };
+    const reversalEntry: ContraEntryItem = {
+      ...draftEntry,
+      id: 'contra-rev-1',
+      voucherNumber: 'CV-2026-0003',
+      status: 'POSTED',
+      reversalOfId: 'contra-posted-1',
+      reversalOfVoucherNumber: 'CV-2026-0002',
+    };
+
+    (api.getContraEntries as any).mockResolvedValue([postedEntry, reversalEntry]);
+
+    // Creator without ACCOUNTING:APPROVE must not see Reverse button
+    const { unmount } = render(
+      <ContraEntriesPage
+        currentUser={creatorOnlyUser}
+        onNavigateToLedger={onNavigateToLedger}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText('CV-2026-0002')).toBeTruthy();
+    });
+    expect(screen.queryByTitle('Reverse Contra Voucher')).toBeNull();
+    unmount();
+
+    // Approver sees Reverse button ONLY on non-reversal POSTED entry and can click ledger links
+    (api.createContraEntry as any).mockResolvedValue({
+      ...postedEntry,
+      id: 'contra-created-1',
+      voucherNumber: 'CV-2026-0004',
+    });
+
+    render(
+      <ContraEntriesPage
+        currentUser={approverUser}
+        onNavigateToLedger={onNavigateToLedger}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText('CV-2026-0002')).toBeTruthy();
+    });
+
+    const reverseButtons = screen.getAllByTitle('Reverse Contra Voucher');
+    expect(reverseButtons).toHaveLength(1);
+
+    // Click source ledger link in table
+    const sourceLinks = screen.getAllByRole('button', { name: 'Main Cash Box' });
+    await user.click(sourceLinks[0]);
+    expect(onNavigateToLedger).toHaveBeenCalledWith('ledger-cash-1');
+
+    // Submit create modal and verify client idempotencyKey is sent
+    await user.click(screen.getByRole('button', { name: /New Contra Entry/i }));
+    const amountInput = screen.getByPlaceholderText('0.00');
+    fireEvent.change(amountInput, { target: { value: '250' } });
+    const saveDraftBtn = screen.getByRole('button', { name: /Save as Draft/i });
+    fireEvent.submit(saveDraftBtn.closest('form')!);
+
+    await waitFor(() => {
+      expect(api.createContraEntry).toHaveBeenCalledTimes(1);
+    });
+    const sentPayload = (api.createContraEntry as any).mock.calls[0][0];
+    expect(typeof sentPayload.idempotencyKey).toBe('string');
+    expect(sentPayload.idempotencyKey.startsWith('cv-')).toBe(true);
   });
 });

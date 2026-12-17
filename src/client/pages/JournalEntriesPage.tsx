@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   BookOpen,
   Plus,
@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Send,
   Eye,
+  Printer,
   Trash2,
   X,
   FileSpreadsheet,
@@ -18,6 +19,7 @@ import {
 import { api, ApiError } from '../services/api.ts';
 import {
   JournalEntryItem,
+  JournalSourceModule,
   JournalStatus,
   AccountLedgerItem,
   AuthUser,
@@ -32,9 +34,40 @@ import {
   previewStore,
 } from '../services/previewStore.ts';
 
+const PrintableDocumentView = lazy(() =>
+  import('../components/print/PrintableDocumentView.tsx').then((m) => ({
+    default: m.PrintableDocumentView,
+  }))
+);
+
+function generateClientIdempotencyKey(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const SOURCE_MODULE_LABELS: Record<JournalSourceModule, string> = {
+  MANUAL: 'Manual',
+  CONTRA: 'Contra',
+  INVOICE: 'Invoice',
+  RECEIPT: 'Receipt',
+  PAYMENT_VOUCHER: 'Payment Voucher',
+  EXPENSE_CLAIM: 'Expense Claim',
+  PAYROLL: 'Payroll',
+};
+
+function resolveJournalSourceModule(journal: JournalEntryItem): JournalSourceModule {
+  if (journal.sourceModule) return journal.sourceModule;
+  if (journal.voucherNumber.startsWith('CV-')) return 'CONTRA';
+  return 'MANUAL';
+}
+
 interface JournalEntriesPageProps {
   currentUser: AuthUser;
   companyProfile?: CompanyProfile | null;
+  initialVoucherNumber?: string | null;
+  onInitialVoucherConsumed?: () => void;
 }
 
 interface JournalLineDraft {
@@ -44,7 +77,12 @@ interface JournalLineDraft {
   description: string;
 }
 
-export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentUser, companyProfile }) => {
+export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
+  currentUser,
+  companyProfile,
+  initialVoucherNumber,
+  onInitialVoucherConsumed,
+}) => {
   const baseCurrency = companyProfile?.currency || 'USD';
   const roundingPrecision = companyProfile?.roundingPrecision ?? 2;
   const currencySymbol = getCurrencySymbol(baseCurrency);
@@ -57,12 +95,15 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<JournalStatus | 'ALL'>('ALL');
+  const [ledgerFilter, setLedgerFilter] = useState('');
+  const [sourceModuleFilter, setSourceModuleFilter] = useState<JournalSourceModule | 'ALL'>('ALL');
   const [search, setSearch] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
 
-  // View modal
+  // View & Print modals
   const [viewingJournal, setViewingJournal] = useState<JournalEntryItem | null>(null);
+  const [printingJournal, setPrintingJournal] = useState<JournalEntryItem | null>(null);
 
   // Reversal modal
   const [reversingJournal, setReversingJournal] = useState<JournalEntryItem | null>(null);
@@ -80,19 +121,56 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
   ]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const submissionIdempotencyKeyRef = useRef<{ key: string; autoPost: boolean } | null>(null);
+  const pendingOpenVoucherRef = useRef<string | null>(null);
+
+  const isPreview = Boolean(currentUser?.isPreview);
+  const canCreateAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.CREATE === true ||
+      (currentUser?.effectivePermissions === undefined &&
+        (currentUser?.role === 'ADMIN' || currentUser?.role === 'VICE_ADMIN'))
+  );
+  const canApproveAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.APPROVE === true ||
+      (currentUser?.effectivePermissions === undefined && currentUser?.role === 'ADMIN')
+  );
+
+  // Consume deep-link voucher number from Invoices, Receipts, or Payment Vouchers
+  useEffect(() => {
+    const target = initialVoucherNumber?.trim();
+    if (!target) return;
+    pendingOpenVoucherRef.current = target;
+    setStatusFilter('ALL');
+    setLedgerFilter('');
+    setSourceModuleFilter('ALL');
+    setFromDate('');
+    setToDate('');
+    setSearch(target);
+    onInitialVoucherConsumed?.();
+  }, [initialVoucherNumber, onInitialVoucherConsumed]);
 
   const fetchJournalsAndLedgers = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
 
     // In Preview Mode, use in-memory demo journal data while PostgreSQL is offline
-    if (currentUser?.isPreview) {
-      const filtered = previewStore.getJournals({
+    if (isPreview) {
+      let filtered = previewStore.getJournals({
         status: statusFilter === 'ALL' ? undefined : statusFilter,
         search: search.trim() || undefined,
         fromDate: fromDate || undefined,
         toDate: toDate || undefined,
       });
+      if (ledgerFilter) {
+        filtered = filtered.filter((j) => j.lines.some((l) => l.ledgerId === ledgerFilter));
+      }
+      if (sourceModuleFilter !== 'ALL') {
+        filtered = filtered.filter((j) => resolveJournalSourceModule(j) === sourceModuleFilter);
+      }
       setJournals(filtered);
       setLedgers(previewStore.getAccountLedgers({ isActive: true }));
       setIsLoading(false);
@@ -103,6 +181,8 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
       const [jData, lData] = await Promise.all([
         api.getJournals({
           status: statusFilter === 'ALL' ? undefined : statusFilter,
+          ledgerId: ledgerFilter || undefined,
+          sourceModule: sourceModuleFilter === 'ALL' ? undefined : sourceModuleFilter,
           search: search.trim() || undefined,
           fromDate: fromDate || undefined,
           toDate: toDate || undefined,
@@ -120,11 +200,24 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
     } finally {
       setIsLoading(false);
     }
-  }, [currentUser?.isPreview, statusFilter, search, fromDate, toDate]);
+  }, [isPreview, statusFilter, ledgerFilter, sourceModuleFilter, search, fromDate, toDate]);
 
   useEffect(() => {
     fetchJournalsAndLedgers();
   }, [fetchJournalsAndLedgers]);
+
+  // Auto-open deep-linked voucher once loaded
+  useEffect(() => {
+    const target = pendingOpenVoucherRef.current;
+    if (!target || isLoading) return;
+    const match = journals.find(
+      (j) => j.voucherNumber.toLowerCase() === target.toLowerCase()
+    );
+    if (match) {
+      setViewingJournal(match);
+      pendingOpenVoucherRef.current = null;
+    }
+  }, [journals, isLoading]);
 
   // Balance calculation for modal lines
   const totalDebitModal = draftLines.reduce((sum, line) => {
@@ -168,9 +261,38 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
     setDraftLines(updated);
   };
 
-  const handleCreateVoucher = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleOpenCreateModal = () => {
+    if (!canCreateAccounting) return;
+    submissionIdempotencyKeyRef.current = null;
     setErrorMessage(null);
+    setIsCreateModalOpen(true);
+  };
+
+  const handleCloseCreateModal = () => {
+    submissionIdempotencyKeyRef.current = null;
+    setIsCreateModalOpen(false);
+  };
+
+  const submitVoucher = async (autoPost: boolean) => {
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    if (!canCreateAccounting) {
+      setErrorMessage('You do not have ACCOUNTING:CREATE permission to create journal vouchers.');
+      return;
+    }
+
+    if (autoPost && !canApproveAccounting) {
+      setErrorMessage(
+        'You do not have ACCOUNTING:APPROVE permission to post journal vouchers immediately. Save as Draft instead.'
+      );
+      return;
+    }
+
+    if (!narration.trim()) {
+      setErrorMessage('Narration / description is required.');
+      return;
+    }
 
     if (!isBalanced) {
       setErrorMessage('Total debits must equal total credits and be greater than 0.');
@@ -191,12 +313,25 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
       }
     }
 
+    const effectiveAutoPost = Boolean(autoPost && canApproveAccounting);
+    if (
+      !submissionIdempotencyKeyRef.current ||
+      submissionIdempotencyKeyRef.current.autoPost !== effectiveAutoPost
+    ) {
+      submissionIdempotencyKeyRef.current = {
+        key: generateClientIdempotencyKey('jv'),
+        autoPost: effectiveAutoPost,
+      };
+    }
+
     setIsSubmitting(true);
     try {
       const payload: CreateJournalEntryRequest = {
         entryDate,
         reference: reference.trim() || undefined,
         narration: narration.trim(),
+        autoPost: effectiveAutoPost,
+        idempotencyKey: submissionIdempotencyKeyRef.current.key,
         lines: draftLines.map((l) => ({
           ledgerId: l.ledgerId,
           debit: l.debit ? parseFloat(l.debit).toFixed(4) : '0.0000',
@@ -205,11 +340,19 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
         })),
       };
 
-      if (currentUser?.isPreview) {
+      if (isPreview) {
         const created = previewStore.createJournal(payload, currentUser);
-        setSuccessMessage(
-          `[Preview Demo] Journal Voucher ${created.voucherNumber} created as DRAFT in-memory. Not saved to database.`
-        );
+        if (effectiveAutoPost) {
+          const posted = previewStore.postJournal(created.id, currentUser);
+          setSuccessMessage(
+            `[Preview Demo] Journal Voucher ${posted.voucherNumber} created and posted in-memory. Not saved to database.`
+          );
+        } else {
+          setSuccessMessage(
+            `[Preview Demo] Journal Voucher ${created.voucherNumber} created as DRAFT in-memory. Not saved to database.`
+          );
+        }
+        submissionIdempotencyKeyRef.current = null;
         setIsCreateModalOpen(false);
         setReference('');
         setNarration('');
@@ -222,7 +365,12 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
       }
 
       const created = await api.createJournal(payload);
-      setSuccessMessage(`Journal Voucher ${created.voucherNumber} created as DRAFT.`);
+      setSuccessMessage(
+        effectiveAutoPost
+          ? `Journal Voucher ${created.voucherNumber} created and posted successfully.`
+          : `Journal Voucher ${created.voucherNumber} created as DRAFT.`
+      );
+      submissionIdempotencyKeyRef.current = null;
       setIsCreateModalOpen(false);
       // Reset form
       setReference('');
@@ -241,6 +389,11 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleCreateVoucher = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitVoucher(false);
   };
 
   const handlePostJournal = async (journal: JournalEntryItem) => {
@@ -350,28 +503,16 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
           </p>
         </div>
 
-        <button
-          onClick={() => !currentUser?.isPreview && setIsCreateModalOpen(true)}
-          disabled={currentUser?.isPreview}
-          title={
-            currentUser?.isPreview
-              ? 'Saving is unavailable in Preview Mode: PostgreSQL is offline in sandbox'
-              : 'New Journal Voucher'
-          }
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold shadow-md transition ${
-            currentUser?.isPreview
-              ? 'bg-slate-900/60 text-slate-500 border border-slate-800 cursor-not-allowed opacity-75'
-              : 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer'
-          }`}
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Journal Voucher</span>
-          {currentUser?.isPreview && (
-            <span className="text-[9px] font-mono uppercase bg-amber-950/80 text-amber-300 px-1.5 py-0.5 rounded border border-amber-800/80 ml-1">
-              Disabled
-            </span>
-          )}
-        </button>
+        {canCreateAccounting && (
+          <button
+            onClick={handleOpenCreateModal}
+            title="New Journal Voucher"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold shadow-md transition bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Journal Voucher</span>
+          </button>
+        )}
       </div>
 
       {/* Preview Mode Notice */}
@@ -440,12 +581,43 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
-              placeholder="Search voucher or narration..."
+              placeholder="Search voucher, reference, or narration..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500 w-48 sm:w-56"
             />
           </div>
+
+          <select
+            aria-label="Filter by source module"
+            value={sourceModuleFilter}
+            onChange={(e) => setSourceModuleFilter(e.target.value as JournalSourceModule | 'ALL')}
+            className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="ALL">All Sources</option>
+            <option value="MANUAL">Manual</option>
+            <option value="CONTRA">Contra</option>
+            <option value="INVOICE">Invoice</option>
+            <option value="RECEIPT">Receipt</option>
+            <option value="PAYMENT_VOUCHER">Payment Voucher</option>
+            <option value="EXPENSE_CLAIM">Expense Claim</option>
+            <option value="PAYROLL">Payroll</option>
+          </select>
+
+          <select
+            aria-label="Filter by ledger"
+            value={ledgerFilter}
+            onChange={(e) => setLedgerFilter(e.target.value)}
+            className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[200px]"
+          >
+            <option value="">All Ledgers</option>
+            {ledgers.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.code ? `[${l.code}] ` : ''}
+                {l.name}
+              </option>
+            ))}
+          </select>
 
           <input
             type="date"
@@ -462,6 +634,21 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
             className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
             title="To Date"
           />
+          {(fromDate || toDate || search || ledgerFilter || sourceModuleFilter !== 'ALL') && (
+            <button
+              type="button"
+              onClick={() => {
+                setFromDate('');
+                setToDate('');
+                setSearch('');
+                setLedgerFilter('');
+                setSourceModuleFilter('ALL');
+              }}
+              className="text-[11px] text-slate-400 hover:text-slate-200 px-2 py-1 cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
         </div>
       </div>
 
@@ -495,10 +682,31 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                   </td>
                 </tr>
               ) : (
-                journals.map((j) => (
+                journals.map((j) => {
+                  const sourceModule = resolveJournalSourceModule(j);
+                  const isContraVoucher =
+                    sourceModule === 'CONTRA' || j.voucherNumber.startsWith('CV-');
+                  const canPostRow =
+                    j.status === 'DRAFT' && canApproveAccounting && !isContraVoucher;
+                  const isDirectlyReversible =
+                    j.isReversibleDirectly !== undefined
+                      ? j.isReversibleDirectly
+                      : sourceModule === 'MANUAL' && !j.reversalOfId;
+                  const canReverseRow =
+                    j.status === 'POSTED' &&
+                    canApproveAccounting &&
+                    !j.reversalOfId &&
+                    isDirectlyReversible;
+
+                  return (
                   <tr key={j.id} className="hover:bg-slate-800/40 transition">
                     <td className="py-3 px-4 font-mono font-medium text-slate-100">
-                      {j.voucherNumber}
+                      <div className="flex items-center gap-1.5">
+                        <span>{j.voucherNumber}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+                          {SOURCE_MODULE_LABELS[sourceModule]}
+                        </span>
+                      </div>
                       {j.reference && (
                         <div className="text-[10px] text-slate-400 font-sans">Ref: {j.reference}</div>
                       )}
@@ -528,7 +736,16 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                           View
                         </button>
 
-                        {j.status === 'DRAFT' && (
+                        <button
+                          onClick={() => setPrintingJournal(j)}
+                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer"
+                          title="Print Journal Voucher"
+                        >
+                          <Printer className="w-3.5 h-3.5 inline mr-1" />
+                          Print
+                        </button>
+
+                        {canPostRow && (
                           <button
                             onClick={() => handlePostJournal(j)}
                             disabled={actionLoadingId === j.id}
@@ -540,7 +757,7 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                           </button>
                         )}
 
-                        {j.status === 'POSTED' && (
+                        {canReverseRow && (
                           <button
                             onClick={() => {
                               setReversingJournal(j);
@@ -556,7 +773,8 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -578,7 +796,7 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                 </p>
               </div>
               <button
-                onClick={() => setIsCreateModalOpen(false)}
+                onClick={handleCloseCreateModal}
                 className="text-slate-400 hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -760,7 +978,9 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                     </div>
                     <div className="text-[11px] opacity-80">
                       {isBalanced
-                        ? 'Total debit matches total credit. Ready to save as draft.'
+                        ? canApproveAccounting
+                          ? 'Total debit matches total credit. Ready to save as draft or post immediately.'
+                          : 'Total debit matches total credit. Ready to save as draft.'
                         : `Difference: ${formatMoney(difference, baseCurrency, { decimals: 4 })}. Debit and Credit totals must be non-zero and equal.`}
                     </div>
                   </div>
@@ -771,7 +991,8 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
+                  onClick={handleCloseCreateModal}
+                  disabled={isSubmitting}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
                 >
                   Cancel
@@ -779,10 +1000,21 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                 <button
                   type="submit"
                   disabled={isSubmitting || !isBalanced}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer"
+                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 border border-indigo-700/60 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-200 rounded-xl text-xs font-semibold transition cursor-pointer"
                 >
                   {isSubmitting ? 'Saving Voucher...' : 'Save as Draft Voucher'}
                 </button>
+                {canApproveAccounting && (
+                  <button
+                    type="button"
+                    onClick={() => submitVoucher(true)}
+                    disabled={isSubmitting || !isBalanced}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isSubmitting ? 'Posting Voucher...' : 'Save & Post Immediately'}</span>
+                  </button>
+                )}
               </div>
             </form>
           </div>
@@ -863,6 +1095,18 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
             </div>
 
             <div className="text-[11px] text-slate-400 space-y-1 bg-slate-950/60 p-3 rounded-xl border border-slate-800">
+              <div>
+                Source:{' '}
+                <span className="text-slate-300 font-medium">
+                  {SOURCE_MODULE_LABELS[resolveJournalSourceModule(viewingJournal)]}
+                </span>
+                {viewingJournal.reference && (
+                  <>
+                    {' '}• Reference:{' '}
+                    <span className="text-slate-300 font-mono">{viewingJournal.reference}</span>
+                  </>
+                )}
+              </div>
               <div>Created by: <span className="text-slate-300 font-medium">{viewingJournal.createdByUserName || 'System'}</span></div>
               {viewingJournal.postedByUserName && (
                 <div title={viewingJournal.postedAt ? `UTC: ${formatUtcTimestamp(viewingJournal.postedAt)}` : undefined}>
@@ -876,9 +1120,29 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
                   {formatDateTimeInTimezone(viewingJournal.reversedAt, timezone, { includeSeconds: true, includeZoneAbbr: true })}
                 </div>
               )}
+              {viewingJournal.reversalOfVoucherNumber && (
+                <div className="text-amber-300">
+                  Reversal of:{' '}
+                  <span className="font-mono font-semibold">{viewingJournal.reversalOfVoucherNumber}</span>
+                </div>
+              )}
+              {viewingJournal.reversedByVoucherNumber && (
+                <div className="text-purple-300">
+                  Reversed by:{' '}
+                  <span className="font-mono font-semibold">{viewingJournal.reversedByVoucherNumber}</span>
+                </div>
+              )}
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPrintingJournal(viewingJournal)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold cursor-pointer transition"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Voucher</span>
+              </button>
               <button
                 onClick={() => setViewingJournal(null)}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
@@ -947,6 +1211,16 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({ currentU
             </form>
           </div>
         </div>
+      )}
+      {printingJournal && (
+        <Suspense fallback={null}>
+          <PrintableDocumentView
+            document={{ type: 'JOURNAL', data: printingJournal }}
+            companyProfile={companyProfile || null}
+            currentUser={currentUser}
+            onClose={() => setPrintingJournal(null)}
+          />
+        </Suspense>
       )}
     </div>
   );

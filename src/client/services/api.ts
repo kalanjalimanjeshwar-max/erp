@@ -24,6 +24,7 @@ import {
   AppAction,
   AuditLogData,
   AccountRootType,
+  JournalSourceModule,
   JournalStatus,
   AccountGroupItem,
   CreateAccountGroupRequest,
@@ -56,6 +57,7 @@ import {
   UpdateInvoiceRequest,
   IssueInvoiceRequest,
   CustomerReceiptItem,
+  ReceiptEligibleLedgersResponse,
   ReceiptStatus,
   CreateCustomerReceiptRequest,
   PaymentVoucherCategory,
@@ -616,6 +618,7 @@ export const api = {
     fromDate?: string;
     toDate?: string;
     ledgerId?: string;
+    sourceModule?: JournalSourceModule;
     search?: string;
   }) => {
     const searchParams = new URLSearchParams();
@@ -623,6 +626,7 @@ export const api = {
     if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
     if (params?.toDate) searchParams.append('toDate', params.toDate);
     if (params?.ledgerId) searchParams.append('ledgerId', params.ledgerId);
+    if (params?.sourceModule) searchParams.append('sourceModule', params.sourceModule);
     if (params?.search) searchParams.append('search', params.search);
     const qs = searchParams.toString();
     return request<JournalEntryItem[]>(`/api/accounting/journals${qs ? `?${qs}` : ''}`);
@@ -858,6 +862,8 @@ export const api = {
     }),
 
   // Customer Receipts
+  getReceiptEligibleLedgers: () =>
+    request<ReceiptEligibleLedgersResponse>('/api/receipts/eligible-ledgers'),
   getReceipts: (params?: {
     customerId?: string;
     status?: ReceiptStatus;

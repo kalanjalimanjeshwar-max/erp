@@ -2,6 +2,7 @@ import { prisma } from '../db/client.js';
 import {
   AccountRootType,
   AuthUser,
+  JournalSourceModule,
   JournalStatus,
   JournalEntryItem,
   CreateJournalEntryRequest,
@@ -396,6 +397,276 @@ export class JournalService {
     return seq.formattedNumber;
   }
 
+  private static readonly JOURNAL_SOURCE_INCLUDE = {
+    invoices: { select: { id: true }, take: 1 },
+    receipts: { select: { id: true }, take: 1 },
+    payslips: { select: { id: true }, take: 1 },
+    expenseClaims: { select: { id: true }, take: 1 },
+    expensePaymentClaims: { select: { id: true }, take: 1 },
+    paymentVouchers: { select: { id: true }, take: 1 },
+    paymentVoucherReversals: { select: { id: true }, take: 1 },
+  };
+
+  /**
+   * Derives authoritative journal origin matching reverseJournal() subledger protection rules.
+   */
+  static deriveSourceModule(j: {
+    voucherNumber?: string | null;
+    idempotencyKey?: string | null;
+    invoices?: Array<{ id: string }>;
+    receipts?: Array<{ id: string }>;
+    payslips?: Array<{ id: string }>;
+    expenseClaims?: Array<{ id: string }>;
+    expensePaymentClaims?: Array<{ id: string }>;
+    paymentVouchers?: Array<{ id: string }>;
+    paymentVoucherReversals?: Array<{ id: string }>;
+  }): JournalSourceModule {
+    if (typeof j.voucherNumber === 'string' && j.voucherNumber.startsWith('CV-')) {
+      return 'CONTRA';
+    }
+    const idemKey = typeof j.idempotencyKey === 'string' ? j.idempotencyKey : '';
+    if (
+      (Array.isArray(j.paymentVouchers) && j.paymentVouchers.length > 0) ||
+      (Array.isArray(j.paymentVoucherReversals) && j.paymentVoucherReversals.length > 0) ||
+      idemKey.startsWith('PV_POST:')
+    ) {
+      return 'PAYMENT_VOUCHER';
+    }
+    if (
+      (Array.isArray(j.expenseClaims) && j.expenseClaims.length > 0) ||
+      (Array.isArray(j.expensePaymentClaims) && j.expensePaymentClaims.length > 0) ||
+      idemKey.startsWith('EXPENSE_AP:') ||
+      idemKey.startsWith('EXPENSE_PAY:')
+    ) {
+      return 'EXPENSE_CLAIM';
+    }
+    if (
+      (Array.isArray(j.invoices) && j.invoices.length > 0) ||
+      idemKey.startsWith('INVOICE_ISSUE:')
+    ) {
+      return 'INVOICE';
+    }
+    if (
+      (Array.isArray(j.receipts) && j.receipts.length > 0) ||
+      idemKey.startsWith('RECEIPT:') ||
+      idemKey.startsWith('RECEIPT_ID:')
+    ) {
+      return 'RECEIPT';
+    }
+    if (
+      (Array.isArray(j.payslips) && j.payslips.length > 0) ||
+      idemKey.startsWith('PAYROLL-')
+    ) {
+      return 'PAYROLL';
+    }
+    return 'MANUAL';
+  }
+
+  /**
+   * Builds a SQL NULL-safe Prisma filter clause for JournalEntry.sourceModule.
+   */
+  private static buildSourceModuleWhereClause(sourceModule: JournalSourceModule): Record<string, any> {
+    switch (sourceModule) {
+      case 'CONTRA':
+        return { voucherNumber: { startsWith: 'CV-' } };
+      case 'PAYMENT_VOUCHER':
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            {
+              OR: [
+                { paymentVouchers: { some: {} } },
+                { paymentVoucherReversals: { some: {} } },
+                { idempotencyKey: { startsWith: 'PV_POST:' } },
+              ],
+            },
+          ],
+        };
+      case 'EXPENSE_CLAIM':
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            {
+              OR: [
+                { expenseClaims: { some: {} } },
+                { expensePaymentClaims: { some: {} } },
+                { idempotencyKey: { startsWith: 'EXPENSE_AP:' } },
+                { idempotencyKey: { startsWith: 'EXPENSE_PAY:' } },
+              ],
+            },
+          ],
+        };
+      case 'INVOICE':
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            {
+              OR: [
+                { invoices: { some: {} } },
+                { idempotencyKey: { startsWith: 'INVOICE_ISSUE:' } },
+              ],
+            },
+          ],
+        };
+      case 'RECEIPT':
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            {
+              OR: [
+                { receipts: { some: {} } },
+                { idempotencyKey: { startsWith: 'RECEIPT:' } },
+                { idempotencyKey: { startsWith: 'RECEIPT_ID:' } },
+              ],
+            },
+          ],
+        };
+      case 'PAYROLL':
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            {
+              OR: [
+                { payslips: { some: {} } },
+                { idempotencyKey: { startsWith: 'PAYROLL-' } },
+              ],
+            },
+          ],
+        };
+      case 'MANUAL':
+      default:
+        return {
+          AND: [
+            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            { expenseClaims: { none: {} } },
+            { expensePaymentClaims: { none: {} } },
+            { invoices: { none: {} } },
+            { receipts: { none: {} } },
+            { payslips: { none: {} } },
+            {
+              OR: [
+                { idempotencyKey: null },
+                {
+                  AND: [
+                    { NOT: { idempotencyKey: { startsWith: 'PV_POST:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'EXPENSE_AP:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'EXPENSE_PAY:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'INVOICE_ISSUE:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'RECEIPT:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'RECEIPT_ID:' } } },
+                    { NOT: { idempotencyKey: { startsWith: 'PAYROLL-' } } },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+    }
+  }
+
+  /**
+   * Resolves tenant-scoped original/reversal voucher numbers for Journal entries.
+   */
+  private static async hydrateJournalLineageMaps(
+    companyId: string,
+    entries: Array<{ id: string; status: string; reversalOfId?: string | null }>,
+    client: any = prisma
+  ): Promise<{
+    reversalOfVoucherById: Map<string, string>;
+    reversedByVoucherByOriginalId: Map<string, string>;
+  }> {
+    const reversalOfVoucherById = new Map<string, string>();
+    const reversedByVoucherByOriginalId = new Map<string, string>();
+
+    if (!entries.length || typeof client?.journalEntry?.findMany !== 'function') {
+      return { reversalOfVoucherById, reversedByVoucherByOriginalId };
+    }
+
+    const originalIds = Array.from(
+      new Set(entries.map((e) => e.reversalOfId).filter((id): id is string => Boolean(id)))
+    );
+    const reversedEntryIds = Array.from(
+      new Set(entries.filter((e) => e.status === 'REVERSED').map((e) => e.id))
+    );
+
+    const [originals, reversals] = await Promise.all([
+      originalIds.length > 0
+        ? client.journalEntry.findMany({
+            where: { companyId, id: { in: originalIds } },
+            select: { id: true, voucherNumber: true },
+          })
+        : Promise.resolve([]),
+      reversedEntryIds.length > 0
+        ? client.journalEntry.findMany({
+            where: { companyId, reversalOfId: { in: reversedEntryIds } },
+            select: { reversalOfId: true, voucherNumber: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    for (const orig of originals || []) {
+      if (orig?.id && orig?.voucherNumber) {
+        reversalOfVoucherById.set(orig.id, orig.voucherNumber);
+      }
+    }
+    for (const rev of reversals || []) {
+      if (rev?.reversalOfId && rev?.voucherNumber) {
+        reversedByVoucherByOriginalId.set(rev.reversalOfId, rev.voucherNumber);
+      }
+    }
+
+    return { reversalOfVoucherById, reversedByVoucherByOriginalId };
+  }
+
+  private static mapJournalEntryItem(
+    j: any,
+    lineage?: {
+      reversalOfVoucherNumber?: string | null;
+      reversedByVoucherNumber?: string | null;
+    }
+  ): JournalEntryItem {
+    const sourceModule = this.deriveSourceModule(j);
+    const isReversibleDirectly =
+      j.status === 'POSTED' && !j.reversalOfId && sourceModule === 'MANUAL';
+
+    return {
+      id: j.id,
+      companyId: j.companyId,
+      voucherNumber: j.voucherNumber,
+      idempotencyKey: j.idempotencyKey,
+      entryDate: j.entryDate.toISOString().split('T')[0],
+      fiscalPeriodId: j.fiscalPeriodId,
+      narration: j.narration,
+      reference: j.reference,
+      status: j.status,
+      totalDebit: AccountingMath.format(j.totalDebit),
+      totalCredit: AccountingMath.format(j.totalCredit),
+      postedAt: j.postedAt ? j.postedAt.toISOString() : null,
+      postedByUserName: j.postedByUser?.fullName || null,
+      reversedAt: j.reversedAt ? j.reversedAt.toISOString() : null,
+      reversedByUserName: j.reversedByUser?.fullName || null,
+      reversalOfId: j.reversalOfId,
+      reversalOfVoucherNumber: lineage?.reversalOfVoucherNumber ?? null,
+      reversedByVoucherNumber: lineage?.reversedByVoucherNumber ?? null,
+      sourceModule,
+      isReversibleDirectly,
+      createdByUserName: j.createdByUser?.fullName,
+      createdAt: j.createdAt.toISOString(),
+      lines: j.lines.map((l: any) => ({
+        id: l.id,
+        ledgerId: l.ledgerId,
+        ledgerCode: l.ledger.code,
+        ledgerName: l.ledger.name,
+        lineNumber: l.lineNumber,
+        debit: AccountingMath.format(l.debit),
+        credit: AccountingMath.format(l.credit),
+        description: l.description,
+      })),
+    };
+  }
+
   /**
    * Lists journal entries for the company with filtering
    */
@@ -406,16 +677,12 @@ export class JournalService {
       fromDate?: string;
       toDate?: string;
       ledgerId?: string;
+      sourceModule?: JournalSourceModule;
       search?: string;
     }
   ): Promise<JournalEntryItem[]> {
-    const where: {
-      companyId: string;
-      status?: JournalStatus;
-      entryDate?: { gte?: Date; lt?: Date };
-      lines?: { some: { ledgerId: string } };
-      OR?: Array<{ voucherNumber?: { contains: string; mode: 'insensitive' }; narration?: { contains: string; mode: 'insensitive' } }>;
-    } = { companyId };
+    const where: Record<string, any> = { companyId };
+    const andClauses: Array<Record<string, any>> = [];
 
     if (filters?.status) where.status = filters.status;
 
@@ -438,12 +705,25 @@ export class JournalService {
       where.lines = { some: { ledgerId: filters.ledgerId } };
     }
 
+    if (filters?.sourceModule) {
+      andClauses.push(this.buildSourceModuleWhereClause(filters.sourceModule));
+    }
+
     if (filters?.search && filters.search.trim()) {
       const term = filters.search.trim();
-      where.OR = [
-        { voucherNumber: { contains: term, mode: 'insensitive' } },
-        { narration: { contains: term, mode: 'insensitive' } },
-      ];
+      andClauses.push({
+        OR: [
+          { voucherNumber: { contains: term, mode: 'insensitive' } },
+          { narration: { contains: term, mode: 'insensitive' } },
+          { reference: { contains: term, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    if (andClauses.length === 1 && !filters?.sourceModule && andClauses[0].OR) {
+      where.OR = andClauses[0].OR;
+    } else if (andClauses.length > 0) {
+      where.AND = andClauses;
     }
 
     const entries = await prisma.journalEntry.findMany({
@@ -453,6 +733,7 @@ export class JournalService {
         createdByUser: { select: { fullName: true } },
         postedByUser: { select: { fullName: true } },
         reversedByUser: { select: { fullName: true } },
+        ...this.JOURNAL_SOURCE_INCLUDE,
         lines: {
           include: { ledger: { select: { code: true, name: true } } },
           orderBy: { lineNumber: 'asc' },
@@ -460,36 +741,16 @@ export class JournalService {
       },
     });
 
-    return entries.map((j) => ({
-      id: j.id,
-      companyId: j.companyId,
-      voucherNumber: j.voucherNumber,
-      idempotencyKey: j.idempotencyKey,
-      entryDate: j.entryDate.toISOString().split('T')[0],
-      fiscalPeriodId: j.fiscalPeriodId,
-      narration: j.narration,
-      reference: j.reference,
-      status: j.status,
-      totalDebit: AccountingMath.format(j.totalDebit),
-      totalCredit: AccountingMath.format(j.totalCredit),
-      postedAt: j.postedAt ? j.postedAt.toISOString() : null,
-      postedByUserName: j.postedByUser?.fullName || null,
-      reversedAt: j.reversedAt ? j.reversedAt.toISOString() : null,
-      reversedByUserName: j.reversedByUser?.fullName || null,
-      reversalOfId: j.reversalOfId,
-      createdByUserName: j.createdByUser?.fullName,
-      createdAt: j.createdAt.toISOString(),
-      lines: j.lines.map((l) => ({
-        id: l.id,
-        ledgerId: l.ledgerId,
-        ledgerCode: l.ledger.code,
-        ledgerName: l.ledger.name,
-        lineNumber: l.lineNumber,
-        debit: AccountingMath.format(l.debit),
-        credit: AccountingMath.format(l.credit),
-        description: l.description,
-      })),
-    }));
+    const lineageMaps = await this.hydrateJournalLineageMaps(companyId, entries, prisma);
+
+    return entries.map((j) =>
+      this.mapJournalEntryItem(j, {
+        reversalOfVoucherNumber: j.reversalOfId
+          ? lineageMaps.reversalOfVoucherById.get(j.reversalOfId) ?? null
+          : null,
+        reversedByVoucherNumber: lineageMaps.reversedByVoucherByOriginalId.get(j.id) ?? null,
+      })
+    );
   }
 
   /**
@@ -503,6 +764,7 @@ export class JournalService {
         createdByUser: { select: { fullName: true } },
         postedByUser: { select: { fullName: true } },
         reversedByUser: { select: { fullName: true } },
+        ...this.JOURNAL_SOURCE_INCLUDE,
         lines: {
           include: { ledger: { select: { code: true, name: true } } },
           orderBy: { lineNumber: 'asc' },
@@ -516,36 +778,14 @@ export class JournalService {
       throw err;
     }
 
-    return {
-      id: j.id,
-      companyId: j.companyId,
-      voucherNumber: j.voucherNumber,
-      idempotencyKey: j.idempotencyKey,
-      entryDate: j.entryDate.toISOString().split('T')[0],
-      fiscalPeriodId: j.fiscalPeriodId,
-      narration: j.narration,
-      reference: j.reference,
-      status: j.status,
-      totalDebit: AccountingMath.format(j.totalDebit),
-      totalCredit: AccountingMath.format(j.totalCredit),
-      postedAt: j.postedAt ? j.postedAt.toISOString() : null,
-      postedByUserName: j.postedByUser?.fullName || null,
-      reversedAt: j.reversedAt ? j.reversedAt.toISOString() : null,
-      reversedByUserName: j.reversedByUser?.fullName || null,
-      reversalOfId: j.reversalOfId,
-      createdByUserName: j.createdByUser?.fullName,
-      createdAt: j.createdAt.toISOString(),
-      lines: j.lines.map((l) => ({
-        id: l.id,
-        ledgerId: l.ledgerId,
-        ledgerCode: l.ledger.code,
-        ledgerName: l.ledger.name,
-        lineNumber: l.lineNumber,
-        debit: AccountingMath.format(l.debit),
-        credit: AccountingMath.format(l.credit),
-        description: l.description,
-      })),
-    };
+    const lineageMaps = await this.hydrateJournalLineageMaps(companyId, [j], client);
+
+    return this.mapJournalEntryItem(j, {
+      reversalOfVoucherNumber: j.reversalOfId
+        ? lineageMaps.reversalOfVoucherById.get(j.reversalOfId) ?? null
+        : null,
+      reversedByVoucherNumber: lineageMaps.reversedByVoucherByOriginalId.get(j.id) ?? null,
+    });
   }
 
   /**

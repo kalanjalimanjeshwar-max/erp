@@ -43,8 +43,9 @@ jobs:
         run: npm run build
 
   postgres-integration:
-    name: PostgreSQL 16 Integration Tests (Batch 5B & Payment Vouchers)
+    name: PostgreSQL 16 Integration Tests (Batch 5B, Phase 1/2 & Batch 6)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -82,7 +83,7 @@ jobs:
           DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
         run: npx prisma migrate deploy
 
-      - name: Run Batch 5B and Phase 2 Payment Voucher PostgreSQL 16 integration tests
+      - name: Run PostgreSQL 16 accounting & concurrency integration test suites
         env:
           # DATABASE_URL intentionally omitted; run-integration-tests.mjs enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
           TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
@@ -90,4 +91,8 @@ jobs:
           node scripts/run-integration-tests.mjs
           tests/integration/batch5b-employee-ledger-pg.test.ts
           tests/integration/phase2-payment-voucher-concurrency.test.ts
+          tests/integration/phase1-accounting-atomicity.test.ts
+          tests/integration/phase1-critical-remediation-concurrency.test.ts
+          tests/integration/accounting-reversals-and-dates.test.ts
+          tests/integration/batch6-receipt-contra-journal-pg.test.ts
 

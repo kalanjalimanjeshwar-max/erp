@@ -25,6 +25,7 @@ import {
   CustomerItem,
   InvoiceItem,
   AccountLedgerItem,
+  ContraEligibleLedgerItem,
   AuthUser,
   CompanyProfile,
   CompanyBankAccountItem,
@@ -121,12 +122,27 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 }) => {
   const [receipts, setReceipts] = useState<CustomerReceiptItem[]>([]);
   const [customers, setCustomers] = useState<CustomerItem[]>([]);
-  const [ledgers, setLedgers] = useState<AccountLedgerItem[]>([]);
+  const [eligibleReceivingLedgers, setEligibleReceivingLedgers] = useState<ContraEligibleLedgerItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  const isPreview = Boolean(currentUser?.isPreview);
+  const canCreateReceipt = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.RECEIPT?.CREATE === true ||
+      (currentUser?.effectivePermissions === undefined && currentUser?.role !== 'EMPLOYEE')
+  );
+  const canApproveReceipt = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.RECEIPT?.APPROVE === true ||
+      (currentUser?.effectivePermissions === undefined && currentUser?.role === 'ADMIN')
+  );
+
   // Filters
+  const [customerFilter, setCustomerFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<ReceiptStatus | 'ALL'>('ALL');
   const [search, setSearch] = useState('');
   const [fromDate, setFromDate] = useState('');
@@ -163,6 +179,9 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const [receivingLedgerId, setReceivingLedgerId] = useState('');
   const [receivableLedgerId, setReceivableLedgerId] = useState('');
   const [notes, setNotes] = useState('');
+
+  // Stable per-submission client idempotency key (retained on transient retries, cleared on success/reset)
+  const submissionIdempotencyKeyRef = useRef<string | null>(null);
 
   // Unpaid invoices for selected customer
   const [customerInvoices, setCustomerInvoices] = useState<InvoiceAllocationRow[]>([]);
@@ -230,38 +249,75 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     [currentUser?.isPreview]
   );
 
+  const generateSubmissionIdempotencyKey = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `rct-${crypto.randomUUID()}`;
+    }
+    return `rct-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  };
+
   const loadData = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
 
     if (currentUser?.isPreview) {
-      const rctList = previewStore.getReceipts({
+      let rctList = previewStore.getReceipts({
         status: statusFilter === 'ALL' ? undefined : statusFilter,
         search: search.trim() || undefined,
         fromDate: fromDate || undefined,
         toDate: toDate || undefined,
       });
+      if (customerFilter) {
+        rctList = rctList.filter((r) => r.customerId === customerFilter);
+      }
       const custList = previewStore.getCustomers({ isActive: true });
       const ledgerList = previewStore.getAccountLedgers({ isActive: true });
+      const previewEligible: ContraEligibleLedgerItem[] = ledgerList
+        .filter((l: AccountLedgerItem) => {
+          if (!l.isActive || l.rootType !== 'ASSET' || l.paymentClassification != null) return false;
+          const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
+          if (
+            /\b(receivables?|debtors?|inventories|inventory|stocks?|prepaids?|advances?|security\s*deposits?|deposits?|equipment|machinery|buildings?|furniture|vehicles?|asset\s*clearing|fixed\s*assets?|clearing|suspense|intangibles?|investments?|loans?|tax(?:es)?|tds|gst|vat)\b/i.test(
+              text
+            )
+          ) {
+            return false;
+          }
+          return /\b(cash|vault|till|drawer|petty|bank|checking|savings|current account|treasury)\b/i.test(
+            text
+          );
+        })
+        .map((l: AccountLedgerItem) => ({
+          id: l.id,
+          code: l.code ?? null,
+          name: l.name,
+          groupId: l.groupId,
+          groupName: l.groupName || 'Assets',
+          rootType: l.rootType,
+          category: /\b(cash|vault|till|drawer|petty)\b/i.test(`${l.name} ${l.groupName || ''}`)
+            ? 'CASH'
+            : 'BANK',
+        }));
 
       setReceipts(rctList);
       setCustomers(custList);
-      setLedgers(ledgerList);
+      setEligibleReceivingLedgers(previewEligible);
       setIsLoading(false);
       return;
     }
 
     try {
       const canFetchBank = currentUser?.role !== 'EMPLOYEE';
-      const [rctList, custList, ledgerList, bankList] = await Promise.all([
+      const [rctList, custList, eligibleRes, bankList] = await Promise.all([
         api.getReceipts({
+          customerId: customerFilter || undefined,
           status: statusFilter === 'ALL' ? undefined : statusFilter,
           search: search.trim() || undefined,
           fromDate: fromDate || undefined,
           toDate: toDate || undefined,
         }),
         api.getCustomers({ isActive: true }),
-        api.getLedgers(),
+        api.getReceiptEligibleLedgers(),
         canFetchBank
           ? api.getCompanyBankAccounts(true).catch(() => [] as CompanyBankAccountItem[])
           : Promise.resolve([] as CompanyBankAccountItem[]),
@@ -269,7 +325,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 
       setReceipts(rctList);
       setCustomers(custList);
-      setLedgers(ledgerList);
+      setEligibleReceivingLedgers(eligibleRes.ledgers || []);
       setDefaultBankAccount(bankList.find((b) => b.isDefault) || bankList[0] || null);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -280,7 +336,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [currentUser?.isPreview, currentUser?.role, statusFilter, search, fromDate, toDate]);
+  }, [currentUser?.isPreview, currentUser?.role, customerFilter, statusFilter, search, fromDate, toDate]);
 
   useEffect(() => {
     loadData();
@@ -508,6 +564,10 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           amount: parseFloat(inv.amountToAllocate).toFixed(4),
         }));
 
+      if (!submissionIdempotencyKeyRef.current) {
+        submissionIdempotencyKeyRef.current = generateSubmissionIdempotencyKey();
+      }
+
       const payload: CreateCustomerReceiptRequest = {
         receiptDate,
         customerId: selectedCustomerId,
@@ -517,6 +577,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         receivingLedgerId,
         receivableLedgerId: receivableLedgerId || undefined,
         notes: notes.trim() || null,
+        idempotencyKey: submissionIdempotencyKeyRef.current,
         allocations: activeAllocations,
       };
 
@@ -551,6 +612,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 
   const closeCreateModal = () => {
     invoiceFetchSeqRef.current += 1;
+    submissionIdempotencyKeyRef.current = null;
     setIsLoadingInvoices(false);
     setInvoicesError(null);
     setModalFeedback(null);
@@ -560,6 +622,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 
   const resetCreateForm = () => {
     invoiceFetchSeqRef.current += 1;
+    submissionIdempotencyKeyRef.current = null;
     setSelectedCustomerId('');
     setReceiptDate(new Date().toISOString().split('T')[0]);
     setAmount('');
@@ -633,16 +696,6 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     }
   };
 
-  // Auto-find bank/cash ledgers
-  const bankAndCashLedgers = ledgers.filter(
-    (l) =>
-      l.rootType === 'ASSET' &&
-      (l.name.toLowerCase().includes('bank') ||
-        l.name.toLowerCase().includes('cash') ||
-        l.name.toLowerCase().includes('checking') ||
-        l.name.toLowerCase().includes('operating'))
-  );
-
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) || null;
 
   return (
@@ -659,20 +712,21 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={() => {
-            resetCreateForm();
-            // Pre-select first bank/cash ledger
-            if (bankAndCashLedgers.length > 0) {
-              setReceivingLedgerId(bankAndCashLedgers[0].id);
-            }
-            setIsCreateModalOpen(true);
-          }}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Record Receipt
-        </button>
+        {canCreateReceipt && (
+          <button
+            onClick={() => {
+              resetCreateForm();
+              if (eligibleReceivingLedgers.length > 0) {
+                setReceivingLedgerId(eligibleReceivingLedgers[0].id);
+              }
+              setIsCreateModalOpen(true);
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Record Receipt
+          </button>
+        )}
       </div>
 
       {currentUser?.isPreview && (
@@ -723,6 +777,26 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
               onChange={(e) => setSearch(e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-9 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
             />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-400">
+              Customer:
+            </span>
+            <select
+              id="receipt-customer-filter"
+              aria-label="Filter by customer"
+              value={customerFilter}
+              onChange={(e) => setCustomerFilter(e.target.value)}
+              className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 max-w-[200px]"
+            >
+              <option value="">All Customers</option>
+              {customers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="flex items-center gap-2">
@@ -786,77 +860,92 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                   <th className="py-3 px-4">Method / Ref</th>
                   <th className="py-3 px-4 text-right">Amount</th>
                   <th className="py-3 px-4 text-right">Allocated</th>
+                  <th className="py-3 px-4 text-right">Unallocated</th>
                   <th className="py-3 px-4 text-center">Status</th>
                   <th className="py-3 px-4 text-center">Journal</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {receipts.map((rct) => (
-                  <tr key={rct.id} className="hover:bg-slate-800/40 transition">
-                    <td className="py-3 px-4 font-mono font-semibold text-emerald-300">
-                      {rct.receiptNumber}
-                    </td>
-                    <td className="py-3 px-4 text-slate-400">{rct.receiptDate}</td>
-                    <td className="py-3 px-4 font-medium text-slate-200">{rct.customerName}</td>
-                    <td className="py-3 px-4">
-                      <div className="text-slate-300 capitalize">
-                        {formatPaymentMethodLabel(rct.paymentMethod).toLowerCase()}
-                      </div>
-                      {rct.referenceNumber && (
-                        <div className="text-[10px] text-slate-500 font-mono">
-                          Ref: {rct.referenceNumber}
+                {receipts.map((rct) => {
+                  const unallocNum = parseFloat(rct.unallocatedAmount) || 0;
+                  return (
+                    <tr key={rct.id} className="hover:bg-slate-800/40 transition">
+                      <td className="py-3 px-4 font-mono font-semibold text-emerald-300">
+                        {rct.receiptNumber}
+                      </td>
+                      <td className="py-3 px-4 text-slate-400">{rct.receiptDate}</td>
+                      <td className="py-3 px-4 font-medium text-slate-200">{rct.customerName}</td>
+                      <td className="py-3 px-4">
+                        <div className="text-slate-300 capitalize">
+                          {formatPaymentMethodLabel(rct.paymentMethod).toLowerCase()}
                         </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-400 tabular-nums">
-                      {formatMoney(rct.amount, rct.currency || baseCurrency, { decimals: roundingPrecision })}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums">
-                      {formatMoney(rct.allocatedTotal, rct.currency || baseCurrency, { decimals: roundingPrecision })}
-                    </td>
-                    <td className="py-3 px-4 text-center">{getStatusBadge(rct.status)}</td>
-                    <td className="py-3 px-4 text-center">
-                      {rct.journalVoucherNumber ? (
-                        <button
-                          onClick={() => onViewJournal && onViewJournal(rct.journalVoucherNumber!)}
-                          className="font-mono text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        {rct.referenceNumber && (
+                          <div className="text-[10px] text-slate-500 font-mono">
+                            Ref: {rct.referenceNumber}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-400 tabular-nums">
+                        {formatMoney(rct.amount, rct.currency || baseCurrency, { decimals: roundingPrecision })}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums">
+                        {formatMoney(rct.allocatedTotal, rct.currency || baseCurrency, { decimals: roundingPrecision })}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        <span
+                          className={
+                            unallocNum > 0
+                              ? 'text-amber-300 font-semibold'
+                              : 'text-slate-500'
+                          }
                         >
-                          <BookOpen className="w-3 h-3" />
-                          {rct.journalVoucherNumber}
-                        </button>
-                      ) : (
-                        <span className="text-slate-600 text-[10px]">—</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        onClick={() => {
-                          void handleOpenReceiptPrint(rct.id);
-                        }}
-                        disabled={loadingPrintReceiptId !== null}
-                        aria-busy={loadingPrintReceiptId === rct.id ? true : undefined}
-                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer disabled:opacity-50 disabled:cursor-wait"
-                        title="View / Print Voucher"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
-
-                      {rct.status === 'POSTED' && (
+                          {formatMoney(rct.unallocatedAmount, rct.currency || baseCurrency, { decimals: roundingPrecision })}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-center">{getStatusBadge(rct.status)}</td>
+                      <td className="py-3 px-4 text-center">
+                        {rct.journalVoucherNumber ? (
+                          <button
+                            onClick={() => onViewJournal && onViewJournal(rct.journalVoucherNumber!)}
+                            className="font-mono text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            {rct.journalVoucherNumber}
+                          </button>
+                        ) : (
+                          <span className="text-slate-600 text-[10px]">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
                         <button
                           onClick={() => {
-                            setVoidModalReceipt(rct);
-                            setVoidReason('');
+                            void handleOpenReceiptPrint(rct.id);
                           }}
-                          className="p-1 hover:bg-slate-800 rounded text-rose-400 hover:text-rose-300 transition cursor-pointer"
-                          title="Void Receipt & Reverse Accounting"
+                          disabled={loadingPrintReceiptId !== null}
+                          aria-busy={loadingPrintReceiptId === rct.id ? true : undefined}
+                          className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+                          title="View / Print Voucher"
                         >
-                          <Ban className="w-4 h-4" />
+                          <Eye className="w-4 h-4" />
                         </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+
+                        {rct.status === 'POSTED' && canApproveReceipt && (
+                          <button
+                            onClick={() => {
+                              setVoidModalReceipt(rct);
+                              setVoidReason('');
+                            }}
+                            className="p-1 hover:bg-slate-800 rounded text-rose-400 hover:text-rose-300 transition cursor-pointer"
+                            title="Void Receipt & Reverse Accounting"
+                          >
+                            <Ban className="w-4 h-4" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1029,14 +1118,13 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                     onChange={(e) => setReceivingLedgerId(e.target.value)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
-                    <option value="">-- Choose Account --</option>
-                    {ledgers
-                      .filter((l) => l.rootType === 'ASSET')
-                      .map((l) => (
-                        <option key={l.id} value={l.id}>
-                          {l.name}
-                        </option>
-                      ))}
+                    <option value="">-- Choose Cash / Mapped Bank Account --</option>
+                    {eligibleReceivingLedgers.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.code ? `[${l.code}] ` : ''}
+                        {l.name} ({l.category === 'BANK' ? (l.bankName || 'Bank') : 'Cash'})
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>

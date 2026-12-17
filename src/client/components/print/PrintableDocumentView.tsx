@@ -20,12 +20,14 @@ import {
   CompanyBankAccountItem,
   CompanyBankDetailsConfig,
   CompanyProfile,
+  ContraEntryItem,
   CustomerReceiptItem,
   DocumentCopyLabel,
   DocumentLanguage,
   DocumentPrintLayoutConfig,
   DocumentPrintType,
   InvoiceItem,
+  JournalEntryItem,
   PageOrientation,
   PaperSize,
   QuotationItem,
@@ -82,7 +84,18 @@ import { previewStore } from '../../services/previewStore.ts';
 export type PrintableDocumentPayload =
   | { type: 'QUOTATION'; data: QuotationItem }
   | { type: 'INVOICE'; data: InvoiceItem }
+  | { type: 'RECEIPT'; data: CustomerReceiptItem }
+  | { type: 'CONTRA'; data: ContraEntryItem }
+  | { type: 'JOURNAL'; data: JournalEntryItem };
+
+type PrintableCommercialDocumentPayload =
+  | { type: 'QUOTATION'; data: QuotationItem }
+  | { type: 'INVOICE'; data: InvoiceItem }
   | { type: 'RECEIPT'; data: CustomerReceiptItem };
+
+type PrintableAccountingVoucherPayload =
+  | { type: 'CONTRA'; data: ContraEntryItem }
+  | { type: 'JOURNAL'; data: JournalEntryItem };
 
 /**
  * Stable identity key used to reset per-document preview/export overrides
@@ -226,7 +239,437 @@ const BilingualText: React.FC<{
   );
 };
 
-export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = ({
+const PrintableAccountingVoucherView: React.FC<{
+  document: PrintableAccountingVoucherPayload;
+  companyProfile?: CompanyProfile | null;
+  embedded?: boolean;
+  onClose?: () => void;
+}> = ({ document, companyProfile, embedded = false, onClose }) => {
+  const isContra = document.type === 'CONTRA';
+  const entry = document.data;
+  const currencyCode = normalizeCurrencyCode(companyProfile?.currency);
+  const roundingPrecision = companyProfile?.roundingPrecision ?? 2;
+  const timezone = getEffectiveTimeZone(companyProfile?.timezone);
+  const printedAtLabel = formatDateTimeInTimezone(new Date(), timezone, {
+    includeSeconds: false,
+    includeZoneAbbr: true,
+  });
+
+  const companyName = companyProfile?.name || 'CoreERP';
+  const companyLegalName =
+    companyProfile?.legalName && companyProfile.legalName !== companyName
+      ? companyProfile.legalName
+      : null;
+  const addressLines = companyProfile ? formatCompanyAddressLines(companyProfile) : [];
+  const contactParts = companyProfile ? resolveCompanyContactParts(companyProfile) : [];
+  const taxId = companyProfile ? resolveCompanyTaxId(companyProfile) : null;
+  const logoUrl = companyProfile?.logoUrl || null;
+
+  const voucherTitle = isContra ? 'CONTRA VOUCHER' : 'JOURNAL VOUCHER';
+  const totalDebit = document.type === 'CONTRA' ? document.data.amount : document.data.totalDebit;
+  const totalCredit = document.type === 'CONTRA' ? document.data.amount : document.data.totalCredit;
+  const isReversalEntry = Boolean(entry.reversalOfId);
+  const isReversedEntry = entry.status === 'REVERSED';
+  const isDraftEntry = entry.status === 'DRAFT';
+
+  const statusBannerText = isDraftEntry
+    ? 'DRAFT VOUCHER — NOT POSTED TO GENERAL LEDGER'
+    : isReversedEntry
+    ? `REVERSED VOUCHER${
+        entry.reversedByVoucherNumber ? ` — REVERSED BY ${entry.reversedByVoucherNumber}` : ''
+      }`
+    : isReversalEntry
+    ? `REVERSAL VOUCHER${
+        entry.reversalOfVoucherNumber ? ` — REVERSES ${entry.reversalOfVoucherNumber}` : ''
+      }`
+    : null;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.document?.body) return;
+    const body = window.document.body;
+    body.classList.add('coreerp-has-print-portal');
+    if (!embedded) {
+      body.classList.add('coreerp-has-print-modal');
+    }
+    return () => {
+      window.setTimeout(() => {
+        if (!window.document?.body) return;
+        const anyPortals = window.document.body.querySelectorAll('.coreerp-print-portal').length > 0;
+        const anyModals =
+          window.document.body.querySelectorAll('.coreerp-print-portal--modal').length > 0;
+        if (!anyPortals) body.classList.remove('coreerp-has-print-portal');
+        if (!anyModals) body.classList.remove('coreerp-has-print-modal');
+      }, 0);
+    };
+  }, [embedded]);
+
+  const renderVoucherSheet = (forPrint: boolean) => (
+    <div
+      data-testid={
+        forPrint
+          ? `printable-${document.type.toLowerCase()}-sheet-print`
+          : `printable-${document.type.toLowerCase()}-sheet`
+      }
+      className={`bg-white text-slate-900 mx-auto ${
+        forPrint ? 'w-full p-2' : 'w-full max-w-[210mm] rounded-lg shadow-xl p-8 border border-slate-200'
+      }`}
+      style={{ fontFamily: `'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif` }}
+    >
+      {/* Status Banner for Draft / Reversed / Reversal */}
+      {statusBannerText && (
+        <div
+          className={`mb-4 px-3.5 py-2 rounded border text-center text-xs font-bold tracking-wider uppercase ${
+            isDraftEntry
+              ? 'bg-amber-50 border-amber-300 text-amber-800'
+              : isReversedEntry
+              ? 'bg-rose-50 border-rose-300 text-rose-800'
+              : 'bg-purple-50 border-purple-300 text-purple-800'
+          }`}
+        >
+          {statusBannerText}
+        </div>
+      )}
+
+      {/* Company Header & Voucher Title */}
+      <div className="flex items-start justify-between gap-6 border-b-2 border-slate-900 pb-4">
+        <div className="flex items-start gap-3.5">
+          {logoUrl && (
+            <img
+              src={logoUrl}
+              alt={`${companyName} logo`}
+              className="h-12 w-auto max-w-[140px] object-contain"
+            />
+          )}
+          <div className="space-y-0.5">
+            <h1 className="text-lg font-bold tracking-tight text-slate-900">{companyName}</h1>
+            {companyLegalName && (
+              <div className="text-xs text-slate-600 font-medium">{companyLegalName}</div>
+            )}
+            {addressLines.length > 0 && (
+              <div className="text-[11px] text-slate-600 leading-snug">
+                {addressLines.join(', ')}
+              </div>
+            )}
+            {(contactParts.length > 0 || taxId) && (
+              <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
+                {contactParts.map((part, i) => (
+                  <span key={i}>{part}</span>
+                ))}
+                {taxId && <span className="font-medium">Tax ID: {taxId}</span>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="text-right shrink-0">
+          <div className="text-base font-extrabold tracking-widest text-slate-900">
+            {voucherTitle}
+          </div>
+          <div className="font-mono text-sm font-bold text-indigo-700 mt-1">
+            {entry.voucherNumber}
+          </div>
+          <div className="mt-1 inline-block px-2 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wider border-slate-300 text-slate-700 bg-slate-50">
+            Status: {entry.status}
+          </div>
+        </div>
+      </div>
+
+      {/* Voucher Metadata Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+        <div>
+          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+            Voucher Date
+          </div>
+          <div className="font-mono font-semibold text-slate-900 mt-0.5">{entry.entryDate}</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+            Currency
+          </div>
+          <div className="font-mono font-semibold text-slate-900 mt-0.5">{currencyCode}</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+            Reference
+          </div>
+          <div className="font-mono text-slate-800 mt-0.5">{entry.reference || '—'}</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+            {isContra ? 'Transfer Type' : 'Origin Module'}
+          </div>
+          <div className="font-semibold text-slate-900 mt-0.5">
+            {isContra
+              ? (entry as ContraEntryItem).contraType.replace(/_/g, ' ')
+              : ((entry as JournalEntryItem).sourceModule || 'MANUAL').replace(/_/g, ' ')}
+          </div>
+        </div>
+      </div>
+
+      {/* Contra Transfer Flow Summary */}
+      {isContra && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
+          <div className="p-3 rounded-lg border border-slate-200 bg-white">
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+              Source Account (Credited)
+            </div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {(entry as ContraEntryItem).sourceLedgerCode
+                ? `[${(entry as ContraEntryItem).sourceLedgerCode}] `
+                : ''}
+              {(entry as ContraEntryItem).sourceLedgerName}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg border border-slate-200 bg-white">
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+              Destination Account (Debited)
+            </div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {(entry as ContraEntryItem).destinationLedgerCode
+                ? `[${(entry as ContraEntryItem).destinationLedgerCode}] `
+                : ''}
+              {(entry as ContraEntryItem).destinationLedgerName}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reversal Lineage Summary */}
+      {(entry.reversalOfVoucherNumber || entry.reversedByVoucherNumber) && (
+        <div className="mb-4 px-3.5 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-wrap gap-x-6 gap-y-1">
+          {entry.reversalOfVoucherNumber && (
+            <div>
+              <span className="font-semibold text-slate-900">Reversal Of:</span>{' '}
+              <span className="font-mono">{entry.reversalOfVoucherNumber}</span>
+            </div>
+          )}
+          {entry.reversedByVoucherNumber && (
+            <div>
+              <span className="font-semibold text-slate-900">Reversed By:</span>{' '}
+              <span className="font-mono">{entry.reversedByVoucherNumber}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Double-Entry Lines Table */}
+      <div className="border border-slate-300 rounded-lg overflow-hidden mb-4">
+        <table className="w-full text-left text-xs border-collapse">
+          <thead className="bg-slate-100 border-b border-slate-300 text-[10px] uppercase tracking-wider text-slate-700 font-bold">
+            <tr>
+              <th className="py-2.5 px-3 w-10">#</th>
+              <th className="py-2.5 px-3">Account Ledger</th>
+              <th className="py-2.5 px-3">Line Description</th>
+              <th className="py-2.5 px-3 text-right">Debit ({currencyCode})</th>
+              <th className="py-2.5 px-3 text-right">Credit ({currencyCode})</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200">
+            {entry.lines.map((line) => (
+              <tr key={line.id || line.lineNumber}>
+                <td className="py-2.5 px-3 font-mono text-slate-500">{line.lineNumber}</td>
+                <td className="py-2.5 px-3 font-medium text-slate-900">
+                  {line.ledgerCode ? (
+                    <span className="font-mono text-slate-600 mr-1.5">[{line.ledgerCode}]</span>
+                  ) : null}
+                  {line.ledgerName}
+                </td>
+                <td className="py-2.5 px-3 text-slate-600">{line.description || '—'}</td>
+                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                  {parseFloat(line.debit) > 0
+                    ? formatMoney(line.debit, currencyCode, { decimals: roundingPrecision })
+                    : '—'}
+                </td>
+                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                  {parseFloat(line.credit) > 0
+                    ? formatMoney(line.credit, currencyCode, { decimals: roundingPrecision })
+                    : '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot className="bg-slate-100 border-t-2 border-slate-400 font-mono font-bold text-xs tabular-nums">
+            <tr>
+              <td colSpan={3} className="py-2.5 px-3 text-right font-sans uppercase text-slate-700">
+                Total Equilibrium
+              </td>
+              <td className="py-2.5 px-3 text-right text-slate-900">
+                {formatMoney(totalDebit, currencyCode, { decimals: roundingPrecision })}
+              </td>
+              <td className="py-2.5 px-3 text-right text-slate-900">
+                {formatMoney(totalCredit, currencyCode, { decimals: roundingPrecision })}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+
+      {/* Narration */}
+      <div className="mb-6 p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs">
+        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1">
+          Narration
+        </div>
+        <div className="text-slate-800 whitespace-pre-wrap">{entry.narration}</div>
+      </div>
+
+      {/* Audit & Signatory Footer */}
+      <div className="grid grid-cols-3 gap-6 pt-6 border-t border-slate-200 text-[11px] text-slate-600">
+        <div>
+          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+            Prepared By
+          </div>
+          <div className="mt-0.5">{entry.createdByUserName || 'System'}</div>
+        </div>
+        <div>
+          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+            Posted / Approved By
+          </div>
+          <div className="mt-0.5">
+            {entry.postedByUserName
+              ? `${entry.postedByUserName}${
+                  entry.postedAt
+                    ? ` (${formatDateTimeInTimezone(entry.postedAt, timezone, {
+                        includeSeconds: false,
+                        includeZoneAbbr: true,
+                      })})`
+                    : ''
+                }`
+              : 'Pending Posting'}
+          </div>
+        </div>
+        <div>
+          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+            {entry.reversedByUserName ? 'Reversed By' : 'Authorized Signatory'}
+          </div>
+          <div className="mt-0.5">
+            {entry.reversedByUserName
+              ? `${entry.reversedByUserName}${
+                  entry.reversedAt
+                    ? ` (${formatDateTimeInTimezone(entry.reversedAt, timezone, {
+                        includeSeconds: false,
+                        includeZoneAbbr: true,
+                      })})`
+                    : ''
+                }`
+              : '_______________________'}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-6 pt-2 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-500">
+        <span>{companyName} — Double-Entry Accounting Record</span>
+        <span className="font-mono">
+          Printed: {printedAtLabel} ({timezone})
+        </span>
+      </div>
+    </div>
+  );
+
+  const printPortal =
+    typeof window !== 'undefined' && window.document?.body
+      ? createPortal(
+          <div
+            className={`coreerp-print-portal ${
+              embedded ? 'coreerp-print-portal--embedded' : 'coreerp-print-portal--modal'
+            }`}
+            data-testid={embedded ? 'print-portal-embedded' : 'print-portal-modal'}
+          >
+            <style>{`
+              @media print {
+                @page {
+                  size: A4 portrait;
+                  margin: 12mm;
+                }
+              }
+            `}</style>
+            {renderVoucherSheet(true)}
+          </div>,
+          window.document.body
+        )
+      : null;
+
+  if (embedded) {
+    return (
+      <>
+        <div className="w-full overflow-auto">{renderVoucherSheet(false)}</div>
+        {printPortal}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="print-modal-backdrop fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+        <div className="print-modal-frame bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+          <div className="no-print px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
+              <div>
+                <h3 className="text-xs font-bold text-slate-100">
+                  {voucherTitle} — <span className="font-mono">{entry.voucherNumber}</span>
+                </h3>
+                <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
+                  <span>A4 Portrait</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Currency: {currencyCode}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Status: {entry.status}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print / Save as PDF</span>
+              </button>
+
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition shrink-0 cursor-pointer"
+                  aria-label="Close Print Preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="no-print p-6 overflow-y-auto bg-slate-800/40">
+            {renderVoucherSheet(false)}
+          </div>
+        </div>
+      </div>
+      {printPortal}
+    </>
+  );
+};
+
+export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = (props) => {
+  if (props.document.type === 'CONTRA' || props.document.type === 'JOURNAL') {
+    return (
+      <PrintableAccountingVoucherView
+        document={props.document}
+        companyProfile={props.companyProfile}
+        embedded={props.embedded}
+        onClose={props.onClose}
+      />
+    );
+  }
+  return <PrintableCommercialDocumentView {...props} document={props.document} />;
+};
+
+const PrintableCommercialDocumentView: React.FC<
+  Omit<PrintableDocumentViewProps, 'document'> & {
+    document: PrintableCommercialDocumentPayload;
+  }
+> = ({
   document,
   companyProfile,
   layoutOverride,

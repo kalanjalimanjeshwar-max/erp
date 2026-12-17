@@ -173,6 +173,7 @@ apiRouter.post('/documents/export/pdf', requireAuth, DocumentExportController.ex
 apiRouter.post('/documents/export/docx', requireAuth, DocumentExportController.exportDocx);
 
 // 12. Customer Receipts Endpoints (Accounting Integrated, Phase 5)
+apiRouter.get('/receipts/eligible-ledgers', requireAuth, requirePermission('RECEIPT', 'VIEW'), ReceiptController.getEligibleLedgers);
 apiRouter.get('/receipts', requireAuth, requirePermission('RECEIPT', 'VIEW'), ReceiptController.list);
 apiRouter.get('/receipts/:id', requireAuth, requirePermission('RECEIPT', 'VIEW'), ReceiptController.getById);
 apiRouter.post('/receipts', requireAuth, requirePermission('RECEIPT', 'CREATE'), ReceiptController.create);

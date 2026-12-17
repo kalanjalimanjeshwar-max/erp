@@ -3,6 +3,22 @@ import { ReceiptService } from '../services/receipt.service.js';
 import { AuthUser, ReceiptStatus } from '../../shared/types.js';
 
 export class ReceiptController {
+  static async getEligibleLedgers(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const eligible = await ReceiptService.getEligibleReceivingLedgers(actor.companyId);
+      res.status(200).json(eligible);
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: {
+          code: 'RECEIPT_ELIGIBLE_LEDGERS_FAILED',
+          message: (err as Error).message,
+        },
+      });
+    }
+  }
+
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;

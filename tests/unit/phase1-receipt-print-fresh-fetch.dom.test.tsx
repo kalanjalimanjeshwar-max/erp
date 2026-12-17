@@ -13,6 +13,7 @@ const apiMocks = vi.hoisted(() => ({
   getReceipt: vi.fn(),
   getCustomers: vi.fn(),
   getLedgers: vi.fn(),
+  getReceiptEligibleLedgers: vi.fn(),
   getCompanyBankAccounts: vi.fn(),
   getInvoices: vi.fn(),
   createReceipt: vi.fn(),
@@ -151,6 +152,11 @@ describe('Phase 1 Task B — ReceiptsPage Fresh Receipt Fetch Before Print', () 
     apiMocks.getReceipts.mockResolvedValue([staleListReceipt]);
     apiMocks.getCustomers.mockResolvedValue([]);
     apiMocks.getLedgers.mockResolvedValue([]);
+    apiMocks.getReceiptEligibleLedgers.mockResolvedValue({
+      ledgers: [],
+      cashLedgers: [],
+      bankLedgers: [],
+    });
     apiMocks.getCompanyBankAccounts.mockResolvedValue([]);
     apiMocks.getInvoices.mockResolvedValue([]);
   });

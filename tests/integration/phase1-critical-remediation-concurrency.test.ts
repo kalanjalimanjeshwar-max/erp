@@ -105,6 +105,10 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Critical Defect Remediation Co
       },
       { label: 'invoice', run: () => client.invoice.deleteMany({ where: { companyId } }) },
       { label: 'customer', run: () => client.customer.deleteMany({ where: { companyId } }) },
+      {
+        label: 'companyBankAccount',
+        run: () => client.companyBankAccount.deleteMany({ where: { companyId } }),
+      },
       { label: 'journalLine', run: () => client.journalLine.deleteMany({ where: { companyId } }) },
       {
         label: 'journalEntry',
@@ -228,6 +232,20 @@ describe('PostgreSQL 16 Integration Test: Phase 1 Critical Defect Remediation Co
           openingBalanceType: 'CREDIT',
         },
       ],
+    });
+
+    await client.companyBankAccount.create({
+      data: {
+        companyId,
+        bankName: 'CritRem Operating Bank',
+        accountHolderName: `CritRem ${label} Corp`,
+        accountNumber: `CR-${shortId}-001`,
+        accountType: 'CURRENT',
+        currency: 'USD',
+        isDefault: false,
+        isActive: true,
+        ledgerId: bankLedgerId,
+      },
     });
 
     const customerId = crypto.randomUUID();

@@ -2880,6 +2880,17 @@ describe('Batch 2 — Employee Main Ledger Auto-Creation, Option A Fallback & Go
         isActive: true,
         receivableLedgerId: ledgerLow,
       } as any);
+      vi.spyOn(prisma.customer, 'findMany').mockResolvedValue([]);
+      vi.spyOn(prisma.companyBankAccount, 'findMany').mockResolvedValue([
+        {
+          id: 'cba-audit-new-3',
+          ledgerId: ledgerHigh,
+          bankName: 'Operating Bank',
+          accountHolderName: 'CoreERP',
+          accountType: 'CURRENT',
+          isActive: true,
+        },
+      ] as any);
       vi.spyOn(prisma.customerReceipt, 'findFirst').mockResolvedValue(null);
       vi.spyOn(prisma.invoice, 'findUnique').mockResolvedValue({
         id: invoiceId,
@@ -2900,7 +2911,7 @@ describe('Batch 2 — Employee Main Ledger Auto-Creation, Option A Fallback & Go
             companyId: companyA,
             name: 'Operating Bank Account',
             isActive: true,
-            paymentClassification: 'BANK',
+            paymentClassification: null,
             group: { id: assetGroup.id, name: 'Bank Accounts', rootType: 'ASSET' },
           } as any;
         }

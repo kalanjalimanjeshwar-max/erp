@@ -55,8 +55,25 @@ export class ContraController {
       const actor = req.user!;
       const raw = (req.body || {}) as Partial<CreateContraEntryRequest>;
 
-      const idempotencyKey =
-        (req.headers['idempotency-key'] as string) || raw.idempotencyKey;
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key'].trim()
+          : '';
+      const bodyIdempotencyKey =
+        typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey.trim() : '';
+
+      if (headerIdempotencyKey && bodyIdempotencyKey && headerIdempotencyKey !== bodyIdempotencyKey) {
+        res.status(400).json({
+          error: {
+            code: 'IDEMPOTENCY_KEY_MISMATCH',
+            message: 'Idempotency-Key header and request body idempotencyKey must match.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const idempotencyKey = headerIdempotencyKey || bodyIdempotencyKey || undefined;
 
       const sanitizedInput: CreateContraEntryRequest = {
         entryDate: raw.entryDate as string,

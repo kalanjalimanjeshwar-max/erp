@@ -16,7 +16,11 @@ import { JournalService } from './journal.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { PermissionService } from './permission.service.js';
 import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
-import { isPgUniqueViolation, runWithPgTransactionRetry } from '../db/tx-safety.js';
+import {
+  isPgUniqueViolation,
+  lockAccountingRowForShare,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 
 export class ContraService {
   /**
@@ -38,7 +42,7 @@ export class ContraService {
    * - Active same-company CompanyBankAccount.ledgerId mappings (sole authoritative source for BANK)
    * - Same-company Customer.receivableLedgerId links (hard exclusion)
    */
-  private static async loadContraEligibilityContext(
+  static async loadContraEligibilityContext(
     companyId: string,
     txClient: any = prisma
   ): Promise<{
@@ -276,11 +280,69 @@ export class ContraService {
   }
 
   /**
+   * Resolves linked original and reversal voucher numbers for Contra entries (tenant-scoped).
+   */
+  private static async hydrateContraLineageMaps(
+    companyId: string,
+    entries: Array<{ id: string; status: string; reversalOfId?: string | null }>,
+    client: any = prisma
+  ): Promise<{
+    reversalOfVoucherById: Map<string, string>;
+    reversedByVoucherByOriginalId: Map<string, string>;
+  }> {
+    const reversalOfVoucherById = new Map<string, string>();
+    const reversedByVoucherByOriginalId = new Map<string, string>();
+
+    if (!entries.length || typeof client?.journalEntry?.findMany !== 'function') {
+      return { reversalOfVoucherById, reversedByVoucherByOriginalId };
+    }
+
+    const originalIds = Array.from(
+      new Set(entries.map((e) => e.reversalOfId).filter((id): id is string => Boolean(id)))
+    );
+    const reversedEntryIds = Array.from(
+      new Set(entries.filter((e) => e.status === 'REVERSED').map((e) => e.id))
+    );
+
+    const [originals, reversals] = await Promise.all([
+      originalIds.length > 0
+        ? client.journalEntry.findMany({
+            where: { companyId, id: { in: originalIds } },
+            select: { id: true, voucherNumber: true },
+          })
+        : Promise.resolve([]),
+      reversedEntryIds.length > 0
+        ? client.journalEntry.findMany({
+            where: { companyId, reversalOfId: { in: reversedEntryIds } },
+            select: { reversalOfId: true, voucherNumber: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    for (const orig of originals || []) {
+      if (orig?.id && orig?.voucherNumber) {
+        reversalOfVoucherById.set(orig.id, orig.voucherNumber);
+      }
+    }
+    for (const rev of reversals || []) {
+      if (rev?.reversalOfId && rev?.voucherNumber) {
+        reversedByVoucherByOriginalId.set(rev.reversalOfId, rev.voucherNumber);
+      }
+    }
+
+    return { reversalOfVoucherById, reversedByVoucherByOriginalId };
+  }
+
+  /**
    * Maps a database JournalEntry to ContraEntryItem
    */
   private static mapToContraItem(
     j: any,
-    mappedBankLedgerIds?: Set<string>
+    mappedBankLedgerIds?: Set<string>,
+    lineage?: {
+      reversalOfVoucherNumber?: string | null;
+      reversedByVoucherNumber?: string | null;
+    }
   ): ContraEntryItem {
     // In a contra voucher:
     // Destination account is Debited (debit > 0)
@@ -337,6 +399,8 @@ export class ContraService {
       reversedAt: j.reversedAt ? j.reversedAt.toISOString() : null,
       reversedByUserName: j.reversedByUser?.fullName || null,
       reversalOfId: j.reversalOfId,
+      reversalOfVoucherNumber: lineage?.reversalOfVoucherNumber ?? null,
+      reversedByVoucherNumber: lineage?.reversedByVoucherNumber ?? null,
       createdByUserName: j.createdByUser?.fullName || null,
       createdAt: j.createdAt.toISOString(),
       lines: (j.lines || []).map((l: any) => ({
@@ -422,8 +486,15 @@ export class ContraService {
       }),
     ]);
 
+    const lineageMaps = await this.hydrateContraLineageMaps(companyId, entries, prisma);
+
     return entries.map((entry) =>
-      this.mapToContraItem(entry, eligibilityCtx.mappedBankLedgerIds)
+      this.mapToContraItem(entry, eligibilityCtx.mappedBankLedgerIds, {
+        reversalOfVoucherNumber: entry.reversalOfId
+          ? lineageMaps.reversalOfVoucherById.get(entry.reversalOfId) ?? null
+          : null,
+        reversedByVoucherNumber: lineageMaps.reversedByVoucherByOriginalId.get(entry.id) ?? null,
+      })
     );
   }
 
@@ -468,7 +539,14 @@ export class ContraService {
       throw err;
     }
 
-    return this.mapToContraItem(j, eligibilityCtx.mappedBankLedgerIds);
+    const lineageMaps = await this.hydrateContraLineageMaps(companyId, [j], client);
+
+    return this.mapToContraItem(j, eligibilityCtx.mappedBankLedgerIds, {
+      reversalOfVoucherNumber: j.reversalOfId
+        ? lineageMaps.reversalOfVoucherById.get(j.reversalOfId) ?? null
+        : null,
+      reversedByVoucherNumber: lineageMaps.reversedByVoucherByOriginalId.get(j.id) ?? null,
+    });
   }
 
   private static normalizeOptionalText(value?: string | null): string | null {
@@ -714,7 +792,18 @@ export class ContraService {
         }
       }
 
-      // 4b. Query and validate both ledgers INSIDE the transaction (eliminates TOCTOU)
+      // 4b. Lock both AccountLedger rows FOR SHARE in deterministic sorted UUID order
+      //     before re-loading eligibility context and validating active/mapped status (eliminates TOCTOU)
+      const sortedContraLedgerIds = Array.from(
+        new Set([input.sourceLedgerId, input.destinationLedgerId])
+      ).sort();
+      for (const lid of sortedContraLedgerIds) {
+        await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+      }
+
+      const lockedEligibilityCtx = await this.loadContraEligibilityContext(actor.companyId, tx);
+
+      // 4c. Query and validate both ledgers INSIDE the transaction under FOR SHARE locks
       const [sourceLedger, destLedger] = await Promise.all([
         tx.accountLedger.findUnique({
           where: { id: input.sourceLedgerId },
@@ -773,14 +862,14 @@ export class ContraService {
 
       // 4d. Strict eligibility verification: Cash (allowlist + exclusions) or active mapped Bank only
       const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name, {
-        isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(sourceLedger.id),
+        isMappedActiveBank: lockedEligibilityCtx.mappedBankLedgerIds.has(sourceLedger.id),
         paymentClassification: sourceLedger.paymentClassification ?? null,
-        isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(sourceLedger.id),
+        isCustomerReceivable: lockedEligibilityCtx.customerReceivableLedgerIds.has(sourceLedger.id),
       });
       const destType = this.classifyAccountType(destLedger.name, destLedger.group.name, {
-        isMappedActiveBank: eligibilityCtx.mappedBankLedgerIds.has(destLedger.id),
+        isMappedActiveBank: lockedEligibilityCtx.mappedBankLedgerIds.has(destLedger.id),
         paymentClassification: destLedger.paymentClassification ?? null,
-        isCustomerReceivable: eligibilityCtx.customerReceivableLedgerIds.has(destLedger.id),
+        isCustomerReceivable: lockedEligibilityCtx.customerReceivableLedgerIds.has(destLedger.id),
       });
 
       if (sourceType === 'OTHER_ASSET') {
@@ -1025,8 +1114,15 @@ export class ContraService {
         throw err;
       }
 
-      // Revalidate referenced ledgers belong to this company, remain ACTIVE, and remain eligible Cash or active mapped Bank ASSET accounts
-      const uniqueLedgerIds = Array.from(new Set(journal.lines.map((l: any) => l.ledgerId)));
+      // Lock referenced AccountLedger rows FOR SHARE in deterministic sorted UUID order
+      // (after JournalEntry FOR UPDATE) before revalidating active & Cash/Bank mapping status
+      const uniqueLedgerIds: string[] = Array.from(
+        new Set<string>(journal.lines.map((l: { ledgerId: string }) => l.ledgerId))
+      ).sort();
+      for (const lid of uniqueLedgerIds) {
+        await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+      }
+
       const [eligibilityCtx, ledgers] = await Promise.all([
         this.loadContraEligibilityContext(actor.companyId, tx),
         tx.accountLedger.findMany({

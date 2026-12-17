@@ -108,6 +108,7 @@ export default function App() {
   const [statementLedgerId, setStatementLedgerId] = useState<string | null>(null);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   const [receiptTargetInvoice, setReceiptTargetInvoice] = useState<InvoiceItem | null>(null);
+  const [targetJournalVoucherNumber, setTargetJournalVoucherNumber] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [companyProfile, setCompanyProfile] = useState<CompanyProfile | null>(null);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
@@ -699,7 +700,8 @@ export default function App() {
                 setReceiptTargetInvoice(invoice);
                 setCurrentTab('receipts');
               }}
-              onViewJournal={(_voucherNumber) => {
+              onViewJournal={(voucherNumber) => {
+                setTargetJournalVoucherNumber(voucherNumber?.trim() || null);
                 setCurrentTab('journals');
               }}
             />
@@ -721,7 +723,8 @@ export default function App() {
               currentUser={currentUser!}
               companyProfile={companyProfile}
               preselectedInvoice={receiptTargetInvoice}
-              onViewJournal={(_voucherNumber) => {
+              onViewJournal={(voucherNumber) => {
+                setTargetJournalVoucherNumber(voucherNumber?.trim() || null);
                 setCurrentTab('journals');
               }}
             />
@@ -748,7 +751,8 @@ export default function App() {
             <PaymentVouchersPage
               currentUser={currentUser!}
               companyProfile={companyProfile}
-              onViewJournal={(_voucherNumber) => {
+              onViewJournal={(voucherNumber) => {
+                setTargetJournalVoucherNumber(voucherNumber?.trim() || null);
                 setCurrentTab('journals');
               }}
               onNavigateToCoa={() => setCurrentTab('coa')}
@@ -973,7 +977,12 @@ export default function App() {
               onNavigateToLogin={() => setCurrentTab('login')}
             />
           ) : (
-            <JournalEntriesPage currentUser={currentUser} companyProfile={companyProfile} />
+            <JournalEntriesPage
+              currentUser={currentUser}
+              companyProfile={companyProfile}
+              initialVoucherNumber={targetJournalVoucherNumber}
+              onInitialVoucherConsumed={() => setTargetJournalVoucherNumber(null)}
+            />
           ))}
 
         {currentTab === 'reports' &&

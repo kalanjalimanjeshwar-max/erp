@@ -59,6 +59,10 @@ describe('PostgreSQL 16 Integration Test: Accounting Reversals (BUG-1) & Calenda
         label: 'documentNumberSequence',
         run: () => client.documentNumberSequence.deleteMany({ where: { companyId } }),
       },
+      {
+        label: 'companyBankAccount',
+        run: () => client.companyBankAccount.deleteMany({ where: { companyId } }),
+      },
       { label: 'accountLedger', run: () => client.accountLedger.deleteMany({ where: { companyId } }) },
       { label: 'accountGroup', run: () => client.accountGroup.deleteMany({ where: { companyId } }) },
       { label: 'user', run: () => client.user.deleteMany({ where: { companyId } }) },
@@ -198,6 +202,20 @@ describe('PostgreSQL 16 Integration Test: Accounting Reversals (BUG-1) & Calenda
           openingBalanceType: 'CREDIT',
         },
       ],
+    });
+
+    await client.companyBankAccount.create({
+      data: {
+        companyId,
+        bankName: 'ARD Operating Bank',
+        accountHolderName: `${options.name} LLC`,
+        accountNumber: `ARD-${shortId}-001`,
+        accountType: 'CURRENT',
+        currency: 'USD',
+        isDefault: false,
+        isActive: true,
+        ledgerId: bankLedgerId,
+      },
     });
 
     const actor: AuthUser = {
