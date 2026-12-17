@@ -14,6 +14,7 @@ export function isCanonicalUuid(id: unknown): id is string {
 
 export type LockableAccountingTable =
   | 'JournalEntry'
+  | 'Quotation'
   | 'Invoice'
   | 'CustomerReceipt'
   | 'PaymentVoucher'
@@ -58,6 +59,15 @@ async function executeAccountingRowLock(
         await tx.$queryRaw`
           SELECT "id"
           FROM "JournalEntry"
+          WHERE "id" = ${id}::uuid
+            AND "companyId" = ${companyId}::uuid
+          FOR SHARE
+        `;
+        return;
+      case 'Quotation':
+        await tx.$queryRaw`
+          SELECT "id"
+          FROM "Quotation"
           WHERE "id" = ${id}::uuid
             AND "companyId" = ${companyId}::uuid
           FOR SHARE
@@ -143,6 +153,15 @@ async function executeAccountingRowLock(
       await tx.$queryRaw`
         SELECT "id"
         FROM "JournalEntry"
+        WHERE "id" = ${id}::uuid
+          AND "companyId" = ${companyId}::uuid
+        FOR UPDATE
+      `;
+      return;
+    case 'Quotation':
+      await tx.$queryRaw`
+        SELECT "id"
+        FROM "Quotation"
         WHERE "id" = ${id}::uuid
           AND "companyId" = ${companyId}::uuid
         FOR UPDATE

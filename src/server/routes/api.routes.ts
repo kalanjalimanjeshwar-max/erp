@@ -152,13 +152,20 @@ apiRouter.delete(
   CustomerController.delete
 );
 
-// 10. Quotations Endpoints (Accounting-Neutral, Phase 5)
+// 10. Quotations Endpoints (Accounting-Neutral, Phase 5 + Batch 7 Hardening)
 apiRouter.get('/quotations', requireAuth, requirePermission('QUOTATION', 'VIEW'), QuotationController.list);
 apiRouter.get('/quotations/:id', requireAuth, requirePermission('QUOTATION', 'VIEW'), QuotationController.getById);
 apiRouter.post('/quotations', requireAuth, requirePermission('QUOTATION', 'CREATE'), QuotationController.create);
 apiRouter.patch('/quotations/:id', requireAuth, requirePermission('QUOTATION', 'EDIT'), QuotationController.update);
 apiRouter.patch('/quotations/:id/status', requireAuth, requirePermission('QUOTATION', 'EDIT'), QuotationController.updateStatus);
-apiRouter.post('/quotations/:id/convert-to-invoice', requireAuth, requirePermission('INVOICE', 'CREATE'), QuotationController.convertToInvoice);
+apiRouter.delete('/quotations/:id', requireAuth, requirePermission('QUOTATION', 'DELETE'), QuotationController.softDelete);
+apiRouter.post(
+  '/quotations/:id/convert-to-invoice',
+  requireAuth,
+  requirePermission('QUOTATION', 'VIEW'),
+  requirePermission('INVOICE', 'CREATE'),
+  QuotationController.convertToInvoice
+);
 
 // 11. Invoices & Billing Endpoints (Accounting Integrated, Phase 5)
 apiRouter.get('/invoices', requireAuth, requirePermission('INVOICE', 'VIEW'), BillingController.list);

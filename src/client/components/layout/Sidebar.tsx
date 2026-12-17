@@ -74,13 +74,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   const canViewPaymentVouchers = paymentVoucherAccess.canView;
 
+  const canViewQuotations = (() => {
+    if (isPermissionsLoading || !currentUser) return false;
+    if (currentUser.role === 'SUPER_ADMIN') return true;
+    const explicit = currentUser.effectivePermissions?.QUOTATION?.VIEW;
+    if (explicit === true) return true;
+    if (explicit === false) return false;
+    return !isEmployee;
+  })();
+
   const salesNav = isEmployee
-    ? canViewPaymentVouchers
-      ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
-      : []
+    ? [
+        ...(canViewQuotations ? [{ id: 'quotations', label: 'Quotations', icon: FileCheck }] : []),
+        ...(canViewPaymentVouchers
+          ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
+          : []),
+      ]
     : [
         { id: 'customers', label: 'Customers', icon: Users },
-        { id: 'quotations', label: 'Quotations', icon: FileCheck },
+        ...(canViewQuotations ? [{ id: 'quotations', label: 'Quotations', icon: FileCheck }] : []),
         ...(isSalesInvoiceEnabled
           ? [{ id: 'invoices', label: 'Invoices & Billing', icon: FileText }]
           : []),

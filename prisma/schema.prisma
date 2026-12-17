@@ -190,6 +190,7 @@ model User {
 
   // Phase 5 Billing & Quotations relations
   quotationsCreated   Quotation[]       @relation("QuotationCreatedByUser")
+  quotationsDeleted   Quotation[]       @relation("QuotationDeletedByUser")
   invoicesCreated     Invoice[]         @relation("InvoiceCreatedByUser")
   invoicesIssued      Invoice[]         @relation("InvoiceIssuedByUser")
   invoicesVoided      Invoice[]         @relation("InvoiceVoidedByUser")
@@ -673,29 +674,36 @@ model Quotation {
   customerName        String          @db.VarChar(128)
   customerEmail       String?         @db.VarChar(255)
   customerPhone       String?         @db.VarChar(32)
-  customerAddress     String?         @db.Text
-  quotationDate       DateTime        @db.Date
-  validUntilDate      DateTime        @db.Date
-  status              QuotationStatus @default(DRAFT)
-  currency            String          @default("USD") @db.VarChar(3)
-  subtotal            Decimal         @default(0.0000) @db.Decimal(18, 4)
-  discountTotal       Decimal         @default(0.0000) @db.Decimal(18, 4)
-  taxTotal            Decimal         @default(0.0000) @db.Decimal(18, 4)
-  total               Decimal         @default(0.0000) @db.Decimal(18, 4)
-  notes               String?         @db.Text
-  terms               String?         @db.Text
-  documentTitle       String?         @db.VarChar(64)
-  convertedToInvoiceId String?        @db.Uuid
-  createdByUserId     String          @db.Uuid
-  createdByUser       User            @relation("QuotationCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
-  createdAt           DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt           DateTime        @updatedAt @db.Timestamptz(6)
+  customerAddress          String?         @db.Text
+  customerTaxId            String?         @db.VarChar(64)
+  quotationDate            DateTime        @db.Date
+  validUntilDate           DateTime        @db.Date
+  status                   QuotationStatus @default(DRAFT)
+  currency                 String          @default("USD") @db.VarChar(3)
+  subtotal                 Decimal         @default(0.0000) @db.Decimal(18, 4)
+  discountTotal            Decimal         @default(0.0000) @db.Decimal(18, 4)
+  taxTotal                 Decimal         @default(0.0000) @db.Decimal(18, 4)
+  total                    Decimal         @default(0.0000) @db.Decimal(18, 4)
+  notes                    String?         @db.Text
+  terms                    String?         @db.Text
+  documentTitle            String?         @db.VarChar(64)
+  convertedToInvoiceId     String?         @db.Uuid
+  idempotencyKey           String?         @db.VarChar(128)
+  conversionIdempotencyKey String?         @db.VarChar(128)
+  deletedAt                DateTime?       @db.Timestamptz(6)
+  deletedByUserId          String?         @db.Uuid
+  deletedByUser            User?           @relation("QuotationDeletedByUser", fields: [deletedByUserId], references: [id], onDelete: SetNull)
+  createdByUserId          String          @db.Uuid
+  createdByUser            User            @relation("QuotationCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  createdAt                DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime        @updatedAt @db.Timestamptz(6)
 
-  lines               QuotationLine[]
-  invoices            Invoice[]
+  lines                    QuotationLine[]
+  invoices                 Invoice[]
 
   @@unique([companyId, quotationNumber])
   @@index([companyId])
+  @@index([companyId, deletedAt])
   @@index([status])
   @@index([quotationDate])
   @@index([customerId])

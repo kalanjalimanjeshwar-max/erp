@@ -8,6 +8,7 @@ import {
   IssueInvoiceRequest,
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
+import { parseCalendarDate } from '../accounting/calendar-date.js';
 import {
   JournalService,
   createTrustedInternalJournalContext,
@@ -17,6 +18,7 @@ import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
 import {
+  isPgUniqueViolation,
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
@@ -644,13 +646,22 @@ export class BillingService {
   }
 
   /**
-   * Converts an ACCEPTED quotation into a DRAFT invoice
-   * Idempotent: returns existing invoice if already converted
+   * Atomically converts an ACCEPTED, unconverted, non-deleted quotation into a DRAFT invoice.
+   *
+   * Batch 7 guarantees:
+   * - Single transaction with fail-closed `FOR UPDATE` row lock on `Quotation`.
+   * - Strictly requires `status === 'ACCEPTED'` (Q3 Option A); never auto-accepts SENT/DRAFT.
+   * - Permanent 1-to-1 conversion (Q4 Option A): never reconverts even if linked invoice is VOID.
+   * - Supports `idempotencyKey` retries (Q7 Option A) and maps concurrent P2002 collisions cleanly.
+   * - Uses existing customer `paymentTermsDays` (or existing 30-day fallback for walk-in quotes).
+   * - Sets invoice `documentTitle` to `null` (never copies "Quotation" onto the generated invoice).
+   * - Strictly accounting-neutral: creates only a DRAFT invoice with zero journal/ledger writes.
    */
   static async convertQuotationToInvoice(
     actor: AuthUser,
     quotationId: string,
-    correlationId?: string
+    correlationId?: string,
+    rawIdempotencyKey?: string | null
   ): Promise<InvoiceItem> {
     const isEnabled = await CompanyService.isSalesInvoiceEnabled(actor.companyId);
     if (!isEnabled) {
@@ -659,78 +670,358 @@ export class BillingService {
       throw err;
     }
 
-    const quotation = await prisma.quotation.findUnique({
-      where: { id: quotationId },
-      include: {
-        customer: { select: { taxId: true } },
-        lines: { orderBy: { lineNumber: 'asc' } },
-      },
-    });
+    let idempotencyKey: string | null = null;
+    if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null) {
+      if (typeof rawIdempotencyKey !== 'string') {
+        const err = new Error('Idempotency key must be a string.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      const trimmed = rawIdempotencyKey.trim();
+      if (!trimmed) {
+        const err = new Error('Idempotency key cannot be empty.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      if (trimmed.length > 128) {
+        const err = new Error('Idempotency key cannot exceed 128 characters.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      idempotencyKey = trimmed;
+    }
 
-    if (!quotation || quotation.companyId !== actor.companyId) {
-      const err = new Error('Quotation not found in this company.');
-      (err as { statusCode?: number }).statusCode = 404;
+    const baseCurrencyFallback = await CompanyService.getBaseCurrency(actor.companyId);
+
+    try {
+      const result = await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx) => {
+          await lockAccountingRowForUpdate(tx, 'Quotation', actor.companyId, quotationId);
+
+          const quotation = await tx.quotation.findUnique({
+            where: { id: quotationId },
+            include: {
+              customer: {
+                select: {
+                  id: true,
+                  companyId: true,
+                  taxId: true,
+                  paymentTermsDays: true,
+                  isActive: true,
+                },
+              },
+              lines: { orderBy: { lineNumber: 'asc' } },
+            },
+          });
+
+          if (
+            !quotation ||
+            quotation.companyId !== actor.companyId ||
+            (quotation as { deletedAt?: Date | null }).deletedAt
+          ) {
+            const err = new Error('Quotation not found in this company.');
+            (err as { statusCode?: number }).statusCode = 404;
+            throw err;
+          }
+
+          // Check permanent 1-to-1 linkage (both Quotation.convertedToInvoiceId and Invoice.quotationId)
+          let existingInvoiceId: string | null = quotation.convertedToInvoiceId || null;
+          if (!existingInvoiceId && typeof tx.invoice?.findFirst === 'function') {
+            const linkedInvoice = await tx.invoice.findFirst({
+              where: { quotationId: quotation.id },
+              select: { id: true, companyId: true },
+            });
+            if (linkedInvoice && linkedInvoice.companyId === actor.companyId) {
+              existingInvoiceId = linkedInvoice.id;
+            }
+          }
+
+          const storedConversionKey =
+            (quotation as { conversionIdempotencyKey?: string | null }).conversionIdempotencyKey ||
+            null;
+
+          if (existingInvoiceId) {
+            if (idempotencyKey && storedConversionKey && storedConversionKey === idempotencyKey) {
+              return { invoiceId: existingInvoiceId, replayed: true };
+            }
+            const err = new Error(
+              'Quotation has already been converted to an invoice and cannot be converted again.'
+            );
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+
+          // Guard against reusing a conversion idempotency key that belongs to a different quotation
+          if (idempotencyKey && typeof tx.quotation?.findFirst === 'function') {
+            const keyOwner = await tx.quotation.findFirst({
+              where: {
+                companyId: actor.companyId,
+                conversionIdempotencyKey: idempotencyKey,
+              },
+              select: { id: true, convertedToInvoiceId: true },
+            });
+            if (keyOwner && keyOwner.id !== quotation.id) {
+              const err = new Error(
+                'This idempotency key was already used to convert a different quotation.'
+              );
+              (err as { statusCode?: number }).statusCode = 409;
+              throw err;
+            }
+          }
+
+          // Q3 Option A: strictly ACCEPTED only; Q5 Option A: do not auto-block based on validUntilDate
+          if (quotation.status !== 'ACCEPTED') {
+            const err = new Error(
+              `Only ACCEPTED quotations can be converted to an invoice. Current status: ${quotation.status}.`
+            );
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+
+          // Validate linked customer ownership & active status if customerId is set (Q6 Option A)
+          let linkedCustomer = quotation.customer as {
+            id?: string;
+            companyId?: string;
+            taxId?: string | null;
+            paymentTermsDays?: number | null;
+            isActive?: boolean;
+          } | null;
+
+          if (quotation.customerId) {
+            if (!linkedCustomer && typeof tx.customer?.findUnique === 'function') {
+              linkedCustomer = await tx.customer.findUnique({
+                where: { id: quotation.customerId },
+                select: {
+                  id: true,
+                  companyId: true,
+                  taxId: true,
+                  paymentTermsDays: true,
+                  isActive: true,
+                },
+              });
+            }
+            if (!linkedCustomer || (linkedCustomer.companyId && linkedCustomer.companyId !== actor.companyId)) {
+              const err = new Error('Linked customer not found in this company.');
+              (err as { statusCode?: number }).statusCode = 404;
+              throw err;
+            }
+            if (linkedCustomer.isActive === false) {
+              const err = new Error('Linked customer is inactive and cannot be billed.');
+              (err as { statusCode?: number }).statusCode = 400;
+              throw err;
+            }
+          }
+
+          if (!quotation.lines || quotation.lines.length === 0) {
+            const err = new Error('Quotation must contain at least one line item to convert.');
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+
+          // Exact 4-decimal monetary recalculation for invoice lines & header
+          let subtotal = new Decimal(0);
+          let discountTotal = new Decimal(0);
+          let taxTotal = new Decimal(0);
+          const invoiceLines: Array<{
+            lineNumber: number;
+            itemDescription: string;
+            quantity: Decimal;
+            unitPrice: Decimal;
+            discountAmount: Decimal;
+            taxRate: Decimal;
+            taxAmount: Decimal;
+            lineTotal: Decimal;
+          }> = [];
+
+          for (let i = 0; i < quotation.lines.length; i++) {
+            const l = quotation.lines[i];
+            const qty = AccountingMath.from(l.quantity).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const price = AccountingMath.from(l.unitPrice).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const discount = AccountingMath.from(l.discountAmount || 0).toDecimalPlaces(
+              4,
+              Decimal.ROUND_HALF_UP
+            );
+            const taxRate = AccountingMath.from(l.taxRate || 0).toDecimalPlaces(
+              4,
+              Decimal.ROUND_HALF_UP
+            );
+
+            const baseAmount = qty.times(price).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const afterDiscount = baseAmount.minus(discount).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const taxAmount = afterDiscount
+              .times(taxRate)
+              .dividedBy(100)
+              .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            const lineTotal = afterDiscount.plus(taxAmount).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
+            subtotal = subtotal.plus(baseAmount).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            discountTotal = discountTotal.plus(discount).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            taxTotal = taxTotal.plus(taxAmount).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
+            invoiceLines.push({
+              lineNumber: i + 1,
+              itemDescription: l.itemDescription.trim(),
+              quantity: qty,
+              unitPrice: price,
+              discountAmount: discount,
+              taxRate,
+              taxAmount,
+              lineTotal,
+            });
+          }
+
+          const total = subtotal
+            .minus(discountTotal)
+            .plus(taxTotal)
+            .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
+          // Calendar-date safe invoiceDate + dueDate derived from existing customer paymentTermsDays
+          // (falls back to existing 30-day default when quotation is for a walk-in customer)
+          const todayStr = new Date().toISOString().split('T')[0];
+          const parsedInvoiceDate = parseCalendarDate(todayStr, 'invoiceDate');
+          const paymentTermsDays =
+            typeof linkedCustomer?.paymentTermsDays === 'number' &&
+            Number.isInteger(linkedCustomer.paymentTermsDays) &&
+            linkedCustomer.paymentTermsDays >= 0
+              ? linkedCustomer.paymentTermsDays
+              : 30;
+          const dueDateUtc = new Date(
+            Date.UTC(
+              parsedInvoiceDate.year,
+              parsedInvoiceDate.month - 1,
+              parsedInvoiceDate.day + paymentTermsDays
+            )
+          );
+
+          const invoiceCurrency =
+            quotation.currency?.trim().toUpperCase() || baseCurrencyFallback;
+
+          const persistedCustomerTaxId =
+            (quotation as { customerTaxId?: string | null }).customerTaxId ||
+            linkedCustomer?.taxId ||
+            null;
+
+          const seq = await DocumentSequenceService.allocateNextNumber(actor.companyId, 'INVOICE', {
+            date: parsedInvoiceDate.startOfDayUtc,
+            tx,
+          });
+          const invoiceNumber = seq.formattedNumber;
+
+          const inv = await tx.invoice.create({
+            data: {
+              companyId: actor.companyId,
+              invoiceNumber,
+              quotationId: quotation.id,
+              customerId: quotation.customerId || null,
+              customerName: quotation.customerName.trim(),
+              customerEmail: quotation.customerEmail?.trim() || null,
+              customerPhone: quotation.customerPhone?.trim() || null,
+              customerAddress: quotation.customerAddress?.trim() || null,
+              customerTaxId: persistedCustomerTaxId,
+              invoiceDate: parsedInvoiceDate.startOfDayUtc,
+              dueDate: dueDateUtc,
+              status: 'DRAFT',
+              currency: invoiceCurrency,
+              subtotal,
+              discountTotal,
+              taxTotal,
+              total,
+              amountPaid: new Decimal(0),
+              balanceDue: total,
+              notes: quotation.notes?.trim() || null,
+              terms: quotation.terms?.trim() || null,
+              // Never copy quotation's "Quotation" title onto the generated Invoice
+              documentTitle: null,
+              createdByUserId: actor.userId,
+            },
+          });
+
+          for (const line of invoiceLines) {
+            await tx.invoiceLine.create({
+              data: {
+                invoiceId: inv.id,
+                lineNumber: line.lineNumber,
+                itemDescription: line.itemDescription,
+                quantity: line.quantity,
+                unitPrice: line.unitPrice,
+                discountAmount: line.discountAmount,
+                taxRate: line.taxRate,
+                taxAmount: line.taxAmount,
+                lineTotal: line.lineTotal,
+                revenueLedgerId: null,
+              },
+            });
+          }
+
+          await tx.quotation.update({
+            where: { id: quotation.id },
+            data: {
+              convertedToInvoiceId: inv.id,
+              ...(idempotencyKey ? { conversionIdempotencyKey: idempotencyKey } : {}),
+            },
+          });
+
+          await BrandingAssetService.captureDocumentSnapshot(
+            actor.companyId,
+            'QUOTATION',
+            quotation.id,
+            tx
+          );
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actor.userId,
+              action: 'QUOTATION_CONVERT_TO_INVOICE',
+              entity: 'Quotation',
+              entityId: quotation.id,
+              correlationId,
+              details: {
+                quotationNumber: quotation.quotationNumber,
+                invoiceId: inv.id,
+                invoiceNumber: inv.invoiceNumber,
+                total: AccountingMath.format(total),
+                paymentTermsDays,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+              },
+            },
+            tx
+          );
+
+          return { invoiceId: inv.id, replayed: false };
+        })
+      );
+
+      return this.getInvoiceById(actor.companyId, result.invoiceId);
+    } catch (err: unknown) {
+      if (isPgUniqueViolation(err)) {
+        const refreshed = await prisma.quotation.findUnique({
+          where: { id: quotationId },
+          select: {
+            companyId: true,
+            convertedToInvoiceId: true,
+            conversionIdempotencyKey: true,
+            deletedAt: true,
+          },
+        });
+        if (
+          refreshed &&
+          refreshed.companyId === actor.companyId &&
+          !refreshed.deletedAt &&
+          refreshed.convertedToInvoiceId &&
+          idempotencyKey &&
+          refreshed.conversionIdempotencyKey === idempotencyKey
+        ) {
+          return this.getInvoiceById(actor.companyId, refreshed.convertedToInvoiceId);
+        }
+        const conflictErr = new Error(
+          'Quotation has already been converted to an invoice and cannot be converted again.'
+        );
+        (conflictErr as { statusCode?: number }).statusCode = 409;
+        throw conflictErr;
+      }
       throw err;
     }
-
-    // Idempotency: if already converted, return existing invoice
-    if (quotation.convertedToInvoiceId) {
-      return this.getInvoiceById(actor.companyId, quotation.convertedToInvoiceId);
-    }
-
-    // Calculate default due date (30 days from today)
-    const today = new Date();
-    const dueDate = new Date(today);
-    dueDate.setDate(dueDate.getDate() + 30);
-
-    const draftInvoice = await this.createInvoice(
-      actor,
-      {
-        quotationId: quotation.id,
-        customerId: quotation.customerId,
-        customerName: quotation.customerName,
-        customerEmail: quotation.customerEmail,
-        customerPhone: quotation.customerPhone,
-        customerAddress: quotation.customerAddress,
-        customerTaxId: (quotation as { customer?: { taxId?: string | null } | null }).customer?.taxId || null,
-        invoiceDate: today.toISOString().split('T')[0],
-        dueDate: dueDate.toISOString().split('T')[0],
-        notes: quotation.notes,
-        terms: quotation.terms,
-        documentTitle: quotation.documentTitle,
-        currency: quotation.currency,
-        lines: quotation.lines.map((l) => ({
-          itemDescription: l.itemDescription,
-          quantity: AccountingMath.format(l.quantity),
-          unitPrice: AccountingMath.format(l.unitPrice),
-          discountAmount: AccountingMath.format(l.discountAmount),
-          taxRate: AccountingMath.format(l.taxRate),
-        })),
-      },
-      correlationId
-    );
-
-    // Link quotation to invoice and freeze quotation branding snapshot
-    await prisma.quotation.update({
-      where: { id: quotation.id },
-      data: {
-        convertedToInvoiceId: draftInvoice.id,
-        status: 'ACCEPTED',
-      },
-    });
-    await BrandingAssetService.captureDocumentSnapshot(actor.companyId, 'QUOTATION', quotation.id);
-
-    await AuditService.log({
-      companyId: actor.companyId,
-      userId: actor.userId,
-      action: 'QUOTATION_CONVERT_TO_INVOICE',
-      entity: 'Quotation',
-      entityId: quotation.id,
-      correlationId,
-      details: { invoiceId: draftInvoice.id, invoiceNumber: draftInvoice.invoiceNumber },
-    });
-
-    return draftInvoice;
   }
 
   /**

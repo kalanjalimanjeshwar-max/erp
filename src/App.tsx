@@ -669,6 +669,15 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isPermissionsLoading ? (
+            <div className="min-h-[40vh] flex items-center justify-center">
+              <LoadingSpinner message="Verifying Quotation permissions..." size="md" />
+            </div>
+          ) : currentUser.role !== 'SUPER_ADMIN' &&
+            (currentUser.effectivePermissions?.QUOTATION?.VIEW === false ||
+              (currentUser.effectivePermissions?.QUOTATION?.VIEW === undefined &&
+                isEmployee)) ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <QuotationsPage
               currentUser={currentUser!}

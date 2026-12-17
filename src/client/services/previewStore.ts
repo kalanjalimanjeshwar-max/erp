@@ -958,7 +958,13 @@ class PreviewUserStore {
         COMPANY: { VIEW: true, EDIT: isSuperAdmin || isAdmin },
         ACCOUNTING: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
         INVOICE: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
-        QUOTATION: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin },
+        QUOTATION: {
+          VIEW: canViewBilling,
+          CREATE: isSuperAdmin || isAdmin,
+          EDIT: isSuperAdmin || isAdmin,
+          APPROVE: isSuperAdmin || isAdmin,
+          DELETE: isSuperAdmin,
+        },
         RECEIPT: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin },
         PAYMENT_VOUCHER: { VIEW: canViewBilling, CREATE: isSuperAdmin || isAdmin, EDIT: isSuperAdmin || isAdmin, APPROVE: isSuperAdmin || isAdmin },
       },
@@ -2077,13 +2083,15 @@ class PreviewUserStore {
   // In-Memory Quotations (Preview Exploration)
   // ==========================================
 
+  private deletedQuotationIds = new Set<string>();
+
   getQuotations(filters?: {
     status?: string;
     search?: string;
     fromDate?: string;
     toDate?: string;
   }): QuotationItem[] {
-    let result = [...this.quotations];
+    let result = this.quotations.filter((q) => !this.deletedQuotationIds.has(q.id));
     if (filters?.status && filters.status !== 'ALL') {
       result = result.filter((q) => q.status === filters.status);
     }
@@ -2103,6 +2111,17 @@ class PreviewUserStore {
       );
     }
     return result;
+  }
+
+  getQuotation(id: string): QuotationItem {
+    if (this.deletedQuotationIds.has(id)) {
+      throw new Error('Quotation not found.');
+    }
+    const found = this.quotations.find((q) => q.id === id);
+    if (!found) {
+      throw new Error(`Quotation with id "${id}" not found.`);
+    }
+    return { ...found, lines: found.lines.map((l) => ({ ...l })) };
   }
 
   createQuotation(input: CreateQuotationRequest, user?: AuthUser | null): QuotationItem {
@@ -2152,7 +2171,7 @@ class PreviewUserStore {
       customerEmail: input.customerEmail || null,
       customerPhone: input.customerPhone || null,
       customerAddress: input.customerAddress || null,
-      customerTaxId: linkedCust?.taxId || null,
+      customerTaxId: input.customerTaxId?.trim() || linkedCust?.taxId || null,
       quotationDate: input.quotationDate,
       validUntilDate: input.validUntilDate,
       status: 'DRAFT',
@@ -2175,11 +2194,17 @@ class PreviewUserStore {
   }
 
   updateQuotation(id: string, input: UpdateQuotationRequest): QuotationItem {
+    if (this.deletedQuotationIds.has(id)) {
+      throw new Error('Quotation not found.');
+    }
     const idx = this.quotations.findIndex((q) => q.id === id);
     if (idx === -1) {
       throw new Error(`Quotation with id "${id}" not found.`);
     }
     const current = this.quotations[idx];
+    if (current.convertedToInvoiceId) {
+      throw new Error('Converted quotations are permanently immutable and cannot be modified.');
+    }
     if (current.status !== 'DRAFT') {
       throw new Error('Only DRAFT quotations can be edited.');
     }
@@ -2242,7 +2267,10 @@ class PreviewUserStore {
         input.customerPhone !== undefined ? input.customerPhone : current.customerPhone,
       customerAddress:
         input.customerAddress !== undefined ? input.customerAddress : current.customerAddress,
-      customerTaxId: linkedCust?.taxId || current.customerTaxId || null,
+      customerTaxId:
+        input.customerTaxId !== undefined
+          ? input.customerTaxId?.trim() || linkedCust?.taxId || null
+          : linkedCust?.taxId || current.customerTaxId || null,
       quotationDate: input.quotationDate || current.quotationDate,
       validUntilDate: input.validUntilDate || current.validUntilDate,
       notes: input.notes !== undefined ? input.notes : current.notes,
@@ -2260,29 +2288,86 @@ class PreviewUserStore {
   }
 
   updateQuotationStatus(id: string, status: QuotationStatus): QuotationItem {
+    if (this.deletedQuotationIds.has(id)) {
+      throw new Error('Quotation not found.');
+    }
     const idx = this.quotations.findIndex((q) => q.id === id);
     if (idx === -1) {
       throw new Error(`Quotation with id "${id}" not found.`);
     }
-    const updated = { ...this.quotations[idx], status };
+    const current = this.quotations[idx];
+    if (current.convertedToInvoiceId) {
+      throw new Error('Converted quotations are permanently immutable and cannot change status.');
+    }
+    const allowedMap: Record<QuotationStatus, QuotationStatus[]> = {
+      DRAFT: ['SENT', 'CANCELLED'],
+      SENT: ['DRAFT', 'ACCEPTED', 'REJECTED', 'EXPIRED', 'CANCELLED'],
+      ACCEPTED: ['EXPIRED', 'CANCELLED'],
+      REJECTED: [],
+      EXPIRED: [],
+      CANCELLED: [],
+    };
+    if (!allowedMap[current.status]?.includes(status)) {
+      throw new Error(`Cannot transition quotation from ${current.status} to ${status}.`);
+    }
+    const updated = { ...current, status };
     this.quotations[idx] = updated;
     return updated;
   }
 
+  deleteQuotation(id: string): { deleted: boolean; id: string; quotationNumber: string; deletedAt: string } {
+    if (this.deletedQuotationIds.has(id)) {
+      throw new Error('Quotation not found.');
+    }
+    const idx = this.quotations.findIndex((q) => q.id === id);
+    if (idx === -1) {
+      throw new Error(`Quotation with id "${id}" not found.`);
+    }
+    const current = this.quotations[idx];
+    if (current.convertedToInvoiceId) {
+      throw new Error('Converted quotations cannot be deleted.');
+    }
+    if (current.status !== 'DRAFT') {
+      throw new Error(`Only unconverted DRAFT quotations can be deleted. Current status: ${current.status}.`);
+    }
+    this.deletedQuotationIds.add(id);
+    return {
+      deleted: true,
+      id: current.id,
+      quotationNumber: current.quotationNumber,
+      deletedAt: new Date().toISOString(),
+    };
+  }
+
   convertQuotationToInvoice(id: string, user?: AuthUser | null): InvoiceItem {
+    if (this.deletedQuotationIds.has(id)) {
+      throw new Error('Quotation not found.');
+    }
     const qIdx = this.quotations.findIndex((q) => q.id === id);
     if (qIdx === -1) {
       throw new Error(`Quotation with id "${id}" not found.`);
     }
     const q = this.quotations[qIdx];
+    if (q.convertedToInvoiceId) {
+      throw new Error('Quotation has already been converted to an invoice and cannot be converted again.');
+    }
+    if (q.status !== 'ACCEPTED') {
+      throw new Error(`Only ACCEPTED quotations can be converted to an invoice. Current status: ${q.status}.`);
+    }
     const seq = (this.invoices.length + 1).toString().padStart(4, '0');
     const invoiceNumber = `INV-${new Date().getFullYear()}-${seq}`;
     const now = new Date().toISOString();
     const today = now.split('T')[0];
-    const dueDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
     const linkedCust = q.customerId
       ? this.customers.find((c) => c.id === q.customerId)
       : undefined;
+    const paymentTermsDays =
+      typeof linkedCust?.paymentTermsDays === 'number' && linkedCust.paymentTermsDays >= 0
+        ? linkedCust.paymentTermsDays
+        : 30;
+    const dueDate = new Date(Date.now() + paymentTermsDays * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .split('T')[0];
 
     const lines = q.lines.map((l, idx) => ({
       id: `line-inv-${Date.now()}-${idx + 1}`,
@@ -2321,7 +2406,7 @@ class PreviewUserStore {
       balanceDue: q.total,
       notes: q.notes,
       terms: q.terms,
-      documentTitle: 'Commercial Sales Invoice',
+      documentTitle: null,
       journalEntryId: null,
       journalVoucherNumber: null,
       issuedAt: null,

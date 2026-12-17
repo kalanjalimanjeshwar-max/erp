@@ -48,10 +48,18 @@ export class QuotationController {
   static async create(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      const rawIdempotencyKey = req.headers['idempotency-key'];
+      const idempotencyKey =
+        typeof rawIdempotencyKey === 'string'
+          ? rawIdempotencyKey
+          : Array.isArray(rawIdempotencyKey)
+          ? rawIdempotencyKey[0]
+          : undefined;
       const quotation = await QuotationService.createQuotation(
         actor,
         req.body,
-        req.headers['x-correlation-id'] as string
+        req.headers['x-correlation-id'] as string,
+        idempotencyKey
       );
       res.status(201).json(quotation);
     } catch (err: unknown) {
@@ -108,13 +116,45 @@ export class QuotationController {
     }
   }
 
-  static async convertToInvoice(req: Request, res: Response): Promise<void> {
+  static async softDelete(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const invoice = await BillingService.convertQuotationToInvoice(
+      const result = await QuotationService.softDeleteQuotation(
         actor,
         req.params.id,
         req.headers['x-correlation-id'] as string
+      );
+      res.json({ deleted: true, ...result });
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: {
+          code: 'QUOTATION_DELETE_FAILED',
+          message: (err as Error).message,
+        },
+      });
+    }
+  }
+
+  static async convertToInvoice(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const rawIdempotencyKey = req.headers['idempotency-key'];
+      const headerKey =
+        typeof rawIdempotencyKey === 'string'
+          ? rawIdempotencyKey
+          : Array.isArray(rawIdempotencyKey)
+          ? rawIdempotencyKey[0]
+          : undefined;
+      const bodyKey =
+        req.body && typeof req.body === 'object' && typeof req.body.idempotencyKey === 'string'
+          ? req.body.idempotencyKey
+          : undefined;
+      const invoice = await BillingService.convertQuotationToInvoice(
+        actor,
+        req.params.id,
+        req.headers['x-correlation-id'] as string,
+        headerKey ?? bodyKey
       );
       res.status(201).json(invoice);
     } catch (err: unknown) {

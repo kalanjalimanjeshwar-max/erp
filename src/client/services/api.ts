@@ -51,6 +51,7 @@ import {
   QuotationStatus,
   CreateQuotationRequest,
   UpdateQuotationRequest,
+  SoftDeleteQuotationResponse,
   InvoiceItem,
   InvoiceStatus,
   CreateInvoiceRequest,
@@ -802,9 +803,10 @@ export const api = {
     return request<QuotationItem[]>(`/api/quotations${qs ? `?${qs}` : ''}`);
   },
   getQuotation: (id: string) => request<QuotationItem>(`/api/quotations/${id}`),
-  createQuotation: (data: CreateQuotationRequest) =>
+  createQuotation: (data: CreateQuotationRequest, idempotencyKey?: string) =>
     request<QuotationItem>('/api/quotations', {
       method: 'POST',
+      ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
       body: JSON.stringify(data),
     }),
   updateQuotation: (id: string, data: UpdateQuotationRequest) =>
@@ -817,9 +819,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
-  convertQuotationToInvoice: (id: string) =>
+  deleteQuotation: (id: string) =>
+    request<SoftDeleteQuotationResponse>(`/api/quotations/${id}`, {
+      method: 'DELETE',
+    }),
+  convertQuotationToInvoice: (id: string, idempotencyKey?: string) =>
     request<InvoiceItem>(`/api/quotations/${id}/convert-to-invoice`, {
       method: 'POST',
+      ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     }),
 
   // Invoices & Billing

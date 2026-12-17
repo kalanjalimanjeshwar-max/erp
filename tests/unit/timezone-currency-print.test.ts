@@ -700,6 +700,10 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
       });
       (prisma.invoice.findUnique as any).mockImplementation(async () => storedInvoice);
 
+      // Batch 7 (Q3 Option A): Only ACCEPTED quotations may be converted to an invoice.
+      await QuotationService.updateStatus(adminActor, quotation.id, 'SENT');
+      await QuotationService.updateStatus(adminActor, quotation.id, 'ACCEPTED');
+
       const convertedInvoice = await BillingService.convertQuotationToInvoice(
         adminActor,
         quotation.id
@@ -707,6 +711,7 @@ describe('CoreERP Timezone, Currency & Document Print Configuration Audit', () =
       expect(convertedInvoice.status).toBe('DRAFT');
       expect(convertedInvoice.currency).toBe('INR');
       expect(convertedInvoice.quotationId).toBe(quotation.id);
+      expect(convertedInvoice.documentTitle).toBeNull();
       expect(convertedInvoice.lines).toHaveLength(2);
       expect(convertedInvoice.lines[0].itemDescription).toContain('Post-Production Video Editing');
       expect(convertedInvoice.total).toBe('153400.0000');

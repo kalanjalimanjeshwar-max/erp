@@ -1087,12 +1087,14 @@ export interface CreateQuotationRequest {
   customerEmail?: string | null;
   customerPhone?: string | null;
   customerAddress?: string | null;
+  customerTaxId?: string | null;
   quotationDate: string; // YYYY-MM-DD
   validUntilDate: string; // YYYY-MM-DD
   notes?: string | null;
   terms?: string | null;
   documentTitle?: string | null;
   currency?: string;
+  idempotencyKey?: string | null;
   lines: Array<{
     itemDescription: string;
     quantity: string | number;
@@ -1108,12 +1110,12 @@ export interface UpdateQuotationRequest {
   customerEmail?: string | null;
   customerPhone?: string | null;
   customerAddress?: string | null;
+  customerTaxId?: string | null;
   quotationDate?: string;
   validUntilDate?: string;
   notes?: string | null;
   terms?: string | null;
   documentTitle?: string | null;
-  status?: QuotationStatus;
   lines?: Array<{
     itemDescription: string;
     quantity: string | number;
@@ -1121,6 +1123,13 @@ export interface UpdateQuotationRequest {
     discountAmount?: string | number;
     taxRate?: string | number;
   }>;
+}
+
+export interface SoftDeleteQuotationResponse {
+  deleted: boolean;
+  id: string;
+  quotationNumber: string;
+  deletedAt: string;
 }
 
 export interface InvoiceLineItem {

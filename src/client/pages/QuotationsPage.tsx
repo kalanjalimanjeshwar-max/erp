@@ -17,6 +17,8 @@ import {
   FileCheck,
   Trash2,
   Edit2,
+  RotateCcw,
+  Ban,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import { previewStore } from '../services/previewStore.ts';
@@ -76,9 +78,50 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
   const [editingQuotation, setEditingQuotation] = useState<QuotationItem | null>(null);
   const [viewingQuotation, setViewingQuotation] = useState<QuotationItem | null>(null);
   const [draftPreviewQuotation, setDraftPreviewQuotation] = useState<QuotationItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<QuotationItem | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [defaultBankAccount, setDefaultBankAccount] = useState<CompanyBankAccountItem | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [createIdempotencyKey, setCreateIdempotencyKey] = useState<string>('');
+
+  // Effective RBAC permissions (matching backend PermissionService & RBAC-DEL Option A)
+  const hasQuotationPermission = (action: 'VIEW' | 'CREATE' | 'EDIT' | 'DELETE'): boolean => {
+    if (!currentUser) return false;
+    if (currentUser.role === 'SUPER_ADMIN') return true;
+    const explicit = currentUser.effectivePermissions?.QUOTATION?.[action];
+    if (explicit === true) return true;
+    if (explicit === false) return false;
+    if (action === 'VIEW') return currentUser.role !== 'EMPLOYEE';
+    if (action === 'CREATE' || action === 'EDIT') return currentUser.role === 'ADMIN';
+    // RBAC-DEL Option A: ADMIN does not receive default QUOTATION:DELETE
+    return false;
+  };
+
+  const hasInvoiceCreatePermission = (): boolean => {
+    if (!currentUser) return false;
+    if (currentUser.role === 'SUPER_ADMIN') return true;
+    const explicit = currentUser.effectivePermissions?.INVOICE?.CREATE;
+    if (explicit === true) return true;
+    if (explicit === false) return false;
+    return currentUser.role === 'ADMIN';
+  };
+
+  const canCreateQuotation = hasQuotationPermission('CREATE');
+  const canEditQuotation = hasQuotationPermission('EDIT');
+  const canDeleteQuotation = hasQuotationPermission('DELETE');
+  const canConvertQuotation =
+    hasQuotationPermission('VIEW') &&
+    hasInvoiceCreatePermission() &&
+    companyProfile?.salesInvoiceEnabled !== false;
+
+  const generateIdempotencyKey = (prefix: string): string => {
+    const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+    if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+      return `${prefix}-${cryptoObj.randomUUID()}`;
+    }
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  };
 
   // Create / Edit Form State
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
@@ -193,6 +236,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
 
   const openCreateModal = () => {
     resetForm();
+    setCreateIdempotencyKey(generateIdempotencyKey('qtn-create'));
     setIsCreateModalOpen(true);
   };
 
@@ -353,6 +397,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
           customerEmail: customerEmail.trim() || null,
           customerPhone: customerPhone.trim() || null,
           customerAddress: customerAddress.trim() || null,
+          customerTaxId: customerTaxId.trim() || null,
           quotationDate,
           validUntilDate,
           documentTitle: documentTitle.trim() || 'Quotation',
@@ -380,18 +425,26 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
         return;
       }
 
+      const activeIdempotencyKey =
+        createIdempotencyKey || generateIdempotencyKey('qtn-create');
+      if (!createIdempotencyKey) {
+        setCreateIdempotencyKey(activeIdempotencyKey);
+      }
+
       const payload: CreateQuotationRequest = {
         customerId: selectedCustomerId || null,
         customerName: customerName.trim(),
         customerEmail: customerEmail.trim() || null,
         customerPhone: customerPhone.trim() || null,
         customerAddress: customerAddress.trim() || null,
+        customerTaxId: customerTaxId.trim() || null,
         quotationDate,
         validUntilDate,
         currency: companyProfile?.currency || 'INR',
         documentTitle: documentTitle.trim() || 'Quotation',
         notes: notes.trim() || null,
         terms: terms.trim() || null,
+        idempotencyKey: activeIdempotencyKey,
         lines: normalizedLines,
       };
 
@@ -406,9 +459,10 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
         return;
       }
 
-      const created = await api.createQuotation(payload);
+      const created = await api.createQuotation(payload, activeIdempotencyKey);
       setSuccessMessage(`Quotation ${created.quotationNumber} created as DRAFT.`);
       setIsCreateModalOpen(false);
+      setCreateIdempotencyKey('');
       resetForm();
       fetchData();
     } catch (err: unknown) {
@@ -450,6 +504,59 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
     }
   };
 
+  const handleOpenPreview = async (q: QuotationItem) => {
+    setActionLoadingId(q.id);
+    setErrorMessage(null);
+    try {
+      if (currentUser?.isPreview) {
+        const fresh = previewStore.getQuotation(q.id);
+        setViewingQuotation(fresh);
+        return;
+      }
+      const fresh = await api.getQuotation(q.id);
+      setViewingQuotation(fresh);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage('Failed to load authoritative quotation details for preview.');
+      }
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  const handleConfirmSoftDelete = async () => {
+    if (!deleteTarget) return;
+    setIsDeleting(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      if (currentUser?.isPreview) {
+        const res = previewStore.deleteQuotation(deleteTarget.id);
+        setSuccessMessage(
+          `[Preview Demo] Draft Quotation ${res.quotationNumber} soft-deleted in-memory.`
+        );
+        setDeleteTarget(null);
+        fetchData();
+        return;
+      }
+
+      const res = await api.deleteQuotation(deleteTarget.id);
+      setSuccessMessage(`Draft Quotation ${res.quotationNumber} deleted.`);
+      setDeleteTarget(null);
+      fetchData();
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to delete quotation.');
+      }
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   const handleConvertToInvoice = async (q: QuotationItem) => {
     if (companyProfile?.salesInvoiceEnabled === false) {
       setErrorMessage('Sales Invoice feature is disabled for this company in Company Settings.');
@@ -471,7 +578,8 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
         return;
       }
 
-      const inv = await api.convertQuotationToInvoice(q.id);
+      const convertKey = generateIdempotencyKey(`qtn-convert-${q.id}`);
+      const inv = await api.convertQuotationToInvoice(q.id, convertKey);
       setSuccessMessage(`Quotation ${q.quotationNumber} converted to Draft Invoice ${inv.invoiceNumber}.`);
       fetchData();
       if (onNavigateToInvoice) {
@@ -519,13 +627,15 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold shadow-md transition whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Quotation</span>
-        </button>
+        {canCreateQuotation && (
+          <button
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold shadow-md transition whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Quotation</span>
+          </button>
+        )}
       </div>
 
       {/* Accounting-Neutral Callout Banner */}
@@ -576,7 +686,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
       {/* Filter Bar */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['ALL', 'DRAFT', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED'] as const).map((s) => (
+          {(['ALL', 'DRAFT', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED', 'CANCELLED'] as const).map((s) => (
             <button
               key={s}
               onClick={() => setStatusFilter(s)}
@@ -651,7 +761,21 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
                     <td className="py-3 px-4 font-mono font-medium text-slate-100">
                       {q.quotationNumber}
                       {q.convertedToInvoiceId && (
-                        <div className="text-[10px] text-emerald-400 font-sans">Converted to Invoice</div>
+                        <div className="mt-0.5 font-sans">
+                          {onNavigateToInvoice && companyProfile?.salesInvoiceEnabled !== false ? (
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToInvoice(q.convertedToInvoiceId!)}
+                              className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline cursor-pointer"
+                              title="Open linked invoice"
+                            >
+                              <span>Converted to Invoice</span>
+                              <ArrowRight className="w-2.5 h-2.5" />
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-emerald-400">Converted to Invoice</span>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="py-3 px-4 font-medium text-slate-100">
@@ -665,16 +789,17 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
                     </td>
                     <td className="py-3 px-4">{getStatusBadge(q.status)}</td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                         <button
-                          onClick={() => setViewingQuotation(q)}
+                          onClick={() => handleOpenPreview(q)}
+                          disabled={actionLoadingId === q.id}
                           className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
                           title="View, Print & Export"
                         >
                           <Eye className="w-3.5 h-3.5 inline mr-1" /> Preview
                         </button>
 
-                        {q.status === 'DRAFT' && (
+                        {canEditQuotation && q.status === 'DRAFT' && !q.convertedToInvoiceId && (
                           <button
                             onClick={() => openEditModal(q)}
                             className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
@@ -684,7 +809,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
                           </button>
                         )}
 
-                        {q.status === 'DRAFT' && (
+                        {canEditQuotation && q.status === 'DRAFT' && !q.convertedToInvoiceId && (
                           <button
                             onClick={() => handleUpdateStatus(q, 'SENT')}
                             disabled={actionLoadingId === q.id}
@@ -695,25 +820,86 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
                           </button>
                         )}
 
-                        {q.status === 'SENT' && (
+                        {canEditQuotation && q.status === 'SENT' && !q.convertedToInvoiceId && (
+                          <>
+                            <button
+                              onClick={() => handleUpdateStatus(q, 'ACCEPTED')}
+                              disabled={actionLoadingId === q.id}
+                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-medium transition cursor-pointer"
+                              title="Mark Accepted"
+                            >
+                              <Check className="w-3 h-3 inline mr-1" /> Accept
+                            </button>
+                            <button
+                              onClick={() => handleUpdateStatus(q, 'DRAFT')}
+                              disabled={actionLoadingId === q.id}
+                              className="px-2 py-1 bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-300 rounded text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
+                              title="Return Sent Quotation to Draft for Correction"
+                            >
+                              <RotateCcw className="w-3 h-3 inline mr-1" /> Return to Draft
+                            </button>
+                            <button
+                              onClick={() => handleUpdateStatus(q, 'REJECTED')}
+                              disabled={actionLoadingId === q.id}
+                              className="px-2 py-1 bg-rose-950/80 hover:bg-rose-900 border border-rose-800 text-rose-300 rounded text-[11px] font-medium transition cursor-pointer"
+                              title="Mark Rejected"
+                            >
+                              <XCircle className="w-3 h-3 inline mr-1" /> Reject
+                            </button>
+                            <button
+                              onClick={() => handleUpdateStatus(q, 'EXPIRED')}
+                              disabled={actionLoadingId === q.id}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer"
+                              title="Mark Expired"
+                            >
+                              <Clock className="w-3 h-3 inline mr-1" /> Expire
+                            </button>
+                          </>
+                        )}
+
+                        {canEditQuotation &&
+                          (q.status === 'DRAFT' || q.status === 'SENT' || q.status === 'ACCEPTED') &&
+                          !q.convertedToInvoiceId && (
+                            <button
+                              onClick={() => handleUpdateStatus(q, 'CANCELLED')}
+                              disabled={actionLoadingId === q.id}
+                              className="px-2 py-1 bg-red-950/70 hover:bg-red-900/80 border border-red-900 text-red-300 rounded text-[11px] font-medium transition cursor-pointer"
+                              title="Cancel Quotation"
+                            >
+                              <Ban className="w-3 h-3 inline mr-1" /> Cancel
+                            </button>
+                          )}
+
+                        {canEditQuotation && q.status === 'ACCEPTED' && !q.convertedToInvoiceId && (
                           <button
-                            onClick={() => handleUpdateStatus(q, 'ACCEPTED')}
+                            onClick={() => handleUpdateStatus(q, 'EXPIRED')}
                             disabled={actionLoadingId === q.id}
-                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-medium transition cursor-pointer"
-                            title="Mark Accepted"
+                            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer"
+                            title="Mark Expired"
                           >
-                            <Check className="w-3 h-3 inline mr-1" /> Accept
+                            <Clock className="w-3 h-3 inline mr-1" /> Expire
                           </button>
                         )}
 
-                        {q.status === 'ACCEPTED' && !q.convertedToInvoiceId && companyProfile?.salesInvoiceEnabled !== false && (
+                        {q.status === 'ACCEPTED' && !q.convertedToInvoiceId && canConvertQuotation && (
                           <button
                             onClick={() => handleConvertToInvoice(q)}
                             disabled={actionLoadingId === q.id}
                             className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-[11px] font-semibold transition cursor-pointer shadow-sm"
-                            title="Convert to Invoice"
+                            title="Convert to Draft Invoice"
                           >
                             <FileCheck className="w-3.5 h-3.5 inline mr-1" /> To Invoice
+                          </button>
+                        )}
+
+                        {canDeleteQuotation && q.status === 'DRAFT' && !q.convertedToInvoiceId && (
+                          <button
+                            onClick={() => setDeleteTarget(q)}
+                            disabled={actionLoadingId === q.id}
+                            className="px-2 py-1 bg-red-950/80 hover:bg-red-900 border border-red-800 text-red-300 rounded text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
+                            title="Delete Draft Quotation"
+                          >
+                            <Trash2 className="w-3 h-3 inline mr-1" /> Delete
                           </button>
                         )}
                       </div>
@@ -1073,6 +1259,55 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
             onClose={() => setDraftPreviewQuotation(null)}
           />
         </Suspense>
+      )}
+
+      {/* 4. Soft Delete Confirmation Modal (Unconverted DRAFT Quotations Only) */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-red-400" />
+                Delete Draft Quotation
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={isDeleting}
+                className="text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Are you sure you want to delete draft quotation{' '}
+              <span className="font-mono font-semibold text-slate-100">
+                {deleteTarget.quotationNumber}
+              </span>{' '}
+              for <span className="font-semibold text-slate-100">{deleteTarget.customerName}</span>?
+              This hides the draft from active quotation lists while preserving audit history and
+              document numbering.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={isDeleting}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSoftDelete}
+                disabled={isDeleting}
+                className="px-4 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                {isDeleting ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

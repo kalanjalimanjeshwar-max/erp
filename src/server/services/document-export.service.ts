@@ -14,6 +14,8 @@ import {
   DocumentPrintLayoutConfig,
   DocumentPrintType,
   PaymentMethod,
+  QuotationItem,
+  QuotationStatus,
   ReceiptStatus,
   VisualElementKey,
   VisualTextFontFamily,
@@ -80,6 +82,86 @@ function createIncompleteReceiptExportError(): Error {
   const err = new Error('Persisted receipt record is incomplete and cannot be exported.');
   (err as { statusCode?: number }).statusCode = 500;
   return err;
+}
+
+function createIncompleteQuotationExportError(): Error {
+  const err = new Error('Persisted quotation record is incomplete and cannot be exported.');
+  (err as { statusCode?: number }).statusCode = 500;
+  return err;
+}
+
+function formatRequiredPersistedQuotationDecimal(
+  value: PersistedDecimalValue | null | undefined
+): string {
+  if (value === null || value === undefined) {
+    throw createIncompleteQuotationExportError();
+  }
+  const raw =
+    typeof value === 'string'
+      ? value.trim()
+      : typeof value === 'number'
+      ? Number.isFinite(value)
+        ? String(value)
+        : ''
+      : value instanceof Decimal
+      ? value.toString()
+      : typeof value.toString === 'function'
+      ? value.toString().trim()
+      : '';
+  if (!raw) {
+    throw createIncompleteQuotationExportError();
+  }
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(raw);
+  } catch {
+    throw createIncompleteQuotationExportError();
+  }
+  if (!parsed.isFinite()) {
+    throw createIncompleteQuotationExportError();
+  }
+  return parsed.toFixed(4);
+}
+
+interface PersistedQuotationLineRecord {
+  id: string;
+  lineNumber: number;
+  itemDescription: string;
+  quantity: PersistedDecimalValue;
+  unitPrice: PersistedDecimalValue;
+  discountAmount: PersistedDecimalValue;
+  taxRate: PersistedDecimalValue;
+  taxAmount: PersistedDecimalValue;
+  lineTotal: PersistedDecimalValue;
+}
+
+interface PersistedQuotationRecord {
+  id: string;
+  companyId: string;
+  quotationNumber: string;
+  customerId: string | null;
+  customerName: string;
+  customerEmail?: string | null;
+  customerPhone?: string | null;
+  customerAddress?: string | null;
+  customerTaxId?: string | null;
+  quotationDate: Date | string;
+  validUntilDate: Date | string;
+  status: string;
+  currency: string;
+  subtotal: PersistedDecimalValue;
+  discountTotal: PersistedDecimalValue;
+  taxTotal: PersistedDecimalValue;
+  total: PersistedDecimalValue;
+  notes?: string | null;
+  terms?: string | null;
+  documentTitle?: string | null;
+  convertedToInvoiceId?: string | null;
+  deletedAt?: Date | string | null;
+  createdAt?: Date | string | null;
+  createdByUser?: { fullName?: string | null } | null;
+  customer?: { taxId?: string | null } | null;
+  lines?: PersistedQuotationLineRecord[];
 }
 
 function formatRequiredPersistedReceiptDecimal(
@@ -518,24 +600,120 @@ export class DocumentExportService {
   }
 
   /**
+   * Builds a strictly server-authoritative QuotationItem exclusively from a persisted
+   * Prisma Quotation record (Q8 Option A: ignores all untrusted client-supplied financial
+   * totals, line items, customer fields, dates, and status).
+   */
+  private static hydrateAuthoritativeQuotation(
+    record: PersistedQuotationRecord
+  ): QuotationItem {
+    const quotationDateStr =
+      record.quotationDate instanceof Date
+        ? Number.isNaN(record.quotationDate.getTime())
+          ? ''
+          : record.quotationDate.toISOString().split('T')[0]
+        : typeof record.quotationDate === 'string' && record.quotationDate.trim()
+        ? record.quotationDate.trim().split('T')[0]
+        : '';
+
+    const validUntilDateStr =
+      record.validUntilDate instanceof Date
+        ? Number.isNaN(record.validUntilDate.getTime())
+          ? ''
+          : record.validUntilDate.toISOString().split('T')[0]
+        : typeof record.validUntilDate === 'string' && record.validUntilDate.trim()
+        ? record.validUntilDate.trim().split('T')[0]
+        : '';
+
+    const customerName =
+      typeof record.customerName === 'string' ? record.customerName.trim() : '';
+
+    if (
+      !record.id ||
+      !record.companyId ||
+      !record.quotationNumber ||
+      !customerName ||
+      !quotationDateStr ||
+      !validUntilDateStr ||
+      !record.status ||
+      !record.currency ||
+      !Array.isArray(record.lines)
+    ) {
+      throw createIncompleteQuotationExportError();
+    }
+
+    const subtotal = formatRequiredPersistedQuotationDecimal(record.subtotal);
+    const discountTotal = formatRequiredPersistedQuotationDecimal(record.discountTotal);
+    const taxTotal = formatRequiredPersistedQuotationDecimal(record.taxTotal);
+    const total = formatRequiredPersistedQuotationDecimal(record.total);
+
+    const createdAtStr =
+      record.createdAt instanceof Date
+        ? Number.isNaN(record.createdAt.getTime())
+          ? ''
+          : record.createdAt.toISOString()
+        : typeof record.createdAt === 'string'
+        ? record.createdAt
+        : '';
+
+    const lines = record.lines.map((l) => {
+      const desc = typeof l.itemDescription === 'string' ? l.itemDescription.trim() : '';
+      if (!l.id || !desc || typeof l.lineNumber !== 'number') {
+        throw createIncompleteQuotationExportError();
+      }
+      return {
+        id: l.id,
+        lineNumber: l.lineNumber,
+        itemDescription: desc,
+        quantity: formatRequiredPersistedQuotationDecimal(l.quantity),
+        unitPrice: formatRequiredPersistedQuotationDecimal(l.unitPrice),
+        discountAmount: formatRequiredPersistedQuotationDecimal(l.discountAmount),
+        taxRate: formatRequiredPersistedQuotationDecimal(l.taxRate),
+        taxAmount: formatRequiredPersistedQuotationDecimal(l.taxAmount),
+        lineTotal: formatRequiredPersistedQuotationDecimal(l.lineTotal),
+      };
+    });
+
+    const persistedTaxId =
+      typeof record.customerTaxId === 'string' && record.customerTaxId.trim()
+        ? record.customerTaxId.trim()
+        : typeof record.customer?.taxId === 'string' && record.customer.taxId.trim()
+        ? record.customer.taxId.trim()
+        : null;
+
+    return {
+      id: record.id,
+      companyId: record.companyId,
+      quotationNumber: record.quotationNumber,
+      customerId: record.customerId ?? null,
+      customerName,
+      customerEmail: record.customerEmail ?? null,
+      customerPhone: record.customerPhone ?? null,
+      customerAddress: record.customerAddress ?? null,
+      customerTaxId: persistedTaxId,
+      quotationDate: quotationDateStr,
+      validUntilDate: validUntilDateStr,
+      status: record.status as QuotationStatus,
+      currency: record.currency.trim().toUpperCase(),
+      subtotal,
+      discountTotal,
+      taxTotal,
+      total,
+      notes: record.notes ?? null,
+      terms: record.terms ?? null,
+      documentTitle: record.documentTitle ?? null,
+      convertedToInvoiceId: record.convertedToInvoiceId ?? null,
+      createdByUserName: record.createdByUser?.fullName ?? null,
+      createdAt: createdAtStr,
+      lines,
+    };
+  }
+
+  /**
    * Resolves authoritative document existence, tenant ownership, status, invoice balanceDue,
-   * full persisted CustomerReceipt payload (for RECEIPT), and historical branding snapshot
+   * full persisted CustomerReceipt payload (for RECEIPT), full persisted Quotation payload
+   * (for QUOTATION, excluding soft-deleted quotations), and historical branding snapshot
    * strictly from server-side records scoped to `actor.companyId`.
-   *
-   * Security invariants (B1 + Round 6/7 M1, M3, D1-2, D2-1, D2-2, D2-3):
-   * - Strictly validates boolean flags (`isDesignerSample`, `isDraftPreview`) and raw document ID
-   *   BEFORE any permission, DB, bank, or QR lookup (HTTP 400 on malformed types/whitespace IDs).
-   * - Treats no-ID previews as privileged Print Settings designer samples requiring literal
-   *   `isDesignerSample === true` AND `SUPER_ADMIN` or `COMPANY:EDIT` permission (403 otherwise).
-   * - Never allows `isDraftPreview === true` alone to authorize a no-ID export.
-   * - Enforces `[docType]:VIEW` on all persisted document exports (COMPANY:EDIT alone never
-   *   grants access to persisted documents).
-   * - For RECEIPT, loads the complete persisted CustomerReceipt + relations from Prisma, validates
-   *   existence (404), tenant ownership (403 without leaking cross-tenant fields), and permitted
-   *   status, and discards all untrusted client-supplied financial and identity fields.
-   * - Loads authoritative `status` and (for INVOICE) exact Decimal `balanceDue` from Prisma in
-   *   BOTH production and test mode; never falls back to client `balanceDue` when DB omits it.
-   * - Rejects cross-tenant document requests (403) and nonexistent document IDs (404).
    */
   private static async resolveAuthoritativeDocumentState(
     actor: AuthUser,
@@ -548,6 +726,7 @@ export class DocumentExportService {
     authoritativeStatus: string;
     authoritativeBalanceDue?: string | null;
     authoritativeReceiptData?: CustomerReceiptItem;
+    authoritativeQuotationData?: QuotationItem;
     snapshot: DocumentBrandingSnapshot | null;
   }> {
     const rawData = docPayload.data as {
@@ -643,6 +822,7 @@ export class DocumentExportService {
     let authoritativeStatus: string = rawData.status || (docPayload.type === 'RECEIPT' ? 'POSTED' : 'ISSUED');
     let authoritativeBalanceDue: string | null | undefined = undefined;
     let authoritativeReceiptData: CustomerReceiptItem | undefined = undefined;
+    let authoritativeQuotationData: QuotationItem | undefined = undefined;
     // Persisted documents with non-DRAFT status must never gain draft-preview privileges.
     let effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
 
@@ -693,18 +873,48 @@ export class DocumentExportService {
       authoritativeReceiptData = this.hydrateAuthoritativeReceipt(dbReceipt);
       authoritativeStatus = authoritativeReceiptData.status;
       effectiveIsDraftPreview = false;
+    } else if (docPayload.type === 'QUOTATION') {
+      const findUniqueFn = prisma?.quotation?.findUnique;
+      const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
+
+      if (!isTestEnv && typeof findUniqueFn !== 'function') {
+        const err = new Error('Quotation data store is unavailable.');
+        (err as { statusCode?: number }).statusCode = 500;
+        throw err;
+      }
+
+      if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
+        const dbQuotation = (await (findUniqueFn as (args: unknown) => Promise<PersistedQuotationRecord | null>)({
+          where: { id: docId },
+          include: {
+            createdByUser: { select: { fullName: true } },
+            customer: { select: { taxId: true } },
+            lines: { orderBy: { lineNumber: 'asc' } },
+          },
+        })) as PersistedQuotationRecord | null;
+
+        if (!dbQuotation || dbQuotation.deletedAt) {
+          const err = new Error('QUOTATION document not found.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (dbQuotation.companyId !== actor.companyId) {
+          const err = new Error('Access denied: Document belongs to another company.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        authoritativeQuotationData = this.hydrateAuthoritativeQuotation(dbQuotation);
+        authoritativeStatus = authoritativeQuotationData.status;
+        effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+      }
     } else {
-      const modelDelegate =
-        docPayload.type === 'INVOICE' ? prisma?.invoice : prisma?.quotation;
+      const modelDelegate = prisma?.invoice;
       const findUniqueFn = modelDelegate?.findUnique;
       const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
 
       if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
-        const selectFields =
-          docPayload.type === 'INVOICE'
-            ? { id: true, companyId: true, status: true, balanceDue: true }
-            : { id: true, companyId: true, status: true };
-
         const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
           id: string;
           companyId: string;
@@ -712,7 +922,7 @@ export class DocumentExportService {
           balanceDue?: unknown;
         } | null>)({
           where: { id: docId },
-          select: selectFields,
+          select: { id: true, companyId: true, status: true, balanceDue: true },
         })) as { id: string; companyId: string; status: string; balanceDue?: unknown } | null;
 
         if (dbRecord === null || (!isTestEnv && !dbRecord)) {
@@ -735,12 +945,10 @@ export class DocumentExportService {
           // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
           // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
           // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
-          if (docPayload.type === 'INVOICE') {
-            authoritativeBalanceDue =
-              dbRecord.balanceDue !== undefined
-                ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
-                : null;
-          }
+          authoritativeBalanceDue =
+            dbRecord.balanceDue !== undefined
+              ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
+              : null;
         }
       }
     }
@@ -821,6 +1029,7 @@ export class DocumentExportService {
       authoritativeStatus,
       authoritativeBalanceDue,
       authoritativeReceiptData,
+      authoritativeQuotationData,
       snapshot: serverSnapshot,
     };
   }
@@ -867,6 +1076,7 @@ export class DocumentExportService {
       authoritativeStatus,
       authoritativeBalanceDue,
       authoritativeReceiptData,
+      authoritativeQuotationData,
       snapshot,
     } = await this.resolveAuthoritativeDocumentState(
       actor,
@@ -1060,16 +1270,24 @@ export class DocumentExportService {
     };
 
     // Strip any untrusted client brandingSnapshot and attach ONLY server-authoritative data:
-    // - For persisted RECEIPT exports, rebuild the payload strictly from the persisted Prisma record,
-    //   ignoring all untrusted client-supplied financial and identity fields.
-    // - For INVOICE and QUOTATION exports, preserve existing behavior with server-authoritative id,
-    //   status, exact Decimal balanceDue (for persisted invoices), and snapshot.
+    // - For persisted RECEIPT and QUOTATION exports, rebuild the payload strictly from the persisted
+    //   Prisma record, ignoring all untrusted client-supplied financial, line, and identity fields.
+    // - For INVOICE exports, preserve existing behavior with server-authoritative id, status,
+    //   exact Decimal balanceDue, and snapshot.
     const sanitizedDocPayload: ExportableDocumentPayload =
       docPayload.type === 'RECEIPT' && resolvedReceiptData
         ? {
             type: 'RECEIPT',
             data: {
               ...resolvedReceiptData,
+              brandingSnapshot: snapshot ?? undefined,
+            },
+          }
+        : docPayload.type === 'QUOTATION' && authoritativeQuotationData
+        ? {
+            type: 'QUOTATION',
+            data: {
+              ...authoritativeQuotationData,
               brandingSnapshot: snapshot ?? undefined,
             },
           }
