@@ -12,6 +12,8 @@ import {
   FolderPlus,
   X,
   FileText,
+  Lock,
+  Pencil,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import {
@@ -104,6 +106,19 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
   >('');
   const [isSubmittingLedger, setIsSubmittingLedger] = useState(false);
   const [modalLedgerError, setModalLedgerError] = useState<string | null>(null);
+
+  // Edit Ledger Modal State (BR-4 Opening Balance & Currency Lock)
+  const [editingLedger, setEditingLedger] = useState<AccountLedgerItem | null>(null);
+  const [editCode, setEditCode] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editOpeningBal, setEditOpeningBal] = useState('0.0000');
+  const [editCurrency, setEditCurrency] = useState('USD');
+  const [editPaymentClassification, setEditPaymentClassification] = useState<
+    PaymentLedgerClassification | ''
+  >('');
+  const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
+  const [editModalError, setEditModalError] = useState<string | null>(null);
 
   const selectedLedgerGroup = groups.find((g) => g.id === ledgerGroupId) || groups[0] || null;
   const derivedLedgerNature: BalanceType | null = selectedLedgerGroup
@@ -405,6 +420,61 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
     }
   };
 
+  const openEditLedgerModal = (ledger: AccountLedgerItem) => {
+    setEditingLedger(ledger);
+    setEditCode(ledger.code || '');
+    setEditName(ledger.name || '');
+    setEditDesc(ledger.description || '');
+    setEditOpeningBal(ledger.openingBalance || '0.0000');
+    setEditCurrency(ledger.currency || 'USD');
+    setEditPaymentClassification(ledger.paymentClassification || '');
+    setEditModalError(null);
+  };
+
+  const handleUpdateLedger = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLedger) return;
+    if (currentUser?.isPreview) {
+      setEditModalError('Editing ledgers is unavailable in Preview Mode.');
+      return;
+    }
+    setIsSubmittingEdit(true);
+    setEditModalError(null);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const payload: {
+        code?: string | null;
+        name?: string;
+        description?: string | null;
+        openingBalance?: string;
+        currency?: string;
+        paymentClassification?: PaymentLedgerClassification | null;
+      } = {
+        code: editCode.trim() || null,
+        name: editName.trim(),
+        description: editDesc.trim() || null,
+        paymentClassification: editPaymentClassification || null,
+      };
+      if (!editingLedger.openingBalanceLocked) {
+        payload.openingBalance = editOpeningBal;
+        payload.currency = editCurrency.trim().toUpperCase();
+      }
+      const updated = await api.updateAccountLedger(editingLedger.id, payload);
+      setSuccessMessage(`Ledger "${updated.name}" updated successfully.`);
+      setEditingLedger(null);
+      fetchData();
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setEditModalError(err.message);
+      } else {
+        setEditModalError('Failed to update ledger.');
+      }
+    } finally {
+      setIsSubmittingEdit(false);
+    }
+  };
+
   const handleToggleStatus = async (ledger: AccountLedgerItem) => {
     if (currentUser?.isPreview) {
       setErrorMessage('Ledger status modifications are unavailable in Preview Mode.');
@@ -679,10 +749,21 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5 text-right font-mono">
-                        <span className="text-slate-200">{l.openingBalance}</span>
-                        <span className="text-[10px] ml-1 text-slate-400 font-semibold">
-                          {l.openingBalanceType === 'DEBIT' ? 'Dr' : 'Cr'}
-                        </span>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <span className="text-slate-200">{l.openingBalance}</span>
+                          <span className="text-[10px] text-slate-400 font-semibold">
+                            {l.openingBalanceType === 'DEBIT' ? 'Dr' : 'Cr'}
+                          </span>
+                        </div>
+                        {l.openingBalanceLocked && (
+                          <div
+                            className="inline-flex items-center gap-1 mt-0.5 text-[10px] text-amber-300 font-sans"
+                            title="Opening balance and currency are locked due to posted journal activity or closed/locked fiscal periods"
+                          >
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>Locked</span>
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-4 py-3.5 text-center">
@@ -697,7 +778,18 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
                         </span>
                       </td>
 
-                      <td className="px-4 py-3.5 text-right space-x-2">
+                      <td className="px-4 py-3.5 text-right space-x-2 whitespace-nowrap">
+                        {canEditAccounting && !currentUser?.isPreview && (
+                          <button
+                            onClick={() => openEditLedgerModal(l)}
+                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[11px] font-medium transition cursor-pointer border border-slate-700"
+                            title="Edit ledger details"
+                          >
+                            <Pencil className="w-3 h-3 inline mr-1" />
+                            Edit
+                          </button>
+                        )}
+
                         {onViewStatement && (
                           <button
                             onClick={() => onViewStatement(l.id)}
@@ -1058,6 +1150,150 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold shadow transition cursor-pointer disabled:opacity-50"
                 >
                   {isSubmittingLedger ? 'Saving...' : 'Create Ledger'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 3: Edit Account Ledger (BR-4 Opening Balance & Currency Lock) */}
+      {editingLedger && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-indigo-400" />
+                Edit General Ledger
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingLedger(null)}
+                className="text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateLedger} className="space-y-3.5 text-xs">
+              {editModalError && (
+                <div className="bg-red-950/70 border border-red-800/70 rounded-lg p-3 text-red-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{editModalError}</span>
+                </div>
+              )}
+
+              {editingLedger.openingBalanceLocked && (
+                <div className="bg-amber-950/50 border border-amber-800/60 rounded-lg p-3 text-amber-200 flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    Opening balance and currency are locked because this ledger has posted/reversed journal lines or a closed/locked fiscal period exists. Name, code, description, and payment classification remain editable.
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Ledger Code</label>
+                  <input
+                    type="text"
+                    value={editCode}
+                    onChange={(e) => setEditCode(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Ledger Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-300 mb-1">Description</label>
+                <input
+                  type="text"
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">
+                    Opening Balance {editingLedger.openingBalanceLocked ? '(Locked)' : ''}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0"
+                    disabled={Boolean(editingLedger.openingBalanceLocked)}
+                    value={editOpeningBal}
+                    onChange={(e) => setEditOpeningBal(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">
+                    Currency {editingLedger.openingBalanceLocked ? '(Locked)' : ''}
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={3}
+                    disabled={Boolean(editingLedger.openingBalanceLocked)}
+                    value={editCurrency}
+                    onChange={(e) => setEditCurrency(e.target.value.toUpperCase())}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono uppercase focus:outline-none focus:border-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                </div>
+              </div>
+
+              {editingLedger.rootType && editingLedger.rootType !== 'INCOME' && (
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">
+                    Payment Voucher Classification
+                  </label>
+                  <select
+                    value={editPaymentClassification}
+                    onChange={(e) =>
+                      setEditPaymentClassification(
+                        e.target.value as PaymentLedgerClassification | ''
+                      )
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">None (Unclassified)</option>
+                    {PAYMENT_LEDGER_CLASSIFICATIONS.filter((c) =>
+                      c.allowedRootTypes.includes(editingLedger.rootType!)
+                    ).map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setEditingLedger(null)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingEdit}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold shadow transition cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingEdit ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>

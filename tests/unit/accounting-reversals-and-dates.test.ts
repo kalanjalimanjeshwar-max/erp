@@ -46,6 +46,9 @@ vi.mock('../../src/server/db/client.js', () => {
     customer: {
       findMany: vi.fn(),
     },
+    companySetting: {
+      findUnique: vi.fn(),
+    },
     auditLog: {
       create: vi.fn(),
     },
@@ -360,8 +363,15 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
 
     (prisma.company.findUnique as any).mockImplementation(async ({ where }: any) => {
       const tz = companyTimezones.get(where.id);
-      return tz ? { id: where.id, timezone: tz } : null;
+      if (!tz) return null;
+      return {
+        id: where.id,
+        timezone: tz,
+        currency: where.id === companyAId ? 'INR' : 'USD',
+      };
     });
+
+    (prisma.companySetting.findUnique as any).mockResolvedValue(null);
 
     (prisma.accountLedger.findMany as any).mockImplementation(async ({ where }: any) => {
       return ledgers.filter((l) => {
@@ -1238,6 +1248,136 @@ describe('BUG-1 + ADD-1: Journal Reversal Reporting, Date Boundaries, and Compan
         toDate: '2026-02-15',
       });
       expect(bankBookFeb15.closingBalance).toBe('50000.0000');
+    });
+  });
+
+  // ============================================================================
+  // 4. Batch 9 (BR-1, BR-2, BR-5): Period-Only P&L, 3-Section TB & Multi-Currency
+  // ============================================================================
+  describe('Batch 9: BR-1 Period-Only P&L, BR-2 3-Section Trial Balance & BR-5 Multi-Currency Guardrail', () => {
+    it('BR-1 & BR-2: excludes prior-period income from period P&L while including cumulative unclosed profit in Balance Sheet and checking 3-section TB equilibrium', async () => {
+      // January revenue: 12,000
+      addJournalDirect({
+        id: 'jrn-jan-rev',
+        voucherNumber: 'JV-2026-00001',
+        entryDate: new Date('2026-01-15T00:00:00.000Z'),
+        status: 'POSTED',
+        lines: [
+          { ledgerId: 'ldr-cash-a', debit: '12000.0000', credit: '0.0000' },
+          { ledgerId: 'ldr-rev-a', debit: '0.0000', credit: '12000.0000' },
+        ],
+      });
+
+      // February revenue: 5,000 and February rent expense: 2,000
+      addJournalDirect({
+        id: 'jrn-feb-rev',
+        voucherNumber: 'JV-2026-00002',
+        entryDate: new Date('2026-02-10T00:00:00.000Z'),
+        status: 'POSTED',
+        lines: [
+          { ledgerId: 'ldr-cash-a', debit: '5000.0000', credit: '0.0000' },
+          { ledgerId: 'ldr-rev-a', debit: '0.0000', credit: '5000.0000' },
+        ],
+      });
+      addJournalDirect({
+        id: 'jrn-feb-exp',
+        voucherNumber: 'JV-2026-00003',
+        entryDate: new Date('2026-02-12T00:00:00.000Z'),
+        status: 'POSTED',
+        lines: [
+          { ledgerId: 'ldr-exp-a', debit: '2000.0000', credit: '0.0000' },
+          { ledgerId: 'ldr-cash-a', debit: '0.0000', credit: '2000.0000' },
+        ],
+      });
+
+      // BR-1: February P&L must include ONLY February activity (Income 5,000 - Expense 2,000 = 3,000)
+      const febPnl = await AccountingReportService.getProfitAndLoss(companyAId, {
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(febPnl.totalIncome).toBe('5000.0000');
+      expect(febPnl.totalExpense).toBe('2000.0000');
+      expect(febPnl.netProfit).toBe('3000.0000');
+
+      // BR-1: Balance Sheet as of Feb 28 includes cumulative unclosed profit (12,000 + 5,000 - 2,000 = 15,000)
+      const febBs = await AccountingReportService.getBalanceSheet(companyAId, {
+        asOfDate: '2026-02-28',
+      });
+      expect(febBs.isBalanced).toBe(true);
+      expect(febBs.totalAssets).toBe('65000.0000'); // 50,000 Bank OB + 15,000 Cash
+      expect(febBs.currentPeriodProfit).toBe('15000.0000');
+      expect(febBs.totalEquity).toBe('65000.0000'); // 50,000 Owner Equity + 15,000 Unclosed Profit
+      expect(febBs.totalLiabilitiesAndEquity).toBe('65000.0000');
+
+      // BR-2: February Trial Balance verifies net Opening, separate Period Dr/Cr, net Closing & independent balance checks
+      const febTb = await AccountingReportService.getTrialBalance(companyAId, {
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(febTb.isOpeningBalanced).toBe(true);
+      expect(febTb.isPeriodBalanced).toBe(true);
+      expect(febTb.isClosingBalanced).toBe(true);
+      expect(febTb.isBalanced).toBe(true);
+      expect(febTb.totalOpeningDebit).toBe('62000.0000');
+      expect(febTb.totalOpeningCredit).toBe('62000.0000');
+      expect(febTb.totalPeriodDebit).toBe('7000.0000');
+      expect(febTb.totalPeriodCredit).toBe('7000.0000');
+      expect(febTb.totalClosingDebit).toBe('67000.0000');
+      expect(febTb.totalClosingCredit).toBe('67000.0000');
+
+      const cashRow = febTb.rows.find((r) => r.ledgerId === 'ldr-cash-a')!;
+      expect(cashRow.openingDebit).toBe('12000.0000');
+      expect(cashRow.openingCredit).toBe('0.0000');
+      expect(cashRow.periodDebit).toBe('5000.0000');
+      expect(cashRow.periodCredit).toBe('2000.0000');
+      expect(cashRow.closingDebit).toBe('15000.0000');
+      expect(cashRow.closingCredit).toBe('0.0000');
+    });
+
+    it('BR-5: rejects mixed-currency consolidation with HTTP 422 MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED on TB, P&L, and BS', async () => {
+      ledgers.push({
+        id: 'ldr-eur-bank-a',
+        companyId: companyAId,
+        groupId: 'grp-bank',
+        group: { id: 'grp-bank', name: 'Bank Accounts', rootType: 'ASSET' },
+        code: '1029',
+        name: 'EUR Foreign Bank Account',
+        description: 'Euro account',
+        currency: 'EUR',
+        isActive: true,
+        openingBalance: new Decimal('1000.0000'),
+        openingBalanceType: 'DEBIT',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+
+      await expect(
+        AccountingReportService.getTrialBalance(companyAId, {
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 422,
+        code: 'MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED',
+      });
+
+      await expect(
+        AccountingReportService.getProfitAndLoss(companyAId, {
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 422,
+        code: 'MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED',
+      });
+
+      await expect(
+        AccountingReportService.getBalanceSheet(companyAId, {
+          asOfDate: '2026-02-28',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 422,
+        code: 'MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED',
+      });
     });
   });
 });

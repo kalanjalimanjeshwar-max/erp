@@ -601,6 +601,8 @@ export interface AccountLedgerItem {
   paymentClassification?: PaymentLedgerClassification | null;
   currentBalance?: string;
   currentBalanceType?: BalanceType;
+  openingBalanceLocked?: boolean;
+  openingBalanceLockReason?: string | null;
   createdAt: string;
 }
 
@@ -695,6 +697,7 @@ export interface CreateJournalEntryRequest {
     description?: string | null;
   }>;
   autoPost?: boolean;
+  dateOverrideReason?: string | null;
 }
 
 // ==========================================
@@ -751,6 +754,7 @@ export interface CreateContraEntryRequest {
   fiscalPeriodId?: string | null;
   autoPost?: boolean;
   idempotencyKey?: string | null;
+  dateOverrideReason?: string | null;
 }
 
 export type ContraLedgerCategory = 'CASH' | 'BANK';
@@ -783,6 +787,7 @@ export interface TrialBalanceRow {
   name: string;
   rootType: AccountRootType;
   groupName: string;
+  currency?: string;
   openingDebit: string;
   openingCredit: string;
   periodDebit: string;
@@ -793,6 +798,7 @@ export interface TrialBalanceRow {
 
 export interface TrialBalanceReport {
   companyId: string;
+  currency?: string;
   fromDate: string;
   toDate: string;
   rows: TrialBalanceRow[];
@@ -802,12 +808,19 @@ export interface TrialBalanceReport {
   totalPeriodCredit: string;
   totalClosingDebit: string;
   totalClosingCredit: string;
+  isOpeningBalanced?: boolean;
+  isPeriodBalanced?: boolean;
+  isClosingBalanced?: boolean;
+  openingImbalanceAmount?: string;
+  periodImbalanceAmount?: string;
+  closingImbalanceAmount?: string;
   isBalanced: boolean;
   reconciliationStatus: 'BALANCED' | 'DISCREPANCY';
   imbalanceAmount: string;
 }
 
 export interface LedgerStatementLine {
+  lineId?: string;
   journalId: string;
   voucherNumber: string;
   entryDate: string;
@@ -817,6 +830,13 @@ export interface LedgerStatementLine {
   credit: string;
   runningBalance: string;
   runningBalanceType: BalanceType;
+}
+
+export interface LedgerStatementPagination {
+  page: number;
+  limit: number;
+  totalLines: number;
+  totalPages: number;
 }
 
 export interface LedgerStatementReport {
@@ -830,10 +850,12 @@ export interface LedgerStatementReport {
   totalCredit: string;
   closingBalance: string;
   closingBalanceType: BalanceType;
+  pagination?: LedgerStatementPagination;
 }
 
 export interface ProfitAndLossReport {
   companyId: string;
+  currency?: string;
   fromDate: string;
   toDate: string;
   incomeGroups: Array<{
@@ -854,6 +876,7 @@ export interface ProfitAndLossReport {
 
 export interface BalanceSheetReport {
   companyId: string;
+  currency?: string;
   asOfDate: string;
   assetGroups: Array<{
     groupName: string;
@@ -885,6 +908,7 @@ export interface OpeningBalanceValidationResult {
   totalOpeningCredit: string;
   discrepancy: string;
   unbalancedLedgersCount: number;
+  nonZeroOpeningLedgersCount?: number;
 }
 
 // ==========================================
@@ -895,6 +919,7 @@ export type CashBankBookType = 'CASH' | 'BANK';
 
 export interface CashBankBookLine {
   id?: string;
+  lineId?: string;
   journalId: string;
   voucherNumber: string;
   entryDate: string; // YYYY-MM-DD
@@ -2857,12 +2882,34 @@ export interface ExpenseSummaryReport {
   creditedToLedgerCount: number;
   paidCount: number;
   rejectedCount: number;
+  cancelledCount?: number;
   totalPendingAmount: number;
   totalApprovedUnpaidAmount: number;
   totalCreditedToLedgerAmount: number;
   totalReimbursedAmount: number;
-  byCategory: Array<{ category: ExpenseCategory; amount: number; count: number }>;
-  byDepartment: Array<{ departmentId: string; departmentName: string; amount: number; count: number }>;
+  actualSpend?: number;
+  pendingSpend?: number;
+  actualSpendFormatted?: string;
+  pendingSpendFormatted?: string;
+  byCategory: Array<{
+    category: ExpenseCategory;
+    amount: number;
+    count: number;
+    actualAmount?: number;
+    actualCount?: number;
+    pendingAmount?: number;
+    pendingCount?: number;
+  }>;
+  byDepartment: Array<{
+    departmentId: string;
+    departmentName: string;
+    amount: number;
+    count: number;
+    actualAmount?: number;
+    actualCount?: number;
+    pendingAmount?: number;
+    pendingCount?: number;
+  }>;
 }
 
 export interface ExpenseCapabilitiesResponse {
@@ -3021,6 +3068,320 @@ export interface ReturnPaymentVoucherToDraftRequest {
 export interface CancelPaymentVoucherRequest {
   reason: string;
 }
+
+// ==========================================
+// Batch 9: Reports & Financial Controls Types
+// ==========================================
+
+export interface FiscalPeriodBlockerSummary {
+  draftJournalCount: number;
+  draftOrApprovedPaymentVoucherCount: number;
+  sampleDraftJournals: Array<{ id: string; voucherNumber: string; entryDate: string }>;
+  samplePaymentVouchers: Array<{ id: string; voucherNumber: string; voucherDate: string; status: string }>;
+}
+
+export interface FiscalPeriodItem extends FiscalPeriodData {
+  closedByUserName?: string | null;
+  journalCount?: number;
+  blockers?: FiscalPeriodBlockerSummary;
+  createdAt?: string;
+}
+
+export interface CreateFiscalPeriodRequest {
+  periodName: string;
+  fiscalYear: number;
+  periodNumber: number;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+}
+
+export interface GenerateFiscalYearPeriodsRequest {
+  fiscalYear: number;
+  startMonth?: number; // 1..12, defaults to company.fiscalYearStartMonth
+}
+
+export interface CloseFiscalPeriodRequest {
+  reason?: string;
+}
+
+export interface ReopenFiscalPeriodRequest {
+  reason: string;
+}
+
+export interface LockFiscalPeriodRequest {
+  reason?: string;
+}
+
+export interface FinancialControlsSettings {
+  manualJournalFourEyesEnabled: boolean;
+  contraFourEyesEnabled: boolean;
+  dateWindowControlEnabled: boolean;
+  maxBackdateDays: number | null;
+  maxFutureDays: number | null;
+  updatedAt?: string | null;
+}
+
+export interface FinancialControlsResponse {
+  controls: FinancialControlsSettings;
+  pendingApproval?: boolean;
+  pendingChangeRequest?: CompanySettingsChangeRequestItem | null;
+}
+
+export interface UpdateFinancialControlsRequest {
+  manualJournalFourEyesEnabled: boolean;
+  contraFourEyesEnabled: boolean;
+  dateWindowControlEnabled: boolean;
+  maxBackdateDays: number | null;
+  maxFutureDays: number | null;
+}
+
+export interface FinancialControlsMutationResponse {
+  controls: FinancialControlsSettings;
+  pendingApproval: boolean;
+  changeRequest?: CompanySettingsChangeRequestItem;
+}
+
+export interface DayBookLine {
+  lineId: string;
+  lineNumber: number;
+  ledgerId: string;
+  ledgerCode: string | null;
+  ledgerName: string;
+  rootType: AccountRootType;
+  debit: string;
+  credit: string;
+  description: string | null;
+}
+
+export interface DayBookEntry {
+  journalId: string;
+  voucherNumber: string;
+  entryDate: string;
+  sourceModule: JournalSourceModule;
+  status: JournalStatus;
+  narration: string;
+  reference: string | null;
+  totalDebit: string;
+  totalCredit: string;
+  createdByUserName: string | null;
+  postedByUserName: string | null;
+  postedAt: string | null;
+  lines: DayBookLine[];
+}
+
+export interface DayBookReport {
+  companyId: string;
+  currency: string;
+  fromDate: string;
+  toDate: string;
+  sourceModule: JournalSourceModule | 'ALL';
+  entries: DayBookEntry[];
+  entryCount: number;
+  lineCount: number;
+  totalDebit: string;
+  totalCredit: string;
+  isBalanced: boolean;
+}
+
+export interface ReceivablesAgingBuckets {
+  current: string;
+  days1To30: string;
+  days31To60: string;
+  days61To90: string;
+  days90Plus: string;
+}
+
+export interface ReceivablesAgingInvoiceRow {
+  invoiceId: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  dueDate: string;
+  daysPastDue: number;
+  bucket: 'CURRENT' | '1_30' | '31_60' | '61_90' | '90_PLUS';
+  status: InvoiceStatus;
+  total: string;
+  amountPaid: string;
+  balanceDue: string;
+  currency: string;
+}
+
+export interface ReceivablesAgingCustomerRow {
+  customerId: string | null;
+  customerCode: string | null;
+  customerName: string;
+  invoiceCount: number;
+  totalOutstanding: string;
+  unallocatedCredits: string;
+  netReceivable: string;
+  buckets: ReceivablesAgingBuckets;
+  invoices: ReceivablesAgingInvoiceRow[];
+}
+
+export interface CustomerReceivablesAgingReport {
+  companyId: string;
+  currency: string;
+  asOfDate: string;
+  customers: ReceivablesAgingCustomerRow[];
+  totals: ReceivablesAgingBuckets & {
+    totalOutstanding: string;
+    totalUnallocatedCredits: string;
+    totalNetReceivable: string;
+  };
+  glReconciliation: {
+    arGlBalance: string;
+    subledgerNetReceivable: string;
+    variance: string;
+    isReconciled: boolean;
+    arLedgerCount: number;
+  };
+}
+
+export interface SupplierPayablesLedgerRow {
+  ledgerId: string;
+  code: string | null;
+  name: string;
+  groupName: string;
+  rootType: AccountRootType;
+  paymentClassification: PaymentLedgerClassification | null;
+  currency: string;
+  openingBalance: string;
+  openingBalanceType: BalanceType;
+  periodDebit: string;
+  periodCredit: string;
+  closingBalance: string;
+  closingBalanceType: BalanceType;
+  netAmount: string;
+  lastActivityDate: string | null;
+}
+
+export interface SupplierPayablesReport {
+  companyId: string;
+  currency: string;
+  asOfDate: string;
+  basisDisclosure: string;
+  payableLedgers: SupplierPayablesLedgerRow[];
+  totalSupplierPayables: string;
+  vendorAdvanceLedgers: SupplierPayablesLedgerRow[];
+  totalVendorAdvances: string;
+  netPayablePosition: string;
+}
+
+export interface SalesTaxSummaryInvoiceRow {
+  invoiceId: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  customerName: string;
+  status: InvoiceStatus;
+  currency: string;
+  taxableSubtotal: string;
+  discountAmount: string;
+  taxAmount: string;
+  total: string;
+}
+
+export interface SalesTaxSummaryRateRow {
+  taxRate: string;
+  lineCount: number;
+  taxableAmount: string;
+  taxAmount: string;
+  grossAmount: string;
+}
+
+export interface SalesTaxSummaryReport {
+  companyId: string;
+  currency: string;
+  fromDate: string;
+  toDate: string;
+  invoiceCount: number;
+  totalTaxableSales: string;
+  totalDiscount: string;
+  totalOutputTax: string;
+  totalGrossSales: string;
+  byTaxRate: SalesTaxSummaryRateRow[];
+  invoices: SalesTaxSummaryInvoiceRow[];
+  glReconciliation: {
+    revenueGlNet: string;
+    taxPayableGlNet: string;
+    revenueVariance: string;
+    outputTaxVariance: string;
+    isRevenueReconciled: boolean;
+    isOutputTaxReconciled: boolean;
+  };
+  basisNote: string;
+}
+
+export interface EnhancedAuditLogFilter {
+  fromDate?: string;
+  toDate?: string;
+  action?: string;
+  entity?: string;
+  severity?: AuditSeverity;
+  userId?: string;
+  correlationId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface EnhancedAuditLogResponse {
+  logs: AuditLogData[];
+  totalCount: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+export type FinancialIntegrityCheckStatus = 'PASS' | 'WARN' | 'FAIL';
+
+export interface FinancialIntegrityCheckItem {
+  code: string;
+  title: string;
+  status: FinancialIntegrityCheckStatus;
+  summary: string;
+  count: number;
+  details: Array<Record<string, unknown>>;
+}
+
+export interface FinancialIntegrityDiagnosticsReport {
+  companyId: string;
+  asOfDate: string;
+  generatedAt: string;
+  readOnlyNotice: string;
+  overallStatus: FinancialIntegrityCheckStatus;
+  checks: FinancialIntegrityCheckItem[];
+}
+
+export type ReportExportFormat = 'pdf' | 'xlsx' | 'csv';
+
+export type ReportExportType =
+  | 'trial-balance'
+  | 'profit-and-loss'
+  | 'balance-sheet'
+  | 'ledger-statement'
+  | 'cash-book'
+  | 'bank-book'
+  | 'day-book'
+  | 'receivables-aging'
+  | 'supplier-payables'
+  | 'sales-tax-summary'
+  | 'audit-trail'
+  | 'financial-integrity'
+  | 'employee-statement';
+
+export interface ReportExportQueryParams {
+  format: ReportExportFormat;
+  fromDate?: string;
+  toDate?: string;
+  asOfDate?: string;
+  ledgerId?: string;
+  employeeId?: string;
+  sourceModule?: JournalSourceModule;
+  action?: string;
+  entity?: string;
+  severity?: AuditSeverity;
+  userId?: string;
+  correlationId?: string;
+}
+
 
 
 

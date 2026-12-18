@@ -5,6 +5,7 @@ import { BiometricMappingService } from '../services/biometric-mapping.service.j
 import { CompanyService } from '../services/company.service.js';
 import { PermissionService } from '../services/permission.service.js';
 import { DEFAULT_MONTHLY_LEAVE_ALLOWANCE } from '../services/work-policy.service.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
 import { AuthUser, EmployeeStatus } from '../../shared/types.js';
 
 const VALID_EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] as const;
@@ -557,6 +558,15 @@ export class EmployeeController {
       const employeeId = req.params.id;
       if (!employeeId || !employeeId.trim()) {
         throw validationError('Employee ID is required.');
+      }
+      if (!isCanonicalUuid(employeeId.trim())) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_EMPLOYEE_ID',
+            message: 'Valid Employee ID (UUID) is required.',
+          },
+        });
+        return;
       }
 
       const rawFrom = req.query?.fromDate;

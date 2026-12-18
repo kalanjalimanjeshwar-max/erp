@@ -625,85 +625,147 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Top Metric Cards */}
+      {/* Top Metric Cards (BR-8 Actual vs Pending Spend Basis) */}
       {summaryReport && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
-            <div>
-              <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">
-                Total Claims
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
+              <div>
+                <div className="text-xs text-emerald-400 uppercase tracking-wider font-semibold">
+                  Actual Spend
+                </div>
+                <div className="text-2xl font-bold text-white mt-1 tabular-nums">
+                  {formatMoney(
+                    summaryReport.actualSpend ??
+                      (summaryReport.totalApprovedUnpaidAmount +
+                        (summaryReport.totalCreditedToLedgerAmount ?? 0) +
+                        summaryReport.totalReimbursedAmount),
+                    baseCurrency,
+                    { decimals: roundingPrecision }
+                  )}
+                </div>
+                <div className="text-[11px] text-emerald-400/80 mt-0.5">
+                  {summaryReport.accountsApprovedCount +
+                    (summaryReport.creditedToLedgerCount ?? 0) +
+                    summaryReport.paidCount}{' '}
+                  approved / posted / paid
+                </div>
               </div>
-              <div className="text-2xl font-bold text-white mt-1">
-                {summaryReport.totalClaimsCount}
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                {summaryReport.draftCount} drafts, {summaryReport.submittedCount} submitted
+              <div className="w-10 h-10 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
+                <CheckCircle2 className="w-5 h-5" />
               </div>
             </div>
-            <div className="w-10 h-10 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
-              <Receipt className="w-5 h-5" />
+
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
+              <div>
+                <div className="text-xs text-amber-400 uppercase tracking-wider font-semibold">
+                  Pending Spend
+                </div>
+                <div className="text-2xl font-bold text-white mt-1 tabular-nums">
+                  {formatMoney(
+                    summaryReport.pendingSpend ?? summaryReport.totalPendingAmount,
+                    baseCurrency,
+                    { decimals: roundingPrecision }
+                  )}
+                </div>
+                <div className="text-[11px] text-amber-400/80 mt-0.5">
+                  {summaryReport.submittedCount + summaryReport.managerApprovedCount} submitted / manager approved
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-lg bg-amber-500/10 text-amber-400 flex items-center justify-center">
+                <Clock className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
+              <div>
+                <div className="text-xs text-teal-400 uppercase tracking-wider font-semibold">
+                  Credited to Employee Ledger
+                </div>
+                <div className="text-2xl font-bold text-white mt-1 tabular-nums">
+                  {formatMoney(summaryReport.totalCreditedToLedgerAmount ?? 0, baseCurrency, {
+                    decimals: roundingPrecision,
+                  })}
+                </div>
+                <div className="text-[11px] text-teal-400/80 mt-0.5">
+                  {summaryReport.creditedToLedgerCount ?? 0} claims settled with salary
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-lg bg-teal-500/10 text-teal-400 flex items-center justify-center">
+                <DollarSign className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
+              <div>
+                <div className="text-xs text-slate-400 uppercase tracking-wider font-semibold">
+                  Total Claims
+                </div>
+                <div className="text-2xl font-bold text-white mt-1">
+                  {summaryReport.totalClaimsCount}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Excludes {summaryReport.draftCount} draft, {summaryReport.rejectedCount} rejected
+                  {summaryReport.cancelledCount ? `, ${summaryReport.cancelledCount} cancelled` : ''} from spend
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+                <Receipt className="w-5 h-5" />
+              </div>
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
-            <div>
-              <div className="text-xs text-amber-400 uppercase tracking-wider font-semibold">
-                Pending Reviews
-              </div>
-              <div className="text-2xl font-bold text-white mt-1 tabular-nums">
-                {formatMoney(summaryReport.totalPendingAmount, baseCurrency, { decimals: roundingPrecision })}
-              </div>
-              <div className="text-[11px] text-amber-400/80 mt-0.5">
-                {summaryReport.submittedCount + summaryReport.managerApprovedCount} claims in queue
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-lg bg-amber-500/10 text-amber-400 flex items-center justify-center">
-              <Clock className="w-5 h-5" />
-            </div>
-          </div>
+          {(summaryReport.byCategory.length > 0 || summaryReport.byDepartment.length > 0) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+              {summaryReport.byCategory.length > 0 && (
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-semibold text-slate-200">Spend by Category (Actual vs Pending)</span>
+                    <span className="text-[10px] text-slate-400">Draft/Rejected/Cancelled excluded</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {summaryReport.byCategory.map((row) => (
+                      <div key={row.category} className="flex items-center justify-between py-1">
+                        <span className="font-mono text-slate-300">{row.category}</span>
+                        <div className="flex items-center gap-4 font-mono tabular-nums">
+                          <span className="text-emerald-400">
+                            Actual: {formatMoney(row.actualAmount ?? row.amount, baseCurrency, { decimals: roundingPrecision })}
+                          </span>
+                          <span className="text-amber-400">
+                            Pending: {formatMoney(row.pendingAmount ?? 0, baseCurrency, { decimals: roundingPrecision })}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
-            <div>
-              <div className="text-xs text-teal-400 uppercase tracking-wider font-semibold">
-                Credited to Employee Ledger
-              </div>
-              <div className="text-2xl font-bold text-white mt-1 tabular-nums">
-                {formatMoney(summaryReport.totalCreditedToLedgerAmount ?? 0, baseCurrency, {
-                  decimals: roundingPrecision,
-                })}
-              </div>
-              <div className="text-[11px] text-teal-400/80 mt-0.5">
-                {summaryReport.creditedToLedgerCount ?? 0} claims settled with salary
-              </div>
+              {summaryReport.byDepartment.length > 0 && (
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-semibold text-slate-200">Spend by Department (Actual vs Pending)</span>
+                    <span className="text-[10px] text-slate-400">Draft/Rejected/Cancelled excluded</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {summaryReport.byDepartment.map((row) => (
+                      <div key={row.departmentId} className="flex items-center justify-between py-1">
+                        <span className="text-slate-300">{row.departmentName}</span>
+                        <div className="flex items-center gap-4 font-mono tabular-nums">
+                          <span className="text-emerald-400">
+                            Actual: {formatMoney(row.actualAmount ?? row.amount, baseCurrency, { decimals: roundingPrecision })}
+                          </span>
+                          <span className="text-amber-400">
+                            Pending: {formatMoney(row.pendingAmount ?? 0, baseCurrency, { decimals: roundingPrecision })}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="w-10 h-10 rounded-lg bg-teal-500/10 text-teal-400 flex items-center justify-center">
-              <DollarSign className="w-5 h-5" />
-            </div>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
-            <div>
-              <div className="text-xs text-emerald-400 uppercase tracking-wider font-semibold">
-                Legacy Reimbursements
-              </div>
-              <div className="text-2xl font-bold text-white mt-1 tabular-nums">
-                {formatMoney(summaryReport.totalReimbursedAmount, baseCurrency, { decimals: roundingPrecision })}
-              </div>
-              <div className="text-[11px] text-emerald-400/80 mt-0.5">
-                {summaryReport.paidCount} paid
-                {summaryReport.accountsApprovedCount > 0
-                  ? ` • ${summaryReport.accountsApprovedCount} unpaid (${formatMoney(
-                      summaryReport.totalApprovedUnpaidAmount,
-                      baseCurrency,
-                      { decimals: roundingPrecision }
-                    )})`
-                  : ''}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
-              <CheckCircle2 className="w-5 h-5" />
-            </div>
-          </div>
+          )}
         </div>
       )}
 

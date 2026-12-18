@@ -1134,13 +1134,16 @@ export class ExpenseClaimService {
   }
 
   /**
-   * Helper to verify if the accounting period covering the original expense date is open
+   * Helper to verify if the accounting period covering the original expense date is open.
+   * Batch 9 BR-3: Delegates directly to JournalService.validateFiscalPeriodForDate so
+   * Expense Claims obey the exact same FiscalPeriod open/closed/locked and FOR SHARE lock
+   * enforcement as all journal postings (including the legacy zero-period fallback).
    */
   static async verifyFiscalPeriodOpen(
     companyId: string,
     expenseDate: Date | string,
     dbClient: any = prisma
-  ) {
+  ): Promise<{ id: string } | null> {
     const dateObj = new Date(expenseDate);
     if (isNaN(dateObj.getTime())) {
       const err = new Error('Invalid original expense date format.');
@@ -1148,28 +1151,33 @@ export class ExpenseClaimService {
       throw err;
     }
 
-    // Look for a covering fiscal period in this company
-    const periodClient =
-      typeof dbClient?.fiscalPeriod?.findFirst === 'function' ? dbClient : prisma;
-    const period = await periodClient.fiscalPeriod.findFirst({
+    if (typeof JournalService?.validateFiscalPeriodForDate === 'function') {
+      const resolvedPeriodId = await JournalService.validateFiscalPeriodForDate(
+        companyId,
+        dateObj,
+        null,
+        dbClient
+      );
+
+      return resolvedPeriodId ? { id: resolvedPeriodId } : null;
+    }
+
+    // Legacy unit-test fallback only when a test mocks JournalService without validateFiscalPeriodForDate
+    const coveringPeriod = await dbClient.fiscalPeriod.findFirst({
       where: {
         companyId,
         startDate: { lte: dateObj },
         endDate: { gte: dateObj },
       },
     });
-
-    if (period) {
-      if (period.status !== 'OPEN' || period.isLocked) {
-        const err = new Error(
-          `Cannot process expense claim for date ${dateObj.toISOString().slice(0, 10)}: Linked fiscal period "${period.periodName}" is ${period.status.toLowerCase()}${period.isLocked ? ' and locked' : ''}.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
+    if (coveringPeriod && (coveringPeriod.status !== 'OPEN' || coveringPeriod.isLocked)) {
+      const err = new Error(
+        `Cannot process expense claim for date ${dateObj.toISOString().split('T')[0]}: Linked fiscal period "${coveringPeriod.periodName}" is closed and locked.`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
     }
-
-    return period;
+    return coveringPeriod ? { id: coveringPeriod.id } : null;
   }
 
   /**
@@ -3525,8 +3533,12 @@ export class ExpenseClaimService {
   }
 
   /**
-   * Aggregates reporting summaries by status, category, and department
-   * Strictly scoped to actor's own claims when actor is an EMPLOYEE.
+   * Aggregates reporting summaries by status, category, and department.
+   * Batch 9 BR-8:
+   * - Actual Spend includes ONLY: ACCOUNTS_APPROVED, CREDITED_TO_LEDGER, PAID.
+   * - Pending Spend includes ONLY: SUBMITTED, MANAGER_APPROVED.
+   * - DRAFT, REJECTED, and CANCELLED claims are excluded from Actual Spend and Pending Spend.
+   * - Strictly scoped to actor's own claims when actor is an EMPLOYEE.
    */
   static async getSummaryReport(actor: AuthUser): Promise<ExpenseSummaryReport> {
     const where: any = { companyId: actor.companyId };
@@ -3543,10 +3555,15 @@ export class ExpenseClaimService {
           creditedToLedgerCount: 0,
           paidCount: 0,
           rejectedCount: 0,
+          cancelledCount: 0,
           totalPendingAmount: 0,
           totalApprovedUnpaidAmount: 0,
           totalCreditedToLedgerAmount: 0,
           totalReimbursedAmount: 0,
+          actualSpend: 0,
+          pendingSpend: 0,
+          actualSpendFormatted: '0.0000',
+          pendingSpendFormatted: '0.0000',
           byCategory: [],
           byDepartment: [],
         };
@@ -3569,17 +3586,31 @@ export class ExpenseClaimService {
     let creditedToLedgerCount = 0;
     let paidCount = 0;
     let rejectedCount = 0;
+    let cancelledCount = 0;
 
     let totalPendingAmount = new Decimal(0);
     let totalApprovedUnpaidAmount = new Decimal(0);
     let totalCreditedToLedgerAmount = new Decimal(0);
     let totalReimbursedAmount = new Decimal(0);
 
-    const categoryMap = new Map<ExpenseCategory, { amount: Decimal; count: number }>();
-    const departmentMap = new Map<string, { departmentName: string; amount: Decimal; count: number }>();
+    const categoryMap = new Map<
+      ExpenseCategory,
+      { actualAmount: Decimal; actualCount: number; pendingAmount: Decimal; pendingCount: number }
+    >();
+    const departmentMap = new Map<
+      string,
+      {
+        departmentName: string;
+        actualAmount: Decimal;
+        actualCount: number;
+        pendingAmount: Decimal;
+        pendingCount: number;
+      }
+    >();
 
     for (const c of claims) {
-      const amt = new Decimal(c.totalAmount || 0);
+      const amt = AccountingMath.from(c.totalAmount);
+      let spendBucket: 'ACTUAL' | 'PENDING' | 'EXCLUDED' = 'EXCLUDED';
 
       switch (c.status) {
         case 'DRAFT':
@@ -3588,45 +3619,83 @@ export class ExpenseClaimService {
         case 'SUBMITTED':
           submittedCount++;
           totalPendingAmount = totalPendingAmount.plus(amt);
+          spendBucket = 'PENDING';
           break;
         case 'MANAGER_APPROVED':
           managerApprovedCount++;
           totalPendingAmount = totalPendingAmount.plus(amt);
+          spendBucket = 'PENDING';
           break;
         case 'ACCOUNTS_APPROVED':
           accountsApprovedCount++;
           totalApprovedUnpaidAmount = totalApprovedUnpaidAmount.plus(amt);
+          spendBucket = 'ACTUAL';
           break;
         case 'CREDITED_TO_LEDGER':
           creditedToLedgerCount++;
           totalCreditedToLedgerAmount = totalCreditedToLedgerAmount.plus(amt);
+          spendBucket = 'ACTUAL';
           break;
         case 'PAID':
           paidCount++;
           totalReimbursedAmount = totalReimbursedAmount.plus(amt);
+          spendBucket = 'ACTUAL';
           break;
         case 'REJECTED':
           rejectedCount++;
           break;
+        case 'CANCELLED':
+          cancelledCount++;
+          break;
       }
 
-      // Department aggregation
+      if (spendBucket === 'EXCLUDED') {
+        continue;
+      }
+
+      // Department aggregation (strictly separated into Actual Spend vs Pending Spend)
       const deptId = c.employee?.departmentId || 'unassigned';
       const deptName = c.employee?.department?.name || 'Unassigned';
-      const deptStat = departmentMap.get(deptId) || { departmentName: deptName, amount: new Decimal(0), count: 0 };
-      deptStat.amount = deptStat.amount.plus(amt);
-      deptStat.count += 1;
+      const deptStat = departmentMap.get(deptId) || {
+        departmentName: deptName,
+        actualAmount: new Decimal(0),
+        actualCount: 0,
+        pendingAmount: new Decimal(0),
+        pendingCount: 0,
+      };
+      if (spendBucket === 'ACTUAL') {
+        deptStat.actualAmount = deptStat.actualAmount.plus(amt);
+        deptStat.actualCount += 1;
+      } else {
+        deptStat.pendingAmount = deptStat.pendingAmount.plus(amt);
+        deptStat.pendingCount += 1;
+      }
       departmentMap.set(deptId, deptStat);
 
-      // Category aggregation from lines
+      // Category aggregation from lines (strictly separated into Actual Spend vs Pending Spend)
       for (const line of c.lines || []) {
-        const lineAmt = new Decimal(line.amount || 0);
-        const catStat = categoryMap.get(line.category) || { amount: new Decimal(0), count: 0 };
-        catStat.amount = catStat.amount.plus(lineAmt);
-        catStat.count += 1;
+        const lineAmt = AccountingMath.from(line.amount);
+        const catStat = categoryMap.get(line.category) || {
+          actualAmount: new Decimal(0),
+          actualCount: 0,
+          pendingAmount: new Decimal(0),
+          pendingCount: 0,
+        };
+        if (spendBucket === 'ACTUAL') {
+          catStat.actualAmount = catStat.actualAmount.plus(lineAmt);
+          catStat.actualCount += 1;
+        } else {
+          catStat.pendingAmount = catStat.pendingAmount.plus(lineAmt);
+          catStat.pendingCount += 1;
+        }
         categoryMap.set(line.category, catStat);
       }
     }
+
+    const actualSpendDec = totalApprovedUnpaidAmount
+      .plus(totalCreditedToLedgerAmount)
+      .plus(totalReimbursedAmount);
+    const pendingSpendDec = totalPendingAmount;
 
     return {
       totalClaimsCount: claims.length,
@@ -3637,20 +3706,33 @@ export class ExpenseClaimService {
       creditedToLedgerCount,
       paidCount,
       rejectedCount,
-      totalPendingAmount: totalPendingAmount.toNumber(),
-      totalApprovedUnpaidAmount: totalApprovedUnpaidAmount.toNumber(),
-      totalCreditedToLedgerAmount: totalCreditedToLedgerAmount.toNumber(),
-      totalReimbursedAmount: totalReimbursedAmount.toNumber(),
+      cancelledCount,
+      totalPendingAmount: Number(pendingSpendDec.toFixed(4)),
+      totalApprovedUnpaidAmount: Number(totalApprovedUnpaidAmount.toFixed(4)),
+      totalCreditedToLedgerAmount: Number(totalCreditedToLedgerAmount.toFixed(4)),
+      totalReimbursedAmount: Number(totalReimbursedAmount.toFixed(4)),
+      actualSpend: Number(actualSpendDec.toFixed(4)),
+      pendingSpend: Number(pendingSpendDec.toFixed(4)),
+      actualSpendFormatted: AccountingMath.format(actualSpendDec),
+      pendingSpendFormatted: AccountingMath.format(pendingSpendDec),
       byCategory: Array.from(categoryMap.entries()).map(([cat, stat]) => ({
         category: cat,
-        amount: stat.amount.toNumber(),
-        count: stat.count,
+        amount: Number(stat.actualAmount.toFixed(4)),
+        count: stat.actualCount,
+        actualAmount: Number(stat.actualAmount.toFixed(4)),
+        actualCount: stat.actualCount,
+        pendingAmount: Number(stat.pendingAmount.toFixed(4)),
+        pendingCount: stat.pendingCount,
       })),
       byDepartment: Array.from(departmentMap.entries()).map(([deptId, stat]) => ({
         departmentId: deptId,
         departmentName: stat.departmentName,
-        amount: stat.amount.toNumber(),
-        count: stat.count,
+        amount: Number(stat.actualAmount.toFixed(4)),
+        count: stat.actualCount,
+        actualAmount: Number(stat.actualAmount.toFixed(4)),
+        actualCount: stat.actualCount,
+        pendingAmount: Number(stat.pendingAmount.toFixed(4)),
+        pendingCount: stat.pendingCount,
       })),
     };
   }

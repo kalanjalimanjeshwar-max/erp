@@ -142,7 +142,9 @@ describe('CoreERP Preview Mode Accounting & Exploration Tests', () => {
 
       expect(bs.isBalanced).toBe(true);
       expect(parseFloat(bs.discrepancy)).toBe(0);
-      expect(bs.currentPeriodProfit).toBe(pnl.netProfit);
+      // BR-1: P&L reports period-only activity (-32000 Jan payroll), while BS retains cumulative unclosed net profit (30100 opening P&L net - 32000 = -1900)
+      expect(pnl.netProfit).toBe('-32000.0000');
+      expect(bs.currentPeriodProfit).toBe('-1900.0000');
       expect(parseFloat(bs.totalAssets)).toBeCloseTo(parseFloat(bs.totalLiabilitiesAndEquity), 4);
     });
 
@@ -466,6 +468,90 @@ describe('CoreERP Preview Mode Accounting & Exploration Tests', () => {
         allocations: [],
       });
       expect(rct.companyId).toBe('preview-company-id');
+    });
+  });
+
+  describe('8. Batch 9 Preview Mode Parity (BR-1, BR-2, BR-5)', () => {
+    it('BR-1: computes period-only P&L while Balance Sheet retains cumulative unclosed net profit', () => {
+      // Post revenue in March 2026 and rent expense in April 2026
+      previewStore.createJournal({
+        entryDate: '2026-03-10',
+        narration: 'March consulting revenue',
+        autoPost: true,
+        lines: [
+          { ledgerId: 'preview-ldr-1010', debit: '12000.0000', credit: '0.0000' },
+          { ledgerId: 'preview-ldr-4010', debit: '0.0000', credit: '12000.0000' },
+        ],
+      });
+      previewStore.createJournal({
+        entryDate: '2026-04-05',
+        narration: 'April consulting revenue',
+        autoPost: true,
+        lines: [
+          { ledgerId: 'preview-ldr-1010', debit: '4000.0000', credit: '0.0000' },
+          { ledgerId: 'preview-ldr-4010', debit: '0.0000', credit: '4000.0000' },
+        ],
+      });
+
+      const aprilPnl = previewStore.getProfitAndLoss({
+        fromDate: '2026-04-01',
+        toDate: '2026-04-30',
+      });
+      expect(aprilPnl.totalIncome).toBe('4000.0000');
+      expect(aprilPnl.netProfit).toBe('4000.0000');
+
+      const aprilBs = previewStore.getBalanceSheet({ asOfDate: '2026-04-30' });
+      expect(aprilBs.isBalanced).toBe(true);
+      // Baseline cumulative unclosed profit (-1900) + March (+12000) + April (+4000) = 14100.0000
+      expect(aprilBs.currentPeriodProfit).toBe('14100.0000');
+      expect(parseFloat(aprilBs.totalAssets)).toBeCloseTo(
+        parseFloat(aprilBs.totalLiabilitiesAndEquity),
+        4
+      );
+    });
+
+    it('BR-2: produces 3-section Trial Balance with net opening/closing per row and independent equilibrium flags', () => {
+      const tb = previewStore.getTrialBalance({
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(tb.isOpeningBalanced).toBe(true);
+      expect(tb.isPeriodBalanced).toBe(true);
+      expect(tb.isClosingBalanced).toBe(true);
+      expect(tb.isBalanced).toBe(true);
+      expect(tb.openingImbalanceAmount).toBe('0.0000');
+      expect(tb.periodImbalanceAmount).toBe('0.0000');
+      expect(tb.closingImbalanceAmount).toBe('0.0000');
+
+      for (const row of tb.rows) {
+        const hasOpDr = parseFloat(row.openingDebit) > 0;
+        const hasOpCr = parseFloat(row.openingCredit) > 0;
+        expect(hasOpDr && hasOpCr).toBe(false);
+
+        const hasClDr = parseFloat(row.closingDebit) > 0;
+        const hasClCr = parseFloat(row.closingCredit) > 0;
+        expect(hasClDr && hasClCr).toBe(false);
+      }
+    });
+
+    it('BR-5: rejects mixed-currency consolidation with statusCode 422 in preview mode', () => {
+      previewStore.createAccountLedger({
+        groupId: 'preview-grp-1000',
+        name: 'Foreign EUR Account',
+        currency: 'EUR',
+        openingBalance: '1000.0000',
+        openingBalanceType: 'DEBIT',
+      });
+
+      expect(() => previewStore.getTrialBalance()).toThrow(/currenc|FX/i);
+      try {
+        previewStore.getTrialBalance();
+      } catch (err: any) {
+        expect(err.statusCode).toBe(422);
+        expect(err.code).toBe('MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED');
+      }
+      expect(() => previewStore.getProfitAndLoss()).toThrow(/currenc|FX/i);
+      expect(() => previewStore.getBalanceSheet()).toThrow(/currenc|FX/i);
     });
   });
 });

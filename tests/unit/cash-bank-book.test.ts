@@ -658,4 +658,60 @@ describe('Stage 2: Cash Book and Bank Book Reports', () => {
       expect(disabledReport.closingBalance).toBe(enabledReport.closingBalance);
     });
   });
+
+  // ========================================================
+  // 9. Batch 9: DB-Side Pre-Period Aggregate & Stable lineId
+  // ========================================================
+  describe('9. Batch 9: DB-Side Pre-Period Aggregate & Stable lineId', () => {
+    it('uses prisma.journalLine.aggregate for pre-period opening balance when available and exposes stable lineId', async () => {
+      vi.mocked(prisma.accountLedger.findMany).mockResolvedValue([vaultCashLedger as any]);
+      vi.mocked(prisma.accountLedger.findUnique).mockResolvedValue(vaultCashLedger as any);
+
+      const aggregateMock = vi.fn().mockResolvedValue({
+        _sum: {
+          debit: new Decimal('4500.0000'),
+          credit: new Decimal('1500.0000'),
+        },
+      });
+      (prisma.journalLine as any).aggregate = aggregateMock;
+
+      try {
+        vi.mocked(prisma.journalLine.findMany).mockResolvedValueOnce([
+          {
+            id: 'line-agg-1',
+            ledgerId: vaultCashLedger.id,
+            lineNumber: 1,
+            debit: new Decimal('500.0000'),
+            credit: new Decimal('0.0000'),
+            description: 'Cash receipt',
+            journal: {
+              id: 'j-agg-1',
+              voucherNumber: 'JV-2026-0100',
+              entryDate: new Date('2026-03-05T00:00:00.000Z'),
+              reference: 'REF-AGG',
+              narration: 'Cash settlement',
+              lines: [
+                { ledgerId: vaultCashLedger.id, debit: '500.0000', credit: '0.0000', ledger: vaultCashLedger },
+                { ledgerId: receivablesLedger.id, debit: '0.0000', credit: '500.0000', ledger: receivablesLedger },
+              ],
+            },
+          },
+        ] as any);
+
+        const report = await AccountingReportService.getCashBook(companyAId, {
+          ledgerId: vaultCashLedger.id,
+          fromDate: '2026-03-01',
+          toDate: '2026-03-31',
+        });
+
+        expect(aggregateMock).toHaveBeenCalledTimes(1);
+        // 10,000 OB + 4,500 preDr - 1,500 preCr = 13,000 opening
+        expect(report.openingBalance).toBe('13000.0000');
+        expect(report.closingBalance).toBe('13500.0000');
+        expect(report.lines[0].lineId).toBe('line-agg-1');
+      } finally {
+        delete (prisma.journalLine as any).aggregate;
+      }
+    });
+  });
 });

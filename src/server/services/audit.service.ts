@@ -115,8 +115,8 @@ export class AuditService {
   }
 
   /**
-   * Retrieves audit logs strictly scoped to a specific company
-   * Prevents any cross-company visibility of audit trails
+   * Retrieves audit logs strictly scoped to a specific company (legacy array helper).
+   * Prevents any cross-company visibility of audit trails.
    */
   static async getCompanyAuditLogs(
     companyId: string,
@@ -150,6 +150,117 @@ export class AuditService {
         },
       },
     });
+  }
+
+  /**
+   * Batch 9 Enhanced Audit Trail query with full server-side filtering and pagination metadata.
+   * Strictly tenant-scoped to companyId.
+   */
+  static async queryCompanyAuditLogs(
+    companyId: string,
+    filters?: {
+      fromDate?: string;
+      toDate?: string;
+      action?: string;
+      entity?: string;
+      severity?: AuditSeverity;
+      userId?: string;
+      correlationId?: string;
+      limit?: number;
+      offset?: number;
+    }
+  ): Promise<{
+    logs: any[];
+    totalCount: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  }> {
+    if (!companyId) {
+      throw new Error('companyId is mandatory for querying company audit records.');
+    }
+
+    const limit = Math.min(Math.max(1, filters?.limit ?? 50), 200);
+    const offset = Math.max(0, filters?.offset ?? 0);
+
+    const where: Record<string, any> = { companyId };
+
+    if (filters?.entity && filters.entity.trim()) {
+      where.entity = filters.entity.trim();
+    }
+    if (filters?.action && filters.action.trim()) {
+      where.action = { contains: filters.action.trim(), mode: 'insensitive' };
+    }
+    if (filters?.severity) {
+      where.severity = filters.severity;
+    }
+    if (filters?.userId && filters.userId.trim()) {
+      where.userId = filters.userId.trim();
+    }
+    if (filters?.correlationId && filters.correlationId.trim()) {
+      where.correlationId = filters.correlationId.trim();
+    }
+
+    if (filters?.fromDate || filters?.toDate) {
+      const createdAt: Record<string, Date> = {};
+      if (filters.fromDate) {
+        const d = new Date(`${filters.fromDate}T00:00:00.000Z`);
+        if (Number.isNaN(d.getTime())) {
+          const err = new Error(`Invalid fromDate "${filters.fromDate}". Expected YYYY-MM-DD.`);
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        createdAt.gte = d;
+      }
+      if (filters.toDate) {
+        const d = new Date(`${filters.toDate}T00:00:00.000Z`);
+        if (Number.isNaN(d.getTime())) {
+          const err = new Error(`Invalid toDate "${filters.toDate}". Expected YYYY-MM-DD.`);
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        const nextDay = new Date(d.getTime() + 86_400_000);
+        createdAt.lt = nextDay;
+      }
+      if (createdAt.gte && createdAt.lt && createdAt.gte.getTime() >= createdAt.lt.getTime()) {
+        const err = new Error('fromDate cannot be after toDate.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      where.createdAt = createdAt;
+    }
+
+    const [logs, totalCount] = await Promise.all([
+      prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+        skip: offset,
+        include: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              fullName: true,
+              role: true,
+            },
+          },
+        },
+      }),
+      typeof prisma.auditLog.count === 'function'
+        ? prisma.auditLog.count({ where })
+        : Promise.resolve(-1),
+    ]);
+
+    const resolvedTotal = totalCount >= 0 ? totalCount : logs.length;
+
+    return {
+      logs,
+      totalCount: resolvedTotal,
+      limit,
+      offset,
+      hasMore: offset + logs.length < resolvedTotal,
+    };
   }
 
   /**

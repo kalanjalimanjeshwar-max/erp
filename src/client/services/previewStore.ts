@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import {
   UserListItem,
   AuthUser,
@@ -3176,33 +3177,34 @@ class PreviewUserStore {
     const ledger = this.accountLedgers.find((l) => l.id === ledgerId) || this.accountLedgers[0];
     const isAssetOrExpense = ledger.rootType === 'ASSET' || ledger.rootType === 'EXPENSE';
 
-    let initialDebit =
-      ledger.openingBalanceType === 'DEBIT' ? parseFloat(ledger.openingBalance) : 0;
-    let initialCredit =
-      ledger.openingBalanceType === 'CREDIT' ? parseFloat(ledger.openingBalance) : 0;
+    const ob = new Decimal(ledger.openingBalance || '0');
+    let initialDebit = ledger.openingBalanceType === 'DEBIT' ? ob : new Decimal(0);
+    let initialCredit = ledger.openingBalanceType === 'CREDIT' ? ob : new Decimal(0);
 
     const allPosted = this.getAllPostedEntries();
     const periodLines: Array<{
+      lineId: string;
       journalId: string;
       voucherNumber: string;
       entryDate: string;
       reference?: string | null;
       narration: string;
-      debit: number;
-      credit: number;
+      debit: Decimal;
+      credit: Decimal;
       lineNumber: number;
     }> = [];
 
     for (const entry of allPosted) {
       const matchLines = entry.lines.filter((l) => l.ledgerId === ledger.id);
       for (const line of matchLines) {
-        const d = parseFloat(line.debit || '0');
-        const c = parseFloat(line.credit || '0');
+        const d = new Decimal(line.debit || '0');
+        const c = new Decimal(line.credit || '0');
         if (entry.entryDate < fromDate) {
-          initialDebit += d;
-          initialCredit += c;
+          initialDebit = initialDebit.plus(d);
+          initialCredit = initialCredit.plus(c);
         } else if (entry.entryDate <= toDate) {
           periodLines.push({
+            lineId: line.id || `${entry.id}-${line.lineNumber}`,
             journalId: entry.id,
             voucherNumber: entry.voucherNumber,
             entryDate: entry.entryDate,
@@ -3222,25 +3224,40 @@ class PreviewUserStore {
       return a.lineNumber - b.lineNumber;
     });
 
-    const netStart = isAssetOrExpense ? initialDebit - initialCredit : initialCredit - initialDebit;
-    const startBalType: BalanceType = netStart >= 0 ? (isAssetOrExpense ? 'DEBIT' : 'CREDIT') : isAssetOrExpense ? 'CREDIT' : 'DEBIT';
+    const netStart = isAssetOrExpense
+      ? initialDebit.minus(initialCredit)
+      : initialCredit.minus(initialDebit);
+    const startBalType: BalanceType = netStart.gte(0)
+      ? isAssetOrExpense
+        ? 'DEBIT'
+        : 'CREDIT'
+      : isAssetOrExpense
+        ? 'CREDIT'
+        : 'DEBIT';
 
     let curDebit = initialDebit;
     let curCredit = initialCredit;
-    let periodD = 0;
-    let periodC = 0;
+    let periodD = new Decimal(0);
+    let periodC = new Decimal(0);
 
     const statementLines: LedgerStatementLine[] = [];
     for (const p of periodLines) {
-      periodD += p.debit;
-      periodC += p.credit;
-      curDebit += p.debit;
-      curCredit += p.credit;
+      periodD = periodD.plus(p.debit);
+      periodC = periodC.plus(p.credit);
+      curDebit = curDebit.plus(p.debit);
+      curCredit = curCredit.plus(p.credit);
 
-      const net = isAssetOrExpense ? curDebit - curCredit : curCredit - curDebit;
-      const runningBalanceType: BalanceType = net >= 0 ? (isAssetOrExpense ? 'DEBIT' : 'CREDIT') : isAssetOrExpense ? 'CREDIT' : 'DEBIT';
+      const net = isAssetOrExpense ? curDebit.minus(curCredit) : curCredit.minus(curDebit);
+      const runningBalanceType: BalanceType = net.gte(0)
+        ? isAssetOrExpense
+          ? 'DEBIT'
+          : 'CREDIT'
+        : isAssetOrExpense
+          ? 'CREDIT'
+          : 'DEBIT';
 
       statementLines.push({
+        lineId: p.lineId,
         journalId: p.journalId,
         voucherNumber: p.voucherNumber,
         entryDate: p.entryDate,
@@ -3248,24 +3265,30 @@ class PreviewUserStore {
         reference: p.reference,
         debit: p.debit.toFixed(4),
         credit: p.credit.toFixed(4),
-        runningBalance: Math.abs(net).toFixed(4),
+        runningBalance: net.abs().toFixed(4),
         runningBalanceType,
       });
     }
 
-    const finalNet = isAssetOrExpense ? curDebit - curCredit : curCredit - curDebit;
-    const closeType: BalanceType = finalNet >= 0 ? (isAssetOrExpense ? 'DEBIT' : 'CREDIT') : isAssetOrExpense ? 'CREDIT' : 'DEBIT';
+    const finalNet = isAssetOrExpense ? curDebit.minus(curCredit) : curCredit.minus(curDebit);
+    const closeType: BalanceType = finalNet.gte(0)
+      ? isAssetOrExpense
+        ? 'DEBIT'
+        : 'CREDIT'
+      : isAssetOrExpense
+        ? 'CREDIT'
+        : 'DEBIT';
 
     return {
       ledger,
       fromDate,
       toDate,
-      openingBalance: Math.abs(netStart).toFixed(4),
+      openingBalance: netStart.abs().toFixed(4),
       openingBalanceType: startBalType,
       lines: statementLines,
       totalDebit: periodD.toFixed(4),
       totalCredit: periodC.toFixed(4),
-      closingBalance: Math.abs(finalNet).toFixed(4),
+      closingBalance: finalNet.abs().toFixed(4),
       closingBalanceType: closeType,
     };
   }
@@ -3275,59 +3298,97 @@ class PreviewUserStore {
     const toDate = options?.toDate || '2099-12-31';
     const allPosted = this.getAllPostedEntries();
 
-    let grandOpenD = 0;
-    let grandOpenC = 0;
-    let grandPeriodD = 0;
-    let grandPeriodC = 0;
-    let grandCloseD = 0;
-    let grandCloseC = 0;
+    // BR-5 Multi-currency guardrail for preview consolidated reports
+    const currencies = new Set<string>();
+    for (const ledger of this.accountLedgers) {
+      const ob = new Decimal(ledger.openingBalance || '0');
+      const hasActivity =
+        ledger.isActive ||
+        !ob.isZero() ||
+        allPosted.some(
+          (entry) =>
+            entry.entryDate <= toDate && entry.lines.some((line) => line.ledgerId === ledger.id)
+        );
+      if (hasActivity) {
+        currencies.add((ledger.currency || 'USD').trim().toUpperCase());
+      }
+    }
+    if (currencies.size > 1) {
+      const err = new Error(
+        `Consolidated financial reports do not support mixed ledger currencies (${Array.from(currencies).sort().join(', ')}).`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 422;
+      (err as { statusCode?: number; code?: string }).code =
+        'MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED';
+      throw err;
+    }
+    const consolidatedCurrency = currencies.size === 1 ? Array.from(currencies)[0] : 'USD';
+
+    let grandOpenD = new Decimal(0);
+    let grandOpenC = new Decimal(0);
+    let grandPeriodD = new Decimal(0);
+    let grandPeriodC = new Decimal(0);
+    let grandCloseD = new Decimal(0);
+    let grandCloseC = new Decimal(0);
 
     const rows: TrialBalanceRow[] = [];
 
     for (const ledger of this.accountLedgers) {
-      const isDebitNature = ledger.rootType === 'ASSET' || ledger.rootType === 'EXPENSE';
-      let opD = ledger.openingBalanceType === 'DEBIT' ? parseFloat(ledger.openingBalance) : 0;
-      let opC = ledger.openingBalanceType === 'CREDIT' ? parseFloat(ledger.openingBalance) : 0;
-      let pD = 0;
-      let pC = 0;
+      const initialOb = new Decimal(ledger.openingBalance || '0');
+      let grossOpD = ledger.openingBalanceType === 'DEBIT' ? initialOb : new Decimal(0);
+      let grossOpC = ledger.openingBalanceType === 'CREDIT' ? initialOb : new Decimal(0);
+      let pD = new Decimal(0);
+      let pC = new Decimal(0);
 
       for (const entry of allPosted) {
         if (entry.entryDate > toDate) continue;
         const matchingLines = entry.lines.filter((l) => l.ledgerId === ledger.id);
         for (const line of matchingLines) {
-          const d = parseFloat(line.debit || '0');
-          const c = parseFloat(line.credit || '0');
+          const d = new Decimal(line.debit || '0');
+          const c = new Decimal(line.credit || '0');
           if (entry.entryDate < fromDate) {
-            opD += d;
-            opC += c;
+            grossOpD = grossOpD.plus(d);
+            grossOpC = grossOpC.plus(c);
           } else {
-            pD += d;
-            pC += c;
+            pD = pD.plus(d);
+            pC = pC.plus(c);
           }
         }
       }
 
-      const totalD = opD + pD;
-      const totalC = opC + pC;
+      // BR-2: Net Opening Balance (single side per ledger)
+      let opD = new Decimal(0);
+      let opC = new Decimal(0);
+      const openNet = grossOpD.minus(grossOpC);
+      if (openNet.gt(0)) opD = openNet;
+      else if (openNet.lt(0)) opC = openNet.abs();
 
-      let closeD = 0;
-      let closeC = 0;
-      if (isDebitNature) {
-        const net = totalD - totalC;
-        if (net >= 0) closeD = net;
-        else closeC = Math.abs(net);
-      } else {
-        const net = totalC - totalD;
-        if (net >= 0) closeC = net;
-        else closeD = Math.abs(net);
+      // BR-2: Net Closing Balance (single side per ledger)
+      const totalD = opD.plus(pD);
+      const totalC = opC.plus(pC);
+      let closeD = new Decimal(0);
+      let closeC = new Decimal(0);
+      const closeNet = totalD.minus(totalC);
+      if (closeNet.gt(0)) closeD = closeNet;
+      else if (closeNet.lt(0)) closeC = closeNet.abs();
+
+      if (
+        opD.isZero() &&
+        opC.isZero() &&
+        pD.isZero() &&
+        pC.isZero() &&
+        closeD.isZero() &&
+        closeC.isZero()
+      ) {
+        continue;
       }
 
-      grandOpenD += opD;
-      grandOpenC += opC;
-      grandPeriodD += pD;
-      grandPeriodC += pC;
-      grandCloseD += closeD;
-      grandCloseC += closeC;
+      grandOpenD = grandOpenD.plus(opD);
+      grandOpenC = grandOpenC.plus(opC);
+      grandPeriodD = grandPeriodD.plus(pD);
+      grandPeriodC = grandPeriodC.plus(pC);
+      grandCloseD = grandCloseD.plus(closeD);
+      grandCloseC = grandCloseC.plus(closeC);
 
       rows.push({
         ledgerId: ledger.id,
@@ -3335,6 +3396,7 @@ class PreviewUserStore {
         name: ledger.name,
         rootType: ledger.rootType || 'ASSET',
         groupName: ledger.groupName || 'Assets',
+        currency: ledger.currency || consolidatedCurrency,
         openingDebit: opD.toFixed(4),
         openingCredit: opC.toFixed(4),
         periodDebit: pD.toFixed(4),
@@ -3344,11 +3406,24 @@ class PreviewUserStore {
       });
     }
 
-    const isBalanced =
-      Math.abs(grandPeriodD - grandPeriodC) < 0.0001 && Math.abs(grandCloseD - grandCloseC) < 0.0001;
+    const openingImbalance = grandOpenD.minus(grandOpenC).abs();
+    const periodImbalance = grandPeriodD.minus(grandPeriodC).abs();
+    const closingImbalance = grandCloseD.minus(grandCloseC).abs();
+    const isOpeningBalanced = openingImbalance.isZero();
+    const isPeriodBalanced = periodImbalance.isZero();
+    const isClosingBalanced = closingImbalance.isZero();
+    const isBalanced = isOpeningBalanced && isPeriodBalanced && isClosingBalanced;
+    const imbalanceAmount = !isClosingBalanced
+      ? closingImbalance
+      : !isOpeningBalanced
+        ? openingImbalance
+        : !isPeriodBalanced
+          ? periodImbalance
+          : new Decimal(0);
 
     return {
       companyId: 'preview-company-id',
+      currency: consolidatedCurrency,
       fromDate,
       toDate,
       rows,
@@ -3358,146 +3433,195 @@ class PreviewUserStore {
       totalPeriodCredit: grandPeriodC.toFixed(4),
       totalClosingDebit: grandCloseD.toFixed(4),
       totalClosingCredit: grandCloseC.toFixed(4),
+      isOpeningBalanced,
+      isPeriodBalanced,
+      isClosingBalanced,
+      openingImbalanceAmount: openingImbalance.toFixed(4),
+      periodImbalanceAmount: periodImbalance.toFixed(4),
+      closingImbalanceAmount: closingImbalance.toFixed(4),
       isBalanced,
       reconciliationStatus: isBalanced ? 'BALANCED' : 'DISCREPANCY',
-      imbalanceAmount: Math.abs(grandCloseD - grandCloseC).toFixed(4),
+      imbalanceAmount: imbalanceAmount.toFixed(4),
     };
   }
 
   getProfitAndLoss(options?: { fromDate?: string; toDate?: string }): ProfitAndLossReport {
     const tb = this.getTrialBalance(options);
-    const incomeRows = tb.rows.filter((r) => r.rootType === 'INCOME');
-    const expenseRows = tb.rows.filter((r) => r.rootType === 'EXPENSE');
 
-    let totalIncomeNum = 0;
-    const incomeGroups = [
-      {
-        groupName: 'Operating Revenue',
-        ledgers: incomeRows.map((r) => {
-          const amt = parseFloat(r.closingCredit) - parseFloat(r.closingDebit);
-          totalIncomeNum += amt;
-          return { name: r.name, code: r.code, amount: amt.toFixed(4) };
-        }),
-        subtotal: totalIncomeNum.toFixed(4),
-      },
-    ];
+    const incomeMap = new Map<
+      string,
+      { ledgers: Array<{ name: string; code?: string | null; amount: string }>; subtotal: Decimal }
+    >();
+    const expenseMap = new Map<
+      string,
+      { ledgers: Array<{ name: string; code?: string | null; amount: string }>; subtotal: Decimal }
+    >();
 
-    let totalExpenseNum = 0;
-    const expenseGroups = [
-      {
-        groupName: 'Operating Expenses',
-        ledgers: expenseRows.map((r) => {
-          const amt = parseFloat(r.closingDebit) - parseFloat(r.closingCredit);
-          totalExpenseNum += amt;
-          return { name: r.name, code: r.code, amount: amt.toFixed(4) };
-        }),
-        subtotal: totalExpenseNum.toFixed(4),
-      },
-    ];
+    let totalIncome = new Decimal(0);
+    let totalExpense = new Decimal(0);
 
-    const netProfitNum = totalIncomeNum - totalExpenseNum;
+    for (const r of tb.rows) {
+      if (r.rootType === 'INCOME') {
+        // BR-1: Period-only Income activity
+        const amt = new Decimal(r.periodCredit).minus(new Decimal(r.periodDebit));
+        if (amt.isZero()) continue;
+        const g = incomeMap.get(r.groupName) || { ledgers: [], subtotal: new Decimal(0) };
+        g.ledgers.push({ name: r.name, code: r.code, amount: amt.toFixed(4) });
+        g.subtotal = g.subtotal.plus(amt);
+        incomeMap.set(r.groupName, g);
+        totalIncome = totalIncome.plus(amt);
+      } else if (r.rootType === 'EXPENSE') {
+        // BR-1: Period-only Expense activity
+        const amt = new Decimal(r.periodDebit).minus(new Decimal(r.periodCredit));
+        if (amt.isZero()) continue;
+        const g = expenseMap.get(r.groupName) || { ledgers: [], subtotal: new Decimal(0) };
+        g.ledgers.push({ name: r.name, code: r.code, amount: amt.toFixed(4) });
+        g.subtotal = g.subtotal.plus(amt);
+        expenseMap.set(r.groupName, g);
+        totalExpense = totalExpense.plus(amt);
+      }
+    }
+
+    const netProfit = totalIncome.minus(totalExpense);
 
     return {
       companyId: 'preview-company-id',
+      currency: tb.currency,
       fromDate: tb.fromDate,
       toDate: tb.toDate,
-      incomeGroups,
-      totalIncome: totalIncomeNum.toFixed(4),
-      expenseGroups,
-      totalExpense: totalExpenseNum.toFixed(4),
-      netProfit: netProfitNum.toFixed(4),
-      isProfitable: netProfitNum >= 0,
+      incomeGroups: Array.from(incomeMap.entries()).map(([groupName, data]) => ({
+        groupName,
+        ledgers: data.ledgers,
+        subtotal: data.subtotal.toFixed(4),
+      })),
+      totalIncome: totalIncome.toFixed(4),
+      expenseGroups: Array.from(expenseMap.entries()).map(([groupName, data]) => ({
+        groupName,
+        ledgers: data.ledgers,
+        subtotal: data.subtotal.toFixed(4),
+      })),
+      totalExpense: totalExpense.toFixed(4),
+      netProfit: netProfit.toFixed(4),
+      isProfitable: netProfit.gte(0),
     };
   }
 
   getBalanceSheet(options?: { asOfDate?: string }): BalanceSheetReport {
     const asOfDate = options?.asOfDate || new Date().toISOString().split('T')[0];
+    // BR-1: Single TB scan through asOfDate for Assets, Liabilities, Equity, and Cumulative Unclosed Net Profit
     const tb = this.getTrialBalance({ toDate: asOfDate });
-    const pnl = this.getProfitAndLoss({ toDate: asOfDate });
 
-    const assetRows = tb.rows.filter((r) => r.rootType === 'ASSET');
-    const liabilityRows = tb.rows.filter((r) => r.rootType === 'LIABILITY');
-    const equityRows = tb.rows.filter((r) => r.rootType === 'EQUITY');
+    const assetMap = new Map<
+      string,
+      { ledgers: Array<{ name: string; code?: string | null; amount: string }>; subtotal: Decimal }
+    >();
+    const liabilityMap = new Map<
+      string,
+      { ledgers: Array<{ name: string; code?: string | null; amount: string }>; subtotal: Decimal }
+    >();
+    const equityMap = new Map<
+      string,
+      { ledgers: Array<{ name: string; code?: string | null; amount: string }>; subtotal: Decimal }
+    >();
 
-    let totalAssetsNum = 0;
-    const assetGroups = [
-      {
-        groupName: 'Current Assets',
-        ledgers: assetRows.map((r) => {
-          const amt = parseFloat(r.closingDebit) - parseFloat(r.closingCredit);
-          totalAssetsNum += amt;
-          return { name: r.name, code: r.code, amount: amt.toFixed(4) };
-        }),
-        subtotal: totalAssetsNum.toFixed(4),
-      },
-    ];
+    let totalAssets = new Decimal(0);
+    let totalLiabilities = new Decimal(0);
+    let baseEquity = new Decimal(0);
+    let cumulativeIncome = new Decimal(0);
+    let cumulativeExpense = new Decimal(0);
 
-    let totalLiabilitiesNum = 0;
-    const liabilityGroups = [
-      {
-        groupName: 'Current Liabilities',
-        ledgers: liabilityRows.map((r) => {
-          const amt = parseFloat(r.closingCredit) - parseFloat(r.closingDebit);
-          totalLiabilitiesNum += amt;
-          return { name: r.name, code: r.code, amount: amt.toFixed(4) };
-        }),
-        subtotal: totalLiabilitiesNum.toFixed(4),
-      },
-    ];
+    for (const r of tb.rows) {
+      if (r.rootType === 'ASSET') {
+        const amt = new Decimal(r.closingDebit).minus(new Decimal(r.closingCredit));
+        if (amt.isZero()) continue;
+        const g = assetMap.get(r.groupName) || { ledgers: [], subtotal: new Decimal(0) };
+        g.ledgers.push({ name: r.name, code: r.code, amount: amt.toFixed(4) });
+        g.subtotal = g.subtotal.plus(amt);
+        assetMap.set(r.groupName, g);
+        totalAssets = totalAssets.plus(amt);
+      } else if (r.rootType === 'LIABILITY') {
+        const amt = new Decimal(r.closingCredit).minus(new Decimal(r.closingDebit));
+        if (amt.isZero()) continue;
+        const g = liabilityMap.get(r.groupName) || { ledgers: [], subtotal: new Decimal(0) };
+        g.ledgers.push({ name: r.name, code: r.code, amount: amt.toFixed(4) });
+        g.subtotal = g.subtotal.plus(amt);
+        liabilityMap.set(r.groupName, g);
+        totalLiabilities = totalLiabilities.plus(amt);
+      } else if (r.rootType === 'EQUITY') {
+        const amt = new Decimal(r.closingCredit).minus(new Decimal(r.closingDebit));
+        if (amt.isZero()) continue;
+        const g = equityMap.get(r.groupName) || { ledgers: [], subtotal: new Decimal(0) };
+        g.ledgers.push({ name: r.name, code: r.code, amount: amt.toFixed(4) });
+        g.subtotal = g.subtotal.plus(amt);
+        equityMap.set(r.groupName, g);
+        baseEquity = baseEquity.plus(amt);
+      } else if (r.rootType === 'INCOME') {
+        cumulativeIncome = cumulativeIncome.plus(
+          new Decimal(r.closingCredit).minus(new Decimal(r.closingDebit))
+        );
+      } else if (r.rootType === 'EXPENSE') {
+        cumulativeExpense = cumulativeExpense.plus(
+          new Decimal(r.closingDebit).minus(new Decimal(r.closingCredit))
+        );
+      }
+    }
 
-    let baseEquityNum = 0;
-    const equityGroups = [
-      {
-        groupName: 'Owner Equity',
-        ledgers: equityRows.map((r) => {
-          const amt = parseFloat(r.closingCredit) - parseFloat(r.closingDebit);
-          baseEquityNum += amt;
-          return { name: r.name, code: r.code, amount: amt.toFixed(4) };
-        }),
-        subtotal: baseEquityNum.toFixed(4),
-      },
-    ];
-
-    const currentPeriodProfit = parseFloat(pnl.netProfit);
-    const totalEquity = baseEquityNum + currentPeriodProfit;
-    const totalLiabilitiesAndEquity = totalLiabilitiesNum + totalEquity;
-    const isBalanced = Math.abs(totalAssetsNum - totalLiabilitiesAndEquity) < 0.0001;
+    const currentPeriodProfit = cumulativeIncome.minus(cumulativeExpense);
+    const totalEquity = baseEquity.plus(currentPeriodProfit);
+    const totalLiabilitiesAndEquity = totalLiabilities.plus(totalEquity);
+    const discrepancy = totalAssets.minus(totalLiabilitiesAndEquity).abs();
+    const isBalanced = discrepancy.isZero();
 
     return {
       companyId: 'preview-company-id',
+      currency: tb.currency,
       asOfDate,
-      assetGroups,
-      totalAssets: totalAssetsNum.toFixed(4),
-      liabilityGroups,
-      totalLiabilities: totalLiabilitiesNum.toFixed(4),
-      equityGroups,
+      assetGroups: Array.from(assetMap.entries()).map(([groupName, data]) => ({
+        groupName,
+        ledgers: data.ledgers,
+        subtotal: data.subtotal.toFixed(4),
+      })),
+      totalAssets: totalAssets.toFixed(4),
+      liabilityGroups: Array.from(liabilityMap.entries()).map(([groupName, data]) => ({
+        groupName,
+        ledgers: data.ledgers,
+        subtotal: data.subtotal.toFixed(4),
+      })),
+      totalLiabilities: totalLiabilities.toFixed(4),
+      equityGroups: Array.from(equityMap.entries()).map(([groupName, data]) => ({
+        groupName,
+        ledgers: data.ledgers,
+        subtotal: data.subtotal.toFixed(4),
+      })),
       currentPeriodProfit: currentPeriodProfit.toFixed(4),
       totalEquity: totalEquity.toFixed(4),
       totalLiabilitiesAndEquity: totalLiabilitiesAndEquity.toFixed(4),
       isBalanced,
-      discrepancy: Math.abs(totalAssetsNum - totalLiabilitiesAndEquity).toFixed(4),
+      discrepancy: discrepancy.toFixed(4),
     };
   }
 
   validateOpeningBalances(): OpeningBalanceValidationResult {
-    let sumD = 0;
-    let sumC = 0;
+    let sumD = new Decimal(0);
+    let sumC = new Decimal(0);
     let count = 0;
     for (const l of this.accountLedgers) {
-      const val = parseFloat(l.openingBalance);
-      if (val > 0) {
+      const val = new Decimal(l.openingBalance || '0');
+      if (!val.isZero()) {
         count++;
-        if (l.openingBalanceType === 'DEBIT') sumD += val;
-        else sumC += val;
+        if (l.openingBalanceType === 'DEBIT') sumD = sumD.plus(val);
+        else sumC = sumC.plus(val);
       }
     }
-    const diff = Math.abs(sumD - sumC);
+    const diff = sumD.minus(sumC).abs();
+    const isBalanced = diff.isZero();
     return {
-      isBalanced: diff < 0.0001,
+      isBalanced,
       totalOpeningDebit: sumD.toFixed(4),
       totalOpeningCredit: sumC.toFixed(4),
       discrepancy: diff.toFixed(4),
-      unbalancedLedgersCount: count,
+      unbalancedLedgersCount: isBalanced ? 0 : count,
+      nonZeroOpeningLedgersCount: count,
     };
   }
 

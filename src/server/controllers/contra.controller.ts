@@ -86,6 +86,8 @@ export class ContraController {
         fiscalPeriodId: raw.fiscalPeriodId ?? null,
         autoPost: Boolean(raw.autoPost),
         idempotencyKey: idempotencyKey ?? null,
+        dateOverrideReason:
+          typeof raw.dateOverrideReason === 'string' ? raw.dateOverrideReason : null,
       };
 
       if (sanitizedInput.autoPost) {
@@ -124,8 +126,12 @@ export class ContraController {
     try {
       const actor = req.user!;
       const id = req.params.id;
+      const dateOverrideReason =
+        typeof req.body?.dateOverrideReason === 'string' ? req.body.dateOverrideReason : null;
 
-      const entry = await ContraService.postContraEntry(actor, id, req.correlationId);
+      const entry = await ContraService.postContraEntry(actor, id, req.correlationId, undefined, {
+        dateOverrideReason,
+      });
       res.status(200).json(entry);
     } catch (error) {
       next(error);

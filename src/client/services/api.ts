@@ -151,6 +151,22 @@ import {
   DefaultEmployeeLedgerGroupConfigResponse,
   DefaultEmployeeLedgerGroupMutationResponse,
   UpdateDefaultEmployeeLedgerGroupRequest,
+  FiscalPeriodItem,
+  FiscalPeriodBlockerSummary,
+  CreateFiscalPeriodRequest,
+  GenerateFiscalYearPeriodsRequest,
+  FinancialControlsResponse,
+  UpdateFinancialControlsRequest,
+  FinancialControlsMutationResponse,
+  DayBookReport,
+  CustomerReceivablesAgingReport,
+  SupplierPayablesReport,
+  SalesTaxSummaryReport,
+  FinancialIntegrityDiagnosticsReport,
+  EnhancedAuditLogFilter,
+  EnhancedAuditLogResponse,
+  ReportExportType,
+  ReportExportQueryParams,
 } from '../../shared/types.ts';
 import {
   MAX_BRANDING_FILE_SIZE_BYTES,
@@ -459,6 +475,13 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+  getFinancialControls: () =>
+    request<FinancialControlsResponse>('/api/company/financial-controls'),
+  updateFinancialControls: (data: UpdateFinancialControlsRequest) =>
+    request<FinancialControlsMutationResponse>('/api/company/financial-controls', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
   getCompanySettingsChangeRequests: (status?: SettingsChangeRequestStatus) =>
     request<CompanySettingsChangeRequestItem[]>(
       `/api/company/change-requests${status ? `?status=${encodeURIComponent(status)}` : ''}`
@@ -551,6 +574,21 @@ export const api = {
     const qs = searchParams.toString();
     return request<AuditLogData[]>(`/api/audit-logs${qs ? `?${qs}` : ''}`);
   },
+  queryAuditLogs: (params?: EnhancedAuditLogFilter) => {
+    const searchParams = new URLSearchParams();
+    searchParams.append('paginated', 'true');
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    if (params?.action) searchParams.append('action', params.action);
+    if (params?.entity) searchParams.append('entity', params.entity);
+    if (params?.severity) searchParams.append('severity', params.severity);
+    if (params?.userId) searchParams.append('userId', params.userId);
+    if (params?.correlationId) searchParams.append('correlationId', params.correlationId);
+    if (params?.limit !== undefined) searchParams.append('limit', String(params.limit));
+    if (params?.offset !== undefined) searchParams.append('offset', String(params.offset));
+    const qs = searchParams.toString();
+    return request<EnhancedAuditLogResponse>(`/api/audit-logs${qs ? `?${qs}` : ''}`);
+  },
 
   // ==========================================
   // Phase 4 Accounting APIs
@@ -638,9 +676,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  postJournal: (id: string) =>
+  postJournal: (id: string, dateOverrideReason?: string) =>
     request<JournalEntryItem>(`/api/accounting/journals/${id}/post`, {
       method: 'POST',
+      ...(dateOverrideReason ? { body: JSON.stringify({ dateOverrideReason }) } : {}),
     }),
   reverseJournal: (id: string, reason: string) =>
     request<{ original: JournalEntryItem; reversal: JournalEntryItem }>(
@@ -674,9 +713,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  postContraEntry: (id: string) =>
+  postContraEntry: (id: string, dateOverrideReason?: string) =>
     request<ContraEntryItem>(`/api/accounting/contra/${id}/post`, {
       method: 'POST',
+      ...(dateOverrideReason ? { body: JSON.stringify({ dateOverrideReason }) } : {}),
     }),
   reverseContraEntry: (id: string, reason: string) =>
     request<{ original: ContraEntryItem; reversal: ContraEntryItem }>(
@@ -743,6 +783,109 @@ export const api = {
     const qs = searchParams.toString();
     return request<CashBankBookReport>(
       `/api/accounting/reports/bank-book${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  // Batch 9: Fiscal Period Management
+  getFiscalPeriods: () => request<FiscalPeriodItem[]>('/api/accounting/fiscal-periods'),
+  createFiscalPeriod: (data: CreateFiscalPeriodRequest) =>
+    request<FiscalPeriodItem>('/api/accounting/fiscal-periods', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  generateFiscalYearPeriods: (data: GenerateFiscalYearPeriodsRequest) =>
+    request<FiscalPeriodItem[]>('/api/accounting/fiscal-periods/generate-year', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  getFiscalPeriodBlockers: (id: string) =>
+    request<FiscalPeriodBlockerSummary>(
+      `/api/accounting/fiscal-periods/${encodeURIComponent(id)}/blockers`
+    ),
+  closeFiscalPeriod: (id: string, reason?: string) =>
+    request<FiscalPeriodItem>(
+      `/api/accounting/fiscal-periods/${encodeURIComponent(id)}/close`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
+  reopenFiscalPeriod: (id: string, reason: string) =>
+    request<FiscalPeriodItem>(
+      `/api/accounting/fiscal-periods/${encodeURIComponent(id)}/reopen`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
+  lockFiscalPeriod: (id: string, reason?: string) =>
+    request<FiscalPeriodItem>(
+      `/api/accounting/fiscal-periods/${encodeURIComponent(id)}/lock`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
+
+  // Batch 9: Extended Financial Reports
+  getDayBook: (params?: { fromDate?: string; toDate?: string; sourceModule?: JournalSourceModule }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    if (params?.sourceModule) searchParams.append('sourceModule', params.sourceModule);
+    const qs = searchParams.toString();
+    return request<DayBookReport>(`/api/accounting/reports/day-book${qs ? `?${qs}` : ''}`);
+  },
+  getReceivablesAging: (params?: { asOfDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.asOfDate) searchParams.append('asOfDate', params.asOfDate);
+    const qs = searchParams.toString();
+    return request<CustomerReceivablesAgingReport>(
+      `/api/accounting/reports/receivables-aging${qs ? `?${qs}` : ''}`
+    );
+  },
+  getSupplierPayables: (params?: { asOfDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.asOfDate) searchParams.append('asOfDate', params.asOfDate);
+    const qs = searchParams.toString();
+    return request<SupplierPayablesReport>(
+      `/api/accounting/reports/supplier-payables${qs ? `?${qs}` : ''}`
+    );
+  },
+  getSalesTaxSummary: (params?: { fromDate?: string; toDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params?.toDate) searchParams.append('toDate', params.toDate);
+    const qs = searchParams.toString();
+    return request<SalesTaxSummaryReport>(
+      `/api/accounting/reports/sales-tax-summary${qs ? `?${qs}` : ''}`
+    );
+  },
+  getFinancialIntegrity: (params?: { asOfDate?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.asOfDate) searchParams.append('asOfDate', params.asOfDate);
+    const qs = searchParams.toString();
+    return request<FinancialIntegrityDiagnosticsReport>(
+      `/api/accounting/reports/financial-integrity${qs ? `?${qs}` : ''}`
+    );
+  },
+  downloadReportExport: (reportType: ReportExportType, params: ReportExportQueryParams) => {
+    const searchParams = new URLSearchParams();
+    searchParams.append('format', params.format);
+    if (params.fromDate) searchParams.append('fromDate', params.fromDate);
+    if (params.toDate) searchParams.append('toDate', params.toDate);
+    if (params.asOfDate) searchParams.append('asOfDate', params.asOfDate);
+    if (params.ledgerId) searchParams.append('ledgerId', params.ledgerId);
+    if (params.employeeId) searchParams.append('employeeId', params.employeeId);
+    if (params.sourceModule) searchParams.append('sourceModule', params.sourceModule);
+    if (params.action) searchParams.append('action', params.action);
+    if (params.entity) searchParams.append('entity', params.entity);
+    if (params.severity) searchParams.append('severity', params.severity);
+    if (params.userId) searchParams.append('userId', params.userId);
+    if (params.correlationId) searchParams.append('correlationId', params.correlationId);
+    return requestBlob(
+      `/api/reports/export/${encodeURIComponent(reportType)}?${searchParams.toString()}`,
+      { method: 'GET' }
     );
   },
 

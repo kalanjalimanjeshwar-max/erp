@@ -3,6 +3,7 @@ import { CoaService } from '../services/coa.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { JournalService } from '../services/journal.service.js';
 import { AccountingReportService } from '../services/accounting-report.service.js';
+import { FinancialControlReportService } from '../services/financial-control-report.service.js';
 import { PermissionService } from '../services/permission.service.js';
 import {
   AccountRootType,
@@ -228,6 +229,16 @@ export class AccountingController {
     try {
       const companyId = req.user!.companyId;
       const id = req.params.id;
+      if (!isCanonicalUuid(id)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_JOURNAL_ID',
+            message: 'Valid Journal Entry ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
 
       const journal = await JournalService.getJournalById(companyId, id);
       res.status(200).json(journal);
@@ -276,6 +287,8 @@ export class AccountingController {
             }))
           : [],
         autoPost: Boolean(raw.autoPost),
+        dateOverrideReason:
+          typeof raw.dateOverrideReason === 'string' ? raw.dateOverrideReason : null,
       };
 
       if (sanitizedInput.autoPost) {
@@ -314,8 +327,26 @@ export class AccountingController {
     try {
       const actor = req.user!;
       const journalId = req.params.id;
+      if (!isCanonicalUuid(journalId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_JOURNAL_ID',
+            message: 'Valid Journal Entry ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      const dateOverrideReason =
+        typeof req.body?.dateOverrideReason === 'string' ? req.body.dateOverrideReason : null;
 
-      const journal = await JournalService.postJournal(actor, journalId, req.correlationId);
+      const journal = await JournalService.postJournal(
+        actor,
+        journalId,
+        req.correlationId,
+        undefined,
+        { dateOverrideReason }
+      );
       res.status(200).json(journal);
     } catch (error) {
       next(error);
@@ -326,6 +357,16 @@ export class AccountingController {
     try {
       const actor = req.user!;
       const journalId = req.params.id;
+      if (!isCanonicalUuid(journalId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_JOURNAL_ID',
+            message: 'Valid Journal Entry ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const { reason } = req.body;
 
       if (!reason || !reason.trim()) {
@@ -370,12 +411,61 @@ export class AccountingController {
     try {
       const companyId = req.user!.companyId;
       const ledgerId = req.params.ledgerId;
+      if (!isCanonicalUuid(ledgerId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_LEDGER_ID',
+            message: 'Valid Account Ledger ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const fromDate = req.query.fromDate as string | undefined;
       const toDate = req.query.toDate as string | undefined;
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+      const rawPage = req.query.page !== undefined ? Number(req.query.page) : undefined;
+      const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : undefined;
+
+      if (rawLimit !== undefined && (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 1000)) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'limit must be an integer between 1 and 1000.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      if (rawPage !== undefined && (!Number.isInteger(rawPage) || rawPage < 1)) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'page must be a positive integer.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      if (rawOffset !== undefined && (!Number.isInteger(rawOffset) || rawOffset < 0)) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'offset must be a non-negative integer.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const resolvedPage =
+        rawPage ?? (rawOffset !== undefined ? Math.floor(rawOffset / (rawLimit ?? 200)) + 1 : undefined);
 
       const report = await AccountingReportService.getLedgerStatement(companyId, ledgerId, {
         fromDate,
         toDate,
+        page: resolvedPage,
+        limit: rawLimit,
       });
 
       res.status(200).json(report);
@@ -436,7 +526,20 @@ export class AccountingController {
   static async getCashBook(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const companyId = req.user!.companyId;
-      const ledgerId = req.query.ledgerId as string | undefined;
+      const ledgerId =
+        typeof req.query.ledgerId === 'string' && req.query.ledgerId.trim()
+          ? req.query.ledgerId.trim()
+          : undefined;
+      if (ledgerId && !isCanonicalUuid(ledgerId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_LEDGER_ID',
+            message: 'Valid Account Ledger ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const fromDate = req.query.fromDate as string | undefined;
       const toDate = req.query.toDate as string | undefined;
 
@@ -455,7 +558,20 @@ export class AccountingController {
   static async getBankBook(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const companyId = req.user!.companyId;
-      const ledgerId = req.query.ledgerId as string | undefined;
+      const ledgerId =
+        typeof req.query.ledgerId === 'string' && req.query.ledgerId.trim()
+          ? req.query.ledgerId.trim()
+          : undefined;
+      if (ledgerId && !isCanonicalUuid(ledgerId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_LEDGER_ID',
+            message: 'Valid Account Ledger ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
       const fromDate = req.query.fromDate as string | undefined;
       const toDate = req.query.toDate as string | undefined;
 
@@ -465,6 +581,101 @@ export class AccountingController {
         toDate,
       });
 
+      res.status(200).json(report);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // ==========================================
+  // Batch 9: Financial Control Reports
+  // ==========================================
+
+  static async getDayBook(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const fromDate = req.query.fromDate as string | undefined;
+      const toDate = req.query.toDate as string | undefined;
+      const rawSourceModule =
+        typeof req.query.sourceModule === 'string' && req.query.sourceModule.trim()
+          ? req.query.sourceModule.trim()
+          : undefined;
+
+      let sourceModule: JournalSourceModule | undefined;
+      if (rawSourceModule && rawSourceModule !== 'ALL') {
+        if (!VALID_JOURNAL_SOURCE_MODULES.has(rawSourceModule as JournalSourceModule)) {
+          res.status(400).json({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: `Invalid sourceModule filter "${rawSourceModule}".`,
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+        sourceModule = rawSourceModule as JournalSourceModule;
+      }
+
+      const report = await FinancialControlReportService.getDayBook(companyId, {
+        fromDate,
+        toDate,
+        sourceModule,
+      });
+      res.status(200).json(report);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getReceivablesAging(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const asOfDate = req.query.asOfDate as string | undefined;
+      const report = await FinancialControlReportService.getCustomerReceivablesAging(companyId, {
+        asOfDate,
+      });
+      res.status(200).json(report);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getSupplierPayables(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const asOfDate = req.query.asOfDate as string | undefined;
+      const report = await FinancialControlReportService.getSupplierPayables(companyId, {
+        asOfDate,
+      });
+      res.status(200).json(report);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getSalesTaxSummary(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const fromDate = req.query.fromDate as string | undefined;
+      const toDate = req.query.toDate as string | undefined;
+      const report = await FinancialControlReportService.getSalesTaxSummary(companyId, {
+        fromDate,
+        toDate,
+      });
+      res.status(200).json(report);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getFinancialIntegrity(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const companyId = req.user!.companyId;
+      const asOfDate = req.query.asOfDate as string | undefined;
+      const report = await FinancialControlReportService.getFinancialIntegrityDiagnostics(
+        companyId,
+        { asOfDate }
+      );
       res.status(200).json(report);
     } catch (error) {
       next(error);

@@ -25,6 +25,8 @@ import { PayrollController } from '../controllers/payroll.controller.js';
 import { BiometricController } from '../controllers/biometric.controller.js';
 import { ExpenseClaimController } from '../controllers/expense-claim.controller.js';
 import { DocumentExportController } from '../controllers/document-export.controller.js';
+import { FiscalPeriodController } from '../controllers/fiscal-period.controller.js';
+import { ReportExportController } from '../controllers/report-export.controller.js';
 import {
   requireAuth,
   requirePermission,
@@ -67,6 +69,8 @@ apiRouter.get('/company/print-settings', requireAuth, requirePermission('COMPANY
 apiRouter.put('/company/print-settings', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updatePrintSettings);
 apiRouter.get('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getDefaultEmployeeLedgerGroup);
 apiRouter.put('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateDefaultEmployeeLedgerGroup);
+apiRouter.get('/company/financial-controls', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), CompanyController.getFinancialControls);
+apiRouter.put('/company/financial-controls', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateFinancialControls);
 apiRouter.get('/company/change-requests', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.listChangeRequests);
 apiRouter.post('/company/change-requests/:id/approve', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.approveChangeRequest);
 apiRouter.post('/company/change-requests/:id/reject', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.rejectChangeRequest);
@@ -127,6 +131,15 @@ apiRouter.post('/contra/:id/post', requireAuth, requirePermission('ACCOUNTING', 
 apiRouter.post('/accounting/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);
 apiRouter.post('/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);
 
+// Fiscal Periods Lifecycle (Batch 9 BR-3)
+apiRouter.get('/accounting/fiscal-periods', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), FiscalPeriodController.list);
+apiRouter.post('/accounting/fiscal-periods', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), FiscalPeriodController.create);
+apiRouter.post('/accounting/fiscal-periods/generate-year', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), FiscalPeriodController.generateYear);
+apiRouter.get('/accounting/fiscal-periods/:id/blockers', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), FiscalPeriodController.getBlockers);
+apiRouter.post('/accounting/fiscal-periods/:id/close', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.close);
+apiRouter.post('/accounting/fiscal-periods/:id/reopen', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.reopen);
+apiRouter.post('/accounting/fiscal-periods/:id/lock', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.lock);
+
 // Accounting Reports & Opening Balances
 apiRouter.get('/accounting/opening-balances/validate', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.validateOpeningBalances);
 apiRouter.get('/accounting/reports/ledger-statement/:ledgerId', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getLedgerStatement);
@@ -135,6 +148,14 @@ apiRouter.get('/accounting/reports/profit-and-loss', requireAuth, requirePermiss
 apiRouter.get('/accounting/reports/balance-sheet', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getBalanceSheet);
 apiRouter.get('/accounting/reports/cash-book', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getCashBook);
 apiRouter.get('/accounting/reports/bank-book', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getBankBook);
+apiRouter.get('/accounting/reports/day-book', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getDayBook);
+apiRouter.get('/accounting/reports/receivables-aging', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getReceivablesAging);
+apiRouter.get('/accounting/reports/supplier-payables', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getSupplierPayables);
+apiRouter.get('/accounting/reports/sales-tax-summary', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getSalesTaxSummary);
+apiRouter.get('/accounting/reports/financial-integrity', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getFinancialIntegrity);
+
+// Authoritative Financial & Control Report Exports (PDF / XLSX / CSV)
+apiRouter.get('/reports/export/:reportType', requireAuth, ReportExportController.exportReport);
 
 // 9. Customer Management Endpoints (Phase 5)
 apiRouter.get('/customers', requireAuth, requirePermission('CUSTOMER', 'VIEW'), CustomerController.list);

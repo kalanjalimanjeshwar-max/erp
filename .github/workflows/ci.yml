@@ -43,7 +43,7 @@ jobs:
         run: npm run build
 
   postgres-integration:
-    name: PostgreSQL 16 Integration Tests (Batch 5B, Phase 1/2, Batch 6 & Batch 7)
+    name: PostgreSQL 16 Integration Tests (Batch 5B, Phase 1/2, Batch 6, Batch 7 & Batch 9)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -96,4 +96,7 @@ jobs:
           tests/integration/accounting-reversals-and-dates.test.ts
           tests/integration/batch6-receipt-contra-journal-pg.test.ts
           tests/integration/batch7-quotation-non-accounting-pg.test.ts
+          tests/integration/batch9-reports-reconciliation-pg.test.ts
+          tests/integration/batch9-fiscal-controls-concurrency-pg.test.ts
+          tests/integration/batch9-expense-audit-controls-pg.test.ts
 

@@ -45,6 +45,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const isEmployee = currentUser?.role === 'EMPLOYEE';
   const canManageUsers = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
 
+  const canViewAuditTrail =
+    currentUser?.role === 'SUPER_ADMIN' ||
+    currentUser?.role === 'ADMIN' ||
+    currentUser?.effectivePermissions?.AUDIT_LOG?.VIEW === true ||
+    (currentUser?.role === 'VICE_ADMIN' &&
+      currentUser?.effectivePermissions?.AUDIT_LOG?.VIEW !== false);
+
   const userNav = canManageUsers
     ? [
         { id: 'users', label: 'User Directory', icon: Users },
@@ -57,6 +64,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ? [
         { id: 'users', label: 'User Directory', icon: Users },
         { id: 'permissions', label: 'Permission Matrix', icon: Sliders },
+        ...(canViewAuditTrail ? [{ id: 'audit', label: 'Audit Trail', icon: ShieldAlert }] : []),
       ]
     : [];
 
@@ -126,6 +134,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'coa', label: 'Chart of Accounts', icon: Calculator },
     { id: 'contra', label: 'Contra Entries', icon: ArrowLeftRight },
     { id: 'journals', label: 'Journal Entries', icon: BookOpen },
+    { id: 'fiscal-periods', label: 'Fiscal Periods', icon: CalendarCheck },
     { id: 'reports', label: 'Financial Reports', icon: ShieldCheck },
   ];
 

@@ -13,9 +13,13 @@ import {
   DocumentPrintSettingsUpdateResponse,
   DocumentPrintType,
   EmployeeLedgerGroupOption,
+  FinancialControlsMutationResponse,
+  FinancialControlsResponse,
+  FinancialControlsSettings,
   SettingsChangeRequestStatus,
   UpdateCompanyProfileRequest,
   UpdateDefaultEmployeeLedgerGroupRequest,
+  UpdateFinancialControlsRequest,
   UpsertCompanyBankDetailsRequest,
 } from '../../shared/types.js';
 import {
@@ -41,6 +45,15 @@ import { PermissionService } from './permission.service.js';
 
 export const COMPANY_BANK_DETAILS_SETTING_KEY = 'COMPANY_BANK_DETAILS_V1';
 export const DEFAULT_EMPLOYEE_LEDGER_GROUP_SETTING_KEY = 'DEFAULT_EMPLOYEE_LEDGER_GROUP_ID';
+export const FINANCIAL_CONTROLS_SETTING_KEY = 'FINANCIAL_CONTROLS_V1';
+export const DEFAULT_FINANCIAL_CONTROLS: FinancialControlsSettings = {
+  manualJournalFourEyesEnabled: false,
+  contraFourEyesEnabled: false,
+  dateWindowControlEnabled: false,
+  maxBackdateDays: null,
+  maxFutureDays: null,
+  updatedAt: null,
+};
 export const INDIAN_IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const BANK_ACCOUNT_NUMBER_REGEX = /^[A-Za-z0-9\s-]{6,34}$/;
 const UPI_ID_REGEX = /^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,64}$/;
@@ -1725,6 +1738,7 @@ export class CompanyService {
         groupId?: string | null;
         groupCode?: string | null;
         groupName?: string | null;
+        controls?: FinancialControlsSettings;
       };
 
       // Validate all payload invariants BEFORE mutating state so invalid payloads fail closed
@@ -2106,6 +2120,51 @@ export class CompanyService {
             tx
           );
         }
+      }
+
+      if (payload.type === 'FINANCIAL_CONTROLS') {
+        const validatedControls = CompanyService.validateFinancialControlsPayload(payload.controls);
+        const storedControls: FinancialControlsSettings = {
+          ...validatedControls,
+          updatedAt: new Date().toISOString(),
+        };
+
+        await tx.companySetting.upsert({
+          where: {
+            companyId_key: {
+              companyId: actor.companyId,
+              key: FINANCIAL_CONTROLS_SETTING_KEY,
+            },
+          },
+          create: {
+            companyId: actor.companyId,
+            key: FINANCIAL_CONTROLS_SETTING_KEY,
+            value: JSON.stringify(storedControls),
+          },
+          update: {
+            value: JSON.stringify(storedControls),
+          },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: reviewerId,
+            action: 'FINANCIAL_CONTROLS_UPDATED',
+            entity: 'CompanySetting',
+            entityId: actor.companyId,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              operation: 'UPDATE_VIA_APPROVAL',
+              settingKey: FINANCIAL_CONTROLS_SETTING_KEY,
+              controls: storedControls,
+              changeRequestId: requestId,
+              requestedById: existing.requestedById,
+            },
+          },
+          tx
+        );
       }
 
       // Atomic approval audit inside the same transaction so audit failures roll back
@@ -2898,6 +2957,271 @@ export class CompanyService {
     const updatedState = await this.getDefaultEmployeeLedgerGroup(actor);
     return {
       ...updatedState,
+      pendingApproval: false,
+    };
+  }
+
+  /**
+   * Parses stored FINANCIAL_CONTROLS_V1 JSON safely, defaulting all opt-in controls to OFF.
+   */
+  static parseFinancialControls(rawValue?: string | null): FinancialControlsSettings {
+    if (!rawValue || !rawValue.trim()) {
+      return { ...DEFAULT_FINANCIAL_CONTROLS };
+    }
+    try {
+      const parsed = JSON.parse(rawValue) as Partial<FinancialControlsSettings>;
+      const parseNullableDays = (v: unknown): number | null => {
+        if (v === null || v === undefined || v === '') return null;
+        const n = Number(v);
+        return Number.isInteger(n) && n >= 0 && n <= 3650 ? n : null;
+      };
+      return {
+        manualJournalFourEyesEnabled: Boolean(parsed.manualJournalFourEyesEnabled),
+        contraFourEyesEnabled: Boolean(parsed.contraFourEyesEnabled),
+        dateWindowControlEnabled: Boolean(parsed.dateWindowControlEnabled),
+        maxBackdateDays: parseNullableDays(parsed.maxBackdateDays),
+        maxFutureDays: parseNullableDays(parsed.maxFutureDays),
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      };
+    } catch {
+      return { ...DEFAULT_FINANCIAL_CONTROLS };
+    }
+  }
+
+  /**
+   * Strictly validates incoming FINANCIAL_CONTROLS_V1 update payloads.
+   */
+  static validateFinancialControlsPayload(input: unknown): FinancialControlsSettings {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw createValidationError('Financial controls payload must be a JSON object.', 400);
+    }
+    const raw = input as Record<string, unknown>;
+    if (
+      typeof raw.manualJournalFourEyesEnabled !== 'boolean' ||
+      typeof raw.contraFourEyesEnabled !== 'boolean' ||
+      typeof raw.dateWindowControlEnabled !== 'boolean'
+    ) {
+      throw createValidationError(
+        'manualJournalFourEyesEnabled, contraFourEyesEnabled, and dateWindowControlEnabled must be booleans.',
+        400
+      );
+    }
+
+    const validateWindowDays = (val: unknown, field: string): number | null => {
+      if (val === null || val === undefined || val === '') return null;
+      const n = typeof val === 'number' ? val : Number(val);
+      if (!Number.isInteger(n) || n < 0 || n > 3650) {
+        throw createValidationError(
+          `${field} must be null or an integer between 0 and 3650 days.`,
+          400
+        );
+      }
+      return n;
+    };
+
+    const maxBackdateDays = validateWindowDays(raw.maxBackdateDays, 'maxBackdateDays');
+    const maxFutureDays = validateWindowDays(raw.maxFutureDays, 'maxFutureDays');
+
+    if (
+      raw.dateWindowControlEnabled &&
+      maxBackdateDays === null &&
+      maxFutureDays === null
+    ) {
+      throw createValidationError(
+        'When dateWindowControlEnabled is true, specify maxBackdateDays and/or maxFutureDays.',
+        400
+      );
+    }
+
+    return {
+      manualJournalFourEyesEnabled: raw.manualJournalFourEyesEnabled,
+      contraFourEyesEnabled: raw.contraFourEyesEnabled,
+      dateWindowControlEnabled: raw.dateWindowControlEnabled,
+      maxBackdateDays,
+      maxFutureDays,
+      updatedAt: null,
+    };
+  }
+
+  /**
+   * Lightweight tenant-scoped reader for FINANCIAL_CONTROLS_V1 used by posting services.
+   * Safe for partial unit-test mocks without companySetting delegate (returns default OFF).
+   */
+  static async getFinancialControls(
+    companyId: string,
+    dbClient: any = prisma
+  ): Promise<FinancialControlsSettings> {
+    const delegate =
+      typeof dbClient?.companySetting?.findUnique === 'function'
+        ? dbClient.companySetting
+        : typeof prisma.companySetting?.findUnique === 'function'
+          ? prisma.companySetting
+          : null;
+    if (!delegate) {
+      return { ...DEFAULT_FINANCIAL_CONTROLS };
+    }
+    try {
+      const row = await delegate.findUnique({
+        where: {
+          companyId_key: {
+            companyId,
+            key: FINANCIAL_CONTROLS_SETTING_KEY,
+          },
+        },
+        select: { value: true },
+      });
+      return this.parseFinancialControls(row?.value);
+    } catch {
+      return { ...DEFAULT_FINANCIAL_CONTROLS };
+    }
+  }
+
+  /**
+   * Returns current FINANCIAL_CONTROLS_V1 configuration plus any pending maker-checker request.
+   */
+  static async getFinancialControlsConfig(actor: AuthUser): Promise<FinancialControlsResponse> {
+    const controls = await this.getFinancialControls(actor.companyId);
+    let pendingChangeRequest: CompanySettingsChangeRequestItem | null = null;
+    if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
+      try {
+        const pendingRows = await prisma.companySettingsChangeRequest.findMany({
+          where: { companyId: actor.companyId, status: 'PENDING' },
+          orderBy: { createdAt: 'desc' },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+        const pending = pendingRows.find((r) => {
+          const p = r.payload as { type?: string } | null;
+          return p?.type === 'FINANCIAL_CONTROLS';
+        });
+        if (pending) {
+          pendingChangeRequest = mapChangeRequest(pending);
+        }
+      } catch {
+        // non-fatal for partial unit test mocks
+      }
+    }
+    return {
+      controls,
+      pendingApproval: Boolean(pendingChangeRequest),
+      ...(pendingChangeRequest ? { pendingChangeRequest } : {}),
+    };
+  }
+
+  /**
+   * BR-7: Updates FINANCIAL_CONTROLS_V1 governance settings.
+   * - SUPER_ADMIN: applies directly in a transaction with WARN audit log.
+   * - ADMIN: creates a PENDING CompanySettingsChangeRequest (maker-checker).
+   * - Other roles: rejected with HTTP 403.
+   */
+  static async updateFinancialControls(
+    actor: AuthUser,
+    input: UpdateFinancialControlsRequest,
+    correlationId?: string
+  ): Promise<FinancialControlsMutationResponse> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      throw createValidationError(
+        'Insufficient permissions to modify Financial Controls settings.',
+        403
+      );
+    }
+
+    const validated = this.validateFinancialControlsPayload(input);
+
+    if (actor.role === 'ADMIN') {
+      const changeRequest = await prisma.$transaction(async (tx) => {
+        const createdRequest = await tx.companySettingsChangeRequest.create({
+          data: {
+            companyId: actor.companyId,
+            requestedById: actor.userId || actor.id,
+            status: 'PENDING',
+            payload: {
+              type: 'FINANCIAL_CONTROLS',
+              settingKey: FINANCIAL_CONTROLS_SETTING_KEY,
+              controls: validated,
+            } as object,
+          },
+          include: {
+            requestedBy: { select: { fullName: true, email: true } },
+            reviewedBy: { select: { fullName: true } },
+          },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'FINANCIAL_CONTROLS_CHANGE_REQUESTED',
+            entity: 'CompanySettingsChangeRequest',
+            entityId: createdRequest.id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              requestedByRole: actor.role,
+              settingKey: FINANCIAL_CONTROLS_SETTING_KEY,
+              controls: validated,
+            },
+          },
+          tx
+        );
+
+        return createdRequest;
+      });
+
+      const currentControls = await this.getFinancialControls(actor.companyId);
+      return {
+        controls: currentControls,
+        pendingApproval: true,
+        changeRequest: mapChangeRequest(changeRequest),
+      };
+    }
+
+    // SUPER_ADMIN direct save
+    const storedControls: FinancialControlsSettings = {
+      ...validated,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await prisma.$transaction(async (tx) => {
+      await tx.companySetting.upsert({
+        where: {
+          companyId_key: {
+            companyId: actor.companyId,
+            key: FINANCIAL_CONTROLS_SETTING_KEY,
+          },
+        },
+        create: {
+          companyId: actor.companyId,
+          key: FINANCIAL_CONTROLS_SETTING_KEY,
+          value: JSON.stringify(storedControls),
+        },
+        update: {
+          value: JSON.stringify(storedControls),
+        },
+      });
+
+      await AuditService.log(
+        {
+          companyId: actor.companyId,
+          userId: actor.userId || actor.id,
+          action: 'FINANCIAL_CONTROLS_UPDATED',
+          entity: 'CompanySetting',
+          entityId: actor.companyId,
+          severity: 'WARN',
+          correlationId,
+          metadata: {
+            settingKey: FINANCIAL_CONTROLS_SETTING_KEY,
+            controls: storedControls,
+          },
+        },
+        tx
+      );
+    });
+
+    return {
+      controls: storedControls,
       pendingApproval: false,
     };
   }

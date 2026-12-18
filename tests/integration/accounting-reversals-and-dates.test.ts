@@ -1203,4 +1203,75 @@ describe('PostgreSQL 16 Integration Test: Accounting Reversals (BUG-1) & Calenda
     });
     expect(Array.isArray(maxSafeContras)).toBe(true);
   });
+
+  it('Batch 9 (BR-1 & BR-2): enforces period-only P&L vs Balance Sheet cumulative unclosed profit and 3-section Trial Balance equilibrium on PostgreSQL 16', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+    const tenant = await seedAccountingTenant(client, {
+      name: 'Batch9 Period PNL & 3-Section TB Co',
+      timezone: 'UTC',
+    });
+
+    // January revenue: 4,000
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2026-01-20',
+      narration: 'January consulting fee',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '4000.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '4000.0000' },
+      ],
+    });
+
+    // February revenue: 1,500
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2026-02-14',
+      narration: 'February consulting fee',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '1500.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '1500.0000' },
+      ],
+    });
+
+    // BR-1: February P&L contains ONLY February activity (1,500), excluding January (4,000)
+    const febPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2026-02-01',
+      toDate: '2026-02-28',
+    });
+    expect(febPnl.totalIncome).toBe('1500.0000');
+    expect(febPnl.netProfit).toBe('1500.0000');
+
+    // BR-1: Balance Sheet as of Feb 28 includes cumulative unclosed net profit (4,000 + 1,500 = 5,500)
+    const febBs = await AccountingReportService.getBalanceSheet(tenant.companyId, {
+      asOfDate: '2026-02-28',
+    });
+    expect(febBs.isBalanced).toBe(true);
+    expect(febBs.currentPeriodProfit).toBe('5500.0000');
+    expect(febBs.totalAssets).toBe('20500.0000'); // 15,000 OB + 5,500 Cash
+    expect(febBs.totalLiabilitiesAndEquity).toBe('20500.0000');
+
+    // BR-2: February Trial Balance has independent Opening, Period, and Closing equilibrium
+    const febTb = await AccountingReportService.getTrialBalance(tenant.companyId, {
+      fromDate: '2026-02-01',
+      toDate: '2026-02-28',
+    });
+    expect(febTb.isOpeningBalanced).toBe(true);
+    expect(febTb.isPeriodBalanced).toBe(true);
+    expect(febTb.isClosingBalanced).toBe(true);
+    expect(febTb.isBalanced).toBe(true);
+    expect(febTb.totalOpeningDebit).toBe('19000.0000');
+    expect(febTb.totalOpeningCredit).toBe('19000.0000');
+    expect(febTb.totalPeriodDebit).toBe('1500.0000');
+    expect(febTb.totalPeriodCredit).toBe('1500.0000');
+    expect(febTb.totalClosingDebit).toBe('20500.0000');
+    expect(febTb.totalClosingCredit).toBe('20500.0000');
+
+    const revRow = febTb.rows.find((r) => r.ledgerId === tenant.revenueLedgerId)!;
+    expect(revRow.openingDebit).toBe('0.0000');
+    expect(revRow.openingCredit).toBe('4000.0000');
+    expect(revRow.periodDebit).toBe('0.0000');
+    expect(revRow.periodCredit).toBe('1500.0000');
+    expect(revRow.closingDebit).toBe('0.0000');
+    expect(revRow.closingCredit).toBe('5500.0000');
+  });
 });

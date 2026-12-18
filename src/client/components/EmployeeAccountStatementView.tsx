@@ -3,6 +3,7 @@ import {
   AlertCircle,
   BookOpen,
   Calendar,
+  Download,
   Printer,
   RefreshCw,
   RotateCcw,
@@ -12,6 +13,7 @@ import {
   BalanceType,
   EmployeeAccountStatementReport,
   EmployeeStatementSourceType,
+  ReportExportFormat,
 } from '../../shared/types.ts';
 import { formatMoney } from '../../shared/currency.ts';
 import { resolveCompanyDefaultYearMonth } from '../../shared/timezone.ts';
@@ -71,6 +73,8 @@ export const EmployeeAccountStatementView: React.FC<EmployeeAccountStatementView
   const [toDate, setToDate] = useState<string>('');
   const [statement, setStatement] = useState<EmployeeAccountStatementReport | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isExporting, setIsExporting] = useState<ReportExportFormat | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
 
@@ -152,6 +156,35 @@ export const EmployeeAccountStatementView: React.FC<EmployeeAccountStatementView
     void loadStatement({ fromDate, toDate });
   };
 
+  const handleExport = async (format: ReportExportFormat) => {
+    setIsExporting(format);
+    setExportError(null);
+    try {
+      const { blob, fileName } = await api.downloadReportExport('employee-statement', {
+        format,
+        employeeId: mode === 'employee' ? employeeId : undefined,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || `employee-statement.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setExportError(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to export statement as ${format.toUpperCase()}.`
+      );
+    } finally {
+      setIsExporting(null);
+    }
+  };
+
   const displayCurrency = statement?.currency || baseCurrency || 'USD';
 
   return (
@@ -226,17 +259,53 @@ export const EmployeeAccountStatementView: React.FC<EmployeeAccountStatementView
             This Year
           </button>
           {statement && (
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              Print
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={isExporting !== null}
+                onClick={() => void handleExport('pdf')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-rose-400" />
+                <span>{isExporting === 'pdf' ? '...' : 'PDF'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isExporting !== null}
+                onClick={() => void handleExport('xlsx')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{isExporting === 'xlsx' ? '...' : 'XLSX'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isExporting !== null}
+                onClick={() => void handleExport('csv')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-sky-400" />
+                <span>{isExporting === 'csv' ? '...' : 'CSV'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print
+              </button>
+            </>
           )}
         </div>
       </form>
+
+      {exportError && (
+        <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/60 text-rose-200 flex items-center gap-2 print:hidden">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{exportError}</span>
+        </div>
+      )}
 
       {/* Loading State */}
       {isLoading && (

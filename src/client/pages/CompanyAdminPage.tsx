@@ -30,6 +30,7 @@ import {
   CompanyProfile,
   CompanySettingsChangeRequestItem,
   DefaultEmployeeLedgerGroupConfigResponse,
+  FinancialControlsSettings,
 } from '../../shared/types.ts';
 import { SUPPORTED_CURRENCIES, COMMON_TIMEZONES } from '../../shared/constants.ts';
 import { BrandingAssetCard } from '../components/company/BrandingAssetCard.tsx';
@@ -251,6 +252,18 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
   const [isSavingEmployeeLedgerGroup, setIsSavingEmployeeLedgerGroup] = useState(false);
   const [employeeLedgerGroupError, setEmployeeLedgerGroupError] = useState<string | null>(null);
 
+  // Batch 9 BR-7: Opt-in Financial Controls state (Default OFF)
+  const [financialControls, setFinancialControls] = useState<FinancialControlsSettings>({
+    manualJournalFourEyesEnabled: false,
+    contraFourEyesEnabled: false,
+    dateWindowControlEnabled: false,
+    maxBackdateDays: null,
+    maxFutureDays: null,
+  });
+  const [financialControlsPending, setFinancialControlsPending] = useState(false);
+  const [isSavingFinancialControls, setIsSavingFinancialControls] = useState(false);
+  const [financialControlsError, setFinancialControlsError] = useState<string | null>(null);
+
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const canEditBranding = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
   const canEditCompanyBankAccounts =
@@ -310,15 +323,20 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
       setIsLoading(true);
       setErrorMessage(null);
       try {
-        const [data, pendingReqs, bankRes, empGroupRes] = await Promise.all([
+        const [data, pendingReqs, bankRes, empGroupRes, finControlsRes] = await Promise.all([
           api.getCompanyProfile(),
           api.getCompanySettingsChangeRequests('PENDING').catch(() => []),
           api.getCompanyBankDetails('admin').catch(() => ({ bankDetails: null })),
           api.getDefaultEmployeeLedgerGroup().catch(() => null),
+          api.getFinancialControls().catch(() => null),
         ]);
         applyLoadedProfile(data);
         applyLoadedBankDetails(bankRes.bankDetails || null);
         applyLoadedEmployeeLedgerGroup(empGroupRes);
+        if (finControlsRes?.controls) {
+          setFinancialControls(finControlsRes.controls);
+          setFinancialControlsPending(Boolean(finControlsRes.pendingApproval));
+        }
         setChangeRequests(pendingReqs);
       } catch (err: unknown) {
         if (currentUser?.isPreview) {
@@ -562,6 +580,48 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
     }
   };
 
+  const handleSaveFinancialControls = async () => {
+    if (!canEditCompanyBankAccounts) return;
+    setFinancialControlsError(null);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setPendingMessage(null);
+
+    if (currentUser?.isPreview) {
+      setSuccessMessage('Preview Mode: Financial Controls updated in-memory for this session.');
+      return;
+    }
+
+    setIsSavingFinancialControls(true);
+    try {
+      const res = await api.updateFinancialControls({
+        manualJournalFourEyesEnabled: financialControls.manualJournalFourEyesEnabled,
+        contraFourEyesEnabled: financialControls.contraFourEyesEnabled,
+        dateWindowControlEnabled: financialControls.dateWindowControlEnabled,
+        maxBackdateDays: financialControls.maxBackdateDays,
+        maxFutureDays: financialControls.maxFutureDays,
+      });
+      setFinancialControls(res.controls);
+      setFinancialControlsPending(Boolean(res.pendingApproval));
+      if (res.pendingApproval) {
+        setPendingMessage(
+          'Financial Controls policy update submitted for Super Admin maker-checker approval.'
+        );
+        const reqs = await api.getCompanySettingsChangeRequests('PENDING').catch(() => []);
+        setChangeRequests(reqs);
+      } else {
+        setSuccessMessage('Financial Controls settings saved and applied immediately.');
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiError ? err.message : 'Failed to update Financial Controls settings.';
+      setFinancialControlsError(msg);
+      setErrorMessage(msg);
+    } finally {
+      setIsSavingFinancialControls(false);
+    }
+  };
+
   const handleApproveChangeRequest = async (reqId: string) => {
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -572,10 +632,11 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
       applyLoadedProfile(res.profile);
       onProfileUpdated?.(res.profile);
       setSuccessMessage('Settings change request approved and applied.');
-      const [reqsResult, bankResult, empGroupResult] = await Promise.allSettled([
+      const [reqsResult, bankResult, empGroupResult, finControlsResult] = await Promise.allSettled([
         api.getCompanySettingsChangeRequests('PENDING'),
         api.getCompanyBankDetails('admin'),
         api.getDefaultEmployeeLedgerGroup(),
+        api.getFinancialControls(),
       ]);
       if (reqsResult.status === 'fulfilled') {
         setChangeRequests(reqsResult.value);
@@ -597,6 +658,10 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
             ? empGroupResult.reason.message
             : 'Request approved, but failed to refresh Default Employee Ledger Group configuration.'
         );
+      }
+      if (finControlsResult.status === 'fulfilled' && finControlsResult.value?.controls) {
+        setFinancialControls(finControlsResult.value.controls);
+        setFinancialControlsPending(Boolean(finControlsResult.value.pendingApproval));
       }
     } catch (err) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Approval failed.');
@@ -1002,6 +1067,8 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                       ? `Company Bank Details ${payloadObj.operation === 'DELETE' ? 'REMOVAL' : 'UPDATE'}`
                       : payloadObj?.type === 'DEFAULT_EMPLOYEE_LEDGER_GROUP'
                       ? 'Default Employee Ledger Group'
+                      : payloadObj?.type === 'FINANCIAL_CONTROLS'
+                      ? 'Financial Controls Policy (Four-Eyes & Date Window)'
                       : String(payloadObj?.type || 'COMPANY_PROFILE').replace(/_/g, ' ');
                   return (
                     <div
@@ -1861,6 +1928,173 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Batch 9 BR-7: Opt-In Financial Controls Governance */}
+          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-indigo-400" />
+                  <span>Financial Posting Controls (Opt-In Governance)</span>
+                </div>
+                <p className="text-[11px] text-slate-400 max-w-2xl">
+                  All controls default to OFF to preserve existing posting workflows. Enable Four-Eyes segregation of duties (preventing creators from self-posting manual journals or contra vouchers) or Date Window guardrails (with Super Admin override logged as WARN).
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                {isSuperAdmin
+                  ? 'Super Admin changes apply immediately'
+                  : 'Admin changes require Super Admin approval'}
+              </span>
+            </div>
+
+            {financialControlsError && (
+              <div className="bg-red-950/50 border border-red-800/60 rounded-lg px-3 py-2 text-[11px] text-red-200 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{financialControlsError}</span>
+              </div>
+            )}
+
+            {financialControlsPending && (
+              <div className="bg-amber-950/40 border border-amber-700/50 rounded-lg px-3 py-2 text-[11px] text-amber-200 flex items-center gap-2">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>A Financial Controls policy change is awaiting Super Admin approval.</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <label className="flex items-start justify-between gap-3 p-3 rounded-lg border border-slate-800 bg-slate-900 cursor-pointer">
+                <div>
+                  <div className="font-semibold text-slate-200">Manual Journal Four-Eyes</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Blocks auto-post &amp; prevents creator from self-posting manual journals
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Manual Journal Four-Eyes"
+                  disabled={!canEditCompanyBankAccounts || isSavingFinancialControls}
+                  checked={financialControls.manualJournalFourEyesEnabled}
+                  onChange={(e) =>
+                    setFinancialControls((prev) => ({
+                      ...prev,
+                      manualJournalFourEyesEnabled: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600 cursor-pointer mt-0.5"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3 rounded-lg border border-slate-800 bg-slate-900 cursor-pointer">
+                <div>
+                  <div className="font-semibold text-slate-200">Contra Voucher Four-Eyes</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Blocks auto-post &amp; prevents creator from self-posting contra entries
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Contra Voucher Four-Eyes"
+                  disabled={!canEditCompanyBankAccounts || isSavingFinancialControls}
+                  checked={financialControls.contraFourEyesEnabled}
+                  onChange={(e) =>
+                    setFinancialControls((prev) => ({
+                      ...prev,
+                      contraFourEyesEnabled: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600 cursor-pointer mt-0.5"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3 rounded-lg border border-slate-800 bg-slate-900 cursor-pointer">
+                <div>
+                  <div className="font-semibold text-slate-200">Posting Date Window Control</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Restricts manual journal &amp; contra dates relative to company-local today
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Posting Date Window Control"
+                  disabled={!canEditCompanyBankAccounts || isSavingFinancialControls}
+                  checked={financialControls.dateWindowControlEnabled}
+                  onChange={(e) =>
+                    setFinancialControls((prev) => ({
+                      ...prev,
+                      dateWindowControlEnabled: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600 cursor-pointer mt-0.5"
+                />
+              </label>
+            </div>
+
+            {financialControls.dateWindowControlEnabled && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                    Max Backdate Days (blank = unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={3650}
+                    disabled={!canEditCompanyBankAccounts || isSavingFinancialControls}
+                    value={financialControls.maxBackdateDays ?? ''}
+                    onChange={(e) =>
+                      setFinancialControls((prev) => ({
+                        ...prev,
+                        maxBackdateDays: e.target.value === '' ? null : Number(e.target.value),
+                      }))
+                    }
+                    placeholder="e.g. 30"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                    Max Future Days (blank = unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={365}
+                    disabled={!canEditCompanyBankAccounts || isSavingFinancialControls}
+                    value={financialControls.maxFutureDays ?? ''}
+                    onChange={(e) =>
+                      setFinancialControls((prev) => ({
+                        ...prev,
+                        maxFutureDays: e.target.value === '' ? null : Number(e.target.value),
+                      }))
+                    }
+                    placeholder="e.g. 7"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            {canEditCompanyBankAccounts && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={isSavingFinancialControls}
+                  onClick={handleSaveFinancialControls}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {isSavingFinancialControls
+                      ? 'Saving...'
+                      : isSuperAdmin
+                      ? 'Save Financial Controls'
+                      : 'Request Controls Approval'}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

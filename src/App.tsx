@@ -39,6 +39,9 @@ const JournalEntriesPage = lazy(() =>
 const FinancialReportsPage = lazy(() =>
   import('./client/pages/FinancialReportsPage.tsx').then((m) => ({ default: m.FinancialReportsPage }))
 );
+const FiscalPeriodsPage = lazy(() =>
+  import('./client/pages/FiscalPeriodsPage.tsx').then((m) => ({ default: m.FiscalPeriodsPage }))
+);
 const CustomersPage = lazy(() =>
   import('./client/pages/CustomersPage.tsx').then((m) => ({ default: m.CustomersPage }))
 );
@@ -992,6 +995,23 @@ export default function App() {
               initialVoucherNumber={targetJournalVoucherNumber}
               onInitialVoucherConsumed={() => setTargetJournalVoucherNumber(null)}
             />
+          ))}
+
+        {currentTab === 'fiscal-periods' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="Fiscal Periods & Accounting Controls"
+              phaseTag="Batch 9 Operational"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : isEmployee ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
+          ) : (
+            <FiscalPeriodsPage currentUser={currentUser} companyProfile={companyProfile} />
           ))}
 
         {currentTab === 'reports' &&

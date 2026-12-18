@@ -12,6 +12,7 @@ import {
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { AuditService } from './audit.service.js';
+import { CompanyService } from './company.service.js';
 import { JournalService } from './journal.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { PermissionService } from './permission.service.js';
@@ -792,6 +793,26 @@ export class ContraService {
         }
       }
 
+      // BR-7: Enforce opt-in Contra four-eyes and date-window controls
+      if (shouldAutoPost) {
+        const controls = await CompanyService.getFinancialControls(actor.companyId, tx);
+        if (controls.contraFourEyesEnabled) {
+          const err = new Error(
+            'Four-eyes posting control is enabled for contra vouchers. Save as DRAFT and have a different authorized user post the entry.'
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 403;
+          (err as { statusCode?: number; code?: string }).code = 'FOUR_EYES_AUTO_POST_FORBIDDEN';
+          throw err;
+        }
+      }
+
+      const dateWindowOverride = await JournalService.enforcePostingDateWindow(
+        actor,
+        entryDateStr,
+        input.dateOverrideReason,
+        tx
+      );
+
       // 4b. Lock both AccountLedger rows FOR SHARE in deterministic sorted UUID order
       //     before re-loading eligibility context and validating active/mapped status (eliminates TOCTOU)
       const sortedContraLedgerIds = Array.from(
@@ -965,6 +986,30 @@ export class ContraService {
         tx
       );
 
+      if (dateWindowOverride.overridden) {
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'DATE_WINDOW_OVERRIDE_USED',
+            entity: 'JournalEntry',
+            entityId: journal.id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: journal.voucherNumber,
+              entryDate: entryDateStr,
+              companyToday: dateWindowOverride.companyToday,
+              diffDays: dateWindowOverride.diffDays,
+              violationType: dateWindowOverride.violationType,
+              reason: dateWindowOverride.reason,
+              context: shouldAutoPost ? 'CONTRA_AUTO_POST' : 'CONTRA_DRAFT',
+            },
+          },
+          tx
+        );
+      }
+
       return { journal, mappedBankLedgerIds: eligibilityCtx.mappedBankLedgerIds };
     };
 
@@ -1024,7 +1069,8 @@ export class ContraService {
     actor: AuthUser,
     id: string,
     correlationId?: string,
-    txClient?: any
+    txClient?: any,
+    options?: { dateOverrideReason?: string | null }
   ): Promise<ContraEntryItem> {
     const actorUserId = actor.id || actor.userId;
 
@@ -1074,6 +1120,32 @@ export class ContraService {
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
+
+      // BR-7: Four-eyes maker-checker control & date-window control on contra posting
+      const controls = await CompanyService.getFinancialControls(actor.companyId, tx);
+      if (
+        controls.contraFourEyesEnabled &&
+        journal.createdByUserId &&
+        journal.createdByUserId === actorUserId
+      ) {
+        const err = new Error(
+          'Four-eyes posting control is enabled: the creator of a contra voucher cannot post their own draft.'
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 403;
+        (err as { statusCode?: number; code?: string }).code = 'FOUR_EYES_SELF_POST_FORBIDDEN';
+        throw err;
+      }
+
+      const journalEntryDateStr =
+        journal.entryDate instanceof Date
+          ? journal.entryDate.toISOString().split('T')[0]
+          : String(journal.entryDate).slice(0, 10);
+      const dateWindowOverride = await JournalService.enforcePostingDateWindow(
+        actor,
+        journalEntryDateStr,
+        options?.dateOverrideReason,
+        tx
+      );
 
       // Re-sum lines and verify balance
       if (!journal.lines || journal.lines.length < 2) {
@@ -1221,6 +1293,30 @@ export class ContraService {
         },
         tx
       );
+
+      if (dateWindowOverride.overridden) {
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'DATE_WINDOW_OVERRIDE_USED',
+            entity: 'JournalEntry',
+            entityId: id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: journal.voucherNumber,
+              entryDate: journalEntryDateStr,
+              companyToday: dateWindowOverride.companyToday,
+              diffDays: dateWindowOverride.diffDays,
+              violationType: dateWindowOverride.violationType,
+              reason: dateWindowOverride.reason,
+              context: 'CONTRA_POST',
+            },
+          },
+          tx
+        );
+      }
 
       return this.getContraEntryById(actor.companyId, id, tx);
     };

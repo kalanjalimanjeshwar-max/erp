@@ -329,23 +329,69 @@ export class CoaService {
       orderBy: [{ group: { rootType: 'asc' } }, { name: 'asc' }],
     });
 
-    return ledgers.map((l) => ({
-      id: l.id,
-      companyId: l.companyId,
-      groupId: l.groupId,
-      groupName: l.group.name,
-      rootType: l.group.rootType,
-      code: l.code,
-      name: l.name,
-      description: l.description,
-      currency: l.currency,
-      isActive: l.isActive,
-      openingBalance: AccountingMath.format(l.openingBalance),
-      openingBalanceType: l.openingBalanceType,
-      employeeId: l.employeeId,
-      paymentClassification: ((l as any).paymentClassification ?? null) as PaymentLedgerClassification | null,
-      createdAt: l.createdAt.toISOString(),
-    }));
+    // BR-4: Compute openingBalanceLocked indicator for UI clarity
+    let hasClosedOrLockedPeriod = false;
+    if (typeof (prisma as any).fiscalPeriod?.count === 'function') {
+      const closedCount = await (prisma as any).fiscalPeriod.count({
+        where: {
+          companyId,
+          OR: [{ status: { in: ['CLOSED', 'LOCKED'] } }, { isLocked: true }],
+        },
+      });
+      hasClosedOrLockedPeriod = closedCount > 0;
+    }
+
+    const postedLedgerIds = new Set<string>();
+    if (
+      !hasClosedOrLockedPeriod &&
+      ledgers.length > 0 &&
+      typeof (prisma as any).journalLine?.groupBy === 'function'
+    ) {
+      const grouped = await (prisma as any).journalLine.groupBy({
+        by: ['ledgerId'],
+        where: {
+          companyId,
+          ledgerId: { in: ledgers.map((l) => l.id) },
+          journal: {
+            companyId,
+            status: { in: ['POSTED', 'REVERSED'] },
+          },
+        },
+      });
+      for (const row of grouped || []) {
+        if (row?.ledgerId) postedLedgerIds.add(row.ledgerId);
+      }
+    }
+
+    return ledgers.map((l) => {
+      const hasPostedActivity = postedLedgerIds.has(l.id);
+      const openingBalanceLocked = hasClosedOrLockedPeriod || hasPostedActivity;
+      const openingBalanceLockReason = hasClosedOrLockedPeriod
+        ? 'Opening balance and currency are locked because this company has a CLOSED or LOCKED fiscal period.'
+        : hasPostedActivity
+          ? 'Opening balance and currency are locked because this ledger already has posted or reversed journal lines.'
+          : null;
+
+      return {
+        id: l.id,
+        companyId: l.companyId,
+        groupId: l.groupId,
+        groupName: l.group.name,
+        rootType: l.group.rootType,
+        code: l.code,
+        name: l.name,
+        description: l.description,
+        currency: l.currency,
+        isActive: l.isActive,
+        openingBalance: AccountingMath.format(l.openingBalance),
+        openingBalanceType: l.openingBalanceType,
+        employeeId: l.employeeId,
+        paymentClassification: ((l as any).paymentClassification ?? null) as PaymentLedgerClassification | null,
+        openingBalanceLocked,
+        openingBalanceLockReason,
+        createdAt: l.createdAt.toISOString(),
+      };
+    });
   }
 
   /**
@@ -833,7 +879,77 @@ export class CoaService {
         updates.name = trimmedName;
       }
       if (input.description !== undefined) updates.description = input.description?.trim() || null;
-      if (input.currency) updates.currency = input.currency.trim();
+
+      // BR-4: Detect actual changes to openingBalance or currency and enforce lock rules
+      const normalizedNewCurrency =
+        typeof input.currency === 'string' && input.currency.trim()
+          ? input.currency.trim().toUpperCase()
+          : undefined;
+      const currencyChanged = Boolean(
+        normalizedNewCurrency &&
+          normalizedNewCurrency !== (ledger.currency || '').trim().toUpperCase()
+      );
+      const openingBalanceChanged =
+        input.openingBalance !== undefined &&
+        !AccountingMath.equals(
+          AccountingMath.from(input.openingBalance),
+          AccountingMath.from(ledger.openingBalance)
+        );
+      const openingBalanceTypeChanged =
+        input.openingBalanceType !== undefined &&
+        input.openingBalanceType !== ledger.openingBalanceType;
+
+      if (currencyChanged || openingBalanceChanged || openingBalanceTypeChanged) {
+        const fiscalPeriodClient =
+          typeof tx.fiscalPeriod?.count === 'function'
+            ? tx.fiscalPeriod
+            : (prisma as any).fiscalPeriod;
+
+        let postedLineCount = 0;
+        if (typeof journalLineClient?.count === 'function') {
+          postedLineCount = await journalLineClient.count({
+            where: {
+              ledgerId,
+              companyId: actor.companyId,
+              journal: {
+                companyId: actor.companyId,
+                status: { in: ['POSTED', 'REVERSED'] },
+              },
+            },
+          });
+        }
+
+        let closedOrLockedPeriodCount = 0;
+        if (typeof fiscalPeriodClient?.count === 'function') {
+          closedOrLockedPeriodCount = await fiscalPeriodClient.count({
+            where: {
+              companyId: actor.companyId,
+              OR: [{ status: { in: ['CLOSED', 'LOCKED'] } }, { isLocked: true }],
+            },
+          });
+        }
+
+        if (postedLineCount > 0 || closedOrLockedPeriodCount > 0) {
+          const reasonParts: string[] = [];
+          if (postedLineCount > 0) {
+            reasonParts.push(`${postedLineCount} posted/reversed journal line(s) exist on this ledger`);
+          }
+          if (closedOrLockedPeriodCount > 0) {
+            reasonParts.push(
+              `${closedOrLockedPeriodCount} CLOSED or LOCKED fiscal period(s) exist for this company`
+            );
+          }
+          const err = new Error(
+            `Cannot modify opening balance or currency for ledger "${ledger.name}" because ${reasonParts.join(' and ')}. Name, description, code, and payment classification remain editable.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code =
+            'LEDGER_OPENING_BALANCE_OR_CURRENCY_LOCKED';
+          throw err;
+        }
+      }
+
+      if (normalizedNewCurrency) updates.currency = normalizedNewCurrency;
       if (input.openingBalance !== undefined) {
         updates.openingBalance = AccountingMath.from(input.openingBalance).toString();
       }

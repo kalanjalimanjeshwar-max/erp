@@ -460,4 +460,77 @@ describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization 
     }
     expect(prisma.journalEntry.updateMany).not.toHaveBeenCalled();
   });
+
+  // =========================================================================
+  // 7. Batch 9 — Fiscal Periods, Financial Controls, New Reports & Export HTTP Security
+  // =========================================================================
+  it('enforces HTTP 401 UNAUTHENTICATED on all Batch 9 fiscal period, control, report, and export routes', async () => {
+    const periodId = 'cccc0001-1111-4111-8111-111111111111';
+    const routes: Array<{ method: 'get' | 'post' | 'put'; path: string }> = [
+      { method: 'get', path: '/api/company/financial-controls' },
+      { method: 'put', path: '/api/company/financial-controls' },
+      { method: 'get', path: '/api/accounting/fiscal-periods' },
+      { method: 'post', path: '/api/accounting/fiscal-periods' },
+      { method: 'post', path: `/api/accounting/fiscal-periods/${periodId}/close` },
+      { method: 'post', path: `/api/accounting/fiscal-periods/${periodId}/reopen` },
+      { method: 'post', path: `/api/accounting/fiscal-periods/${periodId}/lock` },
+      { method: 'get', path: '/api/accounting/reports/day-book' },
+      { method: 'get', path: '/api/accounting/reports/receivables-aging' },
+      { method: 'get', path: '/api/accounting/reports/supplier-payables' },
+      { method: 'get', path: '/api/accounting/reports/sales-tax-summary' },
+      { method: 'get', path: '/api/accounting/reports/financial-integrity' },
+      { method: 'get', path: '/api/reports/export/trial-balance?format=csv' },
+    ];
+
+    for (const r of routes) {
+      const res = await request(app)[r.method](r.path);
+      expect(res.status).toBe(401);
+      expect(res.body?.error?.code).toBe('UNAUTHENTICATED');
+    }
+  });
+
+  it('enforces RBAC 403 for EMPLOYEE across Batch 9 routes, allows VICE_ADMIN Audit Trail access, and rejects malformed UUIDs / formats with 400', async () => {
+    // EMPLOYEE denied access to Fiscal Periods, Financial Controls, Reports, Exports, and Audit Trail
+    authenticateAs(employeeUser);
+    for (const path of [
+      '/api/company/financial-controls',
+      '/api/accounting/fiscal-periods',
+      '/api/accounting/reports/day-book',
+      '/api/accounting/reports/receivables-aging',
+      '/api/accounting/reports/supplier-payables',
+      '/api/accounting/reports/sales-tax-summary',
+      '/api/accounting/reports/financial-integrity',
+      '/api/reports/export/trial-balance?format=csv',
+      '/api/audit-logs',
+    ]) {
+      const res = await request(app).get(path).set('Authorization', 'Bearer valid-token');
+      expect(res.status).toBe(403);
+    }
+
+    // VICE_ADMIN is granted default AUDIT_LOG:VIEW -> GET /api/audit-logs returns 200
+    vi.spyOn(prisma.auditLog, 'findMany').mockResolvedValueOnce([] as any);
+    vi.spyOn(prisma.auditLog, 'count').mockResolvedValueOnce(0 as any);
+    authenticateAs(creatorUser);
+    const viceAuditRes = await request(app)
+      .get('/api/audit-logs?paginated=true')
+      .set('Authorization', 'Bearer valid-token');
+    expect(viceAuditRes.status).toBe(200);
+    expect(viceAuditRes.headers['x-total-count']).toBe('0');
+    expect(Array.isArray(viceAuditRes.body?.logs)).toBe(true);
+    expect(viceAuditRes.body?.totalCount).toBe(0);
+
+    // ADMIN with malformed fiscal period UUID -> 400
+    authenticateAs(adminUser);
+    const badUuidRes = await request(app)
+      .post('/api/accounting/fiscal-periods/not-a-valid-uuid/close')
+      .set('Authorization', 'Bearer valid-token')
+      .send({});
+    expect(badUuidRes.status).toBe(400);
+
+    // ADMIN with unsupported export format -> 400
+    const badFormatRes = await request(app)
+      .get('/api/reports/export/trial-balance?format=exe')
+      .set('Authorization', 'Bearer valid-token');
+    expect(badFormatRes.status).toBe(400);
+  });
 });

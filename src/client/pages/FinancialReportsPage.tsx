@@ -14,6 +14,12 @@ import {
   Wallet,
   Landmark,
   Sparkles,
+  Download,
+  BookOpen,
+  Clock,
+  Receipt,
+  Building2,
+  Activity,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import {
@@ -26,8 +32,17 @@ import {
   AuthUser,
   CashBankBookReport,
   CompanyProfile,
+  DayBookReport,
+  CustomerReceivablesAgingReport,
+  SupplierPayablesReport,
+  SalesTaxSummaryReport,
+  FinancialIntegrityDiagnosticsReport,
+  JournalSourceModule,
+  ReportExportFormat,
+  ReportExportType,
 } from '../../shared/types.ts';
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
+import { formatDateInTimezone } from '../../shared/timezone.ts';
 import {
   previewStore,
   PREVIEW_ACCOUNT_LEDGERS,
@@ -43,9 +58,14 @@ type ReportTab =
   | 'trial-balance'
   | 'cash-book'
   | 'bank-book'
+  | 'day-book'
   | 'pnl'
   | 'balance-sheet'
   | 'ledger-statement'
+  | 'receivables-aging'
+  | 'supplier-payables'
+  | 'sales-tax-summary'
+  | 'financial-integrity'
   | 'opening-balances';
 
 export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
@@ -60,13 +80,17 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
     initialLedgerId ? 'ledger-statement' : 'trial-balance'
   );
 
-  // Global filters
+  // Global filters (company-local date, never host-local UTC slice)
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-  const [asOfDate, setAsOfDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [asOfDate, setAsOfDate] = useState(() =>
+    formatDateInTimezone(new Date(), companyProfile?.timezone, '2026-01-01')
+  );
+  const [dayBookSourceModule, setDayBookSourceModule] = useState<JournalSourceModule | ''>('');
 
   // Loading & error
   const [isLoading, setIsLoading] = useState(false);
+  const [isExporting, setIsExporting] = useState<ReportExportFormat | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Ledgers list for statement selector
@@ -81,9 +105,14 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
   const [trialBalance, setTrialBalance] = useState<TrialBalanceReport | null>(null);
   const [cashBook, setCashBook] = useState<CashBankBookReport | null>(null);
   const [bankBook, setBankBook] = useState<CashBankBookReport | null>(null);
+  const [dayBook, setDayBook] = useState<DayBookReport | null>(null);
   const [pnl, setPnl] = useState<ProfitAndLossReport | null>(null);
   const [balanceSheet, setBalanceSheet] = useState<BalanceSheetReport | null>(null);
   const [ledgerStatement, setLedgerStatement] = useState<LedgerStatementReport | null>(null);
+  const [receivablesAging, setReceivablesAging] = useState<CustomerReceivablesAgingReport | null>(null);
+  const [supplierPayables, setSupplierPayables] = useState<SupplierPayablesReport | null>(null);
+  const [salesTaxSummary, setSalesTaxSummary] = useState<SalesTaxSummaryReport | null>(null);
+  const [financialIntegrity, setFinancialIntegrity] = useState<FinancialIntegrityDiagnosticsReport | null>(null);
   const [openingBalValidation, setOpeningBalValidation] = useState<OpeningBalanceValidationResult | null>(null);
 
   // Load ledgers for selector
@@ -164,6 +193,10 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
         } else if (activeTab === 'opening-balances') {
           const data = previewStore.validateOpeningBalances();
           setOpeningBalValidation(data);
+        } else {
+          setErrorMessage(
+            'This financial control report requires a live PostgreSQL session and is unavailable in Preview Mode.'
+          );
         }
       } catch (err: unknown) {
         setErrorMessage(err instanceof Error ? err.message : 'Failed to generate preview report.');
@@ -197,6 +230,13 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
         if (!bankLedgerId && data.ledger?.id) {
           setBankLedgerId(data.ledger.id);
         }
+      } else if (activeTab === 'day-book') {
+        const data = await api.getDayBook({
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+          sourceModule: dayBookSourceModule || undefined,
+        });
+        setDayBook(data);
       } else if (activeTab === 'trial-balance') {
         const data = await api.getTrialBalance({
           fromDate: fromDate || undefined,
@@ -222,6 +262,27 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
           });
           setLedgerStatement(data);
         }
+      } else if (activeTab === 'receivables-aging') {
+        const data = await api.getReceivablesAging({
+          asOfDate: asOfDate || undefined,
+        });
+        setReceivablesAging(data);
+      } else if (activeTab === 'supplier-payables') {
+        const data = await api.getSupplierPayables({
+          asOfDate: asOfDate || undefined,
+        });
+        setSupplierPayables(data);
+      } else if (activeTab === 'sales-tax-summary') {
+        const data = await api.getSalesTaxSummary({
+          fromDate: fromDate || undefined,
+          toDate: toDate || undefined,
+        });
+        setSalesTaxSummary(data);
+      } else if (activeTab === 'financial-integrity') {
+        const data = await api.getFinancialIntegrity({
+          asOfDate: asOfDate || undefined,
+        });
+        setFinancialIntegrity(data);
       } else if (activeTab === 'opening-balances') {
         const data = await api.validateOpeningBalances();
         setOpeningBalValidation(data);
@@ -244,11 +305,81 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
     selectedLedgerId,
     cashLedgerId,
     bankLedgerId,
+    dayBookSourceModule,
   ]);
 
   useEffect(() => {
     loadReport();
   }, [loadReport]);
+
+  const activeExportType: ReportExportType | null = (() => {
+    switch (activeTab) {
+      case 'trial-balance':
+        return 'trial-balance';
+      case 'pnl':
+        return 'profit-and-loss';
+      case 'balance-sheet':
+        return 'balance-sheet';
+      case 'ledger-statement':
+        return selectedLedgerId ? 'ledger-statement' : null;
+      case 'cash-book':
+        return 'cash-book';
+      case 'bank-book':
+        return 'bank-book';
+      case 'day-book':
+        return 'day-book';
+      case 'receivables-aging':
+        return 'receivables-aging';
+      case 'supplier-payables':
+        return 'supplier-payables';
+      case 'sales-tax-summary':
+        return 'sales-tax-summary';
+      case 'financial-integrity':
+        return 'financial-integrity';
+      default:
+        return null;
+    }
+  })();
+
+  const handleExportReport = async (format: ReportExportFormat) => {
+    if (!activeExportType || isPreview) return;
+    setIsExporting(format);
+    setErrorMessage(null);
+    try {
+      const ledgerParam =
+        activeTab === 'ledger-statement'
+          ? selectedLedgerId || undefined
+          : activeTab === 'cash-book'
+          ? cashLedgerId || cashBook?.ledger?.id || undefined
+          : activeTab === 'bank-book'
+          ? bankLedgerId || bankBook?.ledger?.id || undefined
+          : undefined;
+      const { blob, fileName } = await api.downloadReportExport(activeExportType, {
+        format,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+        asOfDate: asOfDate || undefined,
+        ledgerId: ledgerParam,
+        sourceModule: activeTab === 'day-book' && dayBookSourceModule ? dayBookSourceModule : undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || `${activeExportType}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to export report as ${format.toUpperCase()}.`
+      );
+    } finally {
+      setIsExporting(null);
+    }
+  };
 
   const formatCurrency = (val: string | number, currencyCode?: string | null) =>
     formatMoney(val, currencyCode || companyProfile?.currency, {
@@ -280,14 +411,48 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={loadReport}
-          disabled={isLoading}
-          className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer border border-slate-700"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${isLoading ? 'animate-spin' : ''}`} />
-          <span>Refresh Data</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isPreview && activeExportType && (
+            <>
+              <button
+                type="button"
+                disabled={isExporting !== null || isLoading}
+                onClick={() => void handleExportReport('pdf')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer border border-slate-700 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-rose-400" />
+                <span>{isExporting === 'pdf' ? 'Exporting...' : 'PDF'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isExporting !== null || isLoading}
+                onClick={() => void handleExportReport('xlsx')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer border border-slate-700 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{isExporting === 'xlsx' ? 'Exporting...' : 'XLSX'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isExporting !== null || isLoading}
+                onClick={() => void handleExportReport('csv')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer border border-slate-700 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-sky-400" />
+                <span>{isExporting === 'csv' ? 'Exporting...' : 'CSV'}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            onClick={loadReport}
+            disabled={isLoading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer border border-slate-700"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh Data</span>
+          </button>
+        </div>
       </div>
 
       {/* Tabs */}
@@ -365,6 +530,66 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
         </button>
 
         <button
+          onClick={() => setActiveTab('day-book')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+            activeTab === 'day-book'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <BookOpen className="w-4 h-4" />
+          <span>Day Book</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('receivables-aging')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+            activeTab === 'receivables-aging'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <Clock className="w-4 h-4" />
+          <span>Receivables &amp; Aging</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('supplier-payables')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+            activeTab === 'supplier-payables'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <Building2 className="w-4 h-4" />
+          <span>Supplier Payables</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('sales-tax-summary')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+            activeTab === 'sales-tax-summary'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <Receipt className="w-4 h-4" />
+          <span>Sales &amp; Output Tax</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('financial-integrity')}
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+            activeTab === 'financial-integrity'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <Activity className="w-4 h-4" />
+          <span>Integrity Diagnostics</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('opening-balances')}
           className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
             activeTab === 'opening-balances'
@@ -380,7 +605,10 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
       {/* Date Filter Bar */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-3">
-          {activeTab === 'balance-sheet' ? (
+          {activeTab === 'balance-sheet' ||
+          activeTab === 'receivables-aging' ||
+          activeTab === 'supplier-payables' ||
+          activeTab === 'financial-integrity' ? (
             <div className="flex items-center gap-2">
               <span className="text-slate-400">As of Date:</span>
               <input
@@ -408,6 +636,27 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
                 className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
                 title="To Date"
               />
+            </div>
+          )}
+
+          {activeTab === 'day-book' && (
+            <div className="flex items-center gap-2">
+              <span className="text-slate-400">Source:</span>
+              <select
+                value={dayBookSourceModule}
+                onChange={(e) => setDayBookSourceModule(e.target.value as JournalSourceModule | '')}
+                className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="">All Modules</option>
+                <option value="MANUAL">MANUAL</option>
+                <option value="CONTRA">CONTRA</option>
+                <option value="INVOICE">INVOICE</option>
+                <option value="RECEIPT">RECEIPT</option>
+                <option value="PAYMENT_VOUCHER">PAYMENT_VOUCHER</option>
+                <option value="PAYROLL">PAYROLL</option>
+                <option value="EXPENSE_CLAIM">EXPENSE_CLAIM</option>
+                <option value="REVERSAL">REVERSAL</option>
+              </select>
             </div>
           )}
 
@@ -496,13 +745,13 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
       )}
 
       {/* ======================================================== */}
-      {/* 1. TRIAL BALANCE TAB */}
+      {/* 1. TRIAL BALANCE TAB (BR-2 3-Section Opening / Period / Closing) */}
       {/* ======================================================== */}
       {activeTab === 'trial-balance' && trialBalance && (
         <div className="space-y-4">
           {/* Balance Indicator Status Banner */}
           <div
-            className={`p-4 rounded-2xl border flex items-center justify-between text-xs ${
+            className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
               trialBalance.isBalanced
                 ? 'bg-emerald-950/50 border-emerald-800/60 text-emerald-200'
                 : 'bg-amber-950/50 border-amber-800/60 text-amber-200'
@@ -517,55 +766,81 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
               <div>
                 <div className="font-bold text-sm">
                   {trialBalance.isBalanced ? 'Trial Balance is Balanced' : 'Trial Balance Out of Balance'}
+                  {trialBalance.currency ? ` (${trialBalance.currency})` : ''}
                 </div>
-                <div className="text-[11px] opacity-80 mt-0.5">
-                  Closing Debits: {formatCurrency(trialBalance.totalClosingDebit)} | Closing Credits: {formatCurrency(trialBalance.totalClosingCredit)}
+                <div className="text-[11px] opacity-80 mt-0.5 flex flex-wrap gap-x-4 gap-y-0.5">
+                  <span>
+                    Opening: {trialBalance.isOpeningBalanced !== false ? 'Balanced' : 'Unbalanced'}
+                  </span>
+                  <span>
+                    Period: {trialBalance.isPeriodBalanced !== false ? 'Balanced' : 'Unbalanced'}
+                  </span>
+                  <span>
+                    Closing: {trialBalance.isClosingBalanced !== false ? 'Balanced' : 'Unbalanced'}
+                  </span>
                 </div>
               </div>
             </div>
 
             <div className="text-right font-mono">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">Imbalance</div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">Closing Imbalance</div>
               <div className="text-sm font-bold text-slate-100">{formatCurrency(trialBalance.imbalanceAmount)}</div>
             </div>
           </div>
 
-          {/* Trial Balance Table */}
+          {/* 3-Section Trial Balance Table */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs text-slate-300">
-                <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
+                <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-800">
                   <tr>
-                    <th className="py-3 px-4 w-28">Code</th>
-                    <th className="py-3 px-4">Ledger Name</th>
-                    <th className="py-3 px-4">Group</th>
-                    <th className="py-3 px-4">Classification</th>
-                    <th className="py-3 px-4 text-right">Debit ({currencySymbol})</th>
-                    <th className="py-3 px-4 text-right">Credit ({currencySymbol})</th>
+                    <th className="py-3 px-3">Code</th>
+                    <th className="py-3 px-3">Ledger</th>
+                    <th className="py-3 px-3">Type</th>
+                    <th className="py-3 px-3 text-right">Opening Dr ({currencySymbol})</th>
+                    <th className="py-3 px-3 text-right">Opening Cr ({currencySymbol})</th>
+                    <th className="py-3 px-3 text-right">Period Dr ({currencySymbol})</th>
+                    <th className="py-3 px-3 text-right">Period Cr ({currencySymbol})</th>
+                    <th className="py-3 px-3 text-right">Closing Dr ({currencySymbol})</th>
+                    <th className="py-3 px-3 text-right">Closing Cr ({currencySymbol})</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
                   {trialBalance.rows.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-slate-400">
+                      <td colSpan={9} className="py-12 text-center text-slate-400">
                         No active ledgers or postings found.
                       </td>
                     </tr>
                   ) : (
                     trialBalance.rows.map((row) => (
                       <tr key={row.ledgerId} className="hover:bg-slate-800/40 transition">
-                        <td className="py-2.5 px-4 font-mono text-slate-400">{row.code || '—'}</td>
-                        <td className="py-2.5 px-4 font-medium text-slate-100">{row.name}</td>
-                        <td className="py-2.5 px-4 text-slate-400">{row.groupName}</td>
-                        <td className="py-2.5 px-4">
-                          <span className="text-[10px] px-2 py-0.5 rounded font-mono bg-slate-800 text-slate-300 border border-slate-700/60">
+                        <td className="py-2.5 px-3 font-mono text-slate-400">{row.code || '—'}</td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-slate-100">{row.name}</div>
+                          <div className="text-[10px] text-slate-400">{row.groupName}</div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded font-mono bg-slate-800 text-slate-300 border border-slate-700/60">
                             {row.rootType}
                           </span>
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono text-emerald-400">
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-300">
+                          {parseFloat(row.openingDebit) > 0 ? formatCurrency(row.openingDebit) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-300">
+                          {parseFloat(row.openingCredit) > 0 ? formatCurrency(row.openingCredit) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-indigo-300">
+                          {parseFloat(row.periodDebit) > 0 ? formatCurrency(row.periodDebit) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-indigo-300">
+                          {parseFloat(row.periodCredit) > 0 ? formatCurrency(row.periodCredit) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-400 font-semibold">
                           {parseFloat(row.closingDebit) > 0 ? formatCurrency(row.closingDebit) : '—'}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono text-emerald-400">
+                        <td className="py-2.5 px-3 text-right font-mono text-emerald-400 font-semibold">
                           {parseFloat(row.closingCredit) > 0 ? formatCurrency(row.closingCredit) : '—'}
                         </td>
                       </tr>
@@ -574,13 +849,25 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
                 </tbody>
                 <tfoot className="bg-slate-950 font-mono text-xs border-t-2 border-slate-800">
                   <tr>
-                    <td colSpan={4} className="py-3.5 px-4 text-right font-bold text-slate-200">
-                      Total Trial Balance:
+                    <td colSpan={3} className="py-3.5 px-3 text-right font-bold text-slate-200">
+                      Totals:
                     </td>
-                    <td className="py-3.5 px-4 text-right font-bold text-emerald-400 text-sm">
+                    <td className="py-3.5 px-3 text-right font-bold text-slate-200">
+                      {formatCurrency(trialBalance.totalOpeningDebit)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-bold text-slate-200">
+                      {formatCurrency(trialBalance.totalOpeningCredit)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-bold text-indigo-300">
+                      {formatCurrency(trialBalance.totalPeriodDebit)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-bold text-indigo-300">
+                      {formatCurrency(trialBalance.totalPeriodCredit)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-bold text-emerald-400">
                       {formatCurrency(trialBalance.totalClosingDebit)}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-bold text-emerald-400 text-sm">
+                    <td className="py-3.5 px-3 text-right font-bold text-emerald-400">
                       {formatCurrency(trialBalance.totalClosingCredit)}
                     </td>
                   </tr>
@@ -1220,8 +1507,11 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
                     </td>
                   </tr>
 
-                  {ledgerStatement.lines.map((line) => (
-                    <tr key={line.journalId} className="hover:bg-slate-800/40 transition">
+                  {ledgerStatement.lines.map((line, idx) => (
+                    <tr
+                      key={line.lineId || `${line.journalId}-${idx}`}
+                      className="hover:bg-slate-800/40 transition"
+                    >
                       <td className="py-2.5 px-4 text-slate-300">{line.entryDate}</td>
                       <td className="py-2.5 px-4 font-mono font-medium text-slate-100">{line.voucherNumber}</td>
                       <td className="py-2.5 px-4 text-slate-300">{line.narration}</td>
@@ -1326,6 +1616,375 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
                 </span>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 6. DAY BOOK TAB */}
+      {/* ======================================================== */}
+      {activeTab === 'day-book' && dayBook && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Posted Entries</div>
+              <div className="text-xl font-bold font-mono text-slate-100 mt-1">
+                {dayBook.entryCount} ({dayBook.lineCount} lines)
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Total Debits</div>
+              <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
+                {formatCurrency(dayBook.totalDebit, dayBook.currency)}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Total Credits</div>
+              <div className="text-xl font-bold font-mono text-indigo-400 mt-1">
+                {formatCurrency(dayBook.totalCredit, dayBook.currency)}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Voucher #</th>
+                    <th className="py-3 px-4">Module</th>
+                    <th className="py-3 px-4">Ledger &amp; Narration</th>
+                    <th className="py-3 px-4 text-right">Debit</th>
+                    <th className="py-3 px-4 text-right">Credit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {dayBook.entries.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center text-slate-400">
+                        No posted journal entries found for the selected range.
+                      </td>
+                    </tr>
+                  ) : (
+                    dayBook.entries.flatMap((entry) =>
+                      entry.lines.map((line, idx) => (
+                        <tr key={line.lineId} className="hover:bg-slate-800/30">
+                          <td className="py-2 px-4 font-mono text-slate-300 whitespace-nowrap">
+                            {idx === 0 ? entry.entryDate : ''}
+                          </td>
+                          <td className="py-2 px-4 font-mono font-semibold text-indigo-300 whitespace-nowrap">
+                            {idx === 0 ? entry.voucherNumber : ''}
+                          </td>
+                          <td className="py-2 px-4">
+                            {idx === 0 && (
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                                {entry.sourceModule}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-4">
+                            <div className="text-slate-100 font-medium">
+                              {line.ledgerCode ? `[${line.ledgerCode}] ` : ''}
+                              {line.ledgerName}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {line.description || entry.narration}
+                            </div>
+                          </td>
+                          <td className="py-2 px-4 text-right font-mono text-emerald-400">
+                            {parseFloat(line.debit) > 0 ? formatCurrency(line.debit, dayBook.currency) : '—'}
+                          </td>
+                          <td className="py-2 px-4 text-right font-mono text-indigo-300">
+                            {parseFloat(line.credit) > 0 ? formatCurrency(line.credit, dayBook.currency) : '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 7. CUSTOMER RECEIVABLES & AGING TAB */}
+      {/* ======================================================== */}
+      {activeTab === 'receivables-aging' && receivablesAging && (
+        <div className="space-y-4">
+          <div
+            className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
+              receivablesAging.glReconciliation.isReconciled
+                ? 'bg-emerald-950/50 border-emerald-800/60 text-emerald-200'
+                : 'bg-amber-950/50 border-amber-800/60 text-amber-200'
+            }`}
+          >
+            <div>
+              <div className="font-bold text-sm">
+                AR Subledger Reconciliation:{' '}
+                {receivablesAging.glReconciliation.isReconciled ? 'Reconciled' : 'Variance Detected'}
+              </div>
+              <div className="text-[11px] opacity-85 mt-0.5">
+                AR GL Balance: {formatCurrency(receivablesAging.glReconciliation.arGlBalance, receivablesAging.currency)} | Net Subledger Receivable: {formatCurrency(receivablesAging.glReconciliation.subledgerNetReceivable, receivablesAging.currency)} | Variance: {formatCurrency(receivablesAging.glReconciliation.variance, receivablesAging.currency)}
+              </div>
+            </div>
+            <div className="font-mono text-right">
+              <div className="text-[10px] uppercase text-slate-400">Net Receivable</div>
+              <div className="text-base font-bold text-slate-100">
+                {formatCurrency(receivablesAging.totals.totalNetReceivable, receivablesAging.currency)}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-3 text-right">Current</th>
+                    <th className="py-3 px-3 text-right">1–30d</th>
+                    <th className="py-3 px-3 text-right">31–60d</th>
+                    <th className="py-3 px-3 text-right">61–90d</th>
+                    <th className="py-3 px-3 text-right">90+d</th>
+                    <th className="py-3 px-3 text-right">Unallocated Cr</th>
+                    <th className="py-3 px-4 text-right">Net Receivable</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {receivablesAging.customers.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-slate-400 font-sans">
+                        No open customer receivables as of {receivablesAging.asOfDate}.
+                      </td>
+                    </tr>
+                  ) : (
+                    receivablesAging.customers.map((c) => (
+                      <tr key={c.customerId || c.customerName} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-sans font-medium text-slate-100">
+                          {c.customerName}
+                          <span className="text-[10px] text-slate-400 ml-1.5">({c.invoiceCount} inv)</span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right">{formatCurrency(c.buckets.current, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-3 text-right">{formatCurrency(c.buckets.days1To30, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-3 text-right">{formatCurrency(c.buckets.days31To60, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-3 text-right">{formatCurrency(c.buckets.days61To90, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-3 text-right text-rose-400">{formatCurrency(c.buckets.days90Plus, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-3 text-right text-amber-300">{formatCurrency(c.unallocatedCredits, receivablesAging.currency)}</td>
+                        <td className="py-2.5 px-4 text-right font-bold text-indigo-300">{formatCurrency(c.netReceivable, receivablesAging.currency)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 8. SUPPLIER PAYABLES TAB */}
+      {/* ======================================================== */}
+      {activeTab === 'supplier-payables' && supplierPayables && (
+        <div className="space-y-4">
+          <div className="bg-amber-950/40 border border-amber-800/60 rounded-2xl p-4 text-xs text-amber-200 flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-amber-100">GL-Backed Payables Basis Disclosure</div>
+              <p className="mt-0.5 opacity-90">{supplierPayables.basisDisclosure}</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Total Supplier Payables</div>
+              <div className="text-xl font-bold font-mono text-amber-400 mt-1">
+                {formatCurrency(supplierPayables.totalSupplierPayables, supplierPayables.currency)}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Total Vendor Advances</div>
+              <div className="text-xl font-bold font-mono text-sky-400 mt-1">
+                {formatCurrency(supplierPayables.totalVendorAdvances, supplierPayables.currency)}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Net Payable Position</div>
+              <div className="text-xl font-bold font-mono text-slate-100 mt-1">
+                {formatCurrency(supplierPayables.netPayablePosition, supplierPayables.currency)}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">Ledger</th>
+                    <th className="py-3 px-4">Classification</th>
+                    <th className="py-3 px-4 text-right">Closing Balance</th>
+                    <th className="py-3 px-4 text-right">Last Activity</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {[...supplierPayables.payableLedgers, ...supplierPayables.vendorAdvanceLedgers].length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-10 text-center text-slate-400">
+                        No supplier payable or vendor advance ledgers found.
+                      </td>
+                    </tr>
+                  ) : (
+                    [...supplierPayables.payableLedgers, ...supplierPayables.vendorAdvanceLedgers].map((row) => (
+                      <tr key={row.ledgerId} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-medium text-slate-100">
+                          {row.code ? `[${row.code}] ` : ''}{row.name}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400">
+                          {row.paymentClassification || row.groupName}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-slate-100">
+                          {formatCurrency(row.closingBalance, row.currency)} {row.closingBalanceType}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-slate-400">
+                          {row.lastActivityDate || '—'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 9. SALES & OUTPUT-TAX SUMMARY TAB */}
+      {/* ======================================================== */}
+      {activeTab === 'sales-tax-summary' && salesTaxSummary && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Issued Invoices</div>
+              <div className="text-xl font-bold font-mono text-slate-100 mt-1">{salesTaxSummary.invoiceCount}</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Taxable Sales</div>
+              <div className="text-xl font-bold font-mono text-indigo-400 mt-1">
+                {formatCurrency(salesTaxSummary.totalTaxableSales, salesTaxSummary.currency)}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Output Tax</div>
+              <div className="text-xl font-bold font-mono text-amber-400 mt-1">
+                {formatCurrency(salesTaxSummary.totalOutputTax, salesTaxSummary.currency)}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400 uppercase font-semibold">Gross Sales</div>
+              <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
+                {formatCurrency(salesTaxSummary.totalGrossSales, salesTaxSummary.currency)}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 text-xs text-slate-300 space-y-1">
+            <div className="font-semibold text-slate-100">
+              GL Reconciliation: Revenue {salesTaxSummary.glReconciliation.isRevenueReconciled ? 'Reconciled' : 'Variance'} • Output Tax {salesTaxSummary.glReconciliation.isOutputTaxReconciled ? 'Reconciled' : 'Variance'}
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {salesTaxSummary.basisNote}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">Tax Rate (%)</th>
+                    <th className="py-3 px-4 text-right">Line Count</th>
+                    <th className="py-3 px-4 text-right">Taxable Amount</th>
+                    <th className="py-3 px-4 text-right">Output Tax</th>
+                    <th className="py-3 px-4 text-right">Gross Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {salesTaxSummary.byTaxRate.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-slate-400 font-sans">
+                        No issued invoices in the selected period.
+                      </td>
+                    </tr>
+                  ) : (
+                    salesTaxSummary.byTaxRate.map((r) => (
+                      <tr key={r.taxRate} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 text-slate-100">{r.taxRate}%</td>
+                        <td className="py-2.5 px-4 text-right">{r.lineCount}</td>
+                        <td className="py-2.5 px-4 text-right">{formatCurrency(r.taxableAmount, salesTaxSummary.currency)}</td>
+                        <td className="py-2.5 px-4 text-right text-amber-300">{formatCurrency(r.taxAmount, salesTaxSummary.currency)}</td>
+                        <td className="py-2.5 px-4 text-right text-emerald-400">{formatCurrency(r.grossAmount, salesTaxSummary.currency)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* 10. FINANCIAL INTEGRITY DIAGNOSTICS TAB (READ-ONLY) */}
+      {/* ======================================================== */}
+      {activeTab === 'financial-integrity' && financialIntegrity && (
+        <div className="space-y-4">
+          <div
+            className={`p-4 rounded-2xl border flex items-center justify-between text-xs ${
+              financialIntegrity.overallStatus === 'PASS'
+                ? 'bg-emerald-950/50 border-emerald-800/60 text-emerald-200'
+                : financialIntegrity.overallStatus === 'WARN'
+                ? 'bg-amber-950/50 border-amber-800/60 text-amber-200'
+                : 'bg-rose-950/50 border-rose-800/60 text-rose-200'
+            }`}
+          >
+            <div>
+              <div className="font-bold text-sm">
+                Overall Financial Integrity Status: {financialIntegrity.overallStatus}
+              </div>
+              <div className="text-[11px] opacity-85 mt-0.5">
+                {financialIntegrity.readOnlyNotice}
+              </div>
+            </div>
+            <span className="font-mono text-[11px]">As of {financialIntegrity.asOfDate}</span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {financialIntegrity.checks.map((check) => (
+              <div
+                key={check.code}
+                className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-100">{check.title}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                      check.status === 'PASS'
+                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                        : check.status === 'WARN'
+                        ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                        : 'bg-rose-950 text-rose-300 border border-rose-800'
+                    }`}
+                  >
+                    {check.status} ({check.count})
+                  </span>
+                </div>
+                <p className="text-slate-400">{check.summary}</p>
+              </div>
+            ))}
           </div>
         </div>
       )}

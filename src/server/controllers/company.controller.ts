@@ -96,6 +96,44 @@ export class CompanyController {
   }
 
   /**
+   * GET /api/company/financial-controls
+   */
+  static async getFinancialControls(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.getFinancialControlsConfig(actor);
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * PUT /api/company/financial-controls
+   */
+  static async updateFinancialControls(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const actor = req.user!;
+      const result = await CompanyService.updateFinancialControls(
+        actor,
+        req.body,
+        req.correlationId
+      );
+      res.status(result.pendingApproval ? 202 : 200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * GET /api/company/bank-details
    * Query: ?mode=print&docType=INVOICE&docId=...&isDraftPreview=false&previewEnabled=false
    * Default (admin mode): returns masked Account Number and UPI ID.
