@@ -42,7 +42,10 @@ import {
   VisualElementKey,
 } from '../../../shared/types.ts';
 import {
+  AllDocumentPrintType,
   createDefaultPrintSettings,
+  getDocumentLayoutFromSettings,
+  isVoucherPrintType,
   mergeDocumentPrintSettings,
 } from '../../../shared/print-settings.ts';
 import {
@@ -73,10 +76,13 @@ interface DocumentPrintSettingsSectionProps {
   onProfileUpdated?: (updated: CompanyProfile) => void;
 }
 
-const DOC_TYPE_TABS: Array<{ id: DocumentPrintType; label: string }> = [
+const DOC_TYPE_TABS: Array<{ id: AllDocumentPrintType; label: string }> = [
   { id: 'QUOTATION', label: 'Quotations' },
   { id: 'INVOICE', label: 'Sales Invoices' },
   { id: 'RECEIPT', label: 'Customer Receipts' },
+  { id: 'PAYMENT_VOUCHER', label: 'Payment Vouchers' },
+  { id: 'CONTRA', label: 'Contra Vouchers' },
+  { id: 'JOURNAL', label: 'Journal Vouchers' },
 ];
 
 export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSectionProps> = ({
@@ -84,7 +90,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
   currentUser,
   onProfileUpdated,
 }) => {
-  const [activeDocType, setActiveDocType] = useState<DocumentPrintType>('INVOICE');
+  const [activeDocType, setActiveDocType] = useState<AllDocumentPrintType>('INVOICE');
   const [settings, setSettings] = useState<DocumentPrintSettings>(() =>
     mergeDocumentPrintSettings(companyProfile?.printSettings, companyProfile || undefined)
   );
@@ -212,7 +218,13 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
     loadData();
   }, []);
 
-  const currentLayout = settings.layouts[activeDocType];
+  const isVoucherTab = isVoucherPrintType(activeDocType);
+  const effectiveDesignerMode: 'CANVAS' | 'SHEET' = isVoucherTab ? 'SHEET' : designerMode;
+  const currentLayout = getDocumentLayoutFromSettings(
+    settings,
+    activeDocType,
+    companyProfile || undefined
+  );
   const visualLayoutValidation = useMemo(
     () => resolveDocumentVisualGeometry(currentLayout).validation,
     [currentLayout]
@@ -221,17 +233,30 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
   const updateLayout = (patch: Partial<DocumentPrintLayoutConfig>, recordHistory = true) => {
     commitSettingsChange(
       (prev) => {
-        const current = prev.layouts[activeDocType];
-        const nextLayout: DocumentPrintLayoutConfig = {
-          ...current,
-          ...patch,
-        };
+        const current = getDocumentLayoutFromSettings(
+          prev,
+          activeDocType,
+          companyProfile || undefined
+        );
+        const nextLayout: DocumentPrintLayoutConfig = isVoucherPrintType(activeDocType)
+          ? {
+              ...current,
+              ...patch,
+              visualLayoutEnabled: false,
+              showBankDetails: false,
+              showPaymentQr: false,
+            }
+          : {
+              ...current,
+              ...patch,
+            };
         const shouldSyncQrOrBank =
-          patch.showPaymentQr !== undefined ||
-          patch.paymentQrSize !== undefined ||
-          patch.paymentQrPosition !== undefined ||
-          patch.showBankDetails !== undefined ||
-          patch.bankDetailsPosition !== undefined;
+          !isVoucherPrintType(activeDocType) &&
+          (patch.showPaymentQr !== undefined ||
+            patch.paymentQrSize !== undefined ||
+            patch.paymentQrPosition !== undefined ||
+            patch.showBankDetails !== undefined ||
+            patch.bankDetailsPosition !== undefined);
 
         if (shouldSyncQrOrBank && nextLayout.elements) {
           const dims = getEffectivePaperDimensionsMm(
@@ -340,8 +365,13 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
     nextEl: VisualElementConfig,
     commitHistory = false
   ) => {
+    if (isVoucherPrintType(activeDocType)) return;
     commitSettingsChange((prev) => {
-      const target = prev.layouts[activeDocType];
+      const target = getDocumentLayoutFromSettings(
+        prev,
+        activeDocType,
+        companyProfile || undefined
+      );
       const syncTogglePatch: Partial<DocumentPrintLayoutConfig> =
         key === 'paymentQr'
           ? { showPaymentQr: nextEl.visible }
@@ -469,12 +499,17 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
 
   const handleResetDefaults = () => {
     const defaults = createDefaultPrintSettings(companyProfile || undefined);
+    const defaultForActive = getDocumentLayoutFromSettings(
+      defaults,
+      activeDocType,
+      companyProfile || undefined
+    );
     commitSettingsChange(
       (prev) => ({
         ...prev,
         layouts: {
           ...prev.layouts,
-          [activeDocType]: defaults.layouts[activeDocType],
+          [activeDocType]: defaultForActive,
         },
       }),
       true
@@ -611,6 +646,165 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
       };
     }
 
+    if (activeDocType === 'PAYMENT_VOUCHER') {
+      return {
+        type: 'PAYMENT_VOUCHER',
+        data: {
+          id: '',
+          companyId: companyProfile?.id || 'sample',
+          voucherNumber: 'PV-2026-0007',
+          voucherDate: '2026-11-14',
+          category: 'SUPPLIER_VENDOR',
+          paidToLedgerId: 'led-vendor-1',
+          paidToLedgerCode: '2100',
+          paidToLedgerName: 'Apex Studio Equipment Suppliers',
+          isContinuousEmployeeLedger: false,
+          advanceLedgerId: null,
+          advanceLedgerCode: null,
+          advanceLedgerName: null,
+          bankAccountId: 'bank-1',
+          bankAccountName: 'HDFC Corporate Current Account',
+          bankAccountMaskedNumber: 'XXXX-4821',
+          paymentFromLedgerId: 'led-bank-1',
+          paymentFromLedgerCode: '1020',
+          paymentFromLedgerName: 'HDFC Corporate Current Account',
+          currency,
+          amount: '45000.0000',
+          supportsOutstandingBalance: true,
+          outstandingBalanceSnapshot: '45000.0000',
+          settlementAmount: '45000.0000',
+          excessAdvanceAmount: '0.0000',
+          paymentMethod: 'BANK_TRANSFER',
+          referenceNumber: 'UTR-HDFC20261114552',
+          narration: 'Settlement of studio lighting rental invoice #EQ-4412.',
+          status: 'POSTED',
+          journalEntryId: null,
+          journalVoucherNumber: 'JV-2026-0118',
+          reversalJournalEntryId: null,
+          reversalJournalVoucherNumber: null,
+          createdByUserId: 'user-1',
+          createdByUserName: 'Priya Nair',
+          approvedByUserId: 'user-2',
+          approvedByUserName: 'Arjun Menon',
+          approvedAt: '2026-11-14T10:15:00.000Z',
+          postedByUserId: 'user-2',
+          postedByUserName: 'Arjun Menon',
+          postedAt: '2026-11-14T10:20:00.000Z',
+          reversedByUserId: null,
+          reversedByUserName: null,
+          reversedAt: null,
+          reversalReason: null,
+          createdAt: '2026-11-14T10:00:00.000Z',
+          updatedAt: '2026-11-14T10:20:00.000Z',
+        },
+      };
+    }
+
+    if (activeDocType === 'CONTRA') {
+      return {
+        type: 'CONTRA',
+        data: {
+          id: '',
+          companyId: companyProfile?.id || 'sample',
+          voucherNumber: 'CV-2026-0005',
+          entryDate: '2026-11-14',
+          contraType: 'CASH_TO_BANK',
+          sourceLedgerId: 'led-cash-1',
+          sourceLedgerName: 'Office Cash Vault',
+          sourceLedgerCode: '1001',
+          destinationLedgerId: 'led-bank-1',
+          destinationLedgerName: 'HDFC Corporate Current Account',
+          destinationLedgerCode: '1020',
+          amount: '25000.0000',
+          totalDebit: '25000.0000',
+          totalCredit: '25000.0000',
+          reference: 'DEP-20261114-01',
+          narration: 'Daily cash collection deposited into primary corporate current account.',
+          status: 'POSTED',
+          postedAt: '2026-11-14T11:00:00.000Z',
+          postedByUserName: 'Arjun Menon',
+          reversedAt: null,
+          reversedByUserName: null,
+          reversalOfId: null,
+          reversalOfVoucherNumber: null,
+          reversedByVoucherNumber: null,
+          createdByUserName: 'Priya Nair',
+          createdAt: '2026-11-14T10:50:00.000Z',
+          lines: [
+            {
+              id: 'cv-line-1',
+              ledgerId: 'led-bank-1',
+              ledgerCode: '1020',
+              ledgerName: 'HDFC Corporate Current Account',
+              lineNumber: 1,
+              debit: '25000.0000',
+              credit: '0.0000',
+              description: 'Cash deposit inflow',
+            },
+            {
+              id: 'cv-line-2',
+              ledgerId: 'led-cash-1',
+              ledgerCode: '1001',
+              ledgerName: 'Office Cash Vault',
+              lineNumber: 2,
+              debit: '0.0000',
+              credit: '25000.0000',
+              description: 'Cash deposit outflow',
+            },
+          ],
+        },
+      };
+    }
+
+    if (activeDocType === 'JOURNAL') {
+      return {
+        type: 'JOURNAL',
+        data: {
+          id: '',
+          companyId: companyProfile?.id || 'sample',
+          voucherNumber: 'JV-2026-0119',
+          entryDate: '2026-11-14',
+          narration: 'Monthly studio equipment depreciation adjustment entry.',
+          reference: 'ADJ-DEP-2026-11',
+          status: 'POSTED',
+          totalDebit: '18500.0000',
+          totalCredit: '18500.0000',
+          postedAt: '2026-11-14T12:00:00.000Z',
+          postedByUserName: 'Arjun Menon',
+          reversedAt: null,
+          reversedByUserName: null,
+          reversalOfId: null,
+          reversalOfVoucherNumber: null,
+          reversedByVoucherNumber: null,
+          sourceModule: 'MANUAL',
+          createdByUserName: 'Priya Nair',
+          createdAt: '2026-11-14T11:45:00.000Z',
+          lines: [
+            {
+              id: 'jv-line-1',
+              ledgerId: 'led-dep-exp',
+              ledgerCode: '5400',
+              ledgerName: 'Depreciation Expense — Studio Equipment',
+              lineNumber: 1,
+              debit: '18500.0000',
+              credit: '0.0000',
+              description: 'November depreciation schedule',
+            },
+            {
+              id: 'jv-line-2',
+              ledgerId: 'led-acc-dep',
+              ledgerCode: '1590',
+              ledgerName: 'Accumulated Depreciation — Studio Equipment',
+              lineNumber: 2,
+              debit: '0.0000',
+              credit: '18500.0000',
+              description: 'Accumulated depreciation credit',
+            },
+          ],
+        },
+      };
+    }
+
     return {
       type: 'INVOICE',
       data: {
@@ -702,7 +896,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg p-1">
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg p-1">
             {DOC_TYPE_TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -978,8 +1172,16 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           {/* 2. Branding, Title & Header/Footer */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 border-b border-slate-800 pb-2">
-              Company Identity &amp; Title Placement
+              {isVoucherTab
+                ? 'Company Identity & Voucher Header/Footer'
+                : 'Company Identity & Title Placement'}
             </h4>
+
+            {isVoucherTab && (
+              <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2 text-[11px] text-slate-400">
+                Accounting vouchers always render with live company branding (logo, name, address, tax ID, seal, and signature) and do not capture historical branding snapshots.
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -989,87 +1191,110 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                   disabled={!canEdit}
                   value={currentLayout.customDocumentTitle}
                   onChange={(e) => updateLayout({ customDocumentTitle: e.target.value })}
-                  placeholder="e.g. TAX INVOICE"
+                  placeholder={
+                    activeDocType === 'PAYMENT_VOUCHER'
+                      ? 'e.g. PAYMENT VOUCHER'
+                      : activeDocType === 'CONTRA'
+                      ? 'e.g. CONTRA VOUCHER'
+                      : activeDocType === 'JOURNAL'
+                      ? 'e.g. JOURNAL VOUCHER'
+                      : 'e.g. TAX INVOICE'
+                  }
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
                 />
               </div>
 
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Title Alignment</label>
-                <select
-                  value={currentLayout.titlePlacement}
-                  disabled={!canEdit}
-                  onChange={(e) =>
-                    updateLayout({ titlePlacement: e.target.value as TitlePlacement })
-                  }
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
-                >
-                  <option value="split">Split (Company Left / Title Right)</option>
-                  <option value="left">Left</option>
-                  <option value="center">Centered Stack</option>
-                  <option value="right">Reversed Split</option>
-                </select>
-              </div>
+              {!isVoucherTab && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Title Alignment</label>
+                  <select
+                    value={currentLayout.titlePlacement}
+                    disabled={!canEdit}
+                    onChange={(e) =>
+                      updateLayout({ titlePlacement: e.target.value as TitlePlacement })
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="split">Split (Company Left / Title Right)</option>
+                    <option value="left">Left</option>
+                    <option value="center">Centered Stack</option>
+                    <option value="right">Reversed Split</option>
+                  </select>
+                </div>
+              )}
+
+              {!isVoucherTab && (
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Doc No. Placement</label>
+                  <select
+                    value={currentLayout.numberPlacement}
+                    disabled={!canEdit}
+                    onChange={(e) =>
+                      updateLayout({
+                        numberPlacement: e.target.value as DocumentPrintLayoutConfig['numberPlacement'],
+                      })
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="header-right">Header Badge</option>
+                    <option value="below-title">Below Title</option>
+                    <option value="meta-grid">Metadata Box</option>
+                  </select>
+                </div>
+              )}
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Doc No. Placement</label>
-                <select
-                  value={currentLayout.numberPlacement}
-                  disabled={!canEdit}
-                  onChange={(e) =>
-                    updateLayout({
-                      numberPlacement: e.target.value as DocumentPrintLayoutConfig['numberPlacement'],
-                    })
-                  }
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
-                >
-                  <option value="header-right">Header Badge</option>
-                  <option value="below-title">Below Title</option>
-                  <option value="meta-grid">Metadata Box</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Logo Size / Position</label>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  {isVoucherTab ? 'Logo Size' : 'Logo Size / Position'}
+                </label>
                 <div className="flex gap-1.5">
                   <select
                     value={currentLayout.logoSize}
                     disabled={!canEdit}
                     onChange={(e) => updateLayout({ logoSize: e.target.value as LogoDisplaySize })}
-                    className="w-1/2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-xs text-slate-100"
+                    className={`${isVoucherTab ? 'w-full' : 'w-1/2'} bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-xs text-slate-100`}
                   >
                     <option value="sm">Small</option>
                     <option value="md">Medium</option>
                     <option value="lg">Large</option>
                   </select>
-                  <select
-                    value={currentLayout.logoPosition}
-                    disabled={!canEdit}
-                    onChange={(e) =>
-                      updateLayout({ logoPosition: e.target.value as LogoPlacement })
-                    }
-                    className="w-1/2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-xs text-slate-100"
-                  >
-                    <option value="left">Left</option>
-                    <option value="center">Center</option>
-                    <option value="right">Right</option>
-                  </select>
+                  {!isVoucherTab && (
+                    <select
+                      value={currentLayout.logoPosition}
+                      disabled={!canEdit}
+                      onChange={(e) =>
+                        updateLayout({ logoPosition: e.target.value as LogoPlacement })
+                      }
+                      className="w-1/2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-xs text-slate-100"
+                    >
+                      <option value="left">Left</option>
+                      <option value="center">Center</option>
+                      <option value="right">Right</option>
+                    </select>
+                  )}
                 </div>
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-1 text-xs text-slate-300">
-              {(
-                [
-                  ['showLogo', 'Show Company Logo'],
-                  ['showCompanyName', 'Show Company Name'],
-                  ['showCompanyContact', 'Show Contact Details'],
-                  ['showCompanyTaxId', 'Show Company Tax ID'],
-                  ['showCustomerAddress', 'Show Customer Address'],
-                  ['showCustomerContact', 'Show Customer Contact'],
-                  ['showCustomerTaxId', 'Show Customer Tax ID'],
-                  ['showPrintedTimestamp', 'Show Printed Time (Company TZ)'],
-                ] as const
+              {(isVoucherTab
+                ? ([
+                    ['showLogo', 'Show Company Logo'],
+                    ['showCompanyName', 'Show Company Name'],
+                    ['showCompanyContact', 'Show Contact Details'],
+                    ['showCompanyTaxId', 'Show Company Tax ID'],
+                    ['showPrintedTimestamp', 'Show Printed Time (Company TZ)'],
+                  ] as const)
+                : ([
+                    ['showLogo', 'Show Company Logo'],
+                    ['showCompanyName', 'Show Company Name'],
+                    ['showCompanyContact', 'Show Contact Details'],
+                    ['showCompanyTaxId', 'Show Company Tax ID'],
+                    ['showCustomerAddress', 'Show Customer Address'],
+                    ['showCustomerContact', 'Show Customer Contact'],
+                    ['showCustomerTaxId', 'Show Customer Tax ID'],
+                    ['showPrintedTimestamp', 'Show Printed Time (Company TZ)'],
+                  ] as const)
               ).map(([field, label]) => (
                 <label key={field} className="flex items-center gap-2 cursor-pointer">
                   <input
@@ -1103,7 +1328,11 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                   disabled={!canEdit}
                   value={currentLayout.footerText}
                   onChange={(e) => updateLayout({ footerText: e.target.value })}
-                  placeholder="Thank you for your business."
+                  placeholder={
+                    isVoucherTab
+                      ? 'System-generated accounting voucher.'
+                      : 'Thank you for your business.'
+                  }
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
                 />
               </div>
@@ -1111,26 +1340,11 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           </div>
 
           {/* 3. Currency, Service Layout & Sections */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 border-b border-slate-800 pb-2">
-              Service Layout, Currency &amp; Financials
-            </h4>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Service Layout</label>
-                <select
-                  value={currentLayout.serviceLayout}
-                  disabled={!canEdit}
-                  onChange={(e) =>
-                    updateLayout({ serviceLayout: e.target.value as ServiceDescriptionLayout })
-                  }
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
-                >
-                  <option value="detailed">Detailed (Full Tax Rate + Padding)</option>
-                  <option value="compact">Compact (High-Density Rows)</option>
-                </select>
-              </div>
+          {isVoucherTab ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 border-b border-slate-800 pb-2">
+                Currency Display
+              </h4>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Currency Display</label>
                 <select
@@ -1147,43 +1361,81 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
                 </select>
               </div>
             </div>
+          ) : (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 border-b border-slate-800 pb-2">
+                Service Layout, Currency &amp; Financials
+              </h4>
 
-            <div className="grid grid-cols-2 gap-2 pt-1 text-xs text-slate-300">
-              {(
-                [
-                  ['showDiscountColumn', 'Show Discount Column'],
-                  ['showTaxColumn', 'Show Tax Column'],
-                  ['showTaxBreakdown', 'Show Tax Breakdown'],
-                  ['showTotalsSummary', 'Show Totals Summary'],
-                  ['showTermsAndConditions', 'Show Terms & Conditions'],
-                ] as const
-              ).map(([field, label]) => (
-                <label key={field} className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Service Layout</label>
+                  <select
+                    value={currentLayout.serviceLayout}
                     disabled={!canEdit}
-                    checked={currentLayout[field]}
-                    onChange={(e) => updateLayout({ [field]: e.target.checked })}
-                    className="rounded border-slate-700 bg-slate-950 text-indigo-600"
-                  />
-                  <span className="text-[11px]">{label}</span>
-                </label>
-              ))}
-            </div>
+                    onChange={(e) =>
+                      updateLayout({ serviceLayout: e.target.value as ServiceDescriptionLayout })
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="detailed">Detailed (Full Tax Rate + Padding)</option>
+                    <option value="compact">Compact (High-Density Rows)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Currency Display</label>
+                  <select
+                    value={currentLayout.currencyDisplayMode}
+                    disabled={!canEdit}
+                    onChange={(e) =>
+                      updateLayout({ currencyDisplayMode: e.target.value as CurrencyDisplayMode })
+                    }
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="symbol">Symbol (₹1,000.00)</option>
+                    <option value="code">ISO Code (INR 1,000.00)</option>
+                    <option value="both">Both (₹1,000.00 INR)</option>
+                  </select>
+                </div>
+              </div>
 
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                Default Terms &amp; Conditions
-              </label>
-              <textarea
-                rows={2}
-                disabled={!canEdit}
-                value={currentLayout.defaultTermsText}
-                onChange={(e) => updateLayout({ defaultTermsText: e.target.value })}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
-              />
+              <div className="grid grid-cols-2 gap-2 pt-1 text-xs text-slate-300">
+                {(
+                  [
+                    ['showDiscountColumn', 'Show Discount Column'],
+                    ['showTaxColumn', 'Show Tax Column'],
+                    ['showTaxBreakdown', 'Show Tax Breakdown'],
+                    ['showTotalsSummary', 'Show Totals Summary'],
+                    ['showTermsAndConditions', 'Show Terms & Conditions'],
+                  ] as const
+                ).map(([field, label]) => (
+                  <label key={field} className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEdit}
+                      checked={currentLayout[field]}
+                      onChange={(e) => updateLayout({ [field]: e.target.checked })}
+                      className="rounded border-slate-700 bg-slate-950 text-indigo-600"
+                    />
+                    <span className="text-[11px]">{label}</span>
+                  </label>
+                ))}
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Default Terms &amp; Conditions
+                </label>
+                <textarea
+                  rows={2}
+                  disabled={!canEdit}
+                  value={currentLayout.defaultTermsText}
+                  onChange={(e) => updateLayout({ defaultTermsText: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
             </div>
-          </div>
+          )}
 
           {/* 4. Authorized Signature & Seal */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
@@ -1250,7 +1502,8 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             </div>
           </div>
 
-          {/* 5. UPI Payment QR Code Display (Optional — Disabled by Default) */}
+          {/* 5. UPI Payment QR Code Display (Commercial Documents Only — Disabled by Default) */}
+          {!isVoucherTab && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <div className="flex items-center gap-2">
@@ -1344,8 +1597,10 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
               </button>
             </div>
           </div>
+          )}
 
-          {/* 6. Bank Details on Print (Explicit ON/OFF per Document Type — Default OFF) */}
+          {/* 6. Bank Details on Print (Commercial Documents Only — Explicit ON/OFF per Document Type) */}
+          {!isVoucherTab && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
               <div className="flex items-center gap-2">
@@ -1461,6 +1716,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
               </button>
             </div>
           </div>
+          )}
 
           {/* Action Buttons */}
           {canEdit && (
@@ -1501,38 +1757,45 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
         {/* Live Visual Designer & Document Sheet Column */}
         <div className="xl:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs border-b border-slate-800 pb-2.5">
-            <div className="inline-flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5">
-              <button
-                type="button"
-                onClick={() => setDesignerMode('CANVAS')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
-                  designerMode === 'CANVAS'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <LayoutGrid className="w-3.5 h-3.5" />
-                <span>Visual Canvas</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDesignerMode('SHEET')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
-                  designerMode === 'SHEET'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
+            {isVoucherTab ? (
+              <div className="inline-flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-indigo-300">
                 <FileText className="w-3.5 h-3.5" />
                 <span>Live Print Sheet</span>
-              </button>
-            </div>
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setDesignerMode('CANVAS')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    designerMode === 'CANVAS'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>Visual Canvas</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDesignerMode('SHEET')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    designerMode === 'SHEET'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Live Print Sheet</span>
+                </button>
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <span className="font-mono text-[11px] text-slate-400 tabular-nums">
                 {activeDocType} · {currentLayout.paperSize} · {currentLayout.orientation} · {currentLayout.language}
               </span>
-              {designerMode === 'SHEET' && (
+              {effectiveDesignerMode === 'SHEET' && (
                 <button
                   type="button"
                   onClick={() => window.print()}
@@ -1545,7 +1808,7 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
             </div>
           </div>
 
-          {currentLayout.visualLayoutEnabled && visualLayoutValidation.hasWarnings && (
+          {!isVoucherTab && currentLayout.visualLayoutEnabled && visualLayoutValidation.hasWarnings && (
             <div
               role="status"
               data-print-settings-layout-warnings="true"
@@ -1577,9 +1840,9 @@ export const DocumentPrintSettingsSection: React.FC<DocumentPrintSettingsSection
           )}
 
           <Suspense fallback={<LoadingSpinner message="Loading layout designer..." size="md" />}>
-            {designerMode === 'CANVAS' ? (
+            {!isVoucherTab && effectiveDesignerMode === 'CANVAS' ? (
               <VisualLayoutCanvas
-                docType={activeDocType}
+                docType={activeDocType as DocumentPrintType}
                 layout={currentLayout}
                 companyProfile={companyProfile}
                 companyBankDetails={companyBankDetails}

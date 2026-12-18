@@ -29,6 +29,38 @@ import {
 } from './branding.js';
 
 export type DocumentPrintType = 'QUOTATION' | 'INVOICE' | 'RECEIPT';
+export type VoucherPrintType = 'PAYMENT_VOUCHER' | 'CONTRA' | 'JOURNAL';
+export type AllDocumentPrintType = DocumentPrintType | VoucherPrintType;
+
+export const COMMERCIAL_DOCUMENT_PRINT_TYPES: readonly DocumentPrintType[] = [
+  'QUOTATION',
+  'INVOICE',
+  'RECEIPT',
+];
+
+export const VOUCHER_DOCUMENT_PRINT_TYPES: readonly VoucherPrintType[] = [
+  'PAYMENT_VOUCHER',
+  'CONTRA',
+  'JOURNAL',
+];
+
+export const ALL_DOCUMENT_PRINT_TYPES: readonly AllDocumentPrintType[] = [
+  'QUOTATION',
+  'INVOICE',
+  'RECEIPT',
+  'PAYMENT_VOUCHER',
+  'CONTRA',
+  'JOURNAL',
+];
+
+export function isCommercialPrintType(docType: string): docType is DocumentPrintType {
+  return docType === 'QUOTATION' || docType === 'INVOICE' || docType === 'RECEIPT';
+}
+
+export function isVoucherPrintType(docType: string): docType is VoucherPrintType {
+  return docType === 'PAYMENT_VOUCHER' || docType === 'CONTRA' || docType === 'JOURNAL';
+}
+
 export type PaperSize = 'A4' | 'A5' | 'Letter';
 export type PageOrientation = 'portrait' | 'landscape';
 export type TitlePlacement = 'left' | 'center' | 'right' | 'split';
@@ -109,7 +141,11 @@ export interface DocumentPrintLayoutConfig {
 
 export interface DocumentPrintSettings {
   version: 1;
-  layouts: Record<DocumentPrintType, DocumentPrintLayoutConfig>;
+  layouts: Record<DocumentPrintType, DocumentPrintLayoutConfig> & {
+    PAYMENT_VOUCHER?: DocumentPrintLayoutConfig;
+    CONTRA?: DocumentPrintLayoutConfig;
+    JOURNAL?: DocumentPrintLayoutConfig;
+  };
 }
 
 export const DOCUMENT_PRINT_SETTING_KEY = 'DOCUMENT_PRINT_SETTINGS_V1';
@@ -207,6 +243,15 @@ export function createDefaultPrintSettings(company?: {
   const makeElements = () =>
     createDefaultVisualElements('A4', 'portrait', { ...DEFAULT_BASE_LAYOUT.margins });
 
+  const voucherMargins: DocumentPrintMargins = {
+    topMm: 12,
+    rightMm: 12,
+    bottomMm: 14,
+    leftMm: 12,
+  };
+  const makeVoucherElements = () =>
+    createDefaultVisualElements('A4', 'portrait', { ...voucherMargins });
+
   return {
     version: 1,
     layouts: {
@@ -240,8 +285,67 @@ export function createDefaultPrintSettings(company?: {
         showBankDetails: false,
         defaultTermsText: 'This receipt acknowledges payment received against the listed invoice(s).',
       },
+      PAYMENT_VOUCHER: {
+        ...DEFAULT_BASE_LAYOUT,
+        margins: { ...voucherMargins },
+        elements: makeVoucherElements(),
+        ...sharedOverrides,
+        customDocumentTitle: 'PAYMENT VOUCHER',
+        footerText: 'Computer-generated Payment Voucher.',
+        showDiscountColumn: false,
+        showTaxColumn: false,
+        showTaxBreakdown: false,
+        showBankDetails: false,
+        showPaymentQr: false,
+        showTermsAndConditions: false,
+        defaultTermsText: '',
+        visualLayoutEnabled: false,
+      },
+      CONTRA: {
+        ...DEFAULT_BASE_LAYOUT,
+        margins: { ...voucherMargins },
+        elements: makeVoucherElements(),
+        ...sharedOverrides,
+        customDocumentTitle: 'CONTRA VOUCHER',
+        footerText: 'Computer-generated Contra Voucher.',
+        showDiscountColumn: false,
+        showTaxColumn: false,
+        showTaxBreakdown: false,
+        showBankDetails: false,
+        showPaymentQr: false,
+        showTermsAndConditions: false,
+        defaultTermsText: '',
+        visualLayoutEnabled: false,
+      },
+      JOURNAL: {
+        ...DEFAULT_BASE_LAYOUT,
+        margins: { ...voucherMargins },
+        elements: makeVoucherElements(),
+        ...sharedOverrides,
+        customDocumentTitle: 'JOURNAL VOUCHER',
+        footerText: 'Computer-generated Journal Voucher.',
+        showDiscountColumn: false,
+        showTaxColumn: false,
+        showTaxBreakdown: false,
+        showBankDetails: false,
+        showPaymentQr: false,
+        showTermsAndConditions: false,
+        defaultTermsText: '',
+        visualLayoutEnabled: false,
+      },
     },
   };
+}
+
+export function getDocumentLayoutFromSettings(
+  settings: DocumentPrintSettings | null | undefined,
+  docType: AllDocumentPrintType,
+  company?: Parameters<typeof createDefaultPrintSettings>[0]
+): DocumentPrintLayoutConfig {
+  const existing = settings?.layouts?.[docType];
+  if (existing) return existing;
+  const defaults = createDefaultPrintSettings(company);
+  return defaults.layouts[docType] || defaults.layouts.INVOICE;
 }
 
 function clampMargin(val: unknown, fallback: number): number {
@@ -650,6 +754,12 @@ export function mergeDocumentPrintSettings(
       QUOTATION: mergeSingleLayout(defaults.layouts.QUOTATION, parsed?.layouts?.QUOTATION),
       INVOICE: mergeSingleLayout(defaults.layouts.INVOICE, parsed?.layouts?.INVOICE),
       RECEIPT: mergeSingleLayout(defaults.layouts.RECEIPT, parsed?.layouts?.RECEIPT),
+      PAYMENT_VOUCHER: mergeSingleLayout(
+        defaults.layouts.PAYMENT_VOUCHER!,
+        parsed?.layouts?.PAYMENT_VOUCHER
+      ),
+      CONTRA: mergeSingleLayout(defaults.layouts.CONTRA!, parsed?.layouts?.CONTRA),
+      JOURNAL: mergeSingleLayout(defaults.layouts.JOURNAL!, parsed?.layouts?.JOURNAL),
     },
   };
 }
@@ -666,7 +776,7 @@ export function validatePrintSettingsPayload(payload: unknown): {
     return { valid: false, error: 'Print settings payload must include layouts object.' };
   }
 
-  const docTypes: DocumentPrintType[] = ['QUOTATION', 'INVOICE', 'RECEIPT'];
+  const docTypes: AllDocumentPrintType[] = [...ALL_DOCUMENT_PRINT_TYPES];
   for (const docType of docTypes) {
     const layout = obj.layouts[docType];
     if (!layout) continue;

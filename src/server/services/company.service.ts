@@ -916,21 +916,34 @@ export class CompanyService {
     }
 
     const current = await this.getPrintSettings(actor.companyId);
+    const incomingLayouts = (input as DocumentPrintSettings)?.layouts;
     const merged = mergeDocumentPrintSettings(
       {
         version: 1,
         layouts: {
           QUOTATION: {
             ...current.layouts.QUOTATION,
-            ...((input as DocumentPrintSettings)?.layouts?.QUOTATION || {}),
+            ...(incomingLayouts?.QUOTATION || {}),
           },
           INVOICE: {
             ...current.layouts.INVOICE,
-            ...((input as DocumentPrintSettings)?.layouts?.INVOICE || {}),
+            ...(incomingLayouts?.INVOICE || {}),
           },
           RECEIPT: {
             ...current.layouts.RECEIPT,
-            ...((input as DocumentPrintSettings)?.layouts?.RECEIPT || {}),
+            ...(incomingLayouts?.RECEIPT || {}),
+          },
+          PAYMENT_VOUCHER: {
+            ...(current.layouts.PAYMENT_VOUCHER || {}),
+            ...(incomingLayouts?.PAYMENT_VOUCHER || {}),
+          },
+          CONTRA: {
+            ...(current.layouts.CONTRA || {}),
+            ...(incomingLayouts?.CONTRA || {}),
+          },
+          JOURNAL: {
+            ...(current.layouts.JOURNAL || {}),
+            ...(incomingLayouts?.JOURNAL || {}),
           },
         },
       },
@@ -1007,11 +1020,17 @@ export class CompanyService {
           QUOTATION: merged.layouts.QUOTATION.language,
           INVOICE: merged.layouts.INVOICE.language,
           RECEIPT: merged.layouts.RECEIPT.language,
+          PAYMENT_VOUCHER: merged.layouts.PAYMENT_VOUCHER?.language,
+          CONTRA: merged.layouts.CONTRA?.language,
+          JOURNAL: merged.layouts.JOURNAL?.language,
         },
         paperSizes: {
           QUOTATION: merged.layouts.QUOTATION.paperSize,
           INVOICE: merged.layouts.INVOICE.paperSize,
           RECEIPT: merged.layouts.RECEIPT.paperSize,
+          PAYMENT_VOUCHER: merged.layouts.PAYMENT_VOUCHER?.paperSize,
+          CONTRA: merged.layouts.CONTRA?.paperSize,
+          JOURNAL: merged.layouts.JOURNAL?.paperSize,
         },
       },
     });

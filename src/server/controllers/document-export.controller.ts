@@ -2,6 +2,17 @@ import { Request, Response } from 'express';
 import { AuthUser } from '../../shared/types.js';
 import { DocumentExportService } from '../services/document-export.service.js';
 
+function sanitizeHeaderFileName(fileName: string): string {
+  const cleaned = String(fileName || 'document')
+    .replace(/[\r\n\0]/g, '_')
+    .replace(/\.\.+/g, '_')
+    .replace(/[/\\]/g, '_')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/^_+/, '')
+    .trim();
+  return cleaned || 'document';
+}
+
 export class DocumentExportController {
   static async exportPdf(req: Request, res: Response): Promise<void> {
     try {
@@ -16,8 +27,9 @@ export class DocumentExportController {
         correlationId
       );
 
+      const safeFileName = sanitizeHeaderFileName(result.fileName);
       res.setHeader('Content-Type', result.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
       res.setHeader('Content-Length', String(result.buffer.length));
       res.status(200).send(result.buffer);
     } catch (err: unknown) {
@@ -44,8 +56,9 @@ export class DocumentExportController {
         correlationId
       );
 
+      const safeFileName = sanitizeHeaderFileName(result.fileName);
       res.setHeader('Content-Type', result.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
       res.setHeader('Content-Length', String(result.buffer.length));
       res.status(200).send(result.buffer);
     } catch (err: unknown) {

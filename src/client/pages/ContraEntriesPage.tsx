@@ -121,6 +121,9 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
   // Modals
   const [viewingEntry, setViewingEntry] = useState<ContraEntryItem | null>(null);
   const [printingEntry, setPrintingEntry] = useState<ContraEntryItem | null>(null);
+  const [loadingPrintEntryId, setLoadingPrintEntryId] = useState<string | null>(null);
+  const printFetchSeqRef = useRef(0);
+  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
   const [reversingEntry, setReversingEntry] = useState<ContraEntryItem | null>(null);
   const [reversalReason, setReversalReason] = useState('');
   const [isReversing, setIsReversing] = useState(false);
@@ -338,6 +341,32 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const openPrintPreview = async (entry: ContraEntryItem) => {
+    const seq = ++printFetchSeqRef.current;
+    setErrorMessage(null);
+    if (isPreview) {
+      setPrintingEntry(entry);
+      return;
+    }
+    setLoadingPrintEntryId(entry.id);
+    try {
+      const fresh = await api.getContraEntry(entry.id);
+      if (printFetchSeqRef.current !== seq) return;
+      setPrintingEntry(fresh);
+    } catch (err: unknown) {
+      if (printFetchSeqRef.current !== seq) return;
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to load latest details for Contra Voucher ${entry.voucherNumber}.`
+      );
+    } finally {
+      if (printFetchSeqRef.current === seq) {
+        setLoadingPrintEntryId(null);
+      }
     }
   };
 
@@ -774,9 +803,12 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                         </button>
 
                         <button
-                          onClick={() => setPrintingEntry(entry)}
+                          type="button"
+                          disabled={loadingPrintEntryId === entry.id}
+                          onClick={() => openPrintPreview(entry)}
                           title="Print Contra Voucher"
-                          className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 transition cursor-pointer"
+                          aria-label={`Print Contra Voucher ${entry.voucherNumber}`}
+                          className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-indigo-300 transition cursor-pointer disabled:opacity-50"
                         >
                           <Printer className="w-4 h-4" />
                         </button>
@@ -1274,11 +1306,12 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
             <div className="p-4 border-t border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPrintingEntry(viewingEntry)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition"
+                disabled={loadingPrintEntryId === viewingEntry.id}
+                onClick={() => openPrintPreview(viewingEntry)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition disabled:opacity-50"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Print Voucher</span>
+                <span>{loadingPrintEntryId === viewingEntry.id ? 'Loading...' : 'Print Voucher'}</span>
               </button>
               <button
                 onClick={() => setViewingEntry(null)}
@@ -1353,7 +1386,10 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
             document={{ type: 'CONTRA', data: printingEntry }}
             companyProfile={companyProfile || null}
             currentUser={currentUser}
-            onClose={() => setPrintingEntry(null)}
+            onClose={() => {
+              printFetchSeqRef.current += 1;
+              setPrintingEntry(null);
+            }}
           />
         </Suspense>
       )}

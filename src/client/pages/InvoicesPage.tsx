@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   FileText,
   Plus,
@@ -88,6 +88,9 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
   // Selected for View / Print Modal
   const [selectedInvoice, setSelectedInvoice] = useState<InvoiceItem | null>(null);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  const [loadingPrintInvoiceId, setLoadingPrintInvoiceId] = useState<string | null>(null);
+  const printFetchSeqRef = useRef(0);
+  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
   const [defaultBankAccount, setDefaultBankAccount] = useState<CompanyBankAccountItem | null>(null);
 
   // Issue confirmation modal
@@ -187,7 +190,10 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
       if (initialInvoiceId) {
         const target = invList.find((i: InvoiceItem) => i.id === initialInvoiceId);
         if (target) {
-          setSelectedInvoice(target);
+          const seq = ++printFetchSeqRef.current;
+          const freshTarget = await api.getInvoice(target.id).catch(() => target);
+          if (printFetchSeqRef.current !== seq) return;
+          setSelectedInvoice(freshTarget);
           setIsPrintModalOpen(true);
         }
       }
@@ -205,6 +211,34 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const openInvoicePrintPreview = async (inv: InvoiceItem) => {
+    const seq = ++printFetchSeqRef.current;
+    setErrorMessage(null);
+    if (currentUser?.isPreview) {
+      setSelectedInvoice(inv);
+      setIsPrintModalOpen(true);
+      return;
+    }
+    setLoadingPrintInvoiceId(inv.id);
+    try {
+      const fresh = await api.getInvoice(inv.id);
+      if (printFetchSeqRef.current !== seq) return;
+      setSelectedInvoice(fresh);
+      setIsPrintModalOpen(true);
+    } catch (err: unknown) {
+      if (printFetchSeqRef.current !== seq) return;
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to load latest details for Invoice ${inv.invoiceNumber}.`
+      );
+    } finally {
+      if (printFetchSeqRef.current === seq) {
+        setLoadingPrintInvoiceId(null);
+      }
+    }
+  };
 
   // Handle customer selection in create/edit modal without overwriting line items, dates, or notes
   const handleCustomerChange = (cust: CustomerItem | null) => {
@@ -936,12 +970,12 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
                     <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
                       {/* View / Print / Export */}
                       <button
-                        onClick={() => {
-                          setSelectedInvoice(inv);
-                          setIsPrintModalOpen(true);
-                        }}
-                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer"
+                        type="button"
+                        disabled={loadingPrintInvoiceId === inv.id}
+                        onClick={() => openInvoicePrintPreview(inv)}
+                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer disabled:opacity-50"
                         title="Preview, Print & Export"
+                        aria-label={`Preview, Print & Export Invoice ${inv.invoiceNumber}`}
                       >
                         <Eye className="w-4 h-4" />
                       </button>
@@ -1186,6 +1220,7 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
             bankAccount={defaultBankAccount}
             currentUser={currentUser}
             onClose={() => {
+              printFetchSeqRef.current += 1;
               setSelectedInvoice(null);
               setIsPrintModalOpen(false);
             }}

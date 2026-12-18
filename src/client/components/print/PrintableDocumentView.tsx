@@ -30,6 +30,7 @@ import {
   JournalEntryItem,
   PageOrientation,
   PaperSize,
+  PaymentVoucherItem,
   QuotationItem,
   VisualElementKey,
   VisualTextFontFamily,
@@ -44,11 +45,15 @@ import {
   DocumentPrintLabelKey,
   getDocumentLabel,
 } from '../../../shared/print-translations.ts';
+import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../../../shared/payment-classification.ts';
 import { formatMoney, normalizeCurrencyCode } from '../../../shared/currency.ts';
 import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../../shared/timezone.ts';
 import {
   adjustPostTableBlocksForFallbackReceipt,
+  buildDocumentStatusBanner,
   buildExportFileName,
+  buildUnifiedExportFileName,
+  buildVoidInvoiceNotice,
   buildVoidReceiptNotice,
   type DocumentExportBrandingImages,
   estimateVoidReceiptBannerHeightMm,
@@ -64,10 +69,12 @@ import {
   type PostTableVisualBlockInput,
   resolveBankDetailsLayoutGeometry,
   resolveCompanyContactParts,
+  resolveCompanyLogoUrl,
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
+  resolveEffectivePrintLayout,
   resolveIndependentColumnRowYMm,
   resolveInvoiceTableColumnValues,
   resolvePaymentQrLayoutGeometry,
@@ -85,6 +92,7 @@ export type PrintableDocumentPayload =
   | { type: 'QUOTATION'; data: QuotationItem }
   | { type: 'INVOICE'; data: InvoiceItem }
   | { type: 'RECEIPT'; data: CustomerReceiptItem }
+  | { type: 'PAYMENT_VOUCHER'; data: PaymentVoucherItem }
   | { type: 'CONTRA'; data: ContraEntryItem }
   | { type: 'JOURNAL'; data: JournalEntryItem };
 
@@ -94,6 +102,7 @@ type PrintableCommercialDocumentPayload =
   | { type: 'RECEIPT'; data: CustomerReceiptItem };
 
 type PrintableAccountingVoucherPayload =
+  | { type: 'PAYMENT_VOUCHER'; data: PaymentVoucherItem }
   | { type: 'CONTRA'; data: ContraEntryItem }
   | { type: 'JOURNAL'; data: JournalEntryItem };
 
@@ -242,18 +251,76 @@ const BilingualText: React.FC<{
 const PrintableAccountingVoucherView: React.FC<{
   document: PrintableAccountingVoucherPayload;
   companyProfile?: CompanyProfile | null;
+  layoutOverride?: DocumentPrintLayoutConfig;
+  currentUser?: AuthUser | null;
+  isDraftPreview?: boolean;
+  isDesignerSample?: boolean;
   embedded?: boolean;
   onClose?: () => void;
-}> = ({ document, companyProfile, embedded = false, onClose }) => {
+}> = ({
+  document,
+  companyProfile,
+  layoutOverride,
+  currentUser,
+  isDraftPreview = false,
+  isDesignerSample = false,
+  embedded = false,
+  onClose,
+}) => {
+  const isPaymentVoucher = document.type === 'PAYMENT_VOUCHER';
   const isContra = document.type === 'CONTRA';
-  const entry = document.data;
-  const currencyCode = normalizeCurrencyCode(companyProfile?.currency);
+  const [exportingFormat, setExportingFormat] = useState<'pdf' | 'docx' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [previewLanguage, setPreviewLanguage] = useState<DocumentLanguage | null>(null);
+  const [previewPaperSize, setPreviewPaperSize] = useState<PaperSize | null>(null);
+  const [previewOrientation, setPreviewOrientation] = useState<PageOrientation | null>(null);
+
+  const documentResetKey = getDocumentPreviewResetKey(document);
+  useEffect(() => {
+    setPreviewLanguage(null);
+    setPreviewPaperSize(null);
+    setPreviewOrientation(null);
+    setExportError(null);
+  }, [documentResetKey]);
+
+  const resolvedSavedLayout = useMemo(
+    () => resolveEffectivePrintLayout(document.type, companyProfile, layoutOverride),
+    [document.type, companyProfile, layoutOverride]
+  );
+
+  const layout: DocumentPrintLayoutConfig = useMemo(
+    () => ({
+      ...resolvedSavedLayout,
+      language: previewLanguage || resolvedSavedLayout.language,
+      paperSize: previewPaperSize || resolvedSavedLayout.paperSize,
+      orientation: previewOrientation || resolvedSavedLayout.orientation,
+    }),
+    [resolvedSavedLayout, previewLanguage, previewPaperSize, previewOrientation]
+  );
+
+  const { widthMm: sheetWidthMm, heightMm: sheetMinHeightMm } = getEffectivePaperDimensionsMm(
+    layout.paperSize,
+    layout.orientation
+  );
+
+  const currencyCode = normalizeCurrencyCode(
+    document.type === 'PAYMENT_VOUCHER'
+      ? document.data.currency || companyProfile?.currency
+      : companyProfile?.currency,
+    companyProfile?.currency || 'INR'
+  );
   const roundingPrecision = companyProfile?.roundingPrecision ?? 2;
   const timezone = getEffectiveTimeZone(companyProfile?.timezone);
   const printedAtLabel = formatDateTimeInTimezone(new Date(), timezone, {
     includeSeconds: false,
     includeZoneAbbr: true,
   });
+
+  const fmt = (amount: string | number | null | undefined) =>
+    formatMoney(amount, currencyCode, {
+      decimals: roundingPrecision,
+      displayMode: layout.currencyDisplayMode,
+    });
 
   const companyName = companyProfile?.name || 'CoreERP';
   const companyLegalName =
@@ -263,26 +330,57 @@ const PrintableAccountingVoucherView: React.FC<{
   const addressLines = companyProfile ? formatCompanyAddressLines(companyProfile) : [];
   const contactParts = companyProfile ? resolveCompanyContactParts(companyProfile) : [];
   const taxId = companyProfile ? resolveCompanyTaxId(companyProfile) : null;
-  const logoUrl = companyProfile?.logoUrl || null;
+  const logoUrl = resolveCompanyLogoUrl(companyProfile);
+  const sealUrl =
+    layout.sealUrl ||
+    companyProfile?.documentBranding?.sealUrl ||
+    companyProfile?.sealUrl ||
+    companyProfile?.brandingAssets?.seal?.url ||
+    '';
+  const signatureUrl =
+    layout.signatureUrl ||
+    companyProfile?.documentBranding?.signatureUrl ||
+    companyProfile?.signatureUrl ||
+    companyProfile?.brandingAssets?.signature?.url ||
+    '';
+  const signatoryName =
+    layout.signatoryName || companyProfile?.documentBranding?.signatoryName || '';
+  const signatoryTitle =
+    layout.signatoryTitle || companyProfile?.documentBranding?.signatureTitle || '';
 
-  const voucherTitle = isContra ? 'CONTRA VOUCHER' : 'JOURNAL VOUCHER';
-  const totalDebit = document.type === 'CONTRA' ? document.data.amount : document.data.totalDebit;
-  const totalCredit = document.type === 'CONTRA' ? document.data.amount : document.data.totalCredit;
-  const isReversalEntry = Boolean(entry.reversalOfId);
-  const isReversedEntry = entry.status === 'REVERSED';
-  const isDraftEntry = entry.status === 'DRAFT';
+  const defaultTitleKey: DocumentPrintLabelKey = isPaymentVoucher
+    ? 'paymentVoucher'
+    : isContra
+    ? 'contraVoucher'
+    : 'journalVoucher';
+  const defaultEnTitle = isPaymentVoucher
+    ? 'PAYMENT VOUCHER'
+    : isContra
+    ? 'CONTRA VOUCHER'
+    : 'JOURNAL VOUCHER';
+  const defaultTitleEntry = getDocumentLabel(defaultTitleKey, layout.language);
+  const effectiveCustomTitle =
+    layout.customDocumentTitle &&
+    layout.customDocumentTitle.trim() &&
+    layout.customDocumentTitle.trim().toUpperCase() !== defaultEnTitle
+      ? layout.customDocumentTitle.trim()
+      : null;
+  const voucherTitle = effectiveCustomTitle || defaultTitleEntry.primary;
+  const voucherSecondaryTitle =
+    !effectiveCustomTitle && defaultTitleEntry.secondary ? defaultTitleEntry.secondary : null;
 
-  const statusBannerText = isDraftEntry
-    ? 'DRAFT VOUCHER — NOT POSTED TO GENERAL LEDGER'
-    : isReversedEntry
-    ? `REVERSED VOUCHER${
-        entry.reversedByVoucherNumber ? ` — REVERSED BY ${entry.reversedByVoucherNumber}` : ''
-      }`
-    : isReversalEntry
-    ? `REVERSAL VOUCHER${
-        entry.reversalOfVoucherNumber ? ` — REVERSES ${entry.reversalOfVoucherNumber}` : ''
-      }`
-    : null;
+  const voucherNumber = document.data.voucherNumber || 'DRAFT PREVIEW';
+  const voucherStatus = document.data.status;
+  const statusBanner = useMemo(
+    () => buildDocumentStatusBanner(document, timezone, isDraftPreview),
+    [document, timezone, isDraftPreview]
+  );
+
+  const rawDocId = (document.data as { id?: unknown }).id;
+  const hasPersistedDocId = typeof rawDocId === 'string' && rawDocId.trim().length > 0;
+  const effectiveIsDesignerSample = isDesignerSample === true && !hasPersistedDocId;
+  const effectiveIsDraftPreview =
+    effectiveIsDesignerSample || (isDraftPreview && voucherStatus === 'DRAFT');
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.document?.body) return;
@@ -303,267 +401,769 @@ const PrintableAccountingVoucherView: React.FC<{
     };
   }, [embedded]);
 
-  const renderVoucherSheet = (forPrint: boolean) => (
-    <div
-      data-testid={
-        forPrint
-          ? `printable-${document.type.toLowerCase()}-sheet-print`
-          : `printable-${document.type.toLowerCase()}-sheet`
+  const triggerBlobDownload = (blob: Blob, fileName: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = window.document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    window.document.body.appendChild(link);
+    link.click();
+    window.document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const fetchPreviewRasterBytes = async (url?: string | null): Promise<Uint8Array | null> => {
+    if (!url) return null;
+    if (url.startsWith('data:')) {
+      return decodePreviewRasterDataUri(url);
+    }
+    if (!url.startsWith('/')) return null;
+    try {
+      const resp = await fetch(url, { credentials: 'include' });
+      if (!resp.ok) return null;
+      return new Uint8Array(await resp.arrayBuffer());
+    } catch {
+      return null;
+    }
+  };
+
+  const handleExportPdf = async () => {
+    setExportError(null);
+    if (currentUser?.isPreview) {
+      window.print();
+      return;
+    }
+    try {
+      setExportingFormat('pdf');
+      const { blob, fileName } = await api.exportDocumentPdf({
+        document,
+        layoutOverride: layout,
+        isDraftPreview: effectiveIsDraftPreview,
+        ...(effectiveIsDesignerSample ? { isDesignerSample: true } : {}),
+      });
+      triggerBlobDownload(
+        blob,
+        fileName || buildUnifiedExportFileName(document, 'pdf', effectiveIsDraftPreview)
+      );
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setExportError(err.message);
+      } else {
+        setExportError('Failed to export PDF document.');
       }
-      className={`bg-white text-slate-900 mx-auto ${
-        forPrint ? 'w-full p-2' : 'w-full max-w-[210mm] rounded-lg shadow-xl p-8 border border-slate-200'
-      }`}
-      style={{ fontFamily: `'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif` }}
-    >
-      {/* Status Banner for Draft / Reversed / Reversal */}
-      {statusBannerText && (
-        <div
-          className={`mb-4 px-3.5 py-2 rounded border text-center text-xs font-bold tracking-wider uppercase ${
-            isDraftEntry
-              ? 'bg-amber-50 border-amber-300 text-amber-800'
-              : isReversedEntry
-              ? 'bg-rose-50 border-rose-300 text-rose-800'
-              : 'bg-purple-50 border-purple-300 text-purple-800'
-          }`}
-        >
-          {statusBannerText}
-        </div>
-      )}
+    } finally {
+      setExportingFormat(null);
+    }
+  };
 
-      {/* Company Header & Voucher Title */}
-      <div className="flex items-start justify-between gap-6 border-b-2 border-slate-900 pb-4">
-        <div className="flex items-start gap-3.5">
-          {logoUrl && (
-            <img
-              src={logoUrl}
-              alt={`${companyName} logo`}
-              className="h-12 w-auto max-w-[140px] object-contain"
-            />
-          )}
-          <div className="space-y-0.5">
-            <h1 className="text-lg font-bold tracking-tight text-slate-900">{companyName}</h1>
-            {companyLegalName && (
-              <div className="text-xs text-slate-600 font-medium">{companyLegalName}</div>
-            )}
-            {addressLines.length > 0 && (
-              <div className="text-[11px] text-slate-600 leading-snug">
-                {addressLines.join(', ')}
-              </div>
-            )}
-            {(contactParts.length > 0 || taxId) && (
-              <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
-                {contactParts.map((part, i) => (
-                  <span key={i}>{part}</span>
+  const handleExportDocx = async () => {
+    setExportError(null);
+    try {
+      setExportingFormat('docx');
+      if (currentUser?.isPreview) {
+        const [logoBytes, sealBytes, signatureBytes] = await Promise.all([
+          fetchPreviewRasterBytes(logoUrl),
+          fetchPreviewRasterBytes(sealUrl),
+          fetchPreviewRasterBytes(signatureUrl),
+        ]);
+        const { generateVoucherDocxBlob } = await import('../../../shared/export/docx-builder.ts');
+        const blob = await generateVoucherDocxBlob({
+          document,
+          companyProfile,
+          layoutOverride: layout,
+          isDraftPreview: effectiveIsDraftPreview,
+          brandingImages: {
+            logo: logoBytes,
+            seal: sealBytes,
+            signature: signatureBytes,
+            paymentQr: null,
+          },
+        });
+        triggerBlobDownload(
+          blob,
+          buildUnifiedExportFileName(document, 'docx', effectiveIsDraftPreview)
+        );
+        return;
+      }
+
+      const { blob, fileName } = await api.exportDocumentDocx({
+        document,
+        layoutOverride: layout,
+        isDraftPreview: effectiveIsDraftPreview,
+        ...(effectiveIsDesignerSample ? { isDesignerSample: true } : {}),
+      });
+      triggerBlobDownload(
+        blob,
+        fileName || buildUnifiedExportFileName(document, 'docx', effectiveIsDraftPreview)
+      );
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setExportError(err.message);
+      } else {
+        setExportError('Failed to export Word document.');
+      }
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const logoSizeClass =
+    layout.logoSize === 'sm' ? 'h-9' : layout.logoSize === 'lg' ? 'h-16' : 'h-12';
+  const pageSizeCss = `${layout.paperSize} ${layout.orientation}`;
+  const marginCss = `${layout.margins.topMm}mm ${layout.margins.rightMm}mm ${layout.margins.bottomMm}mm ${layout.margins.leftMm}mm`;
+
+  const bannerToneClass =
+    statusBanner?.tone === 'danger'
+      ? 'bg-rose-50 border-rose-300 text-rose-800'
+      : statusBanner?.tone === 'warning'
+      ? 'bg-amber-50 border-amber-300 text-amber-800'
+      : statusBanner?.tone === 'info'
+      ? 'bg-blue-50 border-blue-300 text-blue-800'
+      : 'bg-slate-100 border-slate-300 text-slate-800';
+
+  const renderVoucherSheet = (forPrint: boolean) => {
+    const pv = document.type === 'PAYMENT_VOUCHER' ? document.data : null;
+    const accountingEntry = document.type !== 'PAYMENT_VOUCHER' ? document.data : null;
+    const totalDebit =
+      document.type === 'CONTRA'
+        ? document.data.amount
+        : document.type === 'JOURNAL'
+        ? document.data.totalDebit
+        : '0';
+    const totalCredit =
+      document.type === 'CONTRA'
+        ? document.data.amount
+        : document.type === 'JOURNAL'
+        ? document.data.totalCredit
+        : '0';
+
+    return (
+      <div
+        data-testid={
+          forPrint
+            ? `printable-${document.type.toLowerCase()}-sheet-print`
+            : `printable-${document.type.toLowerCase()}-sheet`
+        }
+        className={`print-document-sheet font-print-document bg-white text-slate-900 mx-auto ${
+          forPrint ? 'w-full' : 'shadow-xl border border-slate-200 rounded-lg'
+        }`}
+        style={
+          forPrint
+            ? { width: '100%', padding: 0 }
+            : {
+                width: embedded ? '100%' : `${sheetWidthMm}mm`,
+                maxWidth: `${sheetWidthMm}mm`,
+                minHeight: embedded ? undefined : `${sheetMinHeightMm}mm`,
+                padding: embedded
+                  ? `${Math.max(12, layout.margins.topMm * 1.3)}px ${Math.max(14, layout.margins.rightMm * 1.3)}px`
+                  : `${layout.margins.topMm}mm ${layout.margins.rightMm}mm ${layout.margins.bottomMm}mm ${layout.margins.leftMm}mm`,
+                boxSizing: 'border-box',
+              }
+        }
+      >
+        {/* Optional Header Text Strip */}
+        {layout.headerText && (
+          <div className="print-avoid-break text-[9.5px] text-slate-500 border-b border-slate-200 pb-1 mb-2.5 flex items-center justify-between">
+            <span>{layout.headerText}</span>
+            <span className="font-mono uppercase">{voucherNumber}</span>
+          </div>
+        )}
+
+        {/* Status Banner (DRAFT / APPROVED / REVERSED / REVERSAL / CANCELLED) */}
+        {statusBanner && (
+          <div
+            data-testid="voucher-status-banner"
+            className={`print-avoid-break mb-4 px-3.5 py-2 rounded border text-xs ${bannerToneClass}`}
+          >
+            <div className="font-bold tracking-wider uppercase text-center">
+              {statusBanner.title}
+            </div>
+            <div className="text-[11px] text-center opacity-90 mt-0.5">{statusBanner.subtitle}</div>
+            {statusBanner.details.length > 0 && (
+              <div className="mt-1.5 pt-1 border-t border-current/15 flex flex-wrap justify-center gap-x-4 gap-y-0.5 text-[11px]">
+                {statusBanner.details.map((d) => (
+                  <span key={d.label}>
+                    <span className="font-semibold">{d.label}:</span> {d.value}
+                  </span>
                 ))}
-                {taxId && <span className="font-medium">Tax ID: {taxId}</span>}
               </div>
             )}
           </div>
+        )}
+
+        {/* Company Header & Voucher Title */}
+        <div className="print-avoid-break flex items-start justify-between gap-6 border-b-2 border-slate-900 pb-4">
+          <div className="flex items-start gap-3.5">
+            {layout.showLogo && logoUrl && (
+              <img
+                src={logoUrl}
+                alt={`${companyName} logo`}
+                className={`${logoSizeClass} w-auto max-w-[140px] object-contain`}
+              />
+            )}
+            <div className="space-y-0.5">
+              {layout.showCompanyName && (
+                <h1 className="text-lg font-bold tracking-tight text-slate-900">{companyName}</h1>
+              )}
+              {layout.showCompanyName && companyLegalName && (
+                <div className="text-xs text-slate-600 font-medium">{companyLegalName}</div>
+              )}
+              {layout.showCompanyContact && addressLines.length > 0 && (
+                <div className="text-[11px] text-slate-600 leading-snug">
+                  {addressLines.join(', ')}
+                </div>
+              )}
+              {((layout.showCompanyContact && contactParts.length > 0) ||
+                (layout.showCompanyTaxId && taxId)) && (
+                <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
+                  {layout.showCompanyContact &&
+                    contactParts.map((part, i) => <span key={i}>{part}</span>)}
+                  {layout.showCompanyTaxId && taxId && (
+                    <span className="font-medium">
+                      <BilingualText labelKey="taxId" language={layout.language} inline />: {taxId}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="text-right shrink-0">
+            <div className="text-base font-extrabold tracking-widest text-slate-900 uppercase">
+              {voucherTitle}
+            </div>
+            {voucherSecondaryTitle && (
+              <div className="font-kannada text-xs font-semibold text-slate-700">
+                {voucherSecondaryTitle}
+              </div>
+            )}
+            <div className="font-mono text-sm font-bold text-indigo-700 mt-1">{voucherNumber}</div>
+            <div
+              className={`mt-1 inline-block px-2 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wider ${
+                statusBanner?.tone === 'danger'
+                  ? 'border-rose-300 text-rose-700 bg-rose-50'
+                  : statusBanner?.tone === 'warning'
+                  ? 'border-amber-300 text-amber-800 bg-amber-50'
+                  : 'border-slate-300 text-slate-700 bg-slate-50'
+              }`}
+            >
+              <BilingualText labelKey="status" language={layout.language} inline />: {voucherStatus}
+            </div>
+          </div>
         </div>
 
-        <div className="text-right shrink-0">
-          <div className="text-base font-extrabold tracking-widest text-slate-900">
-            {voucherTitle}
-          </div>
-          <div className="font-mono text-sm font-bold text-indigo-700 mt-1">
-            {entry.voucherNumber}
-          </div>
-          <div className="mt-1 inline-block px-2 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wider border-slate-300 text-slate-700 bg-slate-50">
-            Status: {entry.status}
-          </div>
-        </div>
-      </div>
+        {/* PAYMENT VOUCHER BODY */}
+        {pv && (
+          <>
+            <div className="print-avoid-break grid grid-cols-2 sm:grid-cols-4 gap-3 my-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="voucherDate" language={layout.language} inline />
+                </div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {pv.voucherDate}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="category" language={layout.language} inline />
+                </div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {PAYMENT_VOUCHER_CATEGORY_LABELS[pv.category] || pv.category}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="paymentMethod" language={layout.language} inline />
+                </div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {formatPaymentMethodLabel(pv.paymentMethod)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="referenceNumber" language={layout.language} inline />
+                </div>
+                <div className="font-mono text-slate-800 mt-0.5">{pv.referenceNumber || '—'}</div>
+              </div>
+            </div>
 
-      {/* Voucher Metadata Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
-        <div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-            Voucher Date
-          </div>
-          <div className="font-mono font-semibold text-slate-900 mt-0.5">{entry.entryDate}</div>
-        </div>
-        <div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-            Currency
-          </div>
-          <div className="font-mono font-semibold text-slate-900 mt-0.5">{currencyCode}</div>
-        </div>
-        <div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-            Reference
-          </div>
-          <div className="font-mono text-slate-800 mt-0.5">{entry.reference || '—'}</div>
-        </div>
-        <div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-            {isContra ? 'Transfer Type' : 'Origin Module'}
-          </div>
-          <div className="font-semibold text-slate-900 mt-0.5">
-            {isContra
-              ? (entry as ContraEntryItem).contraType.replace(/_/g, ' ')
-              : ((entry as JournalEntryItem).sourceModule || 'MANUAL').replace(/_/g, ' ')}
-          </div>
-        </div>
-      </div>
-
-      {/* Contra Transfer Flow Summary */}
-      {isContra && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
-          <div className="p-3 rounded-lg border border-slate-200 bg-white">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-              Source Account (Credited)
-            </div>
-            <div className="font-semibold text-slate-900 mt-0.5">
-              {(entry as ContraEntryItem).sourceLedgerCode
-                ? `[${(entry as ContraEntryItem).sourceLedgerCode}] `
-                : ''}
-              {(entry as ContraEntryItem).sourceLedgerName}
-            </div>
-          </div>
-          <div className="p-3 rounded-lg border border-slate-200 bg-white">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-              Destination Account (Debited)
-            </div>
-            <div className="font-semibold text-slate-900 mt-0.5">
-              {(entry as ContraEntryItem).destinationLedgerCode
-                ? `[${(entry as ContraEntryItem).destinationLedgerCode}] `
-                : ''}
-              {(entry as ContraEntryItem).destinationLedgerName}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Reversal Lineage Summary */}
-      {(entry.reversalOfVoucherNumber || entry.reversedByVoucherNumber) && (
-        <div className="mb-4 px-3.5 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-wrap gap-x-6 gap-y-1">
-          {entry.reversalOfVoucherNumber && (
-            <div>
-              <span className="font-semibold text-slate-900">Reversal Of:</span>{' '}
-              <span className="font-mono">{entry.reversalOfVoucherNumber}</span>
-            </div>
-          )}
-          {entry.reversedByVoucherNumber && (
-            <div>
-              <span className="font-semibold text-slate-900">Reversed By:</span>{' '}
-              <span className="font-mono">{entry.reversedByVoucherNumber}</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Double-Entry Lines Table */}
-      <div className="border border-slate-300 rounded-lg overflow-hidden mb-4">
-        <table className="w-full text-left text-xs border-collapse">
-          <thead className="bg-slate-100 border-b border-slate-300 text-[10px] uppercase tracking-wider text-slate-700 font-bold">
-            <tr>
-              <th className="py-2.5 px-3 w-10">#</th>
-              <th className="py-2.5 px-3">Account Ledger</th>
-              <th className="py-2.5 px-3">Line Description</th>
-              <th className="py-2.5 px-3 text-right">Debit ({currencyCode})</th>
-              <th className="py-2.5 px-3 text-right">Credit ({currencyCode})</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200">
-            {entry.lines.map((line) => (
-              <tr key={line.id || line.lineNumber}>
-                <td className="py-2.5 px-3 font-mono text-slate-500">{line.lineNumber}</td>
-                <td className="py-2.5 px-3 font-medium text-slate-900">
-                  {line.ledgerCode ? (
-                    <span className="font-mono text-slate-600 mr-1.5">[{line.ledgerCode}]</span>
+            <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
+              <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="paidTo" language={layout.language} inline />
+                </div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {pv.paidToLedgerCode ? (
+                    <span className="font-mono text-slate-600 mr-1.5">[{pv.paidToLedgerCode}]</span>
                   ) : null}
-                  {line.ledgerName}
-                </td>
-                <td className="py-2.5 px-3 text-slate-600">{line.description || '—'}</td>
-                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
-                  {parseFloat(line.debit) > 0
-                    ? formatMoney(line.debit, currencyCode, { decimals: roundingPrecision })
-                    : '—'}
-                </td>
-                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
-                  {parseFloat(line.credit) > 0
-                    ? formatMoney(line.credit, currencyCode, { decimals: roundingPrecision })
-                    : '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot className="bg-slate-100 border-t-2 border-slate-400 font-mono font-bold text-xs tabular-nums">
-            <tr>
-              <td colSpan={3} className="py-2.5 px-3 text-right font-sans uppercase text-slate-700">
-                Total Equilibrium
-              </td>
-              <td className="py-2.5 px-3 text-right text-slate-900">
-                {formatMoney(totalDebit, currencyCode, { decimals: roundingPrecision })}
-              </td>
-              <td className="py-2.5 px-3 text-right text-slate-900">
-                {formatMoney(totalCredit, currencyCode, { decimals: roundingPrecision })}
-              </td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
+                  {pv.paidToLedgerName}
+                </div>
+              </div>
 
-      {/* Narration */}
-      <div className="mb-6 p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs">
-        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1">
-          Narration
-        </div>
-        <div className="text-slate-800 whitespace-pre-wrap">{entry.narration}</div>
-      </div>
+              <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="paymentFrom" language={layout.language} inline />
+                </div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {pv.paymentFromLedgerCode ? (
+                    <span className="font-mono text-slate-600 mr-1.5">
+                      [{pv.paymentFromLedgerCode}]
+                    </span>
+                  ) : null}
+                  {pv.paymentFromLedgerName}
+                </div>
+                {pv.bankAccountName && (
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    {pv.bankAccountName}
+                    {pv.bankAccountMaskedNumber ? (
+                      <span className="font-mono ml-1.5">({pv.bankAccountMaskedNumber})</span>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            </div>
 
-      {/* Audit & Signatory Footer */}
-      <div className="grid grid-cols-3 gap-6 pt-6 border-t border-slate-200 text-[11px] text-slate-600">
-        <div>
-          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
-            Prepared By
-          </div>
-          <div className="mt-0.5">{entry.createdByUserName || 'System'}</div>
-        </div>
-        <div>
-          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
-            Posted / Approved By
-          </div>
-          <div className="mt-0.5">
-            {entry.postedByUserName
-              ? `${entry.postedByUserName}${
-                  entry.postedAt
-                    ? ` (${formatDateTimeInTimezone(entry.postedAt, timezone, {
-                        includeSeconds: false,
-                        includeZoneAbbr: true,
-                      })})`
-                    : ''
-                }`
-              : 'Pending Posting'}
-          </div>
-        </div>
-        <div>
-          <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
-            {entry.reversedByUserName ? 'Reversed By' : 'Authorized Signatory'}
-          </div>
-          <div className="mt-0.5">
-            {entry.reversedByUserName
-              ? `${entry.reversedByUserName}${
-                  entry.reversedAt
-                    ? ` (${formatDateTimeInTimezone(entry.reversedAt, timezone, {
-                        includeSeconds: false,
-                        includeZoneAbbr: true,
-                      })})`
-                    : ''
-                }`
-              : '_______________________'}
-          </div>
-        </div>
-      </div>
+            {/* Payment Amount Banner */}
+            <div className="print-avoid-break mb-4 p-4 rounded-lg bg-slate-900 text-white flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-300 font-semibold">
+                  <BilingualText labelKey="amount" language={layout.language} inline /> (
+                  {currencyCode})
+                </div>
+                {(pv.journalVoucherNumber || pv.reversalJournalVoucherNumber) && (
+                  <div className="text-[11px] text-slate-300 mt-1 flex flex-wrap gap-x-4 gap-y-0.5">
+                    {pv.journalVoucherNumber && (
+                      <span>
+                        <BilingualText labelKey="linkedJournal" language={layout.language} inline />
+                        : <span className="font-mono text-white">{pv.journalVoucherNumber}</span>
+                      </span>
+                    )}
+                    {pv.reversalJournalVoucherNumber && (
+                      <span>
+                        <BilingualText
+                          labelKey="reversalReference"
+                          language={layout.language}
+                          inline
+                        />
+                        :{' '}
+                        <span className="font-mono text-rose-300">
+                          {pv.reversalJournalVoucherNumber}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="text-xl font-extrabold font-mono tabular-nums tracking-tight">
+                {fmt(pv.amount)}
+              </div>
+            </div>
 
-      <div className="mt-6 pt-2 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-500">
-        <span>{companyName} — Double-Entry Accounting Record</span>
-        <span className="font-mono">
-          Printed: {printedAtLabel} ({timezone})
-        </span>
+            {/* Batch 5B Continuous Employee Main Ledger vs Settlement/Advance Split */}
+            {pv.isContinuousEmployeeLedger ? (
+              <div
+                data-testid="pv-continuous-employee-ledger-note"
+                className="print-avoid-break mb-4 p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900"
+              >
+                <div className="text-[10px] uppercase tracking-wider font-bold text-blue-700 mb-0.5">
+                  <BilingualText
+                    labelKey="continuousEmployeeLedger"
+                    language={layout.language}
+                    inline
+                  />
+                </div>
+                <div>
+                  Full payment posted directly as a debit to the individual employee payable ledger
+                  (no separate Employee Advance split).
+                </div>
+              </div>
+            ) : (
+              (pv.settlementAmount ||
+                (pv.excessAdvanceAmount && Number(pv.excessAdvanceAmount) > 0)) && (
+                <div
+                  data-testid="pv-settlement-advance-split"
+                  className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs"
+                >
+                  {pv.settlementAmount && (
+                    <div className="p-3 rounded-lg border border-slate-200 bg-slate-50">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                        <BilingualText
+                          labelKey="settlementAmount"
+                          language={layout.language}
+                          inline
+                        />
+                      </div>
+                      <div className="font-mono font-bold text-slate-900 mt-0.5">
+                        {fmt(pv.settlementAmount)}
+                      </div>
+                    </div>
+                  )}
+                  {pv.excessAdvanceAmount && Number(pv.excessAdvanceAmount) > 0 && (
+                    <div className="p-3 rounded-lg border border-amber-200 bg-amber-50">
+                      <div className="text-[10px] uppercase tracking-wider text-amber-700 font-semibold">
+                        <BilingualText
+                          labelKey="excessAdvance"
+                          language={layout.language}
+                          inline
+                        />
+                        {pv.advanceLedgerName ? ` (${pv.advanceLedgerName})` : ''}
+                      </div>
+                      <div className="font-mono font-bold text-amber-900 mt-0.5">
+                        {fmt(pv.excessAdvanceAmount)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+
+            {/* Narration */}
+            <div className="print-avoid-break mb-6 p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1">
+                <BilingualText labelKey="narration" language={layout.language} inline />
+              </div>
+              <div className="text-slate-800 whitespace-pre-wrap">{pv.narration || '—'}</div>
+            </div>
+
+            {/* Workflow Audit Trail */}
+            <div className="print-avoid-break grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-slate-200 text-[11px] text-slate-600">
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  <BilingualText labelKey="preparedBy" language={layout.language} inline />
+                </div>
+                <div className="mt-0.5">{pv.createdByUserName || 'System'}</div>
+              </div>
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  <BilingualText labelKey="approvedBy" language={layout.language} inline />
+                </div>
+                <div className="mt-0.5">
+                  {pv.approvedByUserName
+                    ? `${pv.approvedByUserName}${
+                        pv.approvedAt
+                          ? ` (${formatDateTimeInTimezone(pv.approvedAt, timezone, {
+                              includeSeconds: false,
+                              includeZoneAbbr: true,
+                            })})`
+                          : ''
+                      }`
+                    : 'Pending Approval'}
+                </div>
+              </div>
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  <BilingualText labelKey="postedBy" language={layout.language} inline />
+                </div>
+                <div className="mt-0.5">
+                  {pv.postedByUserName
+                    ? `${pv.postedByUserName}${
+                        pv.postedAt
+                          ? ` (${formatDateTimeInTimezone(pv.postedAt, timezone, {
+                              includeSeconds: false,
+                              includeZoneAbbr: true,
+                            })})`
+                          : ''
+                      }`
+                    : 'Pending Posting'}
+                </div>
+              </div>
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  {pv.reversedByUserName ? (
+                    <BilingualText labelKey="reversedBy" language={layout.language} inline />
+                  ) : (
+                    <BilingualText
+                      labelKey="authorizedSignature"
+                      language={layout.language}
+                      inline
+                    />
+                  )}
+                </div>
+                <div className="mt-0.5">
+                  {pv.reversedByUserName
+                    ? `${pv.reversedByUserName}${
+                        pv.reversedAt
+                          ? ` (${formatDateTimeInTimezone(pv.reversedAt, timezone, {
+                              includeSeconds: false,
+                              includeZoneAbbr: true,
+                            })})`
+                          : ''
+                      }`
+                    : signatoryName || '_______________________'}
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* CONTRA / JOURNAL VOUCHER BODY */}
+        {accountingEntry && (
+          <>
+            {/* Voucher Metadata Grid */}
+            <div className="print-avoid-break grid grid-cols-2 sm:grid-cols-4 gap-3 my-4 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="voucherDate" language={layout.language} inline />
+                </div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {accountingEntry.entryDate}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="currency" language={layout.language} inline />
+                </div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">{currencyCode}</div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <BilingualText labelKey="referenceNumber" language={layout.language} inline />
+                </div>
+                <div className="font-mono text-slate-800 mt-0.5">
+                  {accountingEntry.reference || '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  {isContra ? (
+                    <BilingualText
+                      labelKey="transferDirection"
+                      language={layout.language}
+                      inline
+                    />
+                  ) : (
+                    <BilingualText labelKey="sourceModule" language={layout.language} inline />
+                  )}
+                </div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {isContra
+                    ? (accountingEntry as ContraEntryItem).contraType.replace(/_/g, ' ')
+                    : ((accountingEntry as JournalEntryItem).sourceModule || 'MANUAL').replace(
+                        /_/g,
+                        ' '
+                      )}
+                </div>
+              </div>
+            </div>
+
+            {/* Contra Transfer Flow Summary */}
+            {isContra && (
+              <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
+                <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                    <BilingualText labelKey="sourceLedger" language={layout.language} inline />
+                  </div>
+                  <div className="font-semibold text-slate-900 mt-0.5">
+                    {(accountingEntry as ContraEntryItem).sourceLedgerCode
+                      ? `[${(accountingEntry as ContraEntryItem).sourceLedgerCode}] `
+                      : ''}
+                    {(accountingEntry as ContraEntryItem).sourceLedgerName}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                    <BilingualText
+                      labelKey="destinationLedger"
+                      language={layout.language}
+                      inline
+                    />
+                  </div>
+                  <div className="font-semibold text-slate-900 mt-0.5">
+                    {(accountingEntry as ContraEntryItem).destinationLedgerCode
+                      ? `[${(accountingEntry as ContraEntryItem).destinationLedgerCode}] `
+                      : ''}
+                    {(accountingEntry as ContraEntryItem).destinationLedgerName}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Reversal Lineage Summary */}
+            {(accountingEntry.reversalOfVoucherNumber ||
+              accountingEntry.reversedByVoucherNumber) && (
+              <div className="print-avoid-break mb-4 px-3.5 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-wrap gap-x-6 gap-y-1">
+                {accountingEntry.reversalOfVoucherNumber && (
+                  <div>
+                    <span className="font-semibold text-slate-900">Reversal Of:</span>{' '}
+                    <span className="font-mono">{accountingEntry.reversalOfVoucherNumber}</span>
+                  </div>
+                )}
+                {accountingEntry.reversedByVoucherNumber && (
+                  <div>
+                    <span className="font-semibold text-slate-900">Reversed By:</span>{' '}
+                    <span className="font-mono">{accountingEntry.reversedByVoucherNumber}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Double-Entry Lines Table — uses .print-table-wrapper (NO overflow-hidden) for clean multi-page pagination */}
+            <div className="print-table-wrapper border border-slate-300 rounded-lg mb-4">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-slate-100 border-b border-slate-300 text-[10px] uppercase tracking-wider text-slate-700 font-bold">
+                  <tr>
+                    <th className="py-2.5 px-3 w-10">#</th>
+                    <th className="py-2.5 px-3">
+                      <BilingualText labelKey="ledgerAccount" language={layout.language} inline />
+                    </th>
+                    <th className="py-2.5 px-3">
+                      <BilingualText
+                        labelKey="lineDescription"
+                        language={layout.language}
+                        inline
+                      />
+                    </th>
+                    <th className="py-2.5 px-3 text-right">
+                      <BilingualText labelKey="debit" language={layout.language} inline /> (
+                      {currencyCode})
+                    </th>
+                    <th className="py-2.5 px-3 text-right">
+                      <BilingualText labelKey="credit" language={layout.language} inline /> (
+                      {currencyCode})
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {accountingEntry.lines.map((line) => (
+                    <tr key={line.id || line.lineNumber}>
+                      <td className="py-2.5 px-3 font-mono text-slate-500">{line.lineNumber}</td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        {line.ledgerCode ? (
+                          <span className="font-mono text-slate-600 mr-1.5">
+                            [{line.ledgerCode}]
+                          </span>
+                        ) : null}
+                        {line.ledgerName}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600">{line.description || '—'}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                        {parseFloat(line.debit) > 0 ? fmt(line.debit) : '—'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                        {parseFloat(line.credit) > 0 ? fmt(line.credit) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot className="bg-slate-100 border-t-2 border-slate-400 font-mono font-bold text-xs tabular-nums">
+                  <tr>
+                    <td
+                      colSpan={3}
+                      className="py-2.5 px-3 text-right font-sans uppercase text-slate-700"
+                    >
+                      <BilingualText labelKey="total" language={layout.language} inline />
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-900">{fmt(totalDebit)}</td>
+                    <td className="py-2.5 px-3 text-right text-slate-900">{fmt(totalCredit)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {/* Narration */}
+            <div className="print-avoid-break mb-6 p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1">
+                <BilingualText labelKey="narration" language={layout.language} inline />
+              </div>
+              <div className="text-slate-800 whitespace-pre-wrap">{accountingEntry.narration}</div>
+            </div>
+
+            {/* Audit Trail */}
+            <div className="print-avoid-break grid grid-cols-3 gap-6 pt-6 border-t border-slate-200 text-[11px] text-slate-600">
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  <BilingualText labelKey="preparedBy" language={layout.language} inline />
+                </div>
+                <div className="mt-0.5">{accountingEntry.createdByUserName || 'System'}</div>
+              </div>
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  <BilingualText labelKey="postedBy" language={layout.language} inline />
+                </div>
+                <div className="mt-0.5">
+                  {accountingEntry.postedByUserName
+                    ? `${accountingEntry.postedByUserName}${
+                        accountingEntry.postedAt
+                          ? ` (${formatDateTimeInTimezone(accountingEntry.postedAt, timezone, {
+                              includeSeconds: false,
+                              includeZoneAbbr: true,
+                            })})`
+                          : ''
+                      }`
+                    : 'Pending Posting'}
+                </div>
+              </div>
+              <div>
+                <div className="border-t border-slate-400 pt-1.5 font-semibold text-slate-800">
+                  {accountingEntry.reversedByUserName ? (
+                    <BilingualText labelKey="reversedBy" language={layout.language} inline />
+                  ) : (
+                    <BilingualText
+                      labelKey="authorizedSignature"
+                      language={layout.language}
+                      inline
+                    />
+                  )}
+                </div>
+                <div className="mt-0.5">
+                  {accountingEntry.reversedByUserName
+                    ? `${accountingEntry.reversedByUserName}${
+                        accountingEntry.reversedAt
+                          ? ` (${formatDateTimeInTimezone(accountingEntry.reversedAt, timezone, {
+                              includeSeconds: false,
+                              includeZoneAbbr: true,
+                            })})`
+                          : ''
+                      }`
+                    : signatoryName || '_______________________'}
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Optional Signatory / Seal / Signature Block */}
+        {layout.showSignatureSection && (sealUrl || signatureUrl || signatoryName || signatoryTitle) && (
+          <div className="print-avoid-break mt-6 pt-4 flex items-end justify-end gap-6">
+            {sealUrl && (
+              <img
+                src={sealUrl}
+                alt="Company Seal"
+                className="h-14 w-auto max-w-[90px] object-contain opacity-90"
+              />
+            )}
+            <div className="text-center min-w-[160px]">
+              {signatureUrl && (
+                <img
+                  src={signatureUrl}
+                  alt="Authorized Signature"
+                  className="h-10 w-auto max-w-[140px] object-contain mx-auto mb-1"
+                />
+              )}
+              <div className="border-t border-slate-400 pt-1 text-[11px] font-semibold text-slate-900">
+                {signatoryName || layout.signatureLabel || 'Authorized Signatory'}
+              </div>
+              {signatoryTitle && (
+                <div className="text-[10px] text-slate-500">{signatoryTitle}</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div className="print-avoid-break mt-6 pt-2 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-500 gap-4">
+          <span>{layout.footerText || `${companyName} — Double-Entry Accounting Record`}</span>
+          {layout.showPrintedTimestamp && (
+            <span className="font-mono shrink-0">
+              <BilingualText labelKey="generatedOn" language={layout.language} inline />:{' '}
+              {printedAtLabel} ({timezone})
+            </span>
+          )}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const printPortal =
     typeof window !== 'undefined' && window.document?.body
@@ -577,8 +1177,8 @@ const PrintableAccountingVoucherView: React.FC<{
             <style>{`
               @media print {
                 @page {
-                  size: A4 portrait;
-                  margin: 12mm;
+                  size: ${pageSizeCss};
+                  margin: ${marginCss};
                 }
               }
             `}</style>
@@ -591,7 +1191,7 @@ const PrintableAccountingVoucherView: React.FC<{
   if (embedded) {
     return (
       <>
-        <div className="w-full overflow-auto">{renderVoucherSheet(false)}</div>
+        <div className="w-full overflow-x-auto">{renderVoucherSheet(false)}</div>
         {printPortal}
       </>
     );
@@ -599,26 +1199,61 @@ const PrintableAccountingVoucherView: React.FC<{
 
   return (
     <>
-      <div className="print-modal-backdrop fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+      <div className="print-modal-backdrop fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
         <div className="print-modal-frame bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
-          <div className="no-print px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+          <div className="no-print px-4 sm:px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
-              <div>
-                <h3 className="text-xs font-bold text-slate-100">
-                  {voucherTitle} — <span className="font-mono">{entry.voucherNumber}</span>
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold text-slate-100 truncate">
+                  {voucherTitle} — <span className="font-mono">{voucherNumber}</span>
                 </h3>
                 <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
-                  <span>A4 Portrait</span>
+                  <span>
+                    {layout.paperSize} {layout.orientation === 'landscape' ? 'Landscape' : 'Portrait'}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>Currency: {currencyCode}</span>
                   <span aria-hidden="true">·</span>
-                  <span>Status: {entry.status}</span>
+                  <span>Status: {voucherStatus}</span>
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Preview Language"
+                value={layout.language}
+                onChange={(e) => setPreviewLanguage(e.target.value as DocumentLanguage)}
+                className="px-2 py-1.5 bg-slate-900 border border-slate-700 text-slate-200 rounded-lg text-xs"
+              >
+                <option value="EN">EN</option>
+                <option value="KN">KN</option>
+                <option value="EN_KN">EN + KN</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={handleExportPdf}
+                disabled={exportingFormat !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <FileDown className="w-3.5 h-3.5 text-rose-400" />
+                <span>{exportingFormat === 'pdf' ? 'Exporting PDF...' : 'Export PDF'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportDocx}
+                disabled={exportingFormat !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-sky-400" />
+                <span>
+                  {exportingFormat === 'docx' ? 'Exporting Word...' : 'Export Word (.docx)'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => window.print()}
@@ -641,7 +1276,14 @@ const PrintableAccountingVoucherView: React.FC<{
             </div>
           </div>
 
-          <div className="no-print p-6 overflow-y-auto bg-slate-800/40">
+          {exportError && (
+            <div className="no-print px-5 py-2 bg-rose-950/60 border-b border-rose-800 text-rose-200 text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{exportError}</span>
+            </div>
+          )}
+
+          <div className="no-print p-4 sm:p-6 overflow-auto bg-slate-800/40">
             {renderVoucherSheet(false)}
           </div>
         </div>
@@ -652,11 +1294,19 @@ const PrintableAccountingVoucherView: React.FC<{
 };
 
 export const PrintableDocumentView: React.FC<PrintableDocumentViewProps> = (props) => {
-  if (props.document.type === 'CONTRA' || props.document.type === 'JOURNAL') {
+  if (
+    props.document.type === 'PAYMENT_VOUCHER' ||
+    props.document.type === 'CONTRA' ||
+    props.document.type === 'JOURNAL'
+  ) {
     return (
       <PrintableAccountingVoucherView
         document={props.document}
         companyProfile={props.companyProfile}
+        layoutOverride={props.layoutOverride}
+        currentUser={props.currentUser}
+        isDraftPreview={props.isDraftPreview}
+        isDesignerSample={props.isDesignerSample}
         embedded={props.embedded}
         onClose={props.onClose}
       />
@@ -953,6 +1603,8 @@ const PrintableCommercialDocumentView: React.FC<
   );
 
   const voidReceiptNotice = buildVoidReceiptNotice(document, timezone);
+  const voidInvoiceNotice = buildVoidInvoiceNotice(document, timezone);
+  const activeVoidNotice = voidReceiptNotice || voidInvoiceNotice;
 
   const fmt = (amount: string | number | null | undefined) =>
     formatMoney(amount, documentCurrency, {
@@ -1552,11 +2204,17 @@ const PrintableCommercialDocumentView: React.FC<
     // Shared header/metadata elements (always positioned at exact Page-1 Designer mm coordinates)
     const renderHeaderElements = () => (
       <>
-        {(layout.headerText || voidReceiptNotice) && (
+        {(layout.headerText || activeVoidNotice) && (
           <div
-            data-testid={voidReceiptNotice ? 'void-receipt-top-strip' : undefined}
-            className={`text-[9px] border-b pb-0.5 flex items-center justify-between ${
+            data-testid={
               voidReceiptNotice
+                ? 'void-receipt-top-strip'
+                : voidInvoiceNotice
+                ? 'void-invoice-top-strip'
+                : undefined
+            }
+            className={`text-[9px] border-b pb-0.5 flex items-center justify-between ${
+              activeVoidNotice
                 ? 'text-rose-700 font-bold border-rose-300'
                 : 'text-slate-500 border-slate-200'
             }`}
@@ -1569,7 +2227,10 @@ const PrintableCommercialDocumentView: React.FC<
             }}
           >
             <span>
-              {[layout.headerText || null, voidReceiptNotice ? 'VOID RECEIPT' : null]
+              {[
+                layout.headerText || null,
+                voidReceiptNotice ? 'VOID RECEIPT' : voidInvoiceNotice ? 'VOID INVOICE' : null,
+              ]
                 .filter(Boolean)
                 .join('  |  ')}
             </span>
@@ -1940,7 +2601,7 @@ const PrintableCommercialDocumentView: React.FC<
               </span>
               <span
                 className={
-                  voidReceiptNotice
+                  activeVoidNotice
                     ? 'font-bold uppercase text-rose-700'
                     : 'font-semibold uppercase text-slate-900'
                 }
@@ -1959,6 +2620,27 @@ const PrintableCommercialDocumentView: React.FC<
     const renderItemsTableContent = (lineStartIdx = 0, lineEndIdx?: number) => (
       <>
         {document.type !== 'RECEIPT' ? (
+          <>
+            {lineStartIdx === 0 && voidInvoiceNotice && (
+              <div
+                data-testid="void-invoice-banner"
+                className="print-avoid-break mb-2.5 border-2 border-rose-600 rounded-md p-2.5 bg-rose-50 text-rose-900 space-y-1"
+              >
+                <div className="text-xs font-extrabold uppercase tracking-wider text-rose-800">
+                  {voidInvoiceNotice.bannerTitle}
+                </div>
+                <div className="text-[11px] text-rose-800">{voidInvoiceNotice.subtitle}</div>
+                {voidInvoiceNotice.details.length > 0 && (
+                  <div className="pt-1 border-t border-rose-200 space-y-0.5 text-[11px]">
+                    {voidInvoiceNotice.details.map((detail) => (
+                      <div key={detail.label}>
+                        <span className="font-semibold">{detail.label}:</span> {detail.value}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           <table
             data-table-layout="shared-columns"
             className="w-full table-fixed border-collapse text-left"
@@ -2117,6 +2799,7 @@ const PrintableCommercialDocumentView: React.FC<
                 })}
             </tbody>
           </table>
+          </>
         ) : (
           <div className="space-y-2.5">
             {voidReceiptNotice && (
@@ -3265,18 +3948,27 @@ const PrintableCommercialDocumentView: React.FC<
         renderVisualSheetBody()
       ) : (
         <>
-      {/* Optional Custom Header Text / VOID RECEIPT Top Strip */}
-      {(layout.headerText || voidReceiptNotice) && (
+      {/* Optional Custom Header Text / VOID Top Strip */}
+      {(layout.headerText || activeVoidNotice) && (
         <div
-          data-testid={voidReceiptNotice ? 'void-receipt-top-strip' : undefined}
-          className={`text-[9.5px] border-b pb-1 mb-2.5 flex items-center justify-between ${
+          data-testid={
             voidReceiptNotice
+              ? 'void-receipt-top-strip'
+              : voidInvoiceNotice
+              ? 'void-invoice-top-strip'
+              : undefined
+          }
+          className={`text-[9.5px] border-b pb-1 mb-2.5 flex items-center justify-between ${
+            activeVoidNotice
               ? 'text-rose-700 font-bold border-rose-300'
               : 'text-slate-500 border-slate-200'
           }`}
         >
           <span>
-            {[layout.headerText || null, voidReceiptNotice ? 'VOID RECEIPT' : null]
+            {[
+              layout.headerText || null,
+              voidReceiptNotice ? 'VOID RECEIPT' : voidInvoiceNotice ? 'VOID INVOICE' : null,
+            ]
               .filter(Boolean)
               .join('  |  ')}
           </span>
@@ -3575,7 +4267,7 @@ const PrintableCommercialDocumentView: React.FC<
               </span>
               <span
                 className={
-                  voidReceiptNotice
+                  activeVoidNotice
                     ? 'font-bold uppercase text-rose-700'
                     : 'font-semibold uppercase text-slate-900'
                 }
@@ -3591,7 +4283,27 @@ const PrintableCommercialDocumentView: React.FC<
 
       {/* Service / Line Items Table (Quotation & Invoice) */}
       {document.type !== 'RECEIPT' && (
-        <div className="mb-4">
+        <div className="mb-4 space-y-3">
+          {voidInvoiceNotice && (
+            <div
+              data-testid="void-invoice-banner"
+              className="print-avoid-break border-2 border-rose-600 rounded-md p-3 bg-rose-50 text-rose-900 space-y-1"
+            >
+              <div className="text-xs font-extrabold uppercase tracking-wider text-rose-800">
+                {voidInvoiceNotice.bannerTitle}
+              </div>
+              <div className="text-[11px] text-rose-800">{voidInvoiceNotice.subtitle}</div>
+              {voidInvoiceNotice.details.length > 0 && (
+                <div className="pt-1 border-t border-rose-200 space-y-0.5 text-[11px]">
+                  {voidInvoiceNotice.details.map((detail) => (
+                    <div key={detail.label}>
+                      <span className="font-semibold">{detail.label}:</span> {detail.value}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <table className="w-full border-collapse text-left">
             {(!useVisual || visualElements.tableHeadings.visible) && (
               <thead>

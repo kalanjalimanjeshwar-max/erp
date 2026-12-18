@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   CreditCard,
   Plus,
@@ -8,6 +8,7 @@ import {
   AlertCircle,
   X,
   Eye,
+  Printer,
   Edit3,
   ShieldCheck,
   Send,
@@ -21,6 +22,13 @@ import {
   Ban,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
+import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
+
+const PrintableDocumentView = lazy(() =>
+  import('../components/print/PrintableDocumentView.tsx').then((m) => ({
+    default: m.PrintableDocumentView,
+  }))
+);
 import {
   AuthUser,
   CompanyBankAccountItem,
@@ -142,9 +150,13 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formIdempotencyKey, setFormIdempotencyKey] = useState<string>('');
 
-  // Detail, Reverse, Return-to-Draft & Cancel modal state
+  // Detail, Print, Reverse, Return-to-Draft & Cancel modal state
   const [selectedVoucher, setSelectedVoucher] = useState<PaymentVoucherItem | null>(null);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
+  const [printingVoucher, setPrintingVoucher] = useState<PaymentVoucherItem | null>(null);
+  const [loadingPrintVoucherId, setLoadingPrintVoucherId] = useState<string | null>(null);
+  const printFetchSeqRef = useRef(0);
+  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [reverseTarget, setReverseTarget] = useState<PaymentVoucherItem | null>(null);
   const [reverseReason, setReverseReason] = useState('');
@@ -478,6 +490,32 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       // Keep list snapshot if detail fetch fails transiently
     } finally {
       setIsDetailLoading(false);
+    }
+  };
+
+  const openPrintPreview = async (voucher: PaymentVoucherItem) => {
+    const seq = ++printFetchSeqRef.current;
+    setErrorMessage(null);
+    if (isPreview) {
+      setPrintingVoucher(voucher);
+      return;
+    }
+    setLoadingPrintVoucherId(voucher.id);
+    try {
+      const fresh = await api.getPaymentVoucher(voucher.id);
+      if (printFetchSeqRef.current !== seq) return;
+      setPrintingVoucher(fresh);
+    } catch (err: unknown) {
+      if (printFetchSeqRef.current !== seq) return;
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to load latest details for Payment Voucher ${voucher.voucherNumber}.`
+      );
+    } finally {
+      if (printFetchSeqRef.current === seq) {
+        setLoadingPrintVoucherId(null);
+      }
     }
   };
 
@@ -938,6 +976,17 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                             title="View voucher details"
                           >
                             <Eye className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={loadingPrintVoucherId === v.id}
+                            onClick={() => openPrintPreview(v)}
+                            className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-indigo-300 rounded border border-slate-700 cursor-pointer disabled:opacity-50"
+                            title="Print / Export Payment Voucher"
+                            aria-label={`Print Payment Voucher ${v.voucherNumber}`}
+                          >
+                            <Printer className="w-3.5 h-3.5" />
                           </button>
 
                           {v.status === 'DRAFT' && canEdit && (
@@ -1777,7 +1826,16 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={loadingPrintVoucherId === selectedVoucher.id}
+                onClick={() => openPrintPreview(selectedVoucher)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{loadingPrintVoucherId === selectedVoucher.id ? 'Loading...' : 'Print / Export'}</span>
+              </button>
               {selectedVoucher.status === 'DRAFT' && canApproveOrPost && (
                 <button
                   type="button"
@@ -2000,6 +2058,25 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             </form>
           </div>
         </div>
+      )}
+      {printingVoucher && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center">
+              <LoadingSpinner message="Loading payment voucher preview..." size="md" />
+            </div>
+          }
+        >
+          <PrintableDocumentView
+            document={{ type: 'PAYMENT_VOUCHER', data: printingVoucher }}
+            companyProfile={companyProfile || null}
+            currentUser={currentUser}
+            onClose={() => {
+              printFetchSeqRef.current += 1;
+              setPrintingVoucher(null);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

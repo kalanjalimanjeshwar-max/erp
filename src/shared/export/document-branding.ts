@@ -3,6 +3,7 @@ import {
   CompanyBankAccountItem,
   CompanyBankDetailsConfig,
   CompanyProfile,
+  ContraEntryItem,
   CustomerReceiptItem,
   DocumentBankDetailsSnapshot,
   DocumentBrandingSnapshot,
@@ -10,11 +11,15 @@ import {
   DocumentPrintLayoutConfig,
   DocumentPrintType,
   InvoiceItem,
+  JournalEntryItem,
+  PaymentVoucherItem,
   QuotationItem,
 } from '../types.ts';
 import {
+  AllDocumentPrintType,
   createDefaultPrintSettings,
   DocumentCopyLabel,
+  getDocumentLayoutFromSettings,
   PaymentQrSize,
 } from '../print-settings.ts';
 import { getDocumentLabel } from '../print-translations.ts';
@@ -42,6 +47,12 @@ export type ExportableDocumentPayload =
   | { type: 'QUOTATION'; data: QuotationItem }
   | { type: 'INVOICE'; data: InvoiceItem }
   | { type: 'RECEIPT'; data: CustomerReceiptItem };
+
+export type UnifiedExportableDocumentPayload =
+  | ExportableDocumentPayload
+  | { type: 'PAYMENT_VOUCHER'; data: PaymentVoucherItem }
+  | { type: 'CONTRA'; data: ContraEntryItem }
+  | { type: 'JOURNAL'; data: JournalEntryItem };
 
 export interface DocumentExportBrandingImages {
   logo?: Uint8Array | Buffer | null;
@@ -215,6 +226,15 @@ export function resolveCompanyContactParts(
   return [cleanText(profile.phone), cleanText(profile.email), cleanText(profile.website)].filter(
     Boolean
   );
+}
+
+export function resolveCompanyLogoUrl(
+  profile?: Partial<Pick<CompanyProfile, 'logoUrl' | 'brandingAssets'>> | null
+): string | null {
+  const assetUrl = cleanText(profile?.brandingAssets?.logo?.url);
+  if (assetUrl) return assetUrl;
+  const legacyUrl = cleanText(profile?.logoUrl);
+  return legacyUrl || null;
 }
 
 export function resolvePaymentQrDisplaySizeMm(size?: PaymentQrSize | null): number {
@@ -1945,14 +1965,16 @@ export function mergeSnapshotIntoCompanyProfile(
 }
 
 export function resolveEffectivePrintLayout(
-  docType: DocumentPrintType,
+  docType: AllDocumentPrintType,
   companyProfile?: CompanyProfile | null,
   layoutOverride?: DocumentPrintLayoutConfig
 ): DocumentPrintLayoutConfig {
   if (layoutOverride) return layoutOverride;
-  const saved = companyProfile?.printSettings?.layouts?.[docType];
-  if (saved) return saved;
-  return createDefaultPrintSettings(companyProfile || undefined).layouts[docType];
+  return getDocumentLayoutFromSettings(
+    companyProfile?.printSettings,
+    docType,
+    companyProfile || undefined
+  );
 }
 
 export function resolveDocumentEffectiveBranding(
@@ -2060,6 +2082,246 @@ export function buildVoidReceiptNotice(
     subtitle: 'This receipt has been voided and is no longer valid as proof of payment.',
     details,
   };
+}
+
+/**
+ * Builds authoritative VOID notice metadata for voided Sales Invoices across PDF, DOCX, and print preview.
+ * Mirrors buildVoidReceiptNotice semantics without inventing missing metadata.
+ */
+export function buildVoidInvoiceNotice(
+  doc: ExportableDocumentPayload | UnifiedExportableDocumentPayload,
+  timezone?: string
+): VoidReceiptNoticeData | null {
+  if (doc.type !== 'INVOICE' || doc.data.status !== 'VOID') {
+    return null;
+  }
+
+  const details: VoidReceiptNoticeDetail[] = [];
+
+  if (typeof doc.data.voidReason === 'string' && doc.data.voidReason.trim()) {
+    details.push({
+      label: 'Void Reason',
+      value: doc.data.voidReason.trim(),
+    });
+  }
+
+  if (typeof doc.data.voidedAt === 'string' && doc.data.voidedAt.trim()) {
+    const formattedVoidedAt = formatDateTimeInTimezone(doc.data.voidedAt.trim(), timezone, {
+      includeZoneAbbr: true,
+      fallback: '',
+    });
+    if (formattedVoidedAt) {
+      details.push({
+        label: 'Voided On',
+        value: formattedVoidedAt,
+      });
+    }
+  }
+
+  if (typeof doc.data.voidedByUserName === 'string' && doc.data.voidedByUserName.trim()) {
+    details.push({
+      label: 'Voided By',
+      value: doc.data.voidedByUserName.trim(),
+    });
+  }
+
+  return {
+    bannerTitle: 'VOID INVOICE — CANCELLED / NOT VALID',
+    subtitle: 'This sales invoice has been voided and is no longer valid for payment.',
+    details,
+  };
+}
+
+export type DocumentStatusBannerTone = 'danger' | 'warning' | 'info' | 'neutral';
+
+export interface DocumentStatusBannerData {
+  tone: DocumentStatusBannerTone;
+  badgeText: string;
+  title: string;
+  subtitle?: string;
+  details: VoidReceiptNoticeDetail[];
+}
+
+/**
+ * Builds document-type-aware status banner metadata for all six CoreERP document types.
+ * Returns null for standard active/issued/posted documents that do not require an alert banner.
+ */
+export function buildDocumentStatusBanner(
+  doc: UnifiedExportableDocumentPayload,
+  timezone?: string,
+  isDraftPreview?: boolean
+): DocumentStatusBannerData | null {
+  if (doc.type === 'RECEIPT') {
+    const voidNotice = buildVoidReceiptNotice(doc, timezone);
+    if (voidNotice) {
+      return {
+        tone: 'danger',
+        badgeText: 'VOID',
+        title: voidNotice.bannerTitle,
+        subtitle: voidNotice.subtitle,
+        details: voidNotice.details,
+      };
+    }
+    return null;
+  }
+
+  if (doc.type === 'INVOICE') {
+    const voidNotice = buildVoidInvoiceNotice(doc, timezone);
+    if (voidNotice) {
+      return {
+        tone: 'danger',
+        badgeText: 'VOID',
+        title: voidNotice.bannerTitle,
+        subtitle: voidNotice.subtitle,
+        details: voidNotice.details,
+      };
+    }
+    if (isDraftPreview || doc.data.status === 'DRAFT') {
+      return {
+        tone: 'warning',
+        badgeText: 'DRAFT',
+        title: 'DRAFT INVOICE — NOT ISSUED / NOT POSTED',
+        subtitle: 'This draft invoice has not been issued or posted to accounting.',
+        details: [],
+      };
+    }
+    return null;
+  }
+
+  if (doc.type === 'QUOTATION') {
+    if (isDraftPreview || doc.data.status === 'DRAFT') {
+      return {
+        tone: 'warning',
+        badgeText: 'DRAFT',
+        title: 'DRAFT QUOTATION — NON-ACCOUNTING ESTIMATE',
+        subtitle: 'Draft quotation preview. Not an accounting or tax invoice.',
+        details: [],
+      };
+    }
+    if (doc.data.status === 'REJECTED') {
+      return {
+        tone: 'danger',
+        badgeText: 'REJECTED',
+        title: 'REJECTED QUOTATION — NOT ACCEPTED',
+        subtitle: 'This quotation was rejected and is no longer open for conversion.',
+        details: [],
+      };
+    }
+    if (doc.data.status === 'EXPIRED') {
+      return {
+        tone: 'neutral',
+        badgeText: 'EXPIRED',
+        title: 'EXPIRED QUOTATION — VALIDITY PERIOD ENDED',
+        subtitle: 'This quotation has passed its validity period.',
+        details: [],
+      };
+    }
+    return null;
+  }
+
+  if (doc.type === 'PAYMENT_VOUCHER') {
+    const pv = doc.data;
+    if (pv.status === 'DRAFT') {
+      return {
+        tone: 'warning',
+        badgeText: 'DRAFT',
+        title: 'DRAFT PAYMENT VOUCHER — NOT APPROVED OR POSTED',
+        subtitle: 'This payment voucher is a draft and has not been posted to the general ledger.',
+        details: [],
+      };
+    }
+    if (pv.status === 'APPROVED') {
+      const details: VoidReceiptNoticeDetail[] = [];
+      if (pv.approvedByUserName?.trim()) {
+        details.push({ label: 'Approved By', value: pv.approvedByUserName.trim() });
+      }
+      return {
+        tone: 'info',
+        badgeText: 'APPROVED',
+        title: 'APPROVED PAYMENT VOUCHER — PENDING LEDGER POSTING',
+        subtitle: 'Approved for payment but not yet posted to the general ledger.',
+        details,
+      };
+    }
+    if (pv.status === 'REVERSED') {
+      const details: VoidReceiptNoticeDetail[] = [];
+      if (pv.reversalReason?.trim()) {
+        details.push({ label: 'Reversal Reason', value: pv.reversalReason.trim() });
+      }
+      if (pv.reversalJournalVoucherNumber?.trim()) {
+        details.push({ label: 'Reversal Journal', value: pv.reversalJournalVoucherNumber.trim() });
+      }
+      if (pv.reversedAt?.trim()) {
+        const formatted = formatDateTimeInTimezone(pv.reversedAt.trim(), timezone, {
+          includeZoneAbbr: true,
+          fallback: '',
+        });
+        if (formatted) details.push({ label: 'Reversed On', value: formatted });
+      }
+      if (pv.reversedByUserName?.trim()) {
+        details.push({ label: 'Reversed By', value: pv.reversedByUserName.trim() });
+      }
+      return {
+        tone: 'danger',
+        badgeText: 'REVERSED',
+        title: 'REVERSED PAYMENT VOUCHER — CANCELLED IN GENERAL LEDGER',
+        subtitle: 'This payment voucher has been reversed via a counter-posting journal entry.',
+        details,
+      };
+    }
+    if (pv.status === 'CANCELLED') {
+      const details: VoidReceiptNoticeDetail[] = [];
+      if (pv.reversalReason?.trim()) {
+        details.push({ label: 'Cancellation Reason', value: pv.reversalReason.trim() });
+      }
+      return {
+        tone: 'danger',
+        badgeText: 'CANCELLED',
+        title: 'CANCELLED PAYMENT VOUCHER — NOT VALID',
+        subtitle: 'This payment voucher was cancelled prior to ledger posting.',
+        details,
+      };
+    }
+    return null;
+  }
+
+  // CONTRA and JOURNAL
+  const entry = doc.data;
+  if (entry.status === 'DRAFT') {
+    return {
+      tone: 'warning',
+      badgeText: 'DRAFT',
+      title: 'DRAFT VOUCHER — NOT POSTED TO GENERAL LEDGER',
+      subtitle: 'This voucher is in draft status and has no accounting ledger impact until posted.',
+      details: [],
+    };
+  }
+  if (entry.status === 'REVERSED') {
+    const details: VoidReceiptNoticeDetail[] = [];
+    if (entry.reversedByVoucherNumber?.trim()) {
+      details.push({ label: 'Reversed By Voucher', value: entry.reversedByVoucherNumber.trim() });
+    }
+    if (entry.reversedByUserName?.trim()) {
+      details.push({ label: 'Reversed By', value: entry.reversedByUserName.trim() });
+    }
+    if (entry.reversedAt?.trim()) {
+      const formatted = formatDateTimeInTimezone(entry.reversedAt.trim(), timezone, {
+        includeZoneAbbr: true,
+        fallback: '',
+      });
+      if (formatted) details.push({ label: 'Reversed On', value: formatted });
+    }
+    return {
+      tone: 'danger',
+      badgeText: 'REVERSED',
+      title: entry.reversedByVoucherNumber
+        ? `REVERSED VOUCHER — Reversed by ${entry.reversedByVoucherNumber}`
+        : 'REVERSED VOUCHER',
+      subtitle: 'This accounting voucher has been reversed and superseded by a reversal entry.',
+      details,
+    };
+  }
+  return null;
 }
 
 export interface ResolvedVisualReceiptBodyGeometry {
@@ -2491,8 +2753,41 @@ export function buildExportFileName(
     .replace(/[^a-zA-Z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
   const effectiveDraft = isEffectiveDraftPreview(doc, isDraftPreview);
-  const isVoidReceipt = !effectiveDraft && doc.type === 'RECEIPT' && doc.data.status === 'VOID';
-  const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : isVoidReceipt ? '-VOID' : '';
+  const isVoidCommercial =
+    !effectiveDraft &&
+    ((doc.type === 'RECEIPT' && doc.data.status === 'VOID') ||
+      (doc.type === 'INVOICE' && doc.data.status === 'VOID'));
+  const suffix = effectiveDraft ? '-DRAFT-PREVIEW' : isVoidCommercial ? '-VOID' : '';
+  return `${safeBase || fallback}${suffix}.${extension}`;
+}
+
+export function buildUnifiedExportFileName(
+  doc: UnifiedExportableDocumentPayload,
+  extension: 'pdf' | 'docx' | 'xlsx' | 'jpg' | 'png' | 'zip',
+  isDraftPreview?: boolean
+): string {
+  if (doc.type === 'QUOTATION' || doc.type === 'INVOICE' || doc.type === 'RECEIPT') {
+    return buildExportFileName(doc, extension, isDraftPreview);
+  }
+  const rawNumber = doc.data.voucherNumber;
+  const fallback =
+    doc.type === 'PAYMENT_VOUCHER'
+      ? 'Payment-Voucher'
+      : doc.type === 'CONTRA'
+      ? 'Contra-Voucher'
+      : 'Journal-Voucher';
+  const safeBase = (rawNumber || fallback)
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const status = doc.data.status;
+  const suffix =
+    status === 'DRAFT'
+      ? '-DRAFT'
+      : status === 'REVERSED'
+      ? '-REVERSED'
+      : status === 'CANCELLED'
+      ? '-CANCELLED'
+      : '';
   return `${safeBase || fallback}${suffix}.${extension}`;
 }
 

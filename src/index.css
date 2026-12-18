@@ -108,8 +108,16 @@
     display: table-header-group;
   }
 
+  .print-document-sheet tfoot {
+    display: table-row-group;
+  }
+
   .print-document-sheet tr {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
+  }
+
+  .print-document-sheet .print-table-wrapper {
+    overflow: visible !important;
   }
 }

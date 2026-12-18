@@ -104,6 +104,9 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
   // View & Print modals
   const [viewingJournal, setViewingJournal] = useState<JournalEntryItem | null>(null);
   const [printingJournal, setPrintingJournal] = useState<JournalEntryItem | null>(null);
+  const [loadingPrintJournalId, setLoadingPrintJournalId] = useState<string | null>(null);
+  const printFetchSeqRef = useRef(0);
+  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
 
   // Reversal modal
   const [reversingJournal, setReversingJournal] = useState<JournalEntryItem | null>(null);
@@ -394,6 +397,32 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
   const handleCreateVoucher = async (e: React.FormEvent) => {
     e.preventDefault();
     await submitVoucher(false);
+  };
+
+  const openPrintPreview = async (journal: JournalEntryItem) => {
+    const seq = ++printFetchSeqRef.current;
+    setErrorMessage(null);
+    if (isPreview) {
+      setPrintingJournal(journal);
+      return;
+    }
+    setLoadingPrintJournalId(journal.id);
+    try {
+      const fresh = await api.getJournal(journal.id);
+      if (printFetchSeqRef.current !== seq) return;
+      setPrintingJournal(fresh);
+    } catch (err: unknown) {
+      if (printFetchSeqRef.current !== seq) return;
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to load latest details for Journal Voucher ${journal.voucherNumber}.`
+      );
+    } finally {
+      if (printFetchSeqRef.current === seq) {
+        setLoadingPrintJournalId(null);
+      }
+    }
   };
 
   const handlePostJournal = async (journal: JournalEntryItem) => {
@@ -737,12 +766,15 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                         </button>
 
                         <button
-                          onClick={() => setPrintingJournal(j)}
-                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer"
+                          type="button"
+                          disabled={loadingPrintJournalId === j.id}
+                          onClick={() => openPrintPreview(j)}
+                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
                           title="Print Journal Voucher"
+                          aria-label={`Print Journal Voucher ${j.voucherNumber}`}
                         >
                           <Printer className="w-3.5 h-3.5 inline mr-1" />
-                          Print
+                          {loadingPrintJournalId === j.id ? 'Loading...' : 'Print'}
                         </button>
 
                         {canPostRow && (
@@ -1137,11 +1169,12 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPrintingJournal(viewingJournal)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold cursor-pointer transition"
+                disabled={loadingPrintJournalId === viewingJournal.id}
+                onClick={() => openPrintPreview(viewingJournal)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold cursor-pointer transition disabled:opacity-50"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Print Voucher</span>
+                <span>{loadingPrintJournalId === viewingJournal.id ? 'Loading...' : 'Print Voucher'}</span>
               </button>
               <button
                 onClick={() => setViewingJournal(null)}
@@ -1218,7 +1251,10 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
             document={{ type: 'JOURNAL', data: printingJournal }}
             companyProfile={companyProfile || null}
             currentUser={currentUser}
-            onClose={() => setPrintingJournal(null)}
+            onClose={() => {
+              printFetchSeqRef.current += 1;
+              setPrintingJournal(null);
+            }}
           />
         </Suspense>
       )}

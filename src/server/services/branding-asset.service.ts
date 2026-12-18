@@ -1386,6 +1386,18 @@ export class BrandingAssetService {
         }
       }
 
+      if (payload.assetType === 'SEAL' || payload.assetType === 'SIGNATURE') {
+        for (const vdt of ['PAYMENT_VOUCHER', 'CONTRA', 'JOURNAL'] as const) {
+          const vLayout = settings.layouts[vdt];
+          if (!vLayout) continue;
+          if (payload.assetType === 'SEAL') {
+            vLayout.sealUrl = nextAsset ? nextAsset.url : '';
+          } else if (payload.assetType === 'SIGNATURE') {
+            vLayout.signatureUrl = nextAsset ? nextAsset.url : '';
+          }
+        }
+      }
+
       await tx.companySetting.upsert({
         where: { companyId_key: { companyId, key: DOCUMENT_PRINT_SETTING_KEY } },
         create: {

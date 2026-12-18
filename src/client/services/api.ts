@@ -158,7 +158,7 @@ import {
   MAX_BRANDING_IMAGE_DIM_PX,
   formatFileSizeLabel,
 } from '../../shared/branding.ts';
-import type { ExportableDocumentPayload } from '../../shared/export/docx-builder.ts';
+import type { UnifiedExportableDocumentPayload } from '../../shared/export/document-branding.ts';
 
 export interface BrandingUploadPayload {
   fileName: string;
@@ -1458,7 +1458,7 @@ export const api = {
   // Document Export (PDF & Word .docx)
   // ==========================================
   exportDocumentPdf: (data: {
-    document: ExportableDocumentPayload;
+    document: UnifiedExportableDocumentPayload;
     layoutOverride?: DocumentPrintLayoutConfig;
     isDraftPreview?: boolean;
     isDesignerSample?: boolean;
@@ -1479,7 +1479,7 @@ export const api = {
     });
   },
   exportDocumentDocx: (data: {
-    document: ExportableDocumentPayload;
+    document: UnifiedExportableDocumentPayload;
     layoutOverride?: DocumentPrintLayoutConfig;
     isDraftPreview?: boolean;
     isDesignerSample?: boolean;

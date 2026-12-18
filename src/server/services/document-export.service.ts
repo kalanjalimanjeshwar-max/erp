@@ -6,14 +6,25 @@ import {
   loadDocumentFontAssets,
 } from './document-fonts.js';
 import {
+  AccountRootType,
   AuthUser,
   CompanyBankAccountItem,
   CompanyProfile,
+  ContraEntryItem,
+  ContraTransferType,
   CustomerReceiptItem,
   DocumentCopyLabel,
   DocumentPrintLayoutConfig,
   DocumentPrintType,
+  InvoiceItem,
+  InvoiceStatus,
+  JournalEntryItem,
+  JournalStatus,
+  PaymentLedgerClassification,
   PaymentMethod,
+  PaymentVoucherCategory,
+  PaymentVoucherItem,
+  PaymentVoucherStatus,
   QuotationItem,
   QuotationStatus,
   ReceiptStatus,
@@ -21,7 +32,12 @@ import {
   VisualTextFontFamily,
   VisualTextFontWeight,
 } from '../../shared/types.js';
-import { PAPER_DIMENSIONS_MM } from '../../shared/print-settings.js';
+import {
+  AllDocumentPrintType,
+  isVoucherPrintType,
+  PAPER_DIMENSIONS_MM,
+  VoucherPrintType,
+} from '../../shared/print-settings.js';
 import {
   getVisualElementTypography,
   normalizeDocumentVisualElements,
@@ -29,16 +45,19 @@ import {
 import { DocumentPrintLabelKey, getDocumentLabel } from '../../shared/print-translations.js';
 import { formatMoney, normalizeCurrencyCode } from '../../shared/currency.js';
 import { formatDateTimeInTimezone, getEffectiveTimeZone } from '../../shared/timezone.js';
+import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../../shared/payment-classification.js';
 import {
   DocumentExportBrandingImages,
   ExportableDocumentPayload,
   FormattedBankDetailsBlock,
   PrintableBankDetailsData,
+  VoucherExportablePayload,
   buildExportFileName,
   formatBankDetailsBlock,
   formatCompanyAddressLines,
   formatCopyLabelText,
   generateDocxBuffer,
+  generateVoucherDocxBuffer,
   resolveBankDetailsLayoutGeometry,
   resolveCompanyContactParts,
   resolveCompanyTaxId,
@@ -49,6 +68,9 @@ import {
 } from '../../shared/export/docx-builder.js';
 import {
   adjustPostTableBlocksForFallbackReceipt,
+  buildDocumentStatusBanner,
+  buildUnifiedExportFileName,
+  buildVoidInvoiceNotice,
   buildVoidReceiptNotice,
   formatPaymentMethodLabel,
   hasFrozenHistoricalSnapshot,
@@ -58,6 +80,7 @@ import {
   isFullyPaidInvoice,
   normalizeExactDecimalBalanceString,
   PostTableVisualBlockInput,
+  resolveCompanyLogoUrl,
   resolveDocumentTableColumns,
   resolveDocumentVisualGeometry,
   resolveIndependentColumnRowYMm,
@@ -66,6 +89,7 @@ import {
   resolveReceiptDisplayDecimals,
   resolveTableColumnDataText,
   resolveVisualReceiptBodyGeometry,
+  UnifiedExportableDocumentPayload,
 } from '../../shared/export/document-branding.js';
 import { DocumentBrandingSnapshot } from '../../shared/types.js';
 import { BrandingAssetService } from './branding-asset.service.js';
@@ -74,6 +98,7 @@ import { CompanyBankAccountService } from './company-bank-account.service.js';
 import { PermissionService } from './permission.service.js';
 import { AuditService } from './audit.service.js';
 import { Decimal } from '../accounting/decimal-math.js';
+import { EncryptionService } from '../security/encryption.service.js';
 import { prisma } from '../db/client.js';
 
 type PersistedDecimalValue = Decimal | string | number | { toString(): string };
@@ -88,6 +113,95 @@ function createIncompleteQuotationExportError(): Error {
   const err = new Error('Persisted quotation record is incomplete and cannot be exported.');
   (err as { statusCode?: number }).statusCode = 500;
   return err;
+}
+
+function createIncompleteInvoiceExportError(): Error {
+  const err = new Error('Persisted invoice record is incomplete and cannot be exported.');
+  (err as { statusCode?: number }).statusCode = 500;
+  return err;
+}
+
+function formatRequiredPersistedInvoiceDecimal(
+  value: PersistedDecimalValue | null | undefined
+): string {
+  if (value === null || value === undefined) {
+    throw createIncompleteInvoiceExportError();
+  }
+  const raw =
+    typeof value === 'string'
+      ? value.trim()
+      : typeof value === 'number'
+      ? Number.isFinite(value)
+        ? String(value)
+        : ''
+      : value instanceof Decimal
+      ? value.toString()
+      : typeof value.toString === 'function'
+      ? value.toString().trim()
+      : '';
+  if (!raw) {
+    throw createIncompleteInvoiceExportError();
+  }
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(raw);
+  } catch {
+    throw createIncompleteInvoiceExportError();
+  }
+  if (!parsed.isFinite()) {
+    throw createIncompleteInvoiceExportError();
+  }
+  return parsed.toFixed(4);
+}
+
+interface PersistedInvoiceLineRecord {
+  id: string;
+  lineNumber: number;
+  itemDescription: string;
+  quantity: PersistedDecimalValue;
+  unitPrice: PersistedDecimalValue;
+  discountAmount: PersistedDecimalValue;
+  taxRate: PersistedDecimalValue;
+  taxAmount: PersistedDecimalValue;
+  lineTotal: PersistedDecimalValue;
+  revenueLedgerId?: string | null;
+}
+
+interface PersistedInvoiceRecord {
+  id: string;
+  companyId: string;
+  invoiceNumber?: string | null;
+  quotationId?: string | null;
+  customerId?: string | null;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  customerPhone?: string | null;
+  customerAddress?: string | null;
+  customerTaxId?: string | null;
+  invoiceDate?: Date | string | null;
+  dueDate?: Date | string | null;
+  status: string;
+  currency?: string | null;
+  subtotal?: PersistedDecimalValue | null;
+  discountTotal?: PersistedDecimalValue | null;
+  taxTotal?: PersistedDecimalValue | null;
+  total?: PersistedDecimalValue | null;
+  amountPaid?: PersistedDecimalValue | null;
+  balanceDue?: PersistedDecimalValue | null;
+  notes?: string | null;
+  terms?: string | null;
+  documentTitle?: string | null;
+  journalEntryId?: string | null;
+  issuedAt?: Date | string | null;
+  voidedAt?: Date | string | null;
+  voidReason?: string | null;
+  createdAt?: Date | string | null;
+  createdByUser?: { fullName?: string | null } | null;
+  issuedByUser?: { fullName?: string | null } | null;
+  voidedByUser?: { fullName?: string | null } | null;
+  journalEntry?: { voucherNumber?: string | null } | null;
+  customer?: { taxId?: string | null } | null;
+  lines?: PersistedInvoiceLineRecord[];
 }
 
 function formatRequiredPersistedQuotationDecimal(
@@ -243,7 +357,7 @@ interface PersistedReceiptRecord {
 }
 
 export interface ExportDocumentRequest {
-  document: ExportableDocumentPayload;
+  document: UnifiedExportableDocumentPayload;
   layoutOverride?: DocumentPrintLayoutConfig;
   isDraftPreview?: boolean;
   isDesignerSample?: boolean;
@@ -268,29 +382,42 @@ function formatLabelText(key: DocumentPrintLabelKey, language: DocumentPrintLayo
   return entry.secondary ? `${entry.primary} / ${entry.secondary}` : entry.primary;
 }
 
-function resolveSafeLocalImagePath(url?: string | null): string | null {
+export function resolveSafeLocalImagePath(url?: string | null): string | null {
   if (!url) return null;
   const trimmed = url.trim();
   if (!trimmed) return null;
+  if (trimmed.includes('\0') || trimmed.includes('\\')) {
+    return null;
+  }
   if (trimmed.startsWith('data:image/')) {
     return null;
   }
   if (/^https?:\/\//i.test(trimmed)) {
     return null;
   }
-  // Only allow safe local assets within workspace /public or /uploads
+  // Strictly allow local assets confined inside workspace /public
   const cleaned = trimmed.replace(/^\/+/, '');
-  if (cleaned.includes('..')) return null;
-  const candidates = [
-    path.resolve(process.cwd(), 'public', cleaned),
-    path.resolve(process.cwd(), cleaned),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
-    }
+  if (!cleaned || cleaned.includes('..')) return null;
+
+  const publicRoot = path.resolve(process.cwd(), 'public');
+  const candidate = path.resolve(publicRoot, cleaned);
+  if (!candidate.startsWith(publicRoot + path.sep)) {
+    return null;
   }
-  return null;
+
+  try {
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+      return null;
+    }
+    const realPublicRoot = fs.realpathSync(publicRoot);
+    const realCandidate = fs.realpathSync(candidate);
+    if (!realCandidate.startsWith(realPublicRoot + path.sep)) {
+      return null;
+    }
+    return realCandidate;
+  } catch {
+    return null;
+  }
 }
 
 function isSupportedPdfImageBuffer(buf?: Buffer | null): buf is Buffer {
@@ -306,10 +433,18 @@ export class DocumentExportService {
    */
   private static async assertCanExportDocument(
     actor: AuthUser,
-    docType: DocumentPrintType
+    docType: AllDocumentPrintType
   ): Promise<void> {
     const moduleName =
-      docType === 'QUOTATION' ? 'QUOTATION' : docType === 'INVOICE' ? 'INVOICE' : 'RECEIPT';
+      docType === 'QUOTATION'
+        ? 'QUOTATION'
+        : docType === 'INVOICE'
+        ? 'INVOICE'
+        : docType === 'RECEIPT'
+        ? 'RECEIPT'
+        : docType === 'PAYMENT_VOUCHER'
+        ? 'PAYMENT_VOUCHER'
+        : 'ACCOUNTING';
 
     const allowed = await PermissionService.hasPermission(
       actor.companyId,
@@ -710,10 +845,138 @@ export class DocumentExportService {
   }
 
   /**
+   * Builds a strictly server-authoritative InvoiceItem exclusively from a persisted
+   * Prisma Invoice record (ignores all untrusted client-supplied financial totals, line items,
+   * customer details, dates, void metadata, and status).
+   */
+  private static hydrateAuthoritativeInvoice(
+    record: PersistedInvoiceRecord
+  ): InvoiceItem {
+    const invoiceDateStr =
+      record.invoiceDate instanceof Date
+        ? Number.isNaN(record.invoiceDate.getTime())
+          ? ''
+          : record.invoiceDate.toISOString().split('T')[0]
+        : typeof record.invoiceDate === 'string' && record.invoiceDate.trim()
+        ? record.invoiceDate.trim().split('T')[0]
+        : '';
+
+    const dueDateStr =
+      record.dueDate instanceof Date
+        ? Number.isNaN(record.dueDate.getTime())
+          ? ''
+          : record.dueDate.toISOString().split('T')[0]
+        : typeof record.dueDate === 'string' && record.dueDate.trim()
+        ? record.dueDate.trim().split('T')[0]
+        : '';
+
+    const customerName =
+      typeof record.customerName === 'string' ? record.customerName.trim() : '';
+
+    if (
+      !record.id ||
+      !record.companyId ||
+      !record.invoiceNumber ||
+      !customerName ||
+      !invoiceDateStr ||
+      !dueDateStr ||
+      !record.status ||
+      !record.currency ||
+      !Array.isArray(record.lines)
+    ) {
+      throw createIncompleteInvoiceExportError();
+    }
+
+    const subtotal = formatRequiredPersistedInvoiceDecimal(record.subtotal);
+    const discountTotal = formatRequiredPersistedInvoiceDecimal(record.discountTotal);
+    const taxTotal = formatRequiredPersistedInvoiceDecimal(record.taxTotal);
+    const total = formatRequiredPersistedInvoiceDecimal(record.total);
+    const amountPaid = formatRequiredPersistedInvoiceDecimal(record.amountPaid ?? '0');
+    const exactBalanceDue = normalizeExactDecimalBalanceString(record.balanceDue);
+    const balanceDue =
+      exactBalanceDue !== null
+        ? exactBalanceDue
+        : formatRequiredPersistedInvoiceDecimal(record.balanceDue);
+
+    const formatOptionalIso = (val?: Date | string | null): string | null => {
+      if (val instanceof Date) {
+        return Number.isNaN(val.getTime()) ? null : val.toISOString();
+      }
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+      return null;
+    };
+
+    const lines = record.lines.map((l) => {
+      const desc = typeof l.itemDescription === 'string' ? l.itemDescription.trim() : '';
+      if (!l.id || !desc || typeof l.lineNumber !== 'number') {
+        throw createIncompleteInvoiceExportError();
+      }
+      return {
+        id: l.id,
+        lineNumber: l.lineNumber,
+        itemDescription: desc,
+        quantity: formatRequiredPersistedInvoiceDecimal(l.quantity),
+        unitPrice: formatRequiredPersistedInvoiceDecimal(l.unitPrice),
+        discountAmount: formatRequiredPersistedInvoiceDecimal(l.discountAmount),
+        taxRate: formatRequiredPersistedInvoiceDecimal(l.taxRate),
+        taxAmount: formatRequiredPersistedInvoiceDecimal(l.taxAmount),
+        lineTotal: formatRequiredPersistedInvoiceDecimal(l.lineTotal),
+        revenueLedgerId: l.revenueLedgerId ?? null,
+      };
+    });
+
+    const persistedTaxId =
+      typeof record.customerTaxId === 'string' && record.customerTaxId.trim()
+        ? record.customerTaxId.trim()
+        : typeof record.customer?.taxId === 'string' && record.customer.taxId.trim()
+        ? record.customer.taxId.trim()
+        : null;
+
+    return {
+      id: record.id,
+      companyId: record.companyId,
+      invoiceNumber: record.invoiceNumber,
+      quotationId: record.quotationId ?? null,
+      customerId: record.customerId ?? null,
+      customerName,
+      customerEmail: record.customerEmail ?? null,
+      customerPhone: record.customerPhone ?? null,
+      customerAddress: record.customerAddress ?? null,
+      customerTaxId: persistedTaxId,
+      invoiceDate: invoiceDateStr,
+      dueDate: dueDateStr,
+      status: record.status as InvoiceStatus,
+      currency: record.currency.trim().toUpperCase(),
+      subtotal,
+      discountTotal,
+      taxTotal,
+      total,
+      amountPaid,
+      balanceDue,
+      notes: record.notes ?? null,
+      terms: record.terms ?? null,
+      documentTitle: record.documentTitle ?? null,
+      journalEntryId: record.journalEntryId ?? null,
+      journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
+      issuedAt: formatOptionalIso(record.issuedAt),
+      issuedByUserName: record.issuedByUser?.fullName ?? null,
+      voidedAt: formatOptionalIso(record.voidedAt),
+      voidedByUserName: record.voidedByUser?.fullName ?? null,
+      voidReason: record.voidReason ?? null,
+      createdByUserName: record.createdByUser?.fullName ?? null,
+      createdAt: formatOptionalIso(record.createdAt) || '',
+      lines,
+    };
+  }
+
+  /**
    * Resolves authoritative document existence, tenant ownership, status, invoice balanceDue,
    * full persisted CustomerReceipt payload (for RECEIPT), full persisted Quotation payload
-   * (for QUOTATION, excluding soft-deleted quotations), and historical branding snapshot
-   * strictly from server-side records scoped to `actor.companyId`.
+   * (for QUOTATION, excluding soft-deleted quotations), full persisted Invoice payload
+   * (for INVOICE), and historical branding snapshot strictly from server-side records scoped
+   * to `actor.companyId`.
    */
   private static async resolveAuthoritativeDocumentState(
     actor: AuthUser,
@@ -727,6 +990,7 @@ export class DocumentExportService {
     authoritativeBalanceDue?: string | null;
     authoritativeReceiptData?: CustomerReceiptItem;
     authoritativeQuotationData?: QuotationItem;
+    authoritativeInvoiceData?: InvoiceItem;
     snapshot: DocumentBrandingSnapshot | null;
   }> {
     const rawData = docPayload.data as {
@@ -823,6 +1087,7 @@ export class DocumentExportService {
     let authoritativeBalanceDue: string | null | undefined = undefined;
     let authoritativeReceiptData: CustomerReceiptItem | undefined = undefined;
     let authoritativeQuotationData: QuotationItem | undefined = undefined;
+    let authoritativeInvoiceData: InvoiceItem | undefined = undefined;
     // Persisted documents with non-DRAFT status must never gain draft-preview privileges.
     let effectiveIsDraftPreview = Boolean(isDraftPreview) && authoritativeStatus === 'DRAFT';
 
@@ -914,16 +1179,52 @@ export class DocumentExportService {
       const findUniqueFn = modelDelegate?.findUnique;
       const isMocked = typeof (findUniqueFn as { mock?: unknown })?.mock === 'object';
 
+      if (!isTestEnv && typeof findUniqueFn !== 'function') {
+        const err = new Error('Invoice data store is unavailable.');
+        (err as { statusCode?: number }).statusCode = 500;
+        throw err;
+      }
+
       if (typeof findUniqueFn === 'function' && (!isTestEnv || isMocked)) {
-        const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<{
-          id: string;
-          companyId: string;
-          status: string;
-          balanceDue?: unknown;
-        } | null>)({
+        const dbRecord = (await (findUniqueFn as (args: unknown) => Promise<PersistedInvoiceRecord | null>)({
           where: { id: docId },
-          select: { id: true, companyId: true, status: true, balanceDue: true },
-        })) as { id: string; companyId: string; status: string; balanceDue?: unknown } | null;
+          select: {
+            id: true,
+            companyId: true,
+            invoiceNumber: true,
+            quotationId: true,
+            customerId: true,
+            customerName: true,
+            customerEmail: true,
+            customerPhone: true,
+            customerAddress: true,
+            customerTaxId: true,
+            invoiceDate: true,
+            dueDate: true,
+            status: true,
+            currency: true,
+            subtotal: true,
+            discountTotal: true,
+            taxTotal: true,
+            total: true,
+            amountPaid: true,
+            balanceDue: true,
+            notes: true,
+            terms: true,
+            documentTitle: true,
+            journalEntryId: true,
+            issuedAt: true,
+            voidedAt: true,
+            voidReason: true,
+            createdAt: true,
+            createdByUser: { select: { fullName: true } },
+            issuedByUser: { select: { fullName: true } },
+            voidedByUser: { select: { fullName: true } },
+            journalEntry: { select: { voucherNumber: true } },
+            customer: { select: { taxId: true } },
+            lines: { orderBy: { lineNumber: 'asc' } },
+          },
+        })) as PersistedInvoiceRecord | null;
 
         if (dbRecord === null || (!isTestEnv && !dbRecord)) {
           const err = new Error(`${docPayload.type} document not found.`);
@@ -937,18 +1238,31 @@ export class DocumentExportService {
             throw err;
           }
 
-          authoritativeStatus = dbRecord.status;
-          // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
-          effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+          const hasFullInvoicePayload =
+            typeof dbRecord.invoiceNumber === 'string' && Array.isArray(dbRecord.lines);
 
-          // M1 + M3-A: Always overwrite persisted invoice balanceDue with exact authoritative DB
-          // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
-          // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
-          // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
-          authoritativeBalanceDue =
-            dbRecord.balanceDue !== undefined
-              ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
-              : null;
+          if (hasFullInvoicePayload || !isMocked) {
+            authoritativeInvoiceData = this.hydrateAuthoritativeInvoice(dbRecord);
+            authoritativeStatus = authoritativeInvoiceData.status;
+            effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+            authoritativeBalanceDue =
+              dbRecord.balanceDue !== undefined
+                ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
+                : null;
+          } else {
+            authoritativeStatus = dbRecord.status;
+            // Only a genuinely DRAFT document in the DB may be exported as a draft preview.
+            effectiveIsDraftPreview = isDraftPreview === true && authoritativeStatus === 'DRAFT';
+
+            // M1 + M3-A: Always overwrite persisted invoice balanceDue with exact authoritative DB
+            // Decimal precision in ALL environments (including VITEST). Never round via `.toFixed(4)`
+            // and never fall back to untrusted client-supplied balanceDue when DB omits balanceDue
+            // (incomplete/missing DB balance normalizes to explicit unknown `null`, never `"0"`).
+            authoritativeBalanceDue =
+              dbRecord.balanceDue !== undefined
+                ? normalizeExactDecimalBalanceString(dbRecord.balanceDue)
+                : null;
+          }
         }
       }
     }
@@ -1030,12 +1344,14 @@ export class DocumentExportService {
       authoritativeBalanceDue,
       authoritativeReceiptData,
       authoritativeQuotationData,
+      authoritativeInvoiceData,
       snapshot: serverSnapshot,
     };
   }
 
   /**
-   * Exports a Quotation, Invoice, or Receipt as PDF or Word (.docx) without altering accounting state.
+   * Exports any of the six unified document types (Quotation, Invoice, Receipt, Payment Voucher,
+   * Contra Voucher, or Journal Voucher) as PDF or Word (.docx) without altering accounting state.
    */
   static async exportDocument(
     actor: AuthUser,
@@ -1049,12 +1365,18 @@ export class DocumentExportService {
       throw err;
     }
 
+    if (isVoucherPrintType(request.document.type)) {
+      return this.exportVoucherDocument(actor, request, format, correlationId);
+    }
+
     if (
       request.document.type !== 'INVOICE' &&
       request.document.type !== 'QUOTATION' &&
       request.document.type !== 'RECEIPT'
     ) {
-      const err = new Error('Invalid document type. Expected INVOICE, QUOTATION, or RECEIPT.');
+      const err = new Error(
+        'Invalid document type. Expected INVOICE, QUOTATION, RECEIPT, PAYMENT_VOUCHER, CONTRA, or JOURNAL.'
+      );
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
@@ -1068,7 +1390,7 @@ export class DocumentExportService {
       throw err;
     }
 
-    const docPayload = request.document;
+    const docPayload: ExportableDocumentPayload = request.document;
 
     const {
       normalizedDocId,
@@ -1077,6 +1399,7 @@ export class DocumentExportService {
       authoritativeBalanceDue,
       authoritativeReceiptData,
       authoritativeQuotationData,
+      authoritativeInvoiceData,
       snapshot,
     } = await this.resolveAuthoritativeDocumentState(
       actor,
@@ -1270,10 +1593,8 @@ export class DocumentExportService {
     };
 
     // Strip any untrusted client brandingSnapshot and attach ONLY server-authoritative data:
-    // - For persisted RECEIPT and QUOTATION exports, rebuild the payload strictly from the persisted
-    //   Prisma record, ignoring all untrusted client-supplied financial, line, and identity fields.
-    // - For INVOICE exports, preserve existing behavior with server-authoritative id, status,
-    //   exact Decimal balanceDue, and snapshot.
+    // - For persisted RECEIPT, QUOTATION, and INVOICE exports, rebuild the payload strictly from
+    //   the persisted Prisma record, ignoring all untrusted client-supplied financial, line, and identity fields.
     const sanitizedDocPayload: ExportableDocumentPayload =
       docPayload.type === 'RECEIPT' && resolvedReceiptData
         ? {
@@ -1288,6 +1609,17 @@ export class DocumentExportService {
             type: 'QUOTATION',
             data: {
               ...authoritativeQuotationData,
+              brandingSnapshot: snapshot ?? undefined,
+            },
+          }
+        : docPayload.type === 'INVOICE' && authoritativeInvoiceData
+        ? {
+            type: 'INVOICE',
+            data: {
+              ...authoritativeInvoiceData,
+              ...(authoritativeBalanceDue !== undefined
+                ? { balanceDue: authoritativeBalanceDue }
+                : {}),
               brandingSnapshot: snapshot ?? undefined,
             },
           }
@@ -1639,6 +1971,8 @@ export class DocumentExportService {
     );
 
     const voidReceiptNotice = buildVoidReceiptNotice(docPayload, timezone);
+    const voidInvoiceNotice = buildVoidInvoiceNotice(docPayload, timezone);
+    const activeVoidNotice = voidReceiptNotice || voidInvoiceNotice;
 
     const fmt = (amount: string | number | null | undefined) =>
       formatMoney(amount, documentCurrency, {
@@ -1789,18 +2123,18 @@ export class DocumentExportService {
 
     const effectiveDraftPreview = isEffectiveDraftPreview(docPayload, isDraftPreview);
 
-    // Optional top header bar (or explicit ORIGINAL / DUPLICATE copy label / VOID RECEIPT notice)
-    if (layout.headerText || effectiveDraftPreview || voidReceiptNotice || resolvedCopyLabel) {
+    // Optional top header bar (or explicit ORIGINAL / DUPLICATE copy label / VOID notice)
+    if (layout.headerText || effectiveDraftPreview || activeVoidNotice || resolvedCopyLabel) {
       const topParts = [
         layout.headerText || null,
         effectiveDraftPreview ? 'DRAFT PREVIEW' : null,
-        voidReceiptNotice ? 'VOID RECEIPT' : null,
+        voidReceiptNotice ? 'VOID RECEIPT' : voidInvoiceNotice ? 'VOID INVOICE' : null,
         resolvedCopyLabel ||
-          (layout.headerText || effectiveDraftPreview || voidReceiptNotice
+          (layout.headerText || effectiveDraftPreview || activeVoidNotice
             ? getDocumentLabel('originalForRecipient', layout.language).primary
             : null),
       ].filter(Boolean);
-      const topStripColor = voidReceiptNotice ? '#b91c1c' : '#64748b';
+      const topStripColor = activeVoidNotice ? '#b91c1c' : '#64748b';
       if (useVisual) {
         // Render in the top margin strip so Page-1 Designer yMm coordinates are never distorted
         const stripY = Math.max(4, margins.top - 12);
@@ -1809,7 +2143,7 @@ export class DocumentExportService {
         writeMixedText(topParts.join('  |  '), contentLeft, stripY, {
           width: contentWidth,
           fontSize: 7.5,
-          bold: Boolean(voidReceiptNotice),
+          bold: Boolean(activeVoidNotice),
           color: topStripColor,
         });
         doc.page.margins.top = savedTop;
@@ -1817,14 +2151,14 @@ export class DocumentExportService {
         cursorY = writeMixedText(topParts.join('  |  '), contentLeft, cursorY, {
           width: contentWidth,
           fontSize: 7.5,
-          bold: Boolean(voidReceiptNotice),
+          bold: Boolean(activeVoidNotice),
           color: topStripColor,
         });
         cursorY += 3;
         doc
           .moveTo(contentLeft, cursorY)
           .lineTo(contentRight, cursorY)
-          .strokeColor(voidReceiptNotice ? '#fca5a5' : '#cbd5e1')
+          .strokeColor(activeVoidNotice ? '#fca5a5' : '#cbd5e1')
           .lineWidth(0.5)
           .stroke();
         cursorY += 6;
@@ -2213,7 +2547,7 @@ export class DocumentExportService {
       {
         label: formatLabelText('status', layout.language),
         value: docPayload.data.status,
-        valueColor: voidReceiptNotice ? '#b91c1c' : undefined,
+        valueColor: activeVoidNotice ? '#b91c1c' : undefined,
       }
     );
 
@@ -2415,6 +2749,58 @@ export class DocumentExportService {
         tableColValues.minRowHeightMm > 0 ? tableColValues.minRowHeightMm * MM_TO_PT : 0;
 
       doc.y = cursorY;
+
+      // Prominent VOID INVOICE banner above line items when invoice status is VOID
+      if (voidInvoiceNotice) {
+        const bannerPadX = 10;
+        const bannerPadY = 7;
+        const innerBannerW = Math.max(40, tableW - bannerPadX * 2);
+        const titleH = measureMixedHeight(voidInvoiceNotice.bannerTitle, innerBannerW, 10.5, true);
+        const subH = measureMixedHeight(voidInvoiceNotice.subtitle, innerBannerW, 8, false);
+        const detailLines = voidInvoiceNotice.details.map((d) => `${d.label}: ${d.value}`);
+        let detailsH = 0;
+        for (const dl of detailLines) {
+          detailsH += measureMixedHeight(dl, innerBannerW, 8, false) + 2;
+        }
+        const bannerH =
+          bannerPadY * 2 + titleH + 3 + subH + (detailsH > 0 ? 4 + detailsH : 0);
+
+        if (cursorY + bannerH > bottomLimit) {
+          cursorY = startContinuationPage();
+        }
+
+        doc
+          .roundedRect(tableX, cursorY, tableW, bannerH, 4)
+          .fillAndStroke('#fef2f2', '#dc2626');
+
+        let by = cursorY + bannerPadY;
+        by = writeMixedText(voidInvoiceNotice.bannerTitle, tableX + bannerPadX, by, {
+          width: innerBannerW,
+          fontSize: 10.5,
+          bold: true,
+          color: '#991b1b',
+        });
+        by += 2;
+        by = writeMixedText(voidInvoiceNotice.subtitle, tableX + bannerPadX, by, {
+          width: innerBannerW,
+          fontSize: 8,
+          color: '#7f1d1d',
+        });
+        if (detailLines.length > 0) {
+          by += 3;
+          for (const dl of detailLines) {
+            by = writeMixedText(dl, tableX + bannerPadX, by, {
+              width: innerBannerW,
+              fontSize: 8,
+              color: '#7f1d1d',
+            });
+            by += 1.5;
+          }
+        }
+        cursorY += bannerH + 8;
+        doc.y = cursorY;
+      }
+
       cursorY = drawTableHeader(cursorY);
 
       let page1FirstRowYPt: number | null = null;
@@ -3865,6 +4251,1605 @@ export class DocumentExportService {
 
         doc.page.margins.bottom = savedBottomMargin;
       }
+    }
+
+    doc.end();
+    return completionPromise;
+  }
+
+  /**
+   * Safely masks a persisted bank account number for Payment Voucher export (never returns plaintext).
+   */
+  private static safeMaskBankAccountNumber(rawAccountNumber?: string | null): string | null {
+    if (!rawAccountNumber) return null;
+    try {
+      const plain = EncryptionService.decrypt(rawAccountNumber);
+      return EncryptionService.maskAccountNumber(plain);
+    } catch {
+      return EncryptionService.maskAccountNumber(rawAccountNumber);
+    }
+  }
+
+  /**
+   * Classifies a Contra ledger as CASH / BANK / OTHER_ASSET for display direction labels.
+   */
+  private static classifyContraDisplayAccount(
+    ledgerName: string,
+    groupName?: string | null,
+    isMappedBank?: boolean
+  ): 'CASH' | 'BANK' | 'OTHER_ASSET' {
+    if (isMappedBank) return 'BANK';
+    const text = `${ledgerName} ${groupName || ''}`.toLowerCase();
+    if (/\b(cash|vault|till|drawer|petty)\b/i.test(text)) return 'CASH';
+    if (/\b(bank|checking|savings|current account|overdraft)\b/i.test(text)) return 'BANK';
+    return 'OTHER_ASSET';
+  }
+
+  private static resolveContraTransferType(
+    sourceType: 'CASH' | 'BANK' | 'OTHER_ASSET',
+    destType: 'CASH' | 'BANK' | 'OTHER_ASSET'
+  ): ContraTransferType {
+    if (sourceType === 'CASH' && destType === 'BANK') return 'CASH_TO_BANK';
+    if (sourceType === 'BANK' && destType === 'CASH') return 'BANK_TO_CASH';
+    if (sourceType === 'BANK' && destType === 'BANK') return 'BANK_TO_BANK';
+    return 'CASH_TO_CASH';
+  }
+
+  /**
+   * Formats a required persisted voucher decimal to 4 decimal places.
+   */
+  private static formatVoucherDecimal(value: PersistedDecimalValue | null | undefined, fallback = '0.0000'): string {
+    if (value === null || value === undefined) return fallback;
+    try {
+      const parsed = new Decimal(value.toString().trim());
+      return parsed.isFinite() ? parsed.toFixed(4) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  /**
+   * Hydrates a strictly server-authoritative PaymentVoucherItem from PostgreSQL.
+   */
+  private static async hydrateAuthoritativePaymentVoucher(
+    actor: AuthUser,
+    voucherId: string
+  ): Promise<PaymentVoucherItem> {
+    if (typeof prisma?.paymentVoucher?.findUnique !== 'function') {
+      const err = new Error('Payment voucher data store is unavailable.');
+      (err as { statusCode?: number }).statusCode = 500;
+      throw err;
+    }
+
+    const record = (await prisma.paymentVoucher.findUnique({
+      where: { id: voucherId },
+      include: {
+        paidToLedger: {
+          include: {
+            group: { select: { name: true, rootType: true } },
+            employee: { select: { id: true, companyId: true, ledgerId: true } },
+          },
+        },
+        advanceLedger: {
+          include: {
+            group: { select: { name: true, rootType: true } },
+          },
+        },
+        bankAccount: {
+          select: {
+            id: true,
+            bankName: true,
+            accountHolderName: true,
+            accountNumber: true,
+            currency: true,
+            isActive: true,
+            ledgerId: true,
+          },
+        },
+        paymentFromLedger: {
+          select: { id: true, code: true, name: true, isActive: true },
+        },
+        journalEntry: {
+          select: { id: true, voucherNumber: true, status: true },
+        },
+        reversalJournalEntry: {
+          select: { id: true, voucherNumber: true, status: true },
+        },
+        createdByUser: { select: { fullName: true } },
+        approvedByUser: { select: { fullName: true } },
+        postedByUser: { select: { fullName: true } },
+        reversedByUser: { select: { fullName: true } },
+      },
+    })) as any;
+
+    if (!record) {
+      const err = new Error('PAYMENT_VOUCHER document not found.');
+      (err as { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+
+    if (record.companyId !== actor.companyId) {
+      const err = new Error('Access denied: Document belongs to another company.');
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
+    const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
+    const classification = (record.paidToLedger?.paymentClassification ?? null) as
+      | PaymentLedgerClassification
+      | null;
+    const linkedEmployee = record.paidToLedger?.employee ?? null;
+    const ownerEmployeeId =
+      linkedEmployee &&
+      (!record.paidToLedger?.employeeId || record.paidToLedger.employeeId === linkedEmployee.id)
+        ? linkedEmployee.id
+        : record.paidToLedger?.employeeId ?? null;
+    const isContinuousEmployeeLedger =
+      record.category === 'SALARY_EMPLOYEE' &&
+      rootType === 'LIABILITY' &&
+      classification === 'EMPLOYEE_PAYABLE' &&
+      Boolean(linkedEmployee && linkedEmployee.ledgerId === record.paidToLedgerId);
+
+    const toDateStr = (val: unknown): string =>
+      val instanceof Date
+        ? val.toISOString().split('T')[0]
+        : typeof val === 'string'
+        ? val.slice(0, 10)
+        : '';
+    const toIsoOrNull = (val: unknown): string | null =>
+      val instanceof Date
+        ? val.toISOString()
+        : typeof val === 'string' && val.trim()
+        ? val.trim()
+        : null;
+
+    return {
+      id: record.id,
+      companyId: record.companyId,
+      voucherNumber: record.voucherNumber,
+      voucherDate: toDateStr(record.voucherDate),
+      category: record.category as PaymentVoucherCategory,
+      paidToLedgerId: record.paidToLedgerId,
+      paidToLedgerCode: record.paidToLedger?.code ?? null,
+      paidToLedgerName: record.paidToLedger?.name || '',
+      paidToLedgerRootType: rootType,
+      paidToLedgerClassification: classification,
+      paidToLedgerEmployeeId: ownerEmployeeId,
+      isContinuousEmployeeLedger,
+      advanceLedgerId: record.advanceLedgerId ?? null,
+      advanceLedgerCode: record.advanceLedger?.code ?? null,
+      advanceLedgerName: record.advanceLedger?.name ?? null,
+      bankAccountId: record.bankAccountId,
+      bankAccountName: record.bankAccount?.bankName || '',
+      bankAccountMaskedNumber: this.safeMaskBankAccountNumber(record.bankAccount?.accountNumber),
+      paymentFromLedgerId: record.paymentFromLedgerId,
+      paymentFromLedgerCode: record.paymentFromLedger?.code ?? null,
+      paymentFromLedgerName: record.paymentFromLedger?.name || '',
+      currency: record.currency || 'INR',
+      amount: this.formatVoucherDecimal(record.amount),
+      supportsOutstandingBalance:
+        record.outstandingBalanceSnapshot !== null &&
+        record.outstandingBalanceSnapshot !== undefined,
+      outstandingBalanceSnapshot:
+        record.outstandingBalanceSnapshot !== null &&
+        record.outstandingBalanceSnapshot !== undefined
+          ? this.formatVoucherDecimal(record.outstandingBalanceSnapshot)
+          : null,
+      settlementAmount:
+        record.settlementAmount !== null && record.settlementAmount !== undefined
+          ? this.formatVoucherDecimal(record.settlementAmount)
+          : null,
+      excessAdvanceAmount:
+        record.excessAdvanceAmount !== null && record.excessAdvanceAmount !== undefined
+          ? this.formatVoucherDecimal(record.excessAdvanceAmount)
+          : null,
+      paymentMethod: record.paymentMethod as PaymentMethod,
+      referenceNumber: record.referenceNumber ?? null,
+      narration: record.narration || '',
+      status: record.status as PaymentVoucherStatus,
+      idempotencyKey: record.idempotencyKey ?? null,
+      fiscalPeriodId: record.fiscalPeriodId ?? null,
+      journalEntryId: record.journalEntryId ?? null,
+      journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
+      reversalJournalEntryId: record.reversalJournalEntryId ?? null,
+      reversalJournalVoucherNumber: record.reversalJournalEntry?.voucherNumber ?? null,
+      createdByUserId: record.createdByUserId || '',
+      createdByUserName: record.createdByUser?.fullName ?? null,
+      approvedByUserId: record.approvedByUserId ?? null,
+      approvedByUserName: record.approvedByUser?.fullName ?? null,
+      approvedAt: toIsoOrNull(record.approvedAt),
+      postedByUserId: record.postedByUserId ?? null,
+      postedByUserName: record.postedByUser?.fullName ?? null,
+      postedAt: toIsoOrNull(record.postedAt),
+      reversedByUserId: record.reversedByUserId ?? null,
+      reversedByUserName: record.reversedByUser?.fullName ?? null,
+      reversedAt: toIsoOrNull(record.reversedAt),
+      reversalReason: record.reversalReason ?? null,
+      createdAt: toIsoOrNull(record.createdAt) || '',
+      updatedAt: toIsoOrNull(record.updatedAt) || '',
+    };
+  }
+
+  /**
+   * Hydrates a strictly server-authoritative ContraEntryItem or JournalEntryItem from PostgreSQL.
+   */
+  private static async hydrateAuthoritativeJournalOrContra(
+    actor: AuthUser,
+    docType: 'CONTRA' | 'JOURNAL',
+    journalId: string
+  ): Promise<
+    | { type: 'CONTRA'; data: ContraEntryItem }
+    | { type: 'JOURNAL'; data: JournalEntryItem }
+  > {
+    if (typeof prisma?.journalEntry?.findUnique !== 'function') {
+      const err = new Error('Accounting voucher data store is unavailable.');
+      (err as { statusCode?: number }).statusCode = 500;
+      throw err;
+    }
+
+    const record = (await prisma.journalEntry.findUnique({
+      where: { id: journalId },
+      include: {
+        createdByUser: { select: { fullName: true } },
+        postedByUser: { select: { fullName: true } },
+        reversedByUser: { select: { fullName: true } },
+        lines: {
+          orderBy: { lineNumber: 'asc' },
+          include: {
+            ledger: {
+              select: {
+                code: true,
+                name: true,
+                group: { select: { name: true } },
+              },
+            },
+          },
+        },
+      },
+    })) as any;
+
+    if (!record) {
+      const err = new Error(`${docType} document not found.`);
+      (err as { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+
+    if (record.companyId !== actor.companyId) {
+      const err = new Error('Access denied: Document belongs to another company.');
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
+    if (docType === 'CONTRA' && !String(record.voucherNumber || '').startsWith('CV-')) {
+      const err = new Error('Requested accounting entry is not a Contra Voucher.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    let reversalOfVoucherNumber: string | null = null;
+    if (record.reversalOfId) {
+      const orig = (await prisma.journalEntry.findUnique({
+        where: { id: record.reversalOfId },
+        select: { voucherNumber: true, companyId: true },
+      })) as { voucherNumber?: string | null; companyId?: string } | null;
+      if (orig && (!orig.companyId || orig.companyId === actor.companyId)) {
+        reversalOfVoucherNumber = orig.voucherNumber ?? null;
+      }
+    }
+
+    let reversedByVoucherNumber: string | null = null;
+    if (typeof prisma.journalEntry.findFirst === 'function') {
+      const rev = (await prisma.journalEntry.findFirst({
+        where: { companyId: actor.companyId, reversalOfId: record.id },
+        select: { voucherNumber: true },
+      })) as { voucherNumber?: string | null } | null;
+      reversedByVoucherNumber = rev?.voucherNumber ?? null;
+    }
+
+    const toDateStr = (val: unknown): string =>
+      val instanceof Date
+        ? val.toISOString().split('T')[0]
+        : typeof val === 'string'
+        ? val.slice(0, 10)
+        : '';
+    const toIsoOrNull = (val: unknown): string | null =>
+      val instanceof Date
+        ? val.toISOString()
+        : typeof val === 'string' && val.trim()
+        ? val.trim()
+        : null;
+
+    const lines = Array.isArray(record.lines)
+      ? record.lines.map((l: any, idx: number) => ({
+          id: l.id || `line-${idx + 1}`,
+          ledgerId: l.ledgerId,
+          ledgerCode: l.ledger?.code ?? null,
+          ledgerName: l.ledger?.name || '',
+          lineNumber: typeof l.lineNumber === 'number' ? l.lineNumber : idx + 1,
+          debit: this.formatVoucherDecimal(l.debit),
+          credit: this.formatVoucherDecimal(l.credit),
+          description: l.description ?? null,
+        }))
+      : [];
+
+    if (docType === 'CONTRA') {
+      const debitLine = (record.lines || []).find((l: any) => {
+        try {
+          return new Decimal(l.debit?.toString?.() ?? '0').gt(0);
+        } catch {
+          return false;
+        }
+      });
+      const creditLine = (record.lines || []).find((l: any) => {
+        try {
+          return new Decimal(l.credit?.toString?.() ?? '0').gt(0);
+        } catch {
+          return false;
+        }
+      });
+
+      const mappedBankLedgerIds = new Set<string>();
+      if (typeof prisma?.companyBankAccount?.findMany === 'function') {
+        const bankAccounts = await prisma.companyBankAccount.findMany({
+          where: { companyId: actor.companyId, isActive: true, ledgerId: { not: null } },
+          select: { ledgerId: true },
+        });
+        for (const b of bankAccounts || []) {
+          if (b?.ledgerId) mappedBankLedgerIds.add(b.ledgerId);
+        }
+      }
+
+      const sourceLedgerId = creditLine?.ledgerId || '';
+      const sourceLedgerName = creditLine?.ledger?.name || 'Unknown Source';
+      const destinationLedgerId = debitLine?.ledgerId || '';
+      const destinationLedgerName = debitLine?.ledger?.name || 'Unknown Destination';
+
+      const sourceType = this.classifyContraDisplayAccount(
+        sourceLedgerName,
+        creditLine?.ledger?.group?.name,
+        mappedBankLedgerIds.has(sourceLedgerId)
+      );
+      const destType = this.classifyContraDisplayAccount(
+        destinationLedgerName,
+        debitLine?.ledger?.group?.name,
+        mappedBankLedgerIds.has(destinationLedgerId)
+      );
+
+      const contraData: ContraEntryItem = {
+        id: record.id,
+        companyId: record.companyId,
+        voucherNumber: record.voucherNumber,
+        idempotencyKey: record.idempotencyKey ?? null,
+        entryDate: toDateStr(record.entryDate),
+        fiscalPeriodId: record.fiscalPeriodId ?? null,
+        contraType: this.resolveContraTransferType(sourceType, destType),
+        sourceLedgerId,
+        sourceLedgerName,
+        sourceLedgerCode: creditLine?.ledger?.code ?? null,
+        destinationLedgerId,
+        destinationLedgerName,
+        destinationLedgerCode: debitLine?.ledger?.code ?? null,
+        amount: debitLine
+          ? this.formatVoucherDecimal(debitLine.debit)
+          : this.formatVoucherDecimal(record.totalDebit),
+        reference: record.reference ?? null,
+        narration: record.narration || '',
+        status: record.status as JournalStatus,
+        totalDebit: this.formatVoucherDecimal(record.totalDebit),
+        totalCredit: this.formatVoucherDecimal(record.totalCredit),
+        postedAt: toIsoOrNull(record.postedAt),
+        postedByUserName: record.postedByUser?.fullName ?? null,
+        reversedAt: toIsoOrNull(record.reversedAt),
+        reversedByUserName: record.reversedByUser?.fullName ?? null,
+        reversalOfId: record.reversalOfId ?? null,
+        reversalOfVoucherNumber,
+        reversedByVoucherNumber,
+        createdByUserName: record.createdByUser?.fullName ?? null,
+        createdAt: toIsoOrNull(record.createdAt) || '',
+        lines,
+      };
+      return { type: 'CONTRA', data: contraData };
+    }
+
+    const journalData: JournalEntryItem = {
+      id: record.id,
+      companyId: record.companyId,
+      voucherNumber: record.voucherNumber,
+      idempotencyKey: record.idempotencyKey ?? null,
+      entryDate: toDateStr(record.entryDate),
+      fiscalPeriodId: record.fiscalPeriodId ?? null,
+      narration: record.narration || '',
+      reference: record.reference ?? null,
+      status: record.status as JournalStatus,
+      totalDebit: this.formatVoucherDecimal(record.totalDebit),
+      totalCredit: this.formatVoucherDecimal(record.totalCredit),
+      postedAt: toIsoOrNull(record.postedAt),
+      postedByUserName: record.postedByUser?.fullName ?? null,
+      reversedAt: toIsoOrNull(record.reversedAt),
+      reversedByUserName: record.reversedByUser?.fullName ?? null,
+      reversalOfId: record.reversalOfId ?? null,
+      reversalOfVoucherNumber,
+      reversedByVoucherNumber,
+      createdByUserName: record.createdByUser?.fullName ?? undefined,
+      createdAt: toIsoOrNull(record.createdAt) || '',
+      lines,
+    };
+    return { type: 'JOURNAL', data: journalData };
+  }
+
+  /**
+   * Exports a Payment Voucher, Contra Voucher, or Journal Voucher as PDF or DOCX.
+   *
+   * BR-3 Option B: Always uses live company branding (no historical branding snapshot lookup/capture).
+   * Persisted voucher exports are hydrated strictly from PostgreSQL, enforcing RBAC and tenant isolation.
+   */
+  private static async exportVoucherDocument(
+    actor: AuthUser,
+    request: ExportDocumentRequest,
+    format: 'pdf' | 'docx',
+    correlationId?: string
+  ): Promise<ExportDocumentResult> {
+    const docPayload = request.document as VoucherExportablePayload;
+    const docType: VoucherPrintType = docPayload.type;
+    const rawData = docPayload.data as { id?: unknown };
+
+    const isDesignerSample = this.validateOptionalStrictBoolean(
+      request.isDesignerSample,
+      'isDesignerSample'
+    );
+    const isDraftPreview = this.validateOptionalStrictBoolean(
+      request.isDraftPreview,
+      'isDraftPreview'
+    );
+    const { docId } = this.validateAndNormalizeDocumentId(rawData.id);
+
+    let authoritativeVoucher: VoucherExportablePayload;
+    let effectiveIsDraftPreview = false;
+
+    if (isDesignerSample) {
+      const canDesignPrintTemplates =
+        actor.role === 'SUPER_ADMIN' ||
+        (await PermissionService.hasPermission(actor.companyId, actor.role, 'COMPANY', 'EDIT'));
+      if (!canDesignPrintTemplates) {
+        const err = new Error(
+          'Access denied: Print Settings designer sample export requires COMPANY:EDIT permission.'
+        );
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      if (docId) {
+        const err = new Error('Designer sample preview cannot target a persisted document ID.');
+        (err as { statusCode?: number }).statusCode = 403;
+        throw err;
+      }
+      authoritativeVoucher = docPayload;
+      effectiveIsDraftPreview = true;
+    } else {
+      if (!docId) {
+        if (isDraftPreview) {
+          const err = new Error(
+            'Access denied: Unsaved no-ID draft preview requires explicit designer sample context and COMPANY:EDIT permission.'
+          );
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+        const err = new Error('Document ID is required for document export.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      await this.assertCanExportDocument(actor, docType);
+
+      if (docType === 'PAYMENT_VOUCHER') {
+        const hydrated = await this.hydrateAuthoritativePaymentVoucher(actor, docId);
+        authoritativeVoucher = { type: 'PAYMENT_VOUCHER', data: hydrated };
+        effectiveIsDraftPreview = isDraftPreview && hydrated.status === 'DRAFT';
+      } else {
+        authoritativeVoucher = await this.hydrateAuthoritativeJournalOrContra(
+          actor,
+          docType,
+          docId
+        );
+        effectiveIsDraftPreview =
+          isDraftPreview && authoritativeVoucher.data.status === 'DRAFT';
+      }
+    }
+
+    // BR-3 Option B: Always use live company branding for PV / CV / JV (no historical snapshots).
+    const companyProfile = await this.resolveCompanyProfile(actor.companyId);
+    const authoritativeLayout = resolveEffectivePrintLayout(docType, companyProfile, undefined);
+
+    const safePresentationOverride = request.layoutOverride
+      ? {
+          ...(typeof request.layoutOverride.paperSize === 'string' &&
+          Object.prototype.hasOwnProperty.call(
+            PAPER_DIMENSIONS_MM,
+            request.layoutOverride.paperSize
+          )
+            ? { paperSize: request.layoutOverride.paperSize }
+            : {}),
+          ...(request.layoutOverride.orientation === 'portrait' ||
+          request.layoutOverride.orientation === 'landscape'
+            ? { orientation: request.layoutOverride.orientation }
+            : {}),
+          ...(request.layoutOverride.language === 'EN' ||
+          request.layoutOverride.language === 'KN' ||
+          request.layoutOverride.language === 'EN_KN'
+            ? { language: request.layoutOverride.language }
+            : {}),
+        }
+      : {};
+
+    const layout: DocumentPrintLayoutConfig = isDesignerSample
+      ? {
+          ...authoritativeLayout,
+          ...(request.layoutOverride || {}),
+          // Never trust client-supplied branding asset URLs in Designer Sample mode
+          sealUrl: authoritativeLayout.sealUrl,
+          signatureUrl: authoritativeLayout.signatureUrl,
+          paymentQrUrl: '',
+          visualLayoutEnabled: false,
+          showBankDetails: false,
+          showPaymentQr: false,
+        }
+      : {
+          ...authoritativeLayout,
+          ...safePresentationOverride,
+          visualLayoutEnabled: false,
+          showBankDetails: false,
+          showPaymentQr: false,
+        };
+
+    const resolvedLogoUrl = resolveCompanyLogoUrl(companyProfile);
+    const resolvedSealUrl =
+      authoritativeLayout.sealUrl ||
+      companyProfile?.documentBranding?.sealUrl ||
+      companyProfile?.sealUrl ||
+      companyProfile?.brandingAssets?.seal?.url ||
+      null;
+    const resolvedSignatureUrl =
+      authoritativeLayout.signatureUrl ||
+      companyProfile?.documentBranding?.signatureUrl ||
+      companyProfile?.signatureUrl ||
+      companyProfile?.brandingAssets?.signature?.url ||
+      null;
+
+    const [logoBuf, sealBuf, signatureBuf] = await Promise.all([
+      BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedLogoUrl, {
+        allowedAssetTypes: ['LOGO'],
+      }),
+      BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedSealUrl, {
+        allowedAssetTypes: ['SEAL'],
+      }),
+      BrandingAssetService.resolveExportImageBuffer(actor.companyId, resolvedSignatureUrl, {
+        allowedAssetTypes: ['SIGNATURE'],
+      }),
+    ]);
+
+    const brandingImages: DocumentExportBrandingImages = {
+      logo: logoBuf,
+      seal: sealBuf,
+      signature: signatureBuf,
+      paymentQr: null,
+    };
+
+    const fileName = buildUnifiedExportFileName(
+      authoritativeVoucher,
+      format,
+      effectiveIsDraftPreview
+    );
+
+    let buffer: Buffer;
+    let mimeType: string;
+
+    if (format === 'docx') {
+      buffer = await generateVoucherDocxBuffer({
+        document: authoritativeVoucher,
+        companyProfile,
+        layoutOverride: layout,
+        isDraftPreview: effectiveIsDraftPreview,
+        brandingImages,
+      });
+      mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    } else {
+      buffer = await this.renderVoucherPdfBuffer({
+        document: authoritativeVoucher,
+        companyProfile,
+        layout,
+        isDraftPreview: effectiveIsDraftPreview,
+        brandingImages,
+      });
+      mimeType = 'application/pdf';
+    }
+
+    await AuditService.log({
+      companyId: actor.companyId,
+      userId: actor.userId,
+      action: format === 'pdf' ? 'DOCUMENT_EXPORT_PDF' : 'DOCUMENT_EXPORT_DOCX',
+      entity: docType,
+      entityId: docId || 'unsaved-preview',
+      correlationId,
+      details: {
+        documentType: docType,
+        documentNumber: authoritativeVoucher.data.voucherNumber || 'DRAFT PREVIEW',
+        paperSize: layout.paperSize,
+        orientation: layout.orientation,
+        language: layout.language,
+        isDraftPreview: effectiveIsDraftPreview,
+        includedBankDetails: false,
+        usedHistoricalSnapshot: false,
+      },
+    });
+
+    return { buffer, fileName, mimeType };
+  }
+
+  /**
+   * Generates a real, print-accurate binary PDF for Payment Voucher, Contra Voucher,
+   * and Journal Voucher using PDFKit with embedded Latin + Kannada Unicode fonts,
+   * configurable paper size/margins/orientation/language/signatory, status banners,
+   * repeating table headers on multi-page posting lines, and Page X of Y footer.
+   */
+  private static async renderVoucherPdfBuffer(params: {
+    document: VoucherExportablePayload;
+    companyProfile: CompanyProfile | null;
+    layout: DocumentPrintLayoutConfig;
+    isDraftPreview?: boolean;
+    brandingImages?: DocumentExportBrandingImages;
+  }): Promise<Buffer> {
+    const {
+      document: docPayload,
+      companyProfile,
+      layout,
+      isDraftPreview,
+      brandingImages,
+    } = params;
+    const docType = docPayload.type;
+    const fonts = loadDocumentFontAssets();
+    const dimsMm = PAPER_DIMENSIONS_MM[layout.paperSize] || PAPER_DIMENSIONS_MM.A4;
+    const portraitWidthPt = mmToPt(dimsMm.width);
+    const portraitHeightPt = mmToPt(dimsMm.height);
+
+    const margins = {
+      top: mmToPt(layout.margins.topMm),
+      right: mmToPt(layout.margins.rightMm),
+      bottom: mmToPt(layout.margins.bottomMm),
+      left: mmToPt(layout.margins.leftMm),
+    };
+
+    const doc = new PDFDocument({
+      size: [portraitWidthPt, portraitHeightPt],
+      layout: layout.orientation,
+      margins,
+      bufferPages: true,
+      info: {
+        Title: `${docType} Export`,
+        Author: companyProfile?.name || 'CoreERP',
+        Creator: 'CoreERP Document Export Engine',
+      },
+    });
+
+    const fontRegularLatin = 'LatinRegular';
+    const fontBoldLatin = 'LatinBold';
+    const fontRegularKn = 'KannadaRegular';
+    const fontBoldKn = 'KannadaBold';
+
+    doc.registerFont(fontRegularLatin, fonts.latinRegular);
+    doc.registerFont(fontBoldLatin, fonts.latinBold);
+    if (fonts.kannadaRegular) doc.registerFont(fontRegularKn, fonts.kannadaRegular);
+    if (fonts.kannadaBold) doc.registerFont(fontBoldKn, fonts.kannadaBold);
+    doc.font(fontRegularLatin);
+
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const completionPromise = new Promise<Buffer>((resolve, reject) => {
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+    });
+
+    const hasKannadaChars = (txt: string) => /[\u0C80-\u0CFF]/.test(txt);
+
+    const writeText = (
+      text: string,
+      x: number,
+      y: number,
+      opts: {
+        width: number;
+        align?: 'left' | 'center' | 'right';
+        fontSize?: number;
+        bold?: boolean;
+        color?: string;
+        lineGap?: number;
+      }
+    ): number => {
+      const value = text || '';
+      const fontSize = opts.fontSize ?? 9;
+      const bold = opts.bold ?? false;
+      const color = opts.color ?? '#0f172a';
+      const align = opts.align ?? 'left';
+      const lineGap = opts.lineGap ?? 1.5;
+
+      if (hasKannadaChars(value)) {
+        assertKannadaFontAvailable(fonts);
+      }
+
+      const fontName =
+        hasKannadaChars(value) && fonts.kannadaRegular
+          ? bold && fonts.kannadaBold
+            ? fontBoldKn
+            : fontRegularKn
+          : bold
+          ? fontBoldLatin
+          : fontRegularLatin;
+
+      doc.font(fontName).fontSize(fontSize).fillColor(color);
+      doc.text(value, x, y, { width: Math.max(10, opts.width), align, lineGap });
+      return doc.y;
+    };
+
+    const measureTextH = (
+      text: string,
+      width: number,
+      fontSize = 9,
+      bold = false,
+      lineGap = 1.5
+    ): number => {
+      const value = text || '';
+      const fontName =
+        hasKannadaChars(value) && fonts.kannadaRegular
+          ? bold && fonts.kannadaBold
+            ? fontBoldKn
+            : fontRegularKn
+          : bold
+          ? fontBoldLatin
+          : fontRegularLatin;
+      doc.font(fontName).fontSize(fontSize);
+      return doc.heightOfString(value, { width: Math.max(10, width), lineGap });
+    };
+
+    const pageW = doc.page.width;
+    const pageH = doc.page.height;
+    const contentLeft = margins.left;
+    const contentRight = pageW - margins.right;
+    const contentWidth = contentRight - contentLeft;
+
+    const companyName = companyProfile?.name || 'CoreERP Enterprise';
+    const timezone = getEffectiveTimeZone(companyProfile?.timezone);
+    const roundingPrecision = companyProfile?.roundingPrecision ?? 2;
+    const voucherCurrency = normalizeCurrencyCode(
+      docPayload.type === 'PAYMENT_VOUCHER'
+        ? docPayload.data.currency || companyProfile?.currency
+        : companyProfile?.currency,
+      companyProfile?.currency || 'INR'
+    );
+
+    const fmt = (amount: string | number | null | undefined) =>
+      formatMoney(amount, voucherCurrency, {
+        decimals: roundingPrecision,
+        displayMode: layout.currencyDisplayMode,
+      });
+
+    const titleKey: DocumentPrintLabelKey =
+      docType === 'PAYMENT_VOUCHER'
+        ? 'paymentVoucher'
+        : docType === 'CONTRA'
+        ? 'contraVoucher'
+        : 'journalVoucher';
+    const defaultEnTitle =
+      docType === 'PAYMENT_VOUCHER'
+        ? 'PAYMENT VOUCHER'
+        : docType === 'CONTRA'
+        ? 'CONTRA VOUCHER'
+        : 'JOURNAL VOUCHER';
+    const customTitle =
+      layout.customDocumentTitle &&
+      layout.customDocumentTitle.trim() &&
+      layout.customDocumentTitle.trim().toUpperCase() !== defaultEnTitle
+        ? layout.customDocumentTitle.trim()
+        : null;
+    const resolvedTitle = customTitle || formatLabelText(titleKey, layout.language);
+    const voucherNumber = docPayload.data.voucherNumber || 'DRAFT PREVIEW';
+    const statusBanner = buildDocumentStatusBanner(docPayload, timezone, isDraftPreview);
+
+    const printedAtLabel = formatDateTimeInTimezone(new Date(), timezone, {
+      includeZoneAbbr: true,
+    });
+    const footerParts = [
+      layout.footerText || '',
+      layout.showPrintedTimestamp
+        ? `${formatLabelText('generatedOn', layout.language)}: ${printedAtLabel} (${timezone})`
+        : '',
+    ].filter(Boolean);
+    const footerJoined = footerParts.join('  |  ');
+    const footerReserve = 24;
+    const bottomLimit = pageH - margins.bottom - footerReserve;
+
+    const startContinuationPage = (): number => {
+      doc.addPage();
+      let contY = margins.top;
+      contY = writeText(
+        `${companyName}  •  ${resolvedTitle.toUpperCase()}  •  ${voucherNumber} (Continued)`,
+        contentLeft,
+        contY,
+        { width: contentWidth, fontSize: 7.5, bold: true, color: '#64748b' }
+      );
+      contY += 3;
+      doc
+        .moveTo(contentLeft, contY)
+        .lineTo(contentRight, contY)
+        .strokeColor('#cbd5e1')
+        .lineWidth(0.5)
+        .stroke();
+      contY += 6;
+      doc.y = contY;
+      return contY;
+    };
+
+    const ensureSpace = (neededPt: number): number => {
+      if (doc.y + neededPt > bottomLimit) {
+        return startContinuationPage();
+      }
+      return doc.y;
+    };
+
+    let cursorY = margins.top;
+
+    // Optional header strip
+    if (layout.headerText || statusBanner) {
+      const stripParts = [
+        layout.headerText || null,
+        statusBanner ? statusBanner.title : null,
+      ].filter(Boolean);
+      const stripColor =
+        statusBanner?.tone === 'danger'
+          ? '#b91c1c'
+          : statusBanner?.tone === 'warning'
+          ? '#b45309'
+          : '#475569';
+      cursorY = writeText(stripParts.join('  |  '), contentLeft, cursorY, {
+        width: contentWidth,
+        fontSize: 7.5,
+        bold: Boolean(statusBanner),
+        color: stripColor,
+      });
+      cursorY += 3;
+      doc
+        .moveTo(contentLeft, cursorY)
+        .lineTo(contentRight, cursorY)
+        .strokeColor(statusBanner?.tone === 'danger' ? '#fca5a5' : '#cbd5e1')
+        .lineWidth(0.5)
+        .stroke();
+      cursorY += 6;
+    }
+
+    // Company Header + Voucher Title
+    const headerTopY = cursorY;
+    const leftColW = contentWidth * 0.58;
+    const rightColX = contentLeft + leftColW + 10;
+    const rightColW = contentWidth - leftColW - 10;
+
+    let leftY = headerTopY;
+    const logoImgBuf = brandingImages?.logo ? Buffer.from(brandingImages.logo) : null;
+    const logoImgSource: Buffer | null = isSupportedPdfImageBuffer(logoImgBuf) ? logoImgBuf : null;
+    if (layout.showLogo && logoImgSource) {
+      const logoH = layout.logoSize === 'sm' ? 24 : layout.logoSize === 'lg' ? 40 : 32;
+      try {
+        doc.image(logoImgSource, contentLeft, leftY, { fit: [96, logoH] });
+        leftY += logoH + 4;
+      } catch {
+        // ignore invalid image
+      }
+    }
+    if (layout.showCompanyName) {
+      leftY = writeText(companyName, contentLeft, leftY, {
+        width: leftColW,
+        fontSize: 13,
+        bold: true,
+        color: '#0f172a',
+      });
+    }
+    if (layout.showCompanyContact) {
+      const addr = formatCompanyAddressLines(companyProfile).join(', ');
+      if (addr) {
+        leftY = writeText(addr, contentLeft, leftY + 1, {
+          width: leftColW,
+          fontSize: 8,
+          color: '#475569',
+        });
+      }
+      const contact = resolveCompanyContactParts(companyProfile).join('  •  ');
+      if (contact) {
+        leftY = writeText(contact, contentLeft, leftY + 1, {
+          width: leftColW,
+          fontSize: 8,
+          color: '#475569',
+        });
+      }
+    }
+    if (layout.showCompanyTaxId) {
+      const taxId = resolveCompanyTaxId(companyProfile);
+      if (taxId) {
+        leftY = writeText(
+          `${formatLabelText('taxId', layout.language)}: ${taxId}`,
+          contentLeft,
+          leftY + 1,
+          { width: leftColW, fontSize: 8, bold: true, color: '#334155' }
+        );
+      }
+    }
+
+    let rightY = headerTopY;
+    rightY = writeText(resolvedTitle.toUpperCase(), rightColX, rightY, {
+      width: rightColW,
+      align: 'right',
+      fontSize: 13.5,
+      bold: true,
+      color: '#0f172a',
+    });
+    rightY = writeText(
+      `${formatLabelText('voucherNumber', layout.language)}: ${voucherNumber}`,
+      rightColX,
+      rightY + 2,
+      {
+        width: rightColW,
+        align: 'right',
+        fontSize: 9.5,
+        bold: true,
+        color: '#334155',
+      }
+    );
+    rightY = writeText(
+      `${formatLabelText('status', layout.language)}: ${docPayload.data.status}`,
+      rightColX,
+      rightY + 1,
+      {
+        width: rightColW,
+        align: 'right',
+        fontSize: 8.5,
+        bold: true,
+        color:
+          statusBanner?.tone === 'danger'
+            ? '#b91c1c'
+            : statusBanner?.tone === 'warning'
+            ? '#b45309'
+            : '#047857',
+      }
+    );
+
+    cursorY = Math.max(leftY, rightY) + 8;
+    doc
+      .moveTo(contentLeft, cursorY)
+      .lineTo(contentRight, cursorY)
+      .strokeColor('#0f172a')
+      .lineWidth(1.2)
+      .stroke();
+    cursorY += 8;
+    doc.y = cursorY;
+
+    // Prominent Status Banner (DRAFT / APPROVED / REVERSED / CANCELLED)
+    if (statusBanner) {
+      const padX = 10;
+      const padY = 6;
+      const innerW = contentWidth - padX * 2;
+      const detailLines = statusBanner.details.map((d) => `${d.label}: ${d.value}`);
+      let boxH =
+        padY * 2 +
+        measureTextH(statusBanner.title, innerW, 9.5, true) +
+        2 +
+        measureTextH(statusBanner.subtitle, innerW, 8, false);
+      for (const dl of detailLines) {
+        boxH += measureTextH(dl, innerW, 8, false) + 2;
+      }
+      cursorY = ensureSpace(boxH + 8);
+      const fillHex =
+        statusBanner.tone === 'danger'
+          ? '#fef2f2'
+          : statusBanner.tone === 'warning'
+          ? '#fffbeb'
+          : statusBanner.tone === 'info'
+          ? '#eff6ff'
+          : '#f8fafc';
+      const strokeHex =
+        statusBanner.tone === 'danger'
+          ? '#dc2626'
+          : statusBanner.tone === 'warning'
+          ? '#d97706'
+          : statusBanner.tone === 'info'
+          ? '#2563eb'
+          : '#64748b';
+      const titleHex =
+        statusBanner.tone === 'danger'
+          ? '#991b1b'
+          : statusBanner.tone === 'warning'
+          ? '#92400e'
+          : statusBanner.tone === 'info'
+          ? '#1e40af'
+          : '#334155';
+
+      doc.roundedRect(contentLeft, cursorY, contentWidth, boxH, 4).fillAndStroke(fillHex, strokeHex);
+      let by = cursorY + padY;
+      by = writeText(statusBanner.title, contentLeft + padX, by, {
+        width: innerW,
+        fontSize: 9.5,
+        bold: true,
+        color: titleHex,
+      });
+      by = writeText(statusBanner.subtitle, contentLeft + padX, by + 1, {
+        width: innerW,
+        fontSize: 8,
+        color: titleHex,
+      });
+      for (const dl of detailLines) {
+        by = writeText(dl, contentLeft + padX, by + 1.5, {
+          width: innerW,
+          fontSize: 8,
+          color: titleHex,
+        });
+      }
+      cursorY += boxH + 8;
+      doc.y = cursorY;
+    }
+
+    // Metadata 2-Column Grid Helper
+    const drawMetaGrid = (rows: Array<{ label: string; value: string }>) => {
+      const colW = (contentWidth - 10) / 2;
+      for (let i = 0; i < rows.length; i += 2) {
+        const leftItem = rows[i];
+        const rightItem = rows[i + 1];
+        const leftH =
+          measureTextH(leftItem.label.toUpperCase(), colW - 12, 7, true) +
+          measureTextH(leftItem.value, colW - 12, 8.5, true) +
+          10;
+        const rightH = rightItem
+          ? measureTextH(rightItem.label.toUpperCase(), colW - 12, 7, true) +
+            measureTextH(rightItem.value, colW - 12, 8.5, true) +
+            10
+          : 0;
+        const rowH = Math.max(leftH, rightH, 28);
+        cursorY = ensureSpace(rowH + 4);
+
+        doc
+          .roundedRect(contentLeft, cursorY, colW, rowH, 3)
+          .fillAndStroke('#f8fafc', '#e2e8f0');
+        let ly = writeText(leftItem.label.toUpperCase(), contentLeft + 6, cursorY + 4, {
+          width: colW - 12,
+          fontSize: 7,
+          bold: true,
+          color: '#64748b',
+        });
+        writeText(leftItem.value, contentLeft + 6, ly + 1, {
+          width: colW - 12,
+          fontSize: 8.5,
+          bold: true,
+          color: '#0f172a',
+        });
+
+        if (rightItem) {
+          const rx = contentLeft + colW + 10;
+          doc.roundedRect(rx, cursorY, colW, rowH, 3).fillAndStroke('#f8fafc', '#e2e8f0');
+          let ry = writeText(rightItem.label.toUpperCase(), rx + 6, cursorY + 4, {
+            width: colW - 12,
+            fontSize: 7,
+            bold: true,
+            color: '#64748b',
+          });
+          writeText(rightItem.value, rx + 6, ry + 1, {
+            width: colW - 12,
+            fontSize: 8.5,
+            bold: true,
+            color: '#0f172a',
+          });
+        }
+
+        cursorY += rowH + 5;
+        doc.y = cursorY;
+      }
+    };
+
+    if (docPayload.type === 'PAYMENT_VOUCHER') {
+      const pv = docPayload.data;
+      const categoryLabel = PAYMENT_VOUCHER_CATEGORY_LABELS[pv.category] || pv.category;
+      const paidToLabel = pv.paidToLedgerCode
+        ? `${pv.paidToLedgerCode} — ${pv.paidToLedgerName}`
+        : pv.paidToLedgerName;
+      const paidFromLabel = [
+        pv.paymentFromLedgerCode
+          ? `${pv.paymentFromLedgerCode} — ${pv.paymentFromLedgerName}`
+          : pv.paymentFromLedgerName,
+        pv.bankAccountName
+          ? `${pv.bankAccountName}${pv.bankAccountMaskedNumber ? ` (${pv.bankAccountMaskedNumber})` : ''}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      const metaRows: Array<{ label: string; value: string }> = [
+        { label: formatLabelText('voucherDate', layout.language), value: pv.voucherDate },
+        { label: formatLabelText('category', layout.language), value: categoryLabel },
+        { label: formatLabelText('paidTo', layout.language), value: paidToLabel },
+        { label: formatLabelText('paymentFrom', layout.language), value: paidFromLabel },
+        {
+          label: formatLabelText('paymentMethod', layout.language),
+          value: formatPaymentMethodLabel(pv.paymentMethod),
+        },
+        { label: formatLabelText('currency', layout.language), value: voucherCurrency },
+      ];
+      if (pv.referenceNumber) {
+        metaRows.push({
+          label: formatLabelText('referenceNumber', layout.language),
+          value: pv.referenceNumber,
+        });
+      }
+      if (pv.journalVoucherNumber) {
+        metaRows.push({
+          label: formatLabelText('linkedJournal', layout.language),
+          value: pv.journalVoucherNumber,
+        });
+      }
+      if (pv.reversalJournalVoucherNumber) {
+        metaRows.push({
+          label: formatLabelText('reversalReference', layout.language),
+          value: pv.reversalJournalVoucherNumber,
+        });
+      }
+      drawMetaGrid(metaRows);
+
+      // Amount Banner
+      const amtBoxH = 38;
+      cursorY = ensureSpace(amtBoxH + 8);
+      doc
+        .roundedRect(contentLeft, cursorY, contentWidth, amtBoxH, 4)
+        .fillAndStroke('#0f172a', '#0f172a');
+      writeText(
+        formatLabelText('amount', layout.language).toUpperCase(),
+        contentLeft + 12,
+        cursorY + 12,
+        { width: contentWidth * 0.5, fontSize: 9.5, bold: true, color: '#cbd5e1' }
+      );
+      writeText(fmt(pv.amount), contentLeft + contentWidth * 0.5, cursorY + 10, {
+        width: contentWidth * 0.5 - 12,
+        align: 'right',
+        fontSize: 14,
+        bold: true,
+        color: '#ffffff',
+      });
+      cursorY += amtBoxH + 8;
+      doc.y = cursorY;
+
+      // Batch 5B Continuous Employee Ledger vs Settlement / Excess Advance breakdown
+      if (pv.isContinuousEmployeeLedger) {
+        const noteText =
+          'Continuous Employee Main Ledger Settlement — Full payment posted directly as a debit to the individual employee payable ledger (no separate Employee Advance split).';
+        const noteH = measureTextH(noteText, contentWidth - 16, 8.5, false) + 22;
+        cursorY = ensureSpace(noteH + 6);
+        doc
+          .roundedRect(contentLeft, cursorY, contentWidth, noteH, 4)
+          .fillAndStroke('#eff6ff', '#bfdbfe');
+        const ny = writeText(
+          formatLabelText('continuousEmployeeLedger', layout.language).toUpperCase(),
+          contentLeft + 8,
+          cursorY + 6,
+          { width: contentWidth - 16, fontSize: 7.5, bold: true, color: '#1d4ed8' }
+        );
+        writeText(noteText, contentLeft + 8, ny + 1, {
+          width: contentWidth - 16,
+          fontSize: 8.5,
+          color: '#1e3a8a',
+        });
+        cursorY += noteH + 8;
+        doc.y = cursorY;
+      } else if (
+        pv.settlementAmount ||
+        (pv.excessAdvanceAmount && Number(pv.excessAdvanceAmount) > 0)
+      ) {
+        const breakdownRows: Array<{ label: string; value: string }> = [];
+        if (pv.settlementAmount) {
+          breakdownRows.push({
+            label: formatLabelText('settlementAmount', layout.language),
+            value: fmt(pv.settlementAmount),
+          });
+        }
+        if (pv.excessAdvanceAmount && Number(pv.excessAdvanceAmount) > 0) {
+          breakdownRows.push({
+            label: `${formatLabelText('excessAdvance', layout.language)}${
+              pv.advanceLedgerName ? ` (${pv.advanceLedgerName})` : ''
+            }`,
+            value: fmt(pv.excessAdvanceAmount),
+          });
+        }
+        drawMetaGrid(breakdownRows);
+      }
+
+      // Narration
+      if (pv.narration) {
+        const narH = measureTextH(pv.narration, contentWidth - 16, 8.5, false) + 22;
+        cursorY = ensureSpace(narH + 6);
+        doc
+          .roundedRect(contentLeft, cursorY, contentWidth, narH, 4)
+          .fillAndStroke('#ffffff', '#cbd5e1');
+        const ny = writeText(
+          formatLabelText('narration', layout.language).toUpperCase(),
+          contentLeft + 8,
+          cursorY + 6,
+          { width: contentWidth - 16, fontSize: 7.5, bold: true, color: '#64748b' }
+        );
+        writeText(pv.narration, contentLeft + 8, ny + 1, {
+          width: contentWidth - 16,
+          fontSize: 8.5,
+          color: '#0f172a',
+        });
+        cursorY += narH + 8;
+        doc.y = cursorY;
+      }
+
+      // Workflow Audit Strip
+      const auditParts = [
+        pv.createdByUserName
+          ? `${formatLabelText('preparedBy', layout.language)}: ${pv.createdByUserName}`
+          : null,
+        pv.approvedByUserName
+          ? `${formatLabelText('approvedBy', layout.language)}: ${pv.approvedByUserName}`
+          : null,
+        pv.postedByUserName
+          ? `${formatLabelText('postedBy', layout.language)}: ${pv.postedByUserName}`
+          : null,
+        pv.reversedByUserName
+          ? `${formatLabelText('reversedBy', layout.language)}: ${pv.reversedByUserName}`
+          : null,
+      ].filter(Boolean);
+      if (auditParts.length > 0) {
+        const auditText = auditParts.join('   |   ');
+        const auditH = measureTextH(auditText, contentWidth - 12, 8, false) + 12;
+        cursorY = ensureSpace(auditH + 6);
+        doc
+          .roundedRect(contentLeft, cursorY, contentWidth, auditH, 3)
+          .fillAndStroke('#f8fafc', '#e2e8f0');
+        writeText(auditText, contentLeft + 6, cursorY + 6, {
+          width: contentWidth - 12,
+          fontSize: 8,
+          color: '#475569',
+        });
+        cursorY += auditH + 8;
+        doc.y = cursorY;
+      }
+    } else {
+      // CONTRA or JOURNAL
+      const entry = docPayload.data;
+      const metaRows: Array<{ label: string; value: string }> = [
+        { label: formatLabelText('voucherDate', layout.language), value: entry.entryDate },
+        { label: formatLabelText('currency', layout.language), value: voucherCurrency },
+      ];
+      if (entry.reference) {
+        metaRows.push({
+          label: formatLabelText('referenceNumber', layout.language),
+          value: entry.reference,
+        });
+      }
+      if (docPayload.type === 'CONTRA') {
+        metaRows.push(
+          {
+            label: formatLabelText('transferDirection', layout.language),
+            value: docPayload.data.contraType.replace(/_/g, ' '),
+          },
+          {
+            label: formatLabelText('sourceLedger', layout.language),
+            value: docPayload.data.sourceLedgerCode
+              ? `${docPayload.data.sourceLedgerCode} — ${docPayload.data.sourceLedgerName}`
+              : docPayload.data.sourceLedgerName,
+          },
+          {
+            label: formatLabelText('destinationLedger', layout.language),
+            value: docPayload.data.destinationLedgerCode
+              ? `${docPayload.data.destinationLedgerCode} — ${docPayload.data.destinationLedgerName}`
+              : docPayload.data.destinationLedgerName,
+          },
+          {
+            label: formatLabelText('amount', layout.language),
+            value: fmt(docPayload.data.amount),
+          }
+        );
+      } else if (docPayload.data.sourceModule) {
+        metaRows.push({
+          label: formatLabelText('sourceModule', layout.language),
+          value: docPayload.data.sourceModule.replace(/_/g, ' '),
+        });
+      }
+      if (entry.reversalOfVoucherNumber) {
+        metaRows.push({
+          label: formatLabelText('reversalReference', layout.language),
+          value: `Reversal of ${entry.reversalOfVoucherNumber}`,
+        });
+      }
+      if (entry.reversedByVoucherNumber) {
+        metaRows.push({
+          label: formatLabelText('reversalReference', layout.language),
+          value: `Reversed by ${entry.reversedByVoucherNumber}`,
+        });
+      }
+      drawMetaGrid(metaRows);
+
+      // Narration
+      if (entry.narration) {
+        const narH = measureTextH(entry.narration, contentWidth - 16, 8.5, false) + 22;
+        cursorY = ensureSpace(narH + 6);
+        doc
+          .roundedRect(contentLeft, cursorY, contentWidth, narH, 4)
+          .fillAndStroke('#ffffff', '#cbd5e1');
+        const ny = writeText(
+          formatLabelText('narration', layout.language).toUpperCase(),
+          contentLeft + 8,
+          cursorY + 6,
+          { width: contentWidth - 16, fontSize: 7.5, bold: true, color: '#64748b' }
+        );
+        writeText(entry.narration, contentLeft + 8, ny + 1, {
+          width: contentWidth - 16,
+          fontSize: 8.5,
+          color: '#0f172a',
+        });
+        cursorY += narH + 8;
+        doc.y = cursorY;
+      }
+
+      // Double-Entry Posting Lines Table with Repeating Table Header across pages
+      const cols = [
+        { key: 'sn', label: '#', widthPt: contentWidth * 0.06, align: 'center' as const },
+        {
+          key: 'ledger',
+          label: formatLabelText('ledgerAccount', layout.language),
+          widthPt: contentWidth * 0.34,
+          align: 'left' as const,
+        },
+        {
+          key: 'desc',
+          label: formatLabelText('lineDescription', layout.language),
+          widthPt: contentWidth * 0.28,
+          align: 'left' as const,
+        },
+        {
+          key: 'debit',
+          label: formatLabelText('debit', layout.language),
+          widthPt: contentWidth * 0.16,
+          align: 'right' as const,
+        },
+        {
+          key: 'credit',
+          label: formatLabelText('credit', layout.language),
+          widthPt: contentWidth * 0.16,
+          align: 'right' as const,
+        },
+      ];
+
+      const drawPostingHeader = (y: number): number => {
+        let headerH = 20;
+        for (const col of cols) {
+          headerH = Math.max(headerH, measureTextH(col.label, col.widthPt - 8, 8, true) + 8);
+        }
+        doc.rect(contentLeft, y, contentWidth, headerH).fill('#0f172a');
+        let cx = contentLeft;
+        for (const col of cols) {
+          writeText(col.label, cx + 4, y + 4, {
+            width: col.widthPt - 8,
+            align: col.align,
+            fontSize: 8,
+            bold: true,
+            color: '#ffffff',
+          });
+          cx += col.widthPt;
+        }
+        return y + headerH;
+      };
+
+      cursorY = ensureSpace(44);
+      cursorY = drawPostingHeader(cursorY);
+
+      entry.lines.forEach((line, idx) => {
+        const debitVal = Number(line.debit) > 0 ? fmt(line.debit) : '—';
+        const creditVal = Number(line.credit) > 0 ? fmt(line.credit) : '—';
+        const ledgerText = line.ledgerCode
+          ? `${line.ledgerCode} — ${line.ledgerName}`
+          : line.ledgerName;
+        const vals: Record<string, string> = {
+          sn: String(line.lineNumber || idx + 1),
+          ledger: ledgerText,
+          desc: line.description || '—',
+          debit: debitVal,
+          credit: creditVal,
+        };
+
+        let rowH = 18;
+        for (const col of cols) {
+          rowH = Math.max(
+            rowH,
+            measureTextH(vals[col.key], col.widthPt - 8, 8.5, col.key === 'debit' || col.key === 'credit') + 8
+          );
+        }
+
+        if (cursorY + rowH > bottomLimit) {
+          cursorY = startContinuationPage();
+          cursorY = drawPostingHeader(cursorY);
+        }
+
+        if (idx % 2 === 1) {
+          doc.rect(contentLeft, cursorY, contentWidth, rowH).fill('#f8fafc');
+        }
+        doc
+          .moveTo(contentLeft, cursorY + rowH)
+          .lineTo(contentRight, cursorY + rowH)
+          .strokeColor('#e2e8f0')
+          .lineWidth(0.5)
+          .stroke();
+
+        let cx = contentLeft;
+        for (const col of cols) {
+          writeText(vals[col.key], cx + 4, cursorY + 4, {
+            width: col.widthPt - 8,
+            align: col.align,
+            fontSize: 8.5,
+            bold: col.key === 'debit' || col.key === 'credit',
+            color: '#0f172a',
+          });
+          cx += col.widthPt;
+        }
+        cursorY += rowH;
+        doc.y = cursorY;
+      });
+
+      // Balanced Totals Footer Row
+      const totalRowH = 22;
+      if (cursorY + totalRowH > bottomLimit) {
+        cursorY = startContinuationPage();
+        cursorY = drawPostingHeader(cursorY);
+      }
+      doc.rect(contentLeft, cursorY, contentWidth, totalRowH).fill('#e2e8f0');
+      const labelSpanW = cols[0].widthPt + cols[1].widthPt + cols[2].widthPt;
+      writeText(
+        formatLabelText('total', layout.language).toUpperCase(),
+        contentLeft + 4,
+        cursorY + 6,
+        { width: labelSpanW - 8, align: 'right', fontSize: 8.5, bold: true, color: '#0f172a' }
+      );
+      writeText(fmt(entry.totalDebit), contentLeft + labelSpanW + 4, cursorY + 6, {
+        width: cols[3].widthPt - 8,
+        align: 'right',
+        fontSize: 8.5,
+        bold: true,
+        color: '#0f172a',
+      });
+      writeText(
+        fmt(entry.totalCredit),
+        contentLeft + labelSpanW + cols[3].widthPt + 4,
+        cursorY + 6,
+        {
+          width: cols[4].widthPt - 8,
+          align: 'right',
+          fontSize: 8.5,
+          bold: true,
+          color: '#0f172a',
+        }
+      );
+      cursorY += totalRowH + 8;
+      doc.y = cursorY;
+
+      // Workflow Audit Strip
+      const auditParts = [
+        entry.createdByUserName
+          ? `${formatLabelText('preparedBy', layout.language)}: ${entry.createdByUserName}`
+          : null,
+        entry.postedByUserName
+          ? `${formatLabelText('postedBy', layout.language)}: ${entry.postedByUserName}`
+          : null,
+        entry.reversedByUserName
+          ? `${formatLabelText('reversedBy', layout.language)}: ${entry.reversedByUserName}`
+          : null,
+      ].filter(Boolean);
+      if (auditParts.length > 0) {
+        const auditText = auditParts.join('   |   ');
+        const auditH = measureTextH(auditText, contentWidth - 12, 8, false) + 12;
+        cursorY = ensureSpace(auditH + 6);
+        doc
+          .roundedRect(contentLeft, cursorY, contentWidth, auditH, 3)
+          .fillAndStroke('#f8fafc', '#e2e8f0');
+        writeText(auditText, contentLeft + 6, cursorY + 6, {
+          width: contentWidth - 12,
+          fontSize: 8,
+          color: '#475569',
+        });
+        cursorY += auditH + 8;
+        doc.y = cursorY;
+      }
+    }
+
+    // Signatory / Seal / Signature Block
+    if (layout.showSignatureSection) {
+      const sealImgBuf = brandingImages?.seal ? Buffer.from(brandingImages.seal) : null;
+      const sigImgBuf = brandingImages?.signature ? Buffer.from(brandingImages.signature) : null;
+      const sealImgSource: Buffer | null = isSupportedPdfImageBuffer(sealImgBuf) ? sealImgBuf : null;
+      const sigImgSource: Buffer | null = isSupportedPdfImageBuffer(sigImgBuf) ? sigImgBuf : null;
+
+      const sigBlockH = 66;
+      cursorY = ensureSpace(sigBlockH + 6);
+      const sealX = contentRight - 210;
+      const sigX = contentRight - 145;
+      const sigW = 140;
+
+      if (sealImgSource) {
+        try {
+          doc.image(sealImgSource, sealX, cursorY, { fit: [44, 40], align: 'center' });
+        } catch {
+          // ignore
+        }
+      }
+      if (sigImgSource) {
+        try {
+          doc.image(sigImgSource, sigX, cursorY, { fit: [112, 28], align: 'center' });
+        } catch {
+          // ignore
+        }
+      }
+
+      const lineY = cursorY + 32;
+      doc
+        .moveTo(sigX, lineY)
+        .lineTo(sigX + sigW, lineY)
+        .strokeColor('#94a3b8')
+        .lineWidth(0.75)
+        .stroke();
+
+      const signatoryName =
+        layout.signatoryName ||
+        layout.signatureLabel ||
+        formatLabelText('authorizedSignature', layout.language);
+      let sy = writeText(signatoryName, sigX, lineY + 4, {
+        width: sigW,
+        align: 'center',
+        fontSize: 8.5,
+        bold: true,
+        color: '#0f172a',
+      });
+      if (layout.signatoryTitle) {
+        sy = writeText(layout.signatoryTitle, sigX, sy + 1, {
+          width: sigW,
+          align: 'center',
+          fontSize: 7.5,
+          color: '#64748b',
+        });
+      }
+      cursorY = Math.max(sy + 4, cursorY + sigBlockH);
+      doc.y = cursorY;
+    }
+
+    // Stamp consistent Footer & Page X of Y across ALL buffered pages
+    const range = doc.bufferedPageRange();
+    const footerY = pageH - margins.bottom - 14;
+    for (let pageIdx = 0; pageIdx < range.count; pageIdx += 1) {
+      doc.switchToPage(range.start + pageIdx);
+      const savedBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+
+      doc
+        .moveTo(contentLeft, footerY - 3)
+        .lineTo(contentRight, footerY - 3)
+        .strokeColor('#e2e8f0')
+        .lineWidth(0.5)
+        .stroke();
+
+      const pageCounterText = `Page ${pageIdx + 1} of ${range.count}`;
+      if (footerJoined) {
+        writeText(footerJoined, contentLeft, footerY, {
+          width: contentWidth - 62,
+          align: 'left',
+          fontSize: 7.5,
+          color: '#64748b',
+        });
+      }
+      writeText(pageCounterText, contentRight - 58, footerY, {
+        width: 58,
+        align: 'right',
+        fontSize: 7.5,
+        color: '#64748b',
+      });
+
+      doc.page.margins.bottom = savedBottomMargin;
     }
 
     doc.end();
