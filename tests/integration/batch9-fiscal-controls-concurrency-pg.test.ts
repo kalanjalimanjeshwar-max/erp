@@ -219,17 +219,41 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       tokenVersion: 1,
     };
 
-    // 1. BR-3: Create period, verify DRAFT blocks close, post draft, close, SUPER_ADMIN reopen, close & permanent lock
+    // Derive non-overlapping UTC calendar period boundaries dynamically so fixtures remain valid on any run date
+    const now = new Date();
+    const todayYear = now.getUTCFullYear();
+    const todayMonth = now.getUTCMonth(); // 0..11
+    const todayStr = now.toISOString().slice(0, 10);
+
+    // Historical period: 2 calendar months before current UTC month (never overlaps current month)
+    const histStart = new Date(Date.UTC(todayYear, todayMonth - 2, 1));
+    const histYear = histStart.getUTCFullYear();
+    const histMonth = histStart.getUTCMonth(); // 0..11
+    const histEnd = new Date(Date.UTC(histYear, histMonth + 1, 0));
+    const histPeriodNumber = histMonth + 1;
+    const histStartDate = histStart.toISOString().slice(0, 10);
+    const histEndDate = histEnd.toISOString().slice(0, 10);
+    const histDraftDate = new Date(Date.UTC(histYear, histMonth, 10)).toISOString().slice(0, 10);
+    const histClosedPostDate = new Date(Date.UTC(histYear, histMonth, 15)).toISOString().slice(0, 10);
+
+    // Separate OPEN current period covering todayStr for BR-7 assertions
+    const curStart = new Date(Date.UTC(todayYear, todayMonth, 1));
+    const curEnd = new Date(Date.UTC(todayYear, todayMonth + 1, 0));
+    const curPeriodNumber = todayMonth + 1;
+    const curStartDate = curStart.toISOString().slice(0, 10);
+    const curEndDate = curEnd.toISOString().slice(0, 10);
+
+    // 1. BR-3: Create historical period, verify DRAFT blocks close, post draft, close, SUPER_ADMIN reopen, close & permanent lock
     const period = await FiscalPeriodService.createPeriod(superAdmin, {
-      periodName: 'Feb 2026',
-      fiscalYear: 2026,
-      periodNumber: 2,
-      startDate: '2026-02-01',
-      endDate: '2026-02-28',
+      periodName: `FY${histYear}-P${String(histPeriodNumber).padStart(2, '0')} Historical`,
+      fiscalYear: histYear,
+      periodNumber: histPeriodNumber,
+      startDate: histStartDate,
+      endDate: histEndDate,
     });
 
     const draft = await JournalService.createJournal(admin, {
-      entryDate: '2026-02-10',
+      entryDate: histDraftDate,
       narration: 'Draft blocking close',
       autoPost: false,
       lines: [
@@ -262,7 +286,7 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
     // Posting into CLOSED period must fail
     await expect(
       JournalService.createJournal(superAdmin, {
-        entryDate: '2026-02-15',
+        entryDate: histClosedPostDate,
         narration: 'Blocked by closed period',
         autoPost: true,
         lines: [
@@ -285,7 +309,17 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       FiscalPeriodService.reopenPeriod(superAdmin, period.id, {
         reason: 'Cannot reopen permanently locked period',
       })
-    ).rejects.toMatchObject({ statusCode: 409, code: 'FISCAL_PERIOD_LOCKED' });
+    ).rejects.toMatchObject({ statusCode: 409, code: 'FISCAL_PERIOD_PERMANENTLY_LOCKED' });
+
+    // Create a separate, non-overlapping OPEN fiscal period covering todayStr for BR-7 journal assertions
+    const currentOpenPeriod = await FiscalPeriodService.createPeriod(superAdmin, {
+      periodName: `FY${todayYear}-P${String(curPeriodNumber).padStart(2, '0')} Current`,
+      fiscalYear: todayYear,
+      periodNumber: curPeriodNumber,
+      startDate: curStartDate,
+      endDate: curEndDate,
+    });
+    expect(currentOpenPeriod.status).toBe('OPEN');
 
     // 2. BR-7: Enable Four-Eyes & Date Window controls via SUPER_ADMIN direct save
     const savedControls = await CompanyService.updateFinancialControls(superAdmin, {
@@ -299,7 +333,6 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
     expect(savedControls.controls.manualJournalFourEyesEnabled).toBe(true);
 
     // Creator cannot self-post draft under Four-Eyes, while second reviewer can
-    const todayStr = new Date().toISOString().slice(0, 10);
     const feDraft = await JournalService.createJournal(admin, {
       entryDate: todayStr,
       narration: 'Four-eyes draft',
