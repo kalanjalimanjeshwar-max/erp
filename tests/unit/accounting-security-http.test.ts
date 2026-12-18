@@ -5,8 +5,9 @@ import { prisma } from '../../src/server/db/client.js';
 import { AuthService } from '../../src/server/services/auth.service.js';
 import { AuditService } from '../../src/server/services/audit.service.js';
 import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
+import { EmployeeStatementService } from '../../src/server/services/employee-statement.service.js';
 import { WorkPolicyService } from '../../src/server/services/work-policy.service.js';
-import { AuthUser, Role } from '../../src/shared/types.js';
+import { AuthUser, EmployeeAccountStatementReport, Role } from '../../src/shared/types.js';
 
 describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization (G6)', () => {
   const app = createApp();
@@ -34,6 +35,7 @@ describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization 
   const employeeUser = makeUser('EMPLOYEE', 'emp');
   const creatorUser = makeUser('VICE_ADMIN', 'clerk');
   const adminUser = makeUser('ADMIN', 'admin');
+  const superAdminUser = makeUser('SUPER_ADMIN', 'super');
 
   const ledgersById: Record<string, any> = {
     [LEDGER_CASH]: {
@@ -532,5 +534,194 @@ describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization 
       .get('/api/reports/export/trial-balance?format=exe')
       .set('Authorization', 'Bearer valid-token');
     expect(badFormatRes.status).toBe(400);
+  });
+
+  // =========================================================================
+  // 8. DEF-01 — Employee Statement Export HTTP Authorization & Format Parity
+  // =========================================================================
+  it('enforces DEF-01 HTTP authorization parity on /api/reports/export/employee-statement across CSV, XLSX, and PDF', async () => {
+    const ownEmployeeId = 'dddd0001-1111-4111-8111-111111111111';
+    const coworkerEmployeeId = 'dddd0002-1111-4111-8111-111111111111';
+    const otherCompanyEmployeeId = 'eeee0009-9999-4999-8999-999999999999';
+    const formats = ['csv', 'xlsx', 'pdf'] as const;
+
+    const makeStatement = (
+      empId: string,
+      code: string,
+      fullName: string,
+      amount: string
+    ): EmployeeAccountStatementReport => ({
+      employee: {
+        id: empId,
+        companyId: companyA,
+        employeeCode: code,
+        fullName,
+        departmentName: 'Operations',
+        designationName: 'Specialist',
+        status: 'ACTIVE',
+        dateOfJoining: '2025-01-10',
+      },
+      ledger: {
+        id: `led-${empId}`,
+        code: `EMP-${code}`,
+        name: `${fullName} Ledger`,
+        groupId: 'grp-emp',
+        groupName: 'Employee Payables',
+        rootType: 'LIABILITY',
+        paymentClassification: 'EMPLOYEE_PAYABLE',
+        currency: 'USD',
+        isActive: true,
+        openingBalance: '0.0000',
+        openingBalanceType: 'CREDIT',
+      },
+      fromDate: '2026-02-01',
+      toDate: '2026-02-28',
+      generatedAt: '2026-02-28T00:00:00.000Z',
+      currency: 'USD',
+      openingBalance: '0.0000',
+      openingBalanceType: 'CREDIT',
+      lines: [
+        {
+          lineId: `line-${empId}`,
+          journalId: `j-${empId}`,
+          lineNumber: 1,
+          voucherNumber: `JV-${code}`,
+          entryDate: '2026-02-28',
+          sourceType: 'SALARY_POSTING',
+          sourceLabel: 'Salary Posting',
+          narration: `Salary payout for ${fullName}`,
+          journalNarration: `Salary payout for ${fullName}`,
+          reference: `REF-${code}`,
+          journalStatus: 'POSTED',
+          isReversedOriginal: false,
+          isReversalEntry: false,
+          reversalOfId: null,
+          debit: '0.0000',
+          credit: amount,
+          runningBalance: amount,
+          runningBalanceType: 'CREDIT',
+        },
+      ],
+      totalDebit: '0.0000',
+      totalCredit: amount,
+      closingBalance: amount,
+      closingBalanceType: 'CREDIT',
+      transactionCount: 1,
+    });
+
+    const ownStmt = makeStatement(ownEmployeeId, 'EMP-OWN', 'Self Employee', '3100.0000');
+    const coworkerStmt = makeStatement(
+      coworkerEmployeeId,
+      'EMP-CW',
+      'Confidential Coworker',
+      '27500.0000'
+    );
+
+    vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({
+      id: companyA,
+      name: 'Company A Pvt Ltd',
+      legalName: 'Company A Pvt Ltd',
+      currency: 'USD',
+      timezone: 'UTC',
+    } as any);
+    vi.spyOn(prisma.employee, 'findFirst').mockImplementation((async ({ where }: any) => {
+      if (where?.companyId === companyA && where?.userId === employeeUser.id) {
+        return { id: ownEmployeeId };
+      }
+      return null;
+    }) as any);
+
+    const selfStmtSpy = vi
+      .spyOn(EmployeeStatementService, 'getSelfEmployeeStatement')
+      .mockResolvedValue(ownStmt);
+    const empStmtSpy = vi
+      .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+      .mockImplementation(async (_cid: string, targetId: string) => {
+        if (targetId === ownEmployeeId) return ownStmt;
+        return coworkerStmt;
+      });
+
+    // 1. Authenticated EMPLOYEE: own export succeeds (omitted employeeId, self, and own UUID)
+    authenticateAs(employeeUser);
+    for (const format of formats) {
+      const ownRes = await request(app)
+        .get(`/api/reports/export/employee-statement?format=${format}`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(ownRes.status).toBe(200);
+      if (format === 'csv') {
+        expect(ownRes.text).toContain('Self Employee');
+        expect(ownRes.text).not.toContain('Confidential Coworker');
+      }
+
+      const selfParamRes = await request(app)
+        .get(`/api/reports/export/employee-statement?format=${format}&employeeId=self`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(selfParamRes.status).toBe(200);
+
+      const ownUuidRes = await request(app)
+        .get(`/api/reports/export/employee-statement?format=${format}&employeeId=${ownEmployeeId}`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(ownUuidRes.status).toBe(200);
+    }
+    expect(selfStmtSpy).toHaveBeenCalledTimes(6);
+
+    // 2. Authenticated EMPLOYEE: coworker UUID & cross-company UUID return uniform 403 across CSV, XLSX, PDF
+    empStmtSpy.mockClear();
+    for (const format of formats) {
+      const coworkerRes = await request(app)
+        .get(
+          `/api/reports/export/employee-statement?format=${format}&employeeId=${coworkerEmployeeId}`
+        )
+        .set('Authorization', 'Bearer valid-token');
+      expect(coworkerRes.status).toBe(403);
+      expect(coworkerRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      const coworkerPayload = JSON.stringify(coworkerRes.body);
+      expect(coworkerPayload).not.toContain('Confidential Coworker');
+      expect(coworkerPayload).not.toContain('EMP-CW');
+      expect(coworkerPayload).not.toContain('27500');
+
+      const crossTenantRes = await request(app)
+        .get(
+          `/api/reports/export/employee-statement?format=${format}&employeeId=${otherCompanyEmployeeId}`
+        )
+        .set('Authorization', 'Bearer valid-token');
+      expect(crossTenantRes.status).toBe(403);
+      expect(crossTenantRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+      // Identical error message prevents employee-existence enumeration across companies
+      expect(crossTenantRes.body?.error?.message).toBe(coworkerRes.body?.error?.message);
+
+      const crossPayload = JSON.stringify(crossTenantRes.body);
+      expect(crossPayload).not.toContain(otherCompanyEmployeeId);
+      expect(crossPayload).not.toContain('Confidential Coworker');
+    }
+    expect(empStmtSpy).not.toHaveBeenCalled();
+
+    // 3. Authenticated ADMIN: authorized coworker export preserved across CSV, XLSX, PDF
+    authenticateAs(adminUser);
+    for (const format of formats) {
+      const adminRes = await request(app)
+        .get(
+          `/api/reports/export/employee-statement?format=${format}&employeeId=${coworkerEmployeeId}`
+        )
+        .set('Authorization', 'Bearer valid-token');
+      expect(adminRes.status).toBe(200);
+      if (format === 'csv') {
+        expect(adminRes.text).toContain('Confidential Coworker');
+        expect(adminRes.text).toContain('27500.0000');
+      }
+    }
+
+    // 4. Authenticated SUPER_ADMIN: authorized coworker export preserved across CSV, XLSX, PDF
+    authenticateAs(superAdminUser);
+    for (const format of formats) {
+      const superRes = await request(app)
+        .get(
+          `/api/reports/export/employee-statement?format=${format}&employeeId=${coworkerEmployeeId}`
+        )
+        .set('Authorization', 'Bearer valid-token');
+      expect(superRes.status).toBe(200);
+    }
+    expect(empStmtSpy).toHaveBeenCalledTimes(6);
   });
 });

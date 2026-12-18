@@ -773,18 +773,23 @@ export class ReportExportService {
           if (!isCanonicalUuid(targetEmployeeId)) {
             throw createExportError('Valid employeeId (UUID) is required.', 400, 'INVALID_EMPLOYEE_ID');
           }
-          // Allow self-access OR EMPLOYEE:VIEW permission
-          const hasView =
-            actor.role === 'SUPER_ADMIN' ||
-            (await PermissionService.hasPermission(companyId, actor.role, 'EMPLOYEE', 'VIEW'));
-          if (!hasView) {
-            const selfEmp = await prisma.employee.findFirst({
-              where: { companyId, userId: actorUserId },
-              select: { id: true },
-            });
+          // DEF-01: EMPLOYEE role is strictly self-only; default EMPLOYEE:VIEW must never
+          // grant cross-employee export access. Non-EMPLOYEE roles retain SUPER_ADMIN and
+          // PermissionService checks (respecting explicit DB RolePermission overrides).
+          const canViewAnyEmployee =
+            actor.role !== 'EMPLOYEE' &&
+            (actor.role === 'SUPER_ADMIN' ||
+              (await PermissionService.hasPermission(companyId, actor.role, 'EMPLOYEE', 'VIEW')));
+          if (!canViewAnyEmployee) {
+            const selfEmp = actorUserId
+              ? await prisma.employee.findFirst({
+                  where: { companyId, userId: actorUserId },
+                  select: { id: true },
+                })
+              : null;
             if (!selfEmp || selfEmp.id !== targetEmployeeId) {
               throw createExportError(
-                'Forbidden: EMPLOYEE:VIEW permission is required to export another employee statement.',
+                'Forbidden: You are only authorized to export your own employee account statement.',
                 403,
                 'FORBIDDEN_PERMISSION_DENIED'
               );

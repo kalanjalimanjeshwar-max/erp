@@ -15,9 +15,14 @@ import {
 } from '../../src/server/services/report-export.service.js';
 import { AccountingReportService } from '../../src/server/services/accounting-report.service.js';
 import { AuditService } from '../../src/server/services/audit.service.js';
+import { EmployeeStatementService } from '../../src/server/services/employee-statement.service.js';
 import { PermissionService } from '../../src/server/services/permission.service.js';
 import { prisma } from '../../src/server/db/client.js';
-import type { AuthUser } from '../../src/shared/types.js';
+import type {
+  AuthUser,
+  EmployeeAccountStatementReport,
+  ReportExportFormat,
+} from '../../src/shared/types.js';
 
 describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', () => {
   const companyId = '11111111-1111-4111-8111-111111111111';
@@ -245,6 +250,324 @@ describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', (
         statusCode: 413,
         code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
       });
+    });
+  });
+
+  // =========================================================================
+  // 4. DEF-01 — Employee Statement Export Authorization & Format Parity (Option A)
+  // =========================================================================
+  describe('DEF-01 — Employee Statement Export Authorization & Format Parity (Option A)', () => {
+    const ALL_FORMATS: ReportExportFormat[] = ['csv', 'xlsx', 'pdf'];
+    const ownEmployeeId = '22222222-2222-4222-8222-222222222221';
+    const coworkerEmployeeId = '22222222-2222-4222-8222-222222222222';
+    const otherCompanyEmployeeId = '99999999-9999-4999-8999-999999999999';
+
+    const superAdminActor: AuthUser = {
+      id: 'user-super-1',
+      userId: 'user-super-1',
+      companyId,
+      email: 'super@export.test',
+      fullName: 'Export Super Admin',
+      role: 'SUPER_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+    };
+
+    const buildStatementFixture = (
+      empId: string,
+      code: string,
+      fullName: string,
+      salaryAmount: string
+    ): EmployeeAccountStatementReport => ({
+      employee: {
+        id: empId,
+        companyId,
+        employeeCode: code,
+        fullName,
+        departmentName: 'Finance',
+        designationName: 'Analyst',
+        status: 'ACTIVE',
+        dateOfJoining: '2025-01-01',
+      },
+      ledger: {
+        id: `ledger-${empId}`,
+        code: `EMP-${code}`,
+        name: `${fullName} Main Ledger`,
+        groupId: 'grp-emp-payable',
+        groupName: 'Employee Payables',
+        rootType: 'LIABILITY',
+        paymentClassification: 'EMPLOYEE_PAYABLE',
+        currency: 'USD',
+        isActive: true,
+        openingBalance: '0.0000',
+        openingBalanceType: 'CREDIT',
+      },
+      fromDate: '2026-02-01',
+      toDate: '2026-02-28',
+      generatedAt: '2026-02-28T12:00:00.000Z',
+      currency: 'USD',
+      openingBalance: '0.0000',
+      openingBalanceType: 'CREDIT',
+      lines: [
+        {
+          lineId: `line-${empId}-1`,
+          journalId: `j-${empId}-1`,
+          lineNumber: 1,
+          voucherNumber: `JV-${code}-001`,
+          entryDate: '2026-02-28',
+          sourceType: 'SALARY_POSTING',
+          sourceLabel: 'Salary Posting',
+          narration: `Confidential February salary for ${fullName}`,
+          journalNarration: `Payroll Feb 2026 (${fullName})`,
+          reference: `PAY-${code}`,
+          journalStatus: 'POSTED',
+          isReversedOriginal: false,
+          isReversalEntry: false,
+          reversalOfId: null,
+          debit: '0.0000',
+          credit: salaryAmount,
+          runningBalance: salaryAmount,
+          runningBalanceType: 'CREDIT',
+        },
+      ],
+      totalDebit: '0.0000',
+      totalCredit: salaryAmount,
+      closingBalance: salaryAmount,
+      closingBalanceType: 'CREDIT',
+      transactionCount: 1,
+    });
+
+    const ownStatement = buildStatementFixture(ownEmployeeId, 'EMP-SELF', 'Regular Employee', '4200.0000');
+    const coworkerStatement = buildStatementFixture(
+      coworkerEmployeeId,
+      'EMP-SECRET',
+      'Coworker Executive',
+      '18950.0000'
+    );
+
+    const assertValidFormatExport = (
+      res: { contentType: string; buffer: Buffer; filename: string },
+      format: ReportExportFormat,
+      expectedCsvSnippet?: string
+    ) => {
+      if (format === 'pdf') {
+        expect(res.contentType).toBe('application/pdf');
+        expect(res.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+        expect(res.filename).toMatch(/\.pdf$/);
+      } else if (format === 'xlsx') {
+        expect(res.contentType).toContain('spreadsheetml');
+        expect(res.buffer[0]).toBe(0x50);
+        expect(res.buffer[1]).toBe(0x4b);
+        expect(res.filename).toMatch(/\.xlsx$/);
+      } else {
+        expect(res.contentType).toContain('text/csv');
+        expect(res.filename).toMatch(/\.csv$/);
+        if (expectedCsvSnippet) {
+          expect(res.buffer.toString('utf8')).toContain(expectedCsvSnippet);
+        }
+      }
+    };
+
+    beforeEach(() => {
+      // Use real PermissionService default matrix (no DB RolePermission override -> null)
+      // so EMPLOYEE holds default EMPLOYEE:VIEW = true (the exact condition behind DEF-01).
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockResolvedValue(null);
+      vi.spyOn(prisma.employee, 'findFirst').mockImplementation((async ({ where }: any) => {
+        if (where?.companyId === companyId && where?.userId === employeeActor.id) {
+          return { id: ownEmployeeId };
+        }
+        return null;
+      }) as any);
+    });
+
+    it('allows EMPLOYEE to export own statement without employeeId across CSV, XLSX, and PDF', async () => {
+      const selfSpy = vi
+        .spyOn(EmployeeStatementService, 'getSelfEmployeeStatement')
+        .mockResolvedValue(ownStatement);
+      const otherSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        const res = await ReportExportService.exportReport(employeeActor, 'employee-statement', {
+          format,
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        });
+        assertValidFormatExport(res, format, 'Regular Employee');
+      }
+
+      expect(selfSpy).toHaveBeenCalledTimes(3);
+      expect(selfSpy).toHaveBeenCalledWith(companyId, employeeActor.id, {
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(otherSpy).not.toHaveBeenCalled();
+    });
+
+    it('allows EMPLOYEE to export own statement with employeeId=self across CSV, XLSX, and PDF', async () => {
+      const selfSpy = vi
+        .spyOn(EmployeeStatementService, 'getSelfEmployeeStatement')
+        .mockResolvedValue(ownStatement);
+      const otherSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        const res = await ReportExportService.exportReport(employeeActor, 'employee-statement', {
+          format,
+          employeeId: 'self',
+        });
+        assertValidFormatExport(res, format, '4200.0000');
+      }
+
+      expect(selfSpy).toHaveBeenCalledTimes(3);
+      expect(otherSpy).not.toHaveBeenCalled();
+    });
+
+    it('allows EMPLOYEE to export own statement when passing their own employee UUID (Option A)', async () => {
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(ownStatement);
+
+      for (const format of ALL_FORMATS) {
+        const res = await ReportExportService.exportReport(employeeActor, 'employee-statement', {
+          format,
+          employeeId: ownEmployeeId,
+        });
+        assertValidFormatExport(res, format, 'Regular Employee');
+      }
+
+      expect(getStmtSpy).toHaveBeenCalledTimes(3);
+      expect(getStmtSpy).toHaveBeenCalledWith(companyId, ownEmployeeId, {
+        fromDate: undefined,
+        toDate: undefined,
+      });
+    });
+
+    it('denies EMPLOYEE exporting a coworker UUID with HTTP 403 across CSV, XLSX, and PDF even with default EMPLOYEE:VIEW', async () => {
+      // Confirm real PermissionService grants default EMPLOYEE:VIEW to EMPLOYEE
+      await expect(
+        PermissionService.hasPermission(companyId, 'EMPLOYEE', 'EMPLOYEE', 'VIEW')
+      ).resolves.toBe(true);
+
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        await expect(
+          ReportExportService.exportReport(employeeActor, 'employee-statement', {
+            format,
+            employeeId: coworkerEmployeeId,
+          })
+        ).rejects.toMatchObject({
+          statusCode: 403,
+          code: 'FORBIDDEN_PERMISSION_DENIED',
+        });
+      }
+
+      expect(getStmtSpy).not.toHaveBeenCalled();
+    });
+
+    it('denies EMPLOYEE exporting another company employee UUID with uniform HTTP 403 across CSV, XLSX, and PDF', async () => {
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        await expect(
+          ReportExportService.exportReport(employeeActor, 'employee-statement', {
+            format,
+            employeeId: otherCompanyEmployeeId,
+          })
+        ).rejects.toMatchObject({
+          statusCode: 403,
+          code: 'FORBIDDEN_PERMISSION_DENIED',
+        });
+      }
+
+      expect(getStmtSpy).not.toHaveBeenCalled();
+    });
+
+    it('fails closed with HTTP 403 when EMPLOYEE has no linked Employee record', async () => {
+      vi.spyOn(prisma.employee, 'findFirst').mockResolvedValue(null);
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        await expect(
+          ReportExportService.exportReport(employeeActor, 'employee-statement', {
+            format,
+            employeeId: ownEmployeeId,
+          })
+        ).rejects.toMatchObject({
+          statusCode: 403,
+          code: 'FORBIDDEN_PERMISSION_DENIED',
+        });
+      }
+
+      expect(getStmtSpy).not.toHaveBeenCalled();
+    });
+
+    it('allows ADMIN with effective EMPLOYEE:VIEW to export coworker statement across CSV, XLSX, and PDF', async () => {
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        const res = await ReportExportService.exportReport(adminActor, 'employee-statement', {
+          format,
+          employeeId: coworkerEmployeeId,
+        });
+        assertValidFormatExport(res, format, 'Coworker Executive');
+      }
+
+      expect(getStmtSpy).toHaveBeenCalledTimes(3);
+      expect(getStmtSpy).toHaveBeenCalledWith(companyId, coworkerEmployeeId, {
+        fromDate: undefined,
+        toDate: undefined,
+      });
+    });
+
+    it('blocks ADMIN from exporting coworker statement when explicit DB EMPLOYEE:VIEW DENY override exists', async () => {
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockResolvedValue({
+        isGranted: false,
+      } as any);
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        await expect(
+          ReportExportService.exportReport(adminActor, 'employee-statement', {
+            format,
+            employeeId: coworkerEmployeeId,
+          })
+        ).rejects.toMatchObject({
+          statusCode: 403,
+          code: 'FORBIDDEN_PERMISSION_DENIED',
+        });
+      }
+
+      expect(getStmtSpy).not.toHaveBeenCalled();
+    });
+
+    it('preserves SUPER_ADMIN authorized same-company employee statement export across CSV, XLSX, and PDF', async () => {
+      const getStmtSpy = vi
+        .spyOn(EmployeeStatementService, 'getEmployeeStatement')
+        .mockResolvedValue(coworkerStatement);
+
+      for (const format of ALL_FORMATS) {
+        const res = await ReportExportService.exportReport(superAdminActor, 'employee-statement', {
+          format,
+          employeeId: coworkerEmployeeId,
+        });
+        assertValidFormatExport(res, format, '18950.0000');
+      }
+
+      expect(getStmtSpy).toHaveBeenCalledTimes(3);
     });
   });
 });
