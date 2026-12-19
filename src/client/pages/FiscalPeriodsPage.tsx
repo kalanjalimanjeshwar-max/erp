@@ -32,15 +32,15 @@ export const FiscalPeriodsPage: React.FC<FiscalPeriodsPageProps> = ({
 }) => {
   const isPreview = Boolean(currentUser?.isPreview);
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
-  const canEditAccounting =
+  const canCreateFiscalPeriod =
     isSuperAdmin ||
-    (currentUser?.effectivePermissions?.ACCOUNTING?.EDIT !== undefined
-      ? Boolean(currentUser.effectivePermissions.ACCOUNTING.EDIT)
+    (currentUser?.effectivePermissions?.FISCAL_PERIOD?.CREATE !== undefined
+      ? Boolean(currentUser.effectivePermissions.FISCAL_PERIOD.CREATE)
       : currentUser?.role === 'ADMIN');
-  const canApproveAccounting =
+  const canApproveFiscalPeriod =
     isSuperAdmin ||
-    (currentUser?.effectivePermissions?.ACCOUNTING?.APPROVE !== undefined
-      ? Boolean(currentUser.effectivePermissions.ACCOUNTING.APPROVE)
+    (currentUser?.effectivePermissions?.FISCAL_PERIOD?.APPROVE !== undefined
+      ? Boolean(currentUser.effectivePermissions.FISCAL_PERIOD.APPROVE)
       : currentUser?.role === 'ADMIN');
 
   const defaultYearMonth = resolveCompanyDefaultYearMonth(companyProfile?.timezone);
@@ -268,7 +268,7 @@ export const FiscalPeriodsPage: React.FC<FiscalPeriodsPageProps> = ({
             <span>Refresh</span>
           </button>
 
-          {canEditAccounting && !isPreview && (
+          {canCreateFiscalPeriod && !isPreview && (
             <>
               <button
                 type="button"
@@ -503,7 +503,7 @@ export const FiscalPeriodsPage: React.FC<FiscalPeriodsPageProps> = ({
                             <span>Check Blockers</span>
                           </button>
 
-                          {canApproveAccounting && (
+                          {canApproveFiscalPeriod && (
                             <button
                               type="button"
                               onClick={() => openActionModal('close', period)}
@@ -529,7 +529,7 @@ export const FiscalPeriodsPage: React.FC<FiscalPeriodsPageProps> = ({
                             </button>
                           )}
 
-                          {canApproveAccounting && (
+                          {canApproveFiscalPeriod && (
                             <button
                               type="button"
                               onClick={() => openActionModal('lock', period)}

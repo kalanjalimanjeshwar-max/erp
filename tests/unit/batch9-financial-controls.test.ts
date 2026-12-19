@@ -283,6 +283,191 @@ describe('Batch 9 — Financial Controls (BR-3 Fiscal Periods, BR-4 COA Lock, BR
       expect(resolved).toEqual({ id: 'fp-open-1' });
       expect(spy).toHaveBeenCalledTimes(1);
     });
+
+    it('DEF-03: denies VICE_ADMIN by default on createPeriod, generateFiscalYearPeriods, closePeriod, and lockPeriod with 403 before any DB writes', async () => {
+      const viceAdmin: AuthUser = {
+        id: 'user-va-1',
+        userId: 'user-va-1',
+        companyId,
+        email: 'va@controls.test',
+        fullName: 'Vice Admin',
+        role: 'VICE_ADMIN',
+        isActive: true,
+        tokenVersion: 1,
+      };
+
+      await expect(
+        FiscalPeriodService.createPeriod(viceAdmin, {
+          periodName: 'Mar 2026',
+          fiscalYear: 2026,
+          periodNumber: 3,
+          startDate: '2026-03-01',
+          endDate: '2026-03-31',
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.generateFiscalYearPeriods(viceAdmin, {
+          fiscalYear: 2027,
+          startMonth: 1,
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.closePeriod(viceAdmin, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.lockPeriod(viceAdmin, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.fiscalPeriod.create).not.toHaveBeenCalled();
+      expect(prisma.fiscalPeriod.update).not.toHaveBeenCalled();
+    });
+
+    it('DEF-03: enforces explicit DB DENY on FISCAL_PERIOD:CREATE and FISCAL_PERIOD:APPROVE for ADMIN before any DB writes', async () => {
+      // Explicit FISCAL_PERIOD:CREATE DENY blocks createPeriod and generateFiscalYearPeriods
+      vi.mocked(prisma.rolePermission.findUnique).mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'CREATE') {
+          return { isGranted: false };
+        }
+        return null;
+      }) as any);
+
+      await expect(
+        FiscalPeriodService.createPeriod(adminA, {
+          periodName: 'Mar 2026',
+          fiscalYear: 2026,
+          periodNumber: 3,
+          startDate: '2026-03-01',
+          endDate: '2026-03-31',
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.generateFiscalYearPeriods(adminA, {
+          fiscalYear: 2027,
+          startMonth: 1,
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      // Explicit FISCAL_PERIOD:APPROVE DENY blocks closePeriod and lockPeriod
+      vi.mocked(prisma.rolePermission.findUnique).mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'APPROVE') {
+          return { isGranted: false };
+        }
+        return null;
+      }) as any);
+
+      await expect(
+        FiscalPeriodService.closePeriod(adminA, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.lockPeriod(adminA, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.fiscalPeriod.create).not.toHaveBeenCalled();
+      expect(prisma.fiscalPeriod.update).not.toHaveBeenCalled();
+    });
+
+    it('DEF-03: fails closed with HTTP 403 on permission DB lookup errors and preserves SUPER_ADMIN authorized lifecycle operations', async () => {
+      // Permission DB lookup error fails closed for non-SUPER_ADMIN across all 4 guarded methods
+      vi.mocked(prisma.rolePermission.findUnique).mockRejectedValue(
+        new Error('Permission table unreachable')
+      );
+
+      await expect(
+        FiscalPeriodService.createPeriod(adminA, {
+          periodName: 'Mar 2026',
+          fiscalYear: 2026,
+          periodNumber: 3,
+          startDate: '2026-03-01',
+          endDate: '2026-03-31',
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.generateFiscalYearPeriods(adminA, {
+          fiscalYear: 2027,
+          startMonth: 1,
+        })
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.closePeriod(adminA, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        FiscalPeriodService.lockPeriod(adminA, periodId)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+
+      // SUPER_ADMIN authorized operations succeed even when rolePermission lookup throws
+      vi.mocked(prisma.fiscalPeriod.create).mockImplementation((async ({ data }: any) => ({
+        id: `fp-sa-${data.periodNumber}`,
+        ...data,
+        closedAt: null,
+        closedByUserId: null,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      })) as any);
+
+      const created = await FiscalPeriodService.createPeriod(superAdmin, {
+        periodName: 'Mar 2026',
+        fiscalYear: 2026,
+        periodNumber: 3,
+        startDate: '2026-03-01',
+        endDate: '2026-03-31',
+      });
+      expect(created.periodName).toBe('Mar 2026');
+      expect(created.status).toBe('OPEN');
+
+      const generated = await FiscalPeriodService.generateFiscalYearPeriods(superAdmin, {
+        fiscalYear: 2027,
+        startMonth: 1,
+      });
+      expect(generated).toHaveLength(12);
+
+      // SUPER_ADMIN closePeriod + lockPeriod preserve lifecycle behavior
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([openPeriod] as any);
+      vi.mocked(prisma.fiscalPeriod.findUnique).mockResolvedValueOnce(openPeriod as any);
+      vi.mocked(prisma.journalEntry.count).mockResolvedValueOnce(0);
+      vi.mocked(prisma.journalEntry.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.paymentVoucher.count).mockResolvedValueOnce(0);
+      vi.mocked(prisma.paymentVoucher.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.fiscalPeriod.update).mockResolvedValueOnce({
+        ...openPeriod,
+        status: 'CLOSED',
+        isLocked: false,
+        closedAt: new Date('2026-03-01T00:00:00.000Z'),
+        closedByUserId: superAdmin.id,
+      } as any);
+
+      const closed = await FiscalPeriodService.closePeriod(superAdmin, periodId);
+      expect(closed.status).toBe('CLOSED');
+
+      const closedPeriod = { ...openPeriod, status: 'CLOSED', isLocked: false };
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([closedPeriod] as any);
+      vi.mocked(prisma.fiscalPeriod.findUnique).mockResolvedValueOnce(closedPeriod as any);
+      vi.mocked(prisma.journalEntry.count).mockResolvedValueOnce(0);
+      vi.mocked(prisma.journalEntry.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.paymentVoucher.count).mockResolvedValueOnce(0);
+      vi.mocked(prisma.paymentVoucher.findMany).mockResolvedValueOnce([]);
+      vi.mocked(prisma.fiscalPeriod.update).mockResolvedValueOnce({
+        ...closedPeriod,
+        status: 'LOCKED',
+        isLocked: true,
+      } as any);
+
+      const locked = await FiscalPeriodService.lockPeriod(superAdmin, periodId);
+      expect(locked.status).toBe('LOCKED');
+      expect(locked.isLocked).toBe(true);
+    });
   });
 
   // =========================================================================

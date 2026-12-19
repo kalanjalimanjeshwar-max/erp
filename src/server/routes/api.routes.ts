@@ -132,13 +132,13 @@ apiRouter.post('/accounting/contra/:id/reverse', requireAuth, requirePermission(
 apiRouter.post('/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);
 
 // Fiscal Periods Lifecycle (Batch 9 BR-3)
-apiRouter.get('/accounting/fiscal-periods', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), FiscalPeriodController.list);
-apiRouter.post('/accounting/fiscal-periods', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), FiscalPeriodController.create);
-apiRouter.post('/accounting/fiscal-periods/generate-year', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), FiscalPeriodController.generateYear);
-apiRouter.get('/accounting/fiscal-periods/:id/blockers', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), FiscalPeriodController.getBlockers);
-apiRouter.post('/accounting/fiscal-periods/:id/close', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.close);
-apiRouter.post('/accounting/fiscal-periods/:id/reopen', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.reopen);
-apiRouter.post('/accounting/fiscal-periods/:id/lock', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), FiscalPeriodController.lock);
+apiRouter.get('/accounting/fiscal-periods', requireAuth, requirePermission('FISCAL_PERIOD', 'VIEW'), FiscalPeriodController.list);
+apiRouter.post('/accounting/fiscal-periods', requireAuth, requirePermission('FISCAL_PERIOD', 'CREATE'), FiscalPeriodController.create);
+apiRouter.post('/accounting/fiscal-periods/generate-year', requireAuth, requirePermission('FISCAL_PERIOD', 'CREATE'), FiscalPeriodController.generateYear);
+apiRouter.get('/accounting/fiscal-periods/:id/blockers', requireAuth, requirePermission('FISCAL_PERIOD', 'VIEW'), FiscalPeriodController.getBlockers);
+apiRouter.post('/accounting/fiscal-periods/:id/close', requireAuth, requirePermission('FISCAL_PERIOD', 'APPROVE'), FiscalPeriodController.close);
+apiRouter.post('/accounting/fiscal-periods/:id/reopen', requireAuth, requirePermission('FISCAL_PERIOD', 'APPROVE'), FiscalPeriodController.reopen);
+apiRouter.post('/accounting/fiscal-periods/:id/lock', requireAuth, requirePermission('FISCAL_PERIOD', 'APPROVE'), FiscalPeriodController.lock);
 
 // Accounting Reports & Opening Balances
 apiRouter.get('/accounting/opening-balances/validate', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.validateOpeningBalances);

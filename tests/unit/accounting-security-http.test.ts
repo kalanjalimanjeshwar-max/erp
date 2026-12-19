@@ -724,4 +724,348 @@ describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization 
     }
     expect(empStmtSpy).toHaveBeenCalledTimes(6);
   });
+
+  // =========================================================================
+  // 9. DEF-03 — FiscalPeriod Dedicated Permission Module Enforcement (All 7 Routes)
+  // =========================================================================
+  describe('DEF-03 — FiscalPeriod HTTP Permission Enforcement (FISCAL_PERIOD module)', () => {
+    const periodId = 'cccc0001-1111-4111-8111-111111111111';
+    const openPeriodRow = {
+      id: periodId,
+      companyId: companyA,
+      periodName: 'Mar 2026',
+      fiscalYear: 2026,
+      periodNumber: 3,
+      startDate: new Date('2026-03-01T00:00:00.000Z'),
+      endDate: new Date('2026-03-31T00:00:00.000Z'),
+      status: 'OPEN',
+      isLocked: false,
+      closedAt: null,
+      closedByUserId: null,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    };
+    const closedPeriodRow = {
+      ...openPeriodRow,
+      status: 'CLOSED',
+      isLocked: false,
+      closedAt: new Date('2026-04-01T00:00:00.000Z'),
+      closedByUserId: adminUser.id,
+    };
+    const lockedPeriodRow = {
+      ...closedPeriodRow,
+      status: 'LOCKED',
+      isLocked: true,
+    };
+
+    const allSevenRoutes: Array<{
+      method: 'get' | 'post';
+      path: string;
+      body?: Record<string, unknown>;
+    }> = [
+      { method: 'get', path: '/api/accounting/fiscal-periods' },
+      {
+        method: 'post',
+        path: '/api/accounting/fiscal-periods',
+        body: {
+          periodName: 'Apr 2026',
+          fiscalYear: 2026,
+          periodNumber: 4,
+          startDate: '2026-04-01',
+          endDate: '2026-04-30',
+        },
+      },
+      {
+        method: 'post',
+        path: '/api/accounting/fiscal-periods/generate-year',
+        body: { fiscalYear: 2027, startMonth: 1 },
+      },
+      { method: 'get', path: `/api/accounting/fiscal-periods/${periodId}/blockers` },
+      { method: 'post', path: `/api/accounting/fiscal-periods/${periodId}/close`, body: {} },
+      {
+        method: 'post',
+        path: `/api/accounting/fiscal-periods/${periodId}/reopen`,
+        body: { reason: 'CFO approved audit adjustment' },
+      },
+      { method: 'post', path: `/api/accounting/fiscal-periods/${periodId}/lock`, body: {} },
+    ];
+
+    it('returns HTTP 401 UNAUTHENTICATED for all seven FiscalPeriod routes without authentication', async () => {
+      for (const route of allSevenRoutes) {
+        const req = request(app)[route.method](route.path);
+        const res = route.body ? await req.send(route.body) : await req;
+        expect(res.status).toBe(401);
+        expect(res.body?.error?.code).toBe('UNAUTHENTICATED');
+      }
+    });
+
+    it('decouples FiscalPeriod routes from ACCOUNTING grants (VICE_ADMIN with ACCOUNTING:CREATE/APPROVE and EMPLOYEE with ACCOUNTING:VIEW are denied 403)', async () => {
+      const createSpy = vi.spyOn(prisma.fiscalPeriod, 'create').mockResolvedValue(openPeriodRow as any);
+      const updateSpy = vi.spyOn(prisma.fiscalPeriod, 'update').mockResolvedValue(closedPeriodRow as any);
+
+      // VICE_ADMIN with ACCOUNTING:CREATE=true only (from default beforeEach) cannot create or generate FiscalPeriods
+      authenticateAs(creatorUser);
+      const viceCreateRes = await request(app)
+        .post('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[1].body!);
+      expect(viceCreateRes.status).toBe(403);
+      expect(viceCreateRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      const viceGenRes = await request(app)
+        .post('/api/accounting/fiscal-periods/generate-year')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[2].body!);
+      expect(viceGenRes.status).toBe(403);
+      expect(viceGenRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      // VICE_ADMIN with explicit ACCOUNTING:APPROVE=true only cannot close, reopen, or lock
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'VICE_ADMIN' && key?.module === 'ACCOUNTING' && key?.action === 'APPROVE') {
+          return { isGranted: true };
+        }
+        return null;
+      }) as any);
+
+      for (const route of allSevenRoutes.slice(4)) {
+        const res = await request(app)
+          .post(route.path)
+          .set('Authorization', 'Bearer valid-token')
+          .send(route.body!);
+        expect(res.status).toBe(403);
+        expect(res.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+      }
+
+      // EMPLOYEE with explicit ACCOUNTING:VIEW=true only cannot list periods or view blockers
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'EMPLOYEE' && key?.module === 'ACCOUNTING' && key?.action === 'VIEW') {
+          return { isGranted: true };
+        }
+        return null;
+      }) as any);
+
+      authenticateAs(employeeUser);
+      const empListRes = await request(app)
+        .get('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token');
+      expect(empListRes.status).toBe(403);
+      expect(empListRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      const empBlockersRes = await request(app)
+        .get(`/api/accounting/fiscal-periods/${periodId}/blockers`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(empBlockersRes.status).toBe(403);
+      expect(empBlockersRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(updateSpy).not.toHaveBeenCalled();
+    });
+
+    it('enforces explicit DB DENY on FISCAL_PERIOD:{VIEW,CREATE,APPROVE} for ADMIN and honors explicit FISCAL_PERIOD:CREATE ALLOW for VICE_ADMIN', async () => {
+      // 1. ADMIN with explicit FISCAL_PERIOD:VIEW DENY -> 403 on list & blockers
+      authenticateAs(adminUser);
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'VIEW') {
+          return { isGranted: false };
+        }
+        return null;
+      }) as any);
+
+      const listDenied = await request(app)
+        .get('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token');
+      expect(listDenied.status).toBe(403);
+      expect(listDenied.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      const blockersDenied = await request(app)
+        .get(`/api/accounting/fiscal-periods/${periodId}/blockers`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(blockersDenied.status).toBe(403);
+      expect(blockersDenied.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      // 2. ADMIN with explicit FISCAL_PERIOD:CREATE DENY -> 403 on create & generate-year
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'CREATE') {
+          return { isGranted: false };
+        }
+        return null;
+      }) as any);
+
+      const createDenied = await request(app)
+        .post('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[1].body!);
+      expect(createDenied.status).toBe(403);
+      expect(createDenied.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      const genDenied = await request(app)
+        .post('/api/accounting/fiscal-periods/generate-year')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[2].body!);
+      expect(genDenied.status).toBe(403);
+      expect(genDenied.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      // 3. ADMIN with explicit FISCAL_PERIOD:APPROVE DENY -> 403 on close, reopen, lock
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'APPROVE') {
+          return { isGranted: false };
+        }
+        return null;
+      }) as any);
+
+      for (const route of allSevenRoutes.slice(4)) {
+        const res = await request(app)
+          .post(route.path)
+          .set('Authorization', 'Bearer valid-token')
+          .send(route.body!);
+        expect(res.status).toBe(403);
+        expect(res.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+      }
+
+      // 4. VICE_ADMIN with explicit FISCAL_PERIOD:CREATE ALLOW -> passes route + service auth (201)
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockImplementation((async ({ where }: any) => {
+        const key = where?.companyId_role_module_action;
+        if (key?.role === 'VICE_ADMIN' && key?.module === 'FISCAL_PERIOD' && key?.action === 'CREATE') {
+          return { isGranted: true };
+        }
+        return null;
+      }) as any);
+      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({
+        id: companyA,
+        fiscalYearStartMonth: 1,
+      } as any);
+      vi.spyOn(prisma.fiscalPeriod, 'create').mockImplementation((async ({ data }: any) => ({
+        id: `fp-created-${data.periodNumber}`,
+        ...data,
+        closedAt: null,
+        closedByUserId: null,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      })) as any);
+
+      authenticateAs(creatorUser);
+      const viceCreateAllowed = await request(app)
+        .post('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[1].body!);
+      expect(viceCreateAllowed.status).toBe(201);
+
+      const viceGenAllowed = await request(app)
+        .post('/api/accounting/fiscal-periods/generate-year')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[2].body!);
+      expect(viceGenAllowed.status).toBe(201);
+      expect(Array.isArray(viceGenAllowed.body)).toBe(true);
+      expect(viceGenAllowed.body).toHaveLength(12);
+    });
+
+    it('fails closed (HTTP 403) for non-SUPER_ADMIN when permission DB lookup throws across all seven routes', async () => {
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockRejectedValue(
+        new Error('Simulated DB connectivity outage')
+      );
+      authenticateAs(adminUser);
+
+      for (const route of allSevenRoutes) {
+        const req = request(app)
+          [route.method](route.path)
+          .set('Authorization', 'Bearer valid-token');
+        const res = route.body ? await req.send(route.body) : await req;
+        expect(res.status).toBe(403);
+        expect(res.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+      }
+    });
+
+    it('preserves SUPER_ADMIN access to all seven endpoints and preserves SUPER_ADMIN-only reopen rule against ADMIN with FISCAL_PERIOD:APPROVE', async () => {
+      vi.spyOn(prisma.company, 'findUnique').mockResolvedValue({
+        id: companyA,
+        fiscalYearStartMonth: 1,
+      } as any);
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValue(0);
+      vi.spyOn(prisma.journalEntry, 'findMany').mockResolvedValue([] as any);
+      vi.spyOn(prisma.paymentVoucher, 'count').mockResolvedValue(0);
+      vi.spyOn(prisma.paymentVoucher, 'findMany').mockResolvedValue([] as any);
+      vi.spyOn(prisma.fiscalPeriod, 'create').mockImplementation((async ({ data }: any) => ({
+        id: `fp-sa-${data.periodNumber}`,
+        ...data,
+        closedAt: null,
+        closedByUserId: null,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      })) as any);
+
+      // ADMIN has default FISCAL_PERIOD:APPROVE -> passes route middleware, rejected by BR-3 SUPER_ADMIN-only reopen rule
+      authenticateAs(adminUser);
+      const adminReopenRes = await request(app)
+        .post(`/api/accounting/fiscal-periods/${periodId}/reopen`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({ reason: 'Admin attempting reopen' });
+      expect(adminReopenRes.status).toBe(403);
+      expect(adminReopenRes.body?.error?.code).toBe('FORBIDDEN_SUPER_ADMIN_ONLY');
+
+      // SUPER_ADMIN retains full access across all seven endpoints (even if rolePermission lookup would fail)
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockRejectedValue(
+        new Error('Should not block SUPER_ADMIN')
+      );
+      authenticateAs(superAdminUser);
+
+      // 1. GET /api/accounting/fiscal-periods
+      const listRes = await request(app)
+        .get('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token');
+      expect(listRes.status).toBe(200);
+
+      // 2. POST /api/accounting/fiscal-periods
+      const createRes = await request(app)
+        .post('/api/accounting/fiscal-periods')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[1].body!);
+      expect(createRes.status).toBe(201);
+
+      // 3. POST /api/accounting/fiscal-periods/generate-year
+      const genRes = await request(app)
+        .post('/api/accounting/fiscal-periods/generate-year')
+        .set('Authorization', 'Bearer valid-token')
+        .send(allSevenRoutes[2].body!);
+      expect(genRes.status).toBe(201);
+
+      // 4. GET /api/accounting/fiscal-periods/:id/blockers
+      vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValueOnce(openPeriodRow as any);
+      const blockersRes = await request(app)
+        .get(`/api/accounting/fiscal-periods/${periodId}/blockers`)
+        .set('Authorization', 'Bearer valid-token');
+      expect(blockersRes.status).toBe(200);
+
+      // 5. POST /api/accounting/fiscal-periods/:id/close
+      vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValueOnce(openPeriodRow as any);
+      vi.spyOn(prisma.fiscalPeriod, 'update').mockResolvedValueOnce(closedPeriodRow as any);
+      const closeRes = await request(app)
+        .post(`/api/accounting/fiscal-periods/${periodId}/close`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({});
+      expect(closeRes.status).toBe(200);
+      expect(closeRes.body?.status).toBe('CLOSED');
+
+      // 6. POST /api/accounting/fiscal-periods/:id/reopen
+      vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValueOnce(closedPeriodRow as any);
+      vi.spyOn(prisma.fiscalPeriod, 'update').mockResolvedValueOnce(openPeriodRow as any);
+      const reopenRes = await request(app)
+        .post(`/api/accounting/fiscal-periods/${periodId}/reopen`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({ reason: 'CFO approved audit adjustment' });
+      expect(reopenRes.status).toBe(200);
+      expect(reopenRes.body?.status).toBe('OPEN');
+
+      // 7. POST /api/accounting/fiscal-periods/:id/lock
+      vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValueOnce(closedPeriodRow as any);
+      vi.spyOn(prisma.fiscalPeriod, 'update').mockResolvedValueOnce(lockedPeriodRow as any);
+      const lockRes = await request(app)
+        .post(`/api/accounting/fiscal-periods/${periodId}/lock`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({});
+      expect(lockRes.status).toBe(200);
+      expect(lockRes.body?.status).toBe('LOCKED');
+    });
+  });
 });

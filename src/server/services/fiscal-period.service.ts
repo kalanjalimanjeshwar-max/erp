@@ -13,6 +13,7 @@ import {
 import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { AuditService } from './audit.service.js';
+import { PermissionService } from './permission.service.js';
 
 function createFiscalPeriodError(
   message: string,
@@ -78,6 +79,32 @@ const MONTH_NAMES = [
 ];
 
 export class FiscalPeriodService {
+  private static async requireFiscalPeriodPermission(
+    actor: AuthUser,
+    action: 'CREATE' | 'APPROVE',
+    operationDescription: string
+  ): Promise<void> {
+    let isAllowed = false;
+    try {
+      isAllowed = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'FISCAL_PERIOD',
+        action
+      );
+    } catch {
+      isAllowed = false;
+    }
+
+    if (!isAllowed) {
+      throw createFiscalPeriodError(
+        `Forbidden: FISCAL_PERIOD:${action} permission is required to ${operationDescription}.`,
+        403,
+        'FORBIDDEN'
+      );
+    }
+  }
+
   /**
    * BR-3 Resolved Close Blocker Rule:
    * Closing a fiscal period MUST block ONLY when either:
@@ -255,6 +282,8 @@ export class FiscalPeriodService {
     input: CreateFiscalPeriodRequest,
     correlationId?: string
   ): Promise<FiscalPeriodItem> {
+    await this.requireFiscalPeriodPermission(actor, 'CREATE', 'create fiscal periods');
+
     const periodName = typeof input?.periodName === 'string' ? input.periodName.trim() : '';
     if (!periodName || periodName.length > 100) {
       throw createFiscalPeriodError(
@@ -371,6 +400,8 @@ export class FiscalPeriodService {
     input: GenerateFiscalYearPeriodsRequest,
     correlationId?: string
   ): Promise<FiscalPeriodItem[]> {
+    await this.requireFiscalPeriodPermission(actor, 'CREATE', 'generate fiscal year periods');
+
     const fiscalYear = Number(input?.fiscalYear);
     if (!Number.isInteger(fiscalYear) || fiscalYear < 1900 || fiscalYear > 2200) {
       throw createFiscalPeriodError(
@@ -499,6 +530,8 @@ export class FiscalPeriodService {
     input?: CloseFiscalPeriodRequest,
     correlationId?: string
   ): Promise<FiscalPeriodItem> {
+    await this.requireFiscalPeriodPermission(actor, 'APPROVE', 'close fiscal periods');
+
     const trimmedId = typeof periodId === 'string' ? periodId.trim() : '';
     if (!trimmedId) {
       throw createFiscalPeriodError('Fiscal period ID is required.', 400, 'VALIDATION_ERROR');
@@ -702,6 +735,8 @@ export class FiscalPeriodService {
     input?: LockFiscalPeriodRequest,
     correlationId?: string
   ): Promise<FiscalPeriodItem> {
+    await this.requireFiscalPeriodPermission(actor, 'APPROVE', 'permanently lock fiscal periods');
+
     const trimmedId = typeof periodId === 'string' ? periodId.trim() : '';
     if (!trimmedId) {
       throw createFiscalPeriodError('Fiscal period ID is required.', 400, 'VALIDATION_ERROR');
