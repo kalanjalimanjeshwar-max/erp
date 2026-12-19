@@ -1304,8 +1304,9 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       endDate: '2026-04-30',
     });
 
-    // Close Mar 2026 and Lock Apr 2026 before creating boundary drafts
+    // Close Mar 2026 and Close -> Lock Apr 2026 before creating boundary drafts
     await FiscalPeriodService.closePeriod(tenantA.admin, marA.id);
+    await FiscalPeriodService.closePeriod(tenantA.admin, aprA.id);
     await FiscalPeriodService.lockPeriod(tenantA.superAdmin, aprA.id);
 
     // Insert an overlapping OPEN period directly in PostgreSQL to verify overlapping-period attribution
