@@ -13,9 +13,12 @@ import {
 import { JournalService } from '../../src/server/services/journal.service.js';
 import { AccountingReportService } from '../../src/server/services/accounting-report.service.js';
 import { FinancialControlReportService } from '../../src/server/services/financial-control-report.service.js';
+import { AuditService } from '../../src/server/services/audit.service.js';
 import {
   ReportExportService,
+  MAX_PDF_REPORT_EXPORT_ROWS,
   REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+  computeTabularPdfPageCount,
 } from '../../src/server/services/report-export.service.js';
 import type { AuthUser, JournalSourceModule } from '../../src/shared/types.js';
 
@@ -1246,6 +1249,256 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Reports & Reconciliation', () 
     } finally {
       arHelperSpy.mockRestore();
     }
+  });
+
+  // =========================================================================
+  // DEF-06D PG16: PDF-Only 5,000-Row Pre-Hydration Cap & Inline Pagination
+  // =========================================================================
+  it('DEF-06D PG16: enforces 5,000-row PDF cap pre-hydration for Day Book and Audit Trail while allowing >5,000-row CSV/XLSX and rendering exact multi-page PDF <=5,000 rows', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+
+    const companyId = crypto.randomUUID();
+    const userId = crypto.randomUUID();
+    const short = companyId.slice(0, 8);
+    createdCompanyIds.add(companyId);
+
+    await client.company.create({
+      data: {
+        id: companyId,
+        code: `D6D-${short}`,
+        name: 'DEF-06D PDF Export Tenant',
+        currency: 'USD',
+        timezone: 'UTC',
+      },
+    });
+    await client.user.create({
+      data: {
+        id: userId,
+        companyId,
+        email: `sa-${short}@def06d.local`,
+        passwordHash: 'not-used-in-service-test',
+        fullName: 'DEF-06D Admin',
+        role: 'SUPER_ADMIN',
+        isActive: true,
+      },
+    });
+
+    const grpAsset = crypto.randomUUID();
+    const grpIncome = crypto.randomUUID();
+    await client.accountGroup.createMany({
+      data: [
+        { id: grpAsset, companyId, code: '1000', name: 'Assets', rootType: 'ASSET' },
+        { id: grpIncome, companyId, code: '4000', name: 'Income', rootType: 'INCOME' },
+      ],
+    });
+
+    const cashId = crypto.randomUUID();
+    const revId = crypto.randomUUID();
+    await client.accountLedger.createMany({
+      data: [
+        {
+          id: cashId,
+          companyId,
+          groupId: grpAsset,
+          code: '1001',
+          name: 'Cash',
+          currency: 'USD',
+          openingBalance: '0.0000',
+          openingBalanceType: 'DEBIT',
+        },
+        {
+          id: revId,
+          companyId,
+          groupId: grpIncome,
+          code: '4001',
+          name: 'Revenue',
+          currency: 'USD',
+          openingBalance: '0.0000',
+          openingBalanceType: 'CREDIT',
+        },
+      ],
+    });
+
+    const actor: AuthUser = {
+      id: userId,
+      userId,
+      companyId,
+      email: `sa-${short}@def06d.local`,
+      fullName: 'DEF-06D Admin',
+      role: 'SUPER_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+    };
+
+    // Bulk-seed 25 balanced journals × 202 lines = 5,050 Day Book lines across 2026-04-01..2026-04-25
+    // (Day 1 alone has 202 lines for multi-page <= 5,000-row PDF verification)
+    const JOURNAL_COUNT = 25;
+    const PAIRS_PER_JOURNAL = 101; // 202 lines per journal => 5,050 total lines (> 5,000)
+    const journalRows: Array<{
+      id: string;
+      companyId: string;
+      voucherNumber: string;
+      entryDate: Date;
+      narration: string;
+      status: 'POSTED';
+      totalDebit: string;
+      totalCredit: string;
+      postedAt: Date;
+      postedByUserId: string;
+      createdByUserId: string;
+    }> = [];
+    const lineRows: Array<{
+      companyId: string;
+      journalId: string;
+      ledgerId: string;
+      lineNumber: number;
+      debit: string;
+      credit: string;
+      description: string;
+    }> = [];
+
+    for (let j = 1; j <= JOURNAL_COUNT; j++) {
+      const journalId = crypto.randomUUID();
+      const dayStr = `2026-04-${String(j).padStart(2, '0')}`;
+      journalRows.push({
+        id: journalId,
+        companyId,
+        voucherNumber: `JV-06D-${String(j).padStart(4, '0')}`,
+        entryDate: new Date(`${dayStr}T00:00:00.000Z`),
+        narration: `DEF-06D Bulk Entry ${j}`,
+        status: 'POSTED',
+        totalDebit: `${PAIRS_PER_JOURNAL}.0000`,
+        totalCredit: `${PAIRS_PER_JOURNAL}.0000`,
+        postedAt: new Date(`${dayStr}T12:00:00.000Z`),
+        postedByUserId: userId,
+        createdByUserId: userId,
+      });
+      for (let p = 0; p < PAIRS_PER_JOURNAL; p++) {
+        lineRows.push(
+          {
+            companyId,
+            journalId,
+            ledgerId: cashId,
+            lineNumber: p * 2 + 1,
+            debit: '1.0000',
+            credit: '0.0000',
+            description: `Dr ${j}-${p + 1}`,
+          },
+          {
+            companyId,
+            journalId,
+            ledgerId: revId,
+            lineNumber: p * 2 + 2,
+            debit: '0.0000',
+            credit: '1.0000',
+            description: `Cr ${j}-${p + 1}`,
+          }
+        );
+      }
+    }
+
+    await client.journalEntry.createMany({ data: journalRows });
+    // Insert lines in two fast createMany batches
+    await client.journalLine.createMany({ data: lineRows.slice(0, 2500) });
+    await client.journalLine.createMany({ data: lineRows.slice(2500) });
+
+    // Bulk-seed 5,001 AuditLog records for the same tenant
+    const AUDIT_COUNT = MAX_PDF_REPORT_EXPORT_ROWS + 1; // 5,001
+    const auditRows = Array.from({ length: AUDIT_COUNT }, (_, i) => ({
+      companyId,
+      userId,
+      action: 'DEF06D_BULK_AUDIT',
+      entity: 'JournalEntry',
+      entityId: `ent-${i + 1}`,
+      severity: 'INFO' as const,
+      details: `DEF-06D audit row ${i + 1}`,
+    }));
+    await client.auditLog.createMany({ data: auditRows.slice(0, 2500) });
+    await client.auditLog.createMany({ data: auditRows.slice(2500) });
+
+    // 1. Day Book PDF rejects 5,050 lines with HTTP 413 BEFORE calling journalEntry.findMany
+    const jeFindManySpy = vi.spyOn(client.journalEntry, 'findMany');
+    try {
+      await expect(
+        ReportExportService.exportReport(actor, 'day-book', {
+          format: 'pdf',
+          fromDate: '2026-04-01',
+          toDate: '2026-04-30',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+      expect(jeFindManySpy).not.toHaveBeenCalled();
+    } finally {
+      jeFindManySpy.mockRestore();
+    }
+
+    // 2. Day Book CSV succeeds with all 5,050 rows
+    const dayBookCsv = await ReportExportService.exportReport(actor, 'day-book', {
+      format: 'csv',
+      fromDate: '2026-04-01',
+      toDate: '2026-04-30',
+    });
+    expect(dayBookCsv.rowCount).toBe(5_050);
+    expect(dayBookCsv.contentType).toContain('text/csv');
+
+    // 3. Day Book XLSX succeeds with all 5,050 rows
+    const dayBookXlsx = await ReportExportService.exportReport(actor, 'day-book', {
+      format: 'xlsx',
+      fromDate: '2026-04-01',
+      toDate: '2026-04-30',
+    });
+    expect(dayBookXlsx.rowCount).toBe(5_050);
+    expect(dayBookXlsx.buffer[0]).toBe(0x50);
+    expect(dayBookXlsx.buffer[1]).toBe(0x4b);
+
+    // 4. Audit Trail PDF rejects 5,001 records immediately after the single limit:1 count probe
+    const auditQuerySpy = vi.spyOn(AuditService, 'queryCompanyAuditLogs');
+    try {
+      await expect(
+        ReportExportService.exportReport(actor, 'audit-trail', {
+          format: 'pdf',
+          action: 'DEF06D_BULK_AUDIT',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+      expect(auditQuerySpy).toHaveBeenCalledTimes(1);
+      expect(auditQuerySpy).toHaveBeenCalledWith(
+        companyId,
+        expect.objectContaining({ limit: 1, offset: 0 })
+      );
+    } finally {
+      auditQuerySpy.mockRestore();
+    }
+
+    // 5. Audit Trail CSV succeeds with all 5,001 rows
+    const auditCsv = await ReportExportService.exportReport(actor, 'audit-trail', {
+      format: 'csv',
+      action: 'DEF06D_BULK_AUDIT',
+    });
+    expect(auditCsv.rowCount).toBe(5_001);
+    expect(auditCsv.contentType).toContain('text/csv');
+
+    // 6. Valid multi-page PDF at or below 5,000 rows (Day 1: 202 lines + 1 summary row -> exact 8 pages)
+    const multiPagePdf = await ReportExportService.exportReport(actor, 'day-book', {
+      format: 'pdf',
+      fromDate: '2026-04-01',
+      toDate: '2026-04-01',
+    });
+    expect(multiPagePdf.rowCount).toBe(202);
+    expect(multiPagePdf.contentType).toBe('application/pdf');
+    expect(multiPagePdf.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    const pageCountMatch = multiPagePdf.buffer
+      .toString('latin1')
+      .match(/\/Type\s+\/Pages[\s\S]*?\/Count\s+(\d+)/);
+    expect(pageCountMatch).not.toBeNull();
+    const expectedPages = computeTabularPdfPageCount(202, 1, {
+      bottomLimit: 595.28 - 36 - 28,
+    });
+    expect(Number(pageCountMatch![1])).toBe(expectedPages);
   });
 });
 

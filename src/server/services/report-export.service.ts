@@ -18,7 +18,15 @@ import { PermissionService } from './permission.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 
 export const MAX_REPORT_EXPORT_ROWS = 50_000;
+export const MAX_PDF_REPORT_EXPORT_ROWS = 5_000;
 export const REPORT_EXPORT_LIMIT_EXCEEDED_CODE = 'REPORT_EXPORT_ROW_LIMIT_EXCEEDED';
+
+const TABULAR_PDF_HEADER_START_Y = 82;
+const TABULAR_PDF_HEADER_HEIGHT = 22;
+const TABULAR_PDF_FIRST_ROW_Y = TABULAR_PDF_HEADER_START_Y + TABULAR_PDF_HEADER_HEIGHT;
+const TABULAR_PDF_ROW_HEIGHT = 16;
+const TABULAR_PDF_SUMMARY_GAP = 4;
+const TABULAR_PDF_FOOTER_RESERVE = 28;
 
 const VALID_DAY_BOOK_SOURCE_MODULES = new Set<JournalSourceModule>([
   'MANUAL',
@@ -71,13 +79,59 @@ export function sanitizeExportFilename(rawName: string, extension: string): stri
   return `${safeBase}.${safeExt}`;
 }
 
+/**
+ * Deterministically computes the exact page count for `renderTabularPdf()` before rendering.
+ * Mirrors the exact header start position, fixed row height, bottom limit, summary section gap,
+ * and page-break arithmetic used during drawing so `Page X of Y` footers can be stamped inline
+ * without `bufferPages: true`.
+ */
+export function computeTabularPdfPageCount(
+  rowCount: number,
+  summaryRowCount: number,
+  options: {
+    startY?: number;
+    bottomLimit: number;
+    rowHeight?: number;
+    summaryGap?: number;
+  }
+): number {
+  const startY = options.startY ?? TABULAR_PDF_FIRST_ROW_Y;
+  const rowHeight = options.rowHeight ?? TABULAR_PDF_ROW_HEIGHT;
+  const summaryGap = options.summaryGap ?? TABULAR_PDF_SUMMARY_GAP;
+  const bottomLimit = options.bottomLimit;
+
+  let pageCount = 1;
+  let y = startY;
+
+  for (let i = 0; i < rowCount; i++) {
+    if (y + rowHeight > bottomLimit) {
+      pageCount++;
+      y = startY;
+    }
+    y += rowHeight;
+  }
+
+  if (summaryRowCount > 0) {
+    y += summaryGap;
+    for (let i = 0; i < summaryRowCount; i++) {
+      if (y + rowHeight > bottomLimit) {
+        pageCount++;
+        y = startY;
+      }
+      y += rowHeight;
+    }
+  }
+
+  return pageCount;
+}
+
 async function renderTabularPdf(model: TabularReportExportModel): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({
       size: 'A4',
       layout: 'landscape',
       margin: 36,
-      bufferPages: true,
+      bufferPages: false,
     });
     const chunks: Buffer[] = [];
     doc.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -88,9 +142,34 @@ async function renderTabularPdf(model: TabularReportExportModel): Promise<Buffer
     const colCount = Math.max(1, model.headers.length);
     const colWidth = pageWidth / colCount;
     const startX = doc.page.margins.left;
-    const bottomLimit = doc.page.height - doc.page.margins.bottom - 28;
+    const bottomLimit = doc.page.height - doc.page.margins.bottom - TABULAR_PDF_FOOTER_RESERVE;
+    const summaryRows = model.summaryRows || [];
+    const totalPages = computeTabularPdfPageCount(model.rows.length, summaryRows.length, {
+      startY: TABULAR_PDF_FIRST_ROW_Y,
+      bottomLimit,
+      rowHeight: TABULAR_PDF_ROW_HEIGHT,
+      summaryGap: TABULAR_PDF_SUMMARY_GAP,
+    });
+    const generatedAtUtc = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    let currentPage = 1;
 
-    const drawHeader = () => {
+    const drawFooter = (pageNumber: number) => {
+      const savedBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc
+        .font('Helvetica')
+        .fontSize(7.5)
+        .fillColor('#64748b')
+        .text(
+          `Generated ${generatedAtUtc} UTC  |  Page ${pageNumber} of ${totalPages}`,
+          startX,
+          doc.page.height - 26,
+          { width: pageWidth, align: 'right', lineBreak: false }
+        );
+      doc.page.margins.bottom = savedBottomMargin;
+    };
+
+    const drawHeader = (pageNumber: number) => {
       doc.font('Helvetica-Bold').fontSize(13).fillColor('#0f172a').text(model.companyName, startX, 28);
       doc.font('Helvetica-Bold').fontSize(11).fillColor('#1e293b').text(model.reportTitle, startX, 46);
       doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(model.subtitle, startX, 61);
@@ -101,7 +180,7 @@ async function renderTabularPdf(model: TabularReportExportModel): Promise<Buffer
         .lineWidth(0.75)
         .stroke();
 
-      const headerY = 82;
+      const headerY = TABULAR_PDF_HEADER_START_Y;
       doc.rect(startX, headerY, pageWidth, 18).fill('#f1f5f9');
       doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#0f172a');
       model.headers.forEach((h, idx) => {
@@ -111,16 +190,19 @@ async function renderTabularPdf(model: TabularReportExportModel): Promise<Buffer
           lineBreak: false,
         });
       });
-      return headerY + 22;
+
+      drawFooter(pageNumber);
+      return headerY + TABULAR_PDF_HEADER_HEIGHT;
     };
 
-    let y = drawHeader();
+    let y = drawHeader(currentPage);
 
     const drawRow = (cells: Array<string | number | null>, isSummary = false) => {
-      const rowHeight = 16;
+      const rowHeight = TABULAR_PDF_ROW_HEIGHT;
       if (y + rowHeight > bottomLimit) {
         doc.addPage();
-        y = drawHeader();
+        currentPage++;
+        y = drawHeader(currentPage);
       }
       if (isSummary) {
         doc.rect(startX, y - 2, pageWidth, rowHeight).fill('#f8fafc');
@@ -149,26 +231,11 @@ async function renderTabularPdf(model: TabularReportExportModel): Promise<Buffer
       drawRow(row, false);
     }
 
-    if (model.summaryRows && model.summaryRows.length > 0) {
-      y += 4;
-      for (const sRow of model.summaryRows) {
+    if (summaryRows.length > 0) {
+      y += TABULAR_PDF_SUMMARY_GAP;
+      for (const sRow of summaryRows) {
         drawRow(sRow, true);
       }
-    }
-
-    const range = doc.bufferedPageRange();
-    for (let i = 0; i < range.count; i++) {
-      doc.switchToPage(i);
-      doc
-        .font('Helvetica')
-        .fontSize(7.5)
-        .fillColor('#64748b')
-        .text(
-          `Generated ${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC  |  Page ${i + 1} of ${range.count}`,
-          startX,
-          doc.page.height - 26,
-          { width: pageWidth, align: 'right' }
-        );
     }
 
     doc.end();
@@ -206,18 +273,31 @@ export class ReportExportService {
       );
     }
 
-    const model = await this.hydrateReportModel(actor, reportType, query);
+    const maxRows =
+      format === 'pdf' ? MAX_PDF_REPORT_EXPORT_ROWS : MAX_REPORT_EXPORT_ROWS;
 
-    const totalRows =
-      model.rows.length +
-      (model.extraSheets?.reduce((acc, s) => acc + s.rows.length, 0) || 0);
+    const model = await this.hydrateReportModel(actor, reportType, query, format, maxRows);
 
-    if (totalRows > MAX_REPORT_EXPORT_ROWS) {
-      throw createExportError(
-        `Export contains ${totalRows.toLocaleString()} rows, exceeding the maximum allowed limit of ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the date range or filters to export without truncation.`,
-        413,
-        REPORT_EXPORT_LIMIT_EXCEEDED_CODE
-      );
+    if (format === 'pdf') {
+      if (model.rows.length > MAX_PDF_REPORT_EXPORT_ROWS) {
+        throw createExportError(
+          `PDF export contains ${model.rows.length.toLocaleString()} rows, exceeding the maximum PDF limit of ${MAX_PDF_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the date range or filters, or export as CSV or XLSX (supports up to ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows).`,
+          413,
+          REPORT_EXPORT_LIMIT_EXCEEDED_CODE
+        );
+      }
+    } else {
+      const totalRows =
+        model.rows.length +
+        (model.extraSheets?.reduce((acc, s) => acc + s.rows.length, 0) || 0);
+
+      if (totalRows > MAX_REPORT_EXPORT_ROWS) {
+        throw createExportError(
+          `Export contains ${totalRows.toLocaleString()} rows, exceeding the maximum allowed limit of ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the date range or filters to export without truncation.`,
+          413,
+          REPORT_EXPORT_LIMIT_EXCEEDED_CODE
+        );
+      }
     }
 
     const filename = sanitizeExportFilename(model.baseFilename, format);
@@ -289,7 +369,9 @@ export class ReportExportService {
   private static async hydrateReportModel(
     actor: AuthUser,
     reportType: ReportExportType,
-    query: ReportExportQueryParams
+    query: ReportExportQueryParams,
+    format: ReportExportFormat,
+    maxRows: number
   ): Promise<TabularReportExportModel> {
     const companyId = actor.companyId;
 
@@ -538,7 +620,7 @@ export class ReportExportService {
             toDate: query.toDate,
             sourceModule,
           },
-          { maxRows: MAX_REPORT_EXPORT_ROWS }
+          { maxRows }
         );
         const rows: Array<Array<string | number | null>> = [];
         for (const entry of report.entries) {
@@ -742,12 +824,12 @@ export class ReportExportService {
           limit: 1,
           offset: 0,
         });
-        if (probe.totalCount > MAX_REPORT_EXPORT_ROWS) {
-          throw createExportError(
-            `Audit trail export contains ${probe.totalCount.toLocaleString()} records, exceeding the maximum allowed limit of ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the filters to export without truncation.`,
-            413,
-            REPORT_EXPORT_LIMIT_EXCEEDED_CODE
-          );
+        if (probe.totalCount > maxRows) {
+          const message =
+            format === 'pdf'
+              ? `PDF audit trail export contains ${probe.totalCount.toLocaleString()} records, exceeding the maximum PDF limit of ${MAX_PDF_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the filters, or export as CSV or XLSX (supports up to ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows).`
+              : `Audit trail export contains ${probe.totalCount.toLocaleString()} records, exceeding the maximum allowed limit of ${MAX_REPORT_EXPORT_ROWS.toLocaleString()} rows. Narrow the filters to export without truncation.`;
+          throw createExportError(message, 413, REPORT_EXPORT_LIMIT_EXCEEDED_CODE);
         }
         // Fetch all matching records in pages of 200
         const allLogs: any[] = [];

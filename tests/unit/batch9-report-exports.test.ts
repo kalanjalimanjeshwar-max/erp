@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { inflateRawSync } from 'node:zlib';
+import { inflateRawSync, inflateSync } from 'node:zlib';
+import PDFDocument from 'pdfkit';
 import {
   neutralizeFormulaCell,
   escapeCsvCell,
@@ -10,7 +11,9 @@ import { buildReportXlsxBuffer } from '../../src/shared/export/report-xlsx-build
 import {
   ReportExportService,
   MAX_REPORT_EXPORT_ROWS,
+  MAX_PDF_REPORT_EXPORT_ROWS,
   REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+  computeTabularPdfPageCount,
   sanitizeExportFilename,
 } from '../../src/server/services/report-export.service.js';
 import { AccountingReportService } from '../../src/server/services/accounting-report.service.js';
@@ -799,6 +802,507 @@ describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', (
 
       expect(countSpy).not.toHaveBeenCalled();
       expect(findManySpy).not.toHaveBeenCalled();
+    });
+  });
+
+  // =========================================================================
+  // 6. DEF-06D — PDF-Only 5,000-Row Cap, Pre-Hydration Guards & bufferPages: false Pagination
+  // =========================================================================
+  describe('DEF-06D — PDF Export Memory Optimization (5,000-Row PDF Cap & bufferPages: false)', () => {
+    const LANDSCAPE_A4_BOTTOM_LIMIT = 595.28 - 36 - 28; // 531.28 pt
+
+    const extractPdfPageCount = (pdfBuffer: Buffer): number => {
+      const latin1 = pdfBuffer.toString('latin1');
+      const match = latin1.match(/\/Type\s+\/Pages[\s\S]*?\/Count\s+(\d+)/);
+      if (!match) {
+        throw new Error('Could not locate /Type /Pages /Count in PDF buffer');
+      }
+      return Number(match[1]);
+    };
+
+    const extractDecodedPdfText = (pdfBuffer: Buffer): string => {
+      const latin1 = pdfBuffer.toString('latin1');
+      const decodedPieces: string[] = [];
+      let cursor = 0;
+      while (cursor < latin1.length) {
+        const streamStart = latin1.indexOf('stream\n', cursor);
+        if (streamStart === -1) break;
+        const dataStart = streamStart + 'stream\n'.length;
+        const streamEnd = latin1.indexOf('\nendstream', dataStart);
+        if (streamEnd === -1) break;
+        const rawSlice = pdfBuffer.subarray(dataStart, streamEnd);
+        let content = '';
+        try {
+          content = inflateSync(rawSlice).toString('latin1');
+        } catch {
+          content = rawSlice.toString('latin1');
+        }
+        // Decode PDF text-showing operators: [...] TJ (kerning arrays), <...> Tj, and (...) Tj
+        for (const m of content.matchAll(/\[([^\]]+)\]\s*TJ/g)) {
+          let line = '';
+          for (const seg of m[1].matchAll(/<([0-9a-fA-F]+)>|\(([^()]*)\)/g)) {
+            if (seg[1] && seg[1].length % 2 === 0) {
+              line += Buffer.from(seg[1], 'hex').toString('latin1');
+            } else if (seg[2]) {
+              line += seg[2];
+            }
+          }
+          if (line) decodedPieces.push(line);
+        }
+        for (const m of content.matchAll(/<([0-9a-fA-F]+)>\s*Tj/g)) {
+          if (m[1].length % 2 === 0) {
+            decodedPieces.push(Buffer.from(m[1], 'hex').toString('latin1'));
+          }
+        }
+        for (const m of content.matchAll(/\(([^()]*)\)\s*Tj/g)) {
+          decodedPieces.push(m[1]);
+        }
+        cursor = streamEnd + '\nendstream'.length;
+      }
+      return decodedPieces.join('\n');
+    };
+
+    const buildTrialBalanceFixture = (rowCount: number) => ({
+      companyId,
+      currency: 'USD',
+      fromDate: '2026-02-01',
+      toDate: '2026-02-28',
+      rows: Array.from({ length: rowCount }, (_, i) => ({
+        ledgerId: `ldr-${i + 1}`,
+        code: String(1000 + i),
+        name: `Account ${i + 1}`,
+        rootType: 'ASSET' as const,
+        groupName: 'Assets',
+        currency: 'USD',
+        openingDebit: '10.0000',
+        openingCredit: '0.0000',
+        periodDebit: '5.0000',
+        periodCredit: '0.0000',
+        closingDebit: '15.0000',
+        closingCredit: '0.0000',
+      })),
+      totalOpeningDebit: '100.0000',
+      totalOpeningCredit: '100.0000',
+      totalPeriodDebit: '50.0000',
+      totalPeriodCredit: '50.0000',
+      totalClosingDebit: '150.0000',
+      totalClosingCredit: '150.0000',
+      isOpeningBalanced: true,
+      isPeriodBalanced: true,
+      isClosingBalanced: true,
+      openingImbalanceAmount: '0.0000',
+      periodImbalanceAmount: '0.0000',
+      closingImbalanceAmount: '0.0000',
+      isBalanced: true,
+      reconciliationStatus: 'BALANCED' as const,
+      imbalanceAmount: '0.0000',
+    });
+
+    it('enforces 5,000-row PDF cap before PDFDocument instantiation while allowing 5,000-row PDF and 5,001/50,000-row CSV & XLSX', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      expect(MAX_PDF_REPORT_EXPORT_ROWS).toBe(5_000);
+      expect(MAX_REPORT_EXPORT_ROWS).toBe(50_000);
+
+      // 5,001 rows -> PDF rejected with HTTP 413 BEFORE PDFDocument is instantiated/used
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValue(
+        buildTrialBalanceFixture(MAX_PDF_REPORT_EXPORT_ROWS + 1)
+      );
+      const pdfEndSpy = vi.spyOn(PDFDocument.prototype, 'end');
+      const pdfAddPageSpy = vi.spyOn(PDFDocument.prototype, 'addPage');
+
+      await expect(
+        ReportExportService.exportReport(adminActor, 'trial-balance', {
+          format: 'pdf',
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+        message: expect.stringMatching(/5,000.*CSV.*XLSX.*50,000/i),
+      });
+      expect(pdfEndSpy).not.toHaveBeenCalled();
+      expect(pdfAddPageSpy).not.toHaveBeenCalled();
+
+      // Same 5,001-row report succeeds for CSV and XLSX
+      const csv5001 = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'csv',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(csv5001.rowCount).toBe(5_001);
+      expect(csv5001.contentType).toContain('text/csv');
+
+      const xlsx5001 = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'xlsx',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(xlsx5001.rowCount).toBe(5_001);
+      expect(xlsx5001.buffer[0]).toBe(0x50);
+      expect(xlsx5001.buffer[1]).toBe(0x4b);
+
+      // Exact 5,000 rows -> PDF is ALLOWED and produces valid PDF buffer
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValueOnce(
+        buildTrialBalanceFixture(MAX_PDF_REPORT_EXPORT_ROWS)
+      );
+      const pdf5000 = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'pdf',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(pdf5000.rowCount).toBe(5_000);
+      expect(pdf5000.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+      expect(extractPdfPageCount(pdf5000.buffer)).toBe(
+        computeTabularPdfPageCount(5_000, 1, { bottomLimit: LANDSCAPE_A4_BOTTOM_LIMIT })
+      );
+
+      // CSV 50,000 rows -> ALLOWED; CSV & XLSX 50,001 rows -> HTTP 413
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValueOnce(
+        buildTrialBalanceFixture(MAX_REPORT_EXPORT_ROWS)
+      );
+      const csv50000 = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'csv',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(csv50000.rowCount).toBe(50_000);
+
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValue(
+        buildTrialBalanceFixture(MAX_REPORT_EXPORT_ROWS + 1)
+      );
+      for (const fmt of ['csv', 'xlsx'] as ReportExportFormat[]) {
+        await expect(
+          ReportExportService.exportReport(adminActor, 'trial-balance', {
+            format: fmt,
+            fromDate: '2026-02-01',
+            toDate: '2026-02-28',
+          })
+        ).rejects.toMatchObject({
+          statusCode: 413,
+          code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+        });
+      }
+    }, 15_000);
+
+    it('enforces pre-hydration 5,000-row cap for Day Book PDF and Audit Trail PDF while preserving 50,000-row CSV/XLSX limits', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      vi.spyOn(prisma, '$transaction').mockImplementation((async (cb: any) =>
+        typeof cb === 'function' ? cb(prisma) : cb) as any);
+
+      // Day Book: 5,001 lines -> PDF rejects BEFORE journalEntry.findMany
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValue(2_501);
+      vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValue({
+        _count: { _all: MAX_PDF_REPORT_EXPORT_ROWS + 1 },
+        _sum: {
+          debit: new Decimal('50000.0000'),
+          credit: new Decimal('50000.0000'),
+        },
+      } as any);
+      const jeFindManySpy = vi.spyOn(prisma.journalEntry, 'findMany').mockResolvedValue([] as any);
+
+      await expect(
+        ReportExportService.exportReport(adminActor, 'day-book', {
+          format: 'pdf',
+          fromDate: '2026-01-01',
+          toDate: '2026-12-31',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+      expect(jeFindManySpy).not.toHaveBeenCalled();
+
+      // Day Book: same 5,001 lines -> CSV & XLSX pass pre-hydration cap (limit remains 50,000)
+      const csvDayBook = await ReportExportService.exportReport(adminActor, 'day-book', {
+        format: 'csv',
+        fromDate: '2026-01-01',
+        toDate: '2026-12-31',
+      });
+      expect(csvDayBook.contentType).toContain('text/csv');
+      expect(jeFindManySpy).toHaveBeenCalledTimes(1);
+
+      const xlsxDayBook = await ReportExportService.exportReport(adminActor, 'day-book', {
+        format: 'xlsx',
+        fromDate: '2026-01-01',
+        toDate: '2026-12-31',
+      });
+      expect(xlsxDayBook.contentType).toContain('spreadsheetml');
+      expect(jeFindManySpy).toHaveBeenCalledTimes(2);
+
+      // Audit Trail: 5,001 records -> PDF rejects after exactly 1 count probe (no pagination loop)
+      const auditQuerySpy = vi
+        .spyOn(AuditService, 'queryCompanyAuditLogs')
+        .mockResolvedValue({
+          logs: [],
+          totalCount: MAX_PDF_REPORT_EXPORT_ROWS + 1,
+          limit: 1,
+          offset: 0,
+          hasMore: true,
+        });
+
+      await expect(
+        ReportExportService.exportReport(adminActor, 'audit-trail', {
+          format: 'pdf',
+          fromDate: '2026-01-01',
+          toDate: '2026-12-31',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+        message: expect.stringMatching(/5,000.*CSV.*XLSX.*50,000/i),
+      });
+      expect(auditQuerySpy).toHaveBeenCalledTimes(1);
+      expect(auditQuerySpy).toHaveBeenCalledWith(
+        companyId,
+        expect.objectContaining({ limit: 1, offset: 0 })
+      );
+
+      // Audit Trail: 5,001 records -> CSV proceeds past probe (into pagination fetch)
+      auditQuerySpy.mockClear();
+      auditQuerySpy
+        .mockResolvedValueOnce({
+          logs: [],
+          totalCount: MAX_PDF_REPORT_EXPORT_ROWS + 1,
+          limit: 1,
+          offset: 0,
+          hasMore: true,
+        })
+        .mockResolvedValueOnce({
+          logs: [],
+          totalCount: MAX_PDF_REPORT_EXPORT_ROWS + 1,
+          limit: 200,
+          offset: 0,
+          hasMore: false,
+        });
+      const csvAudit = await ReportExportService.exportReport(adminActor, 'audit-trail', {
+        format: 'csv',
+      });
+      expect(csvAudit.contentType).toContain('text/csv');
+      expect(auditQuerySpy).toHaveBeenCalledTimes(2);
+
+      // Audit Trail: 50,001 records -> CSV & XLSX still reject after 1 probe
+      auditQuerySpy.mockClear();
+      auditQuerySpy.mockResolvedValue({
+        logs: [],
+        totalCount: MAX_REPORT_EXPORT_ROWS + 1,
+        limit: 1,
+        offset: 0,
+        hasMore: true,
+      });
+      await expect(
+        ReportExportService.exportReport(adminActor, 'audit-trail', { format: 'xlsx' })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+      expect(auditQuerySpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows sales-tax-summary PDF with 5,000 invoice rows + extraSheets without counting XLSX-only extraSheets against PDF limit', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+
+      const makeSalesTaxFixture = (invoiceCount: number) => ({
+        companyId,
+        currency: 'USD',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+        invoiceCount,
+        totalTaxableSales: '500000.0000',
+        totalDiscount: '0.0000',
+        totalOutputTax: '50000.0000',
+        totalGrossSales: '550000.0000',
+        byTaxRate: [
+          {
+            taxRate: '0.00',
+            lineCount: 1000,
+            taxableAmount: '100000.0000',
+            taxAmount: '0.0000',
+            grossAmount: '100000.0000',
+          },
+          {
+            taxRate: '5.00',
+            lineCount: 2000,
+            taxableAmount: '200000.0000',
+            taxAmount: '10000.0000',
+            grossAmount: '210000.0000',
+          },
+          {
+            taxRate: '18.00',
+            lineCount: 2000,
+            taxableAmount: '200000.0000',
+            taxAmount: '40000.0000',
+            grossAmount: '240000.0000',
+          },
+        ],
+        invoices: Array.from({ length: invoiceCount }, (_, i) => ({
+          invoiceId: `inv-${i + 1}`,
+          invoiceNumber: `INV-${String(i + 1).padStart(5, '0')}`,
+          invoiceDate: '2026-02-15',
+          customerName: `Customer ${i + 1}`,
+          status: 'ISSUED' as const,
+          currency: 'USD',
+          taxableSubtotal: '100.0000',
+          discountAmount: '0.0000',
+          taxAmount: '10.0000',
+          total: '110.0000',
+        })),
+        glReconciliation: {
+          revenueGlNet: '500000.0000',
+          taxPayableGlNet: '50000.0000',
+          revenueVariance: '0.0000',
+          outputTaxVariance: '0.0000',
+          isRevenueReconciled: true,
+          isOutputTaxReconciled: true,
+        },
+        basisNote: 'Test sales tax basis',
+      });
+
+      // 5,000 invoice rows + 3 byTaxRate extraSheets rows (= 5,003 totalRows) -> PDF MUST succeed
+      vi.spyOn(FinancialControlReportService, 'getSalesTaxSummary').mockResolvedValueOnce(
+        makeSalesTaxFixture(MAX_PDF_REPORT_EXPORT_ROWS)
+      );
+      const pdfRes = await ReportExportService.exportReport(adminActor, 'sales-tax-summary', {
+        format: 'pdf',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(pdfRes.rowCount).toBe(5_000);
+      expect(pdfRes.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+
+      // 49,998 invoice rows + 3 byTaxRate extraSheets rows (= 50,001 totalRows) -> XLSX rejects with 413
+      vi.spyOn(FinancialControlReportService, 'getSalesTaxSummary').mockResolvedValueOnce(
+        makeSalesTaxFixture(MAX_REPORT_EXPORT_ROWS - 2)
+      );
+      await expect(
+        ReportExportService.exportReport(adminActor, 'sales-tax-summary', {
+          format: 'xlsx',
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+    }, 15_000);
+
+    it('renders single-page, boundary (26 rows & summary page-break), and multi-page PDFs with bufferPages: false, exact page counts, inline footers, and consistent UTC timestamp', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+
+      // Spy on PDFDocument internals to verify bufferPages: false and zero bufferedPageRange/switchToPage usage
+      const observedBufferPagesFlags: Array<boolean | undefined> = [];
+      const origEnd = PDFDocument.prototype.end;
+      const endSpy = vi.spyOn(PDFDocument.prototype, 'end').mockImplementation(function (
+        this: any,
+        ...args: any[]
+      ) {
+        observedBufferPagesFlags.push(this.options?.bufferPages);
+        return origEnd.apply(this, args as any);
+      });
+      const bufferedRangeSpy = vi.spyOn(PDFDocument.prototype, 'bufferedPageRange');
+      const switchToPageSpy = vi.spyOn(PDFDocument.prototype, 'switchToPage');
+
+      // Case 1: Single-page report (5 rows + 1 summary row -> 1 page)
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValueOnce(
+        buildTrialBalanceFixture(5)
+      );
+      const singlePage = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'pdf',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(singlePage.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+      expect(extractPdfPageCount(singlePage.buffer)).toBe(1);
+      expect(
+        computeTabularPdfPageCount(5, 1, { bottomLimit: LANDSCAPE_A4_BOTTOM_LIMIT })
+      ).toBe(1);
+      expect(extractDecodedPdfText(singlePage.buffer)).toContain('Page 1 of 1');
+
+      // Case 2: Exact 26-row boundary with NO summary rows (financial-integrity / audit-trail style -> exact 1 page, zero blank overflow page)
+      vi.spyOn(AuditService, 'queryCompanyAuditLogs')
+        .mockResolvedValueOnce({
+          logs: [],
+          totalCount: 26,
+          limit: 1,
+          offset: 0,
+          hasMore: true,
+        })
+        .mockResolvedValueOnce({
+          logs: Array.from({ length: 26 }, (_, i) => ({
+            createdAt: new Date('2026-02-15T10:00:00.000Z'),
+            severity: 'INFO',
+            action: `ACTION_${i + 1}`,
+            entity: 'JournalEntry',
+            entityId: `id-${i + 1}`,
+            user: { fullName: 'Admin', role: 'ADMIN' },
+            correlationId: `corr-${i + 1}`,
+            details: `Audit detail ${i + 1}`,
+          })) as any,
+          totalCount: 26,
+          limit: 200,
+          offset: 0,
+          hasMore: false,
+        });
+      const exact26NoSummary = await ReportExportService.exportReport(adminActor, 'audit-trail', {
+        format: 'pdf',
+      });
+      expect(extractPdfPageCount(exact26NoSummary.buffer)).toBe(1);
+      expect(
+        computeTabularPdfPageCount(26, 0, { bottomLimit: LANDSCAPE_A4_BOTTOM_LIMIT })
+      ).toBe(1);
+      expect(extractDecodedPdfText(exact26NoSummary.buffer)).toContain('Page 1 of 1');
+
+      // Case 3: Exact 26 data rows + 1 summary row (trial-balance TOTALS row crosses onto Page 2 -> exact 2 pages, zero blank page 3)
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValueOnce(
+        buildTrialBalanceFixture(26)
+      );
+      const boundary26PlusSummary = await ReportExportService.exportReport(
+        adminActor,
+        'trial-balance',
+        {
+          format: 'pdf',
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+        }
+      );
+      expect(extractPdfPageCount(boundary26PlusSummary.buffer)).toBe(2);
+      expect(
+        computeTabularPdfPageCount(26, 1, { bottomLimit: LANDSCAPE_A4_BOTTOM_LIMIT })
+      ).toBe(2);
+      const boundary26Text = extractDecodedPdfText(boundary26PlusSummary.buffer);
+      expect(boundary26Text).toContain('Page 1 of 2');
+      expect(boundary26Text).toContain('Page 2 of 2');
+      expect(boundary26Text).not.toContain('Page 3 of');
+
+      // Case 4: Multi-page report (60 data rows + 1 summary row -> exact 3 pages, all footers share identical UTC timestamp)
+      vi.spyOn(AccountingReportService, 'getTrialBalance').mockResolvedValueOnce(
+        buildTrialBalanceFixture(60)
+      );
+      const multiPage = await ReportExportService.exportReport(adminActor, 'trial-balance', {
+        format: 'pdf',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(extractPdfPageCount(multiPage.buffer)).toBe(3);
+      expect(
+        computeTabularPdfPageCount(60, 1, { bottomLimit: LANDSCAPE_A4_BOTTOM_LIMIT })
+      ).toBe(3);
+      const multiPageText = extractDecodedPdfText(multiPage.buffer);
+      const footerMatches = Array.from(
+        multiPageText.matchAll(
+          /Generated (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC\s+\|\s+Page (\d+) of (\d+)/g
+        )
+      );
+      expect(footerMatches).toHaveLength(3);
+      expect(footerMatches.map((m) => `${m[2]}/${m[3]}`)).toEqual(['1/3', '2/3', '3/3']);
+      // All 3 pages share the exact same single UTC timestamp captured before rendering
+      expect(new Set(footerMatches.map((m) => m[1])).size).toBe(1);
+
+      // Verify bufferPages: false on every single rendered PDFDocument & zero retroactive buffering calls
+      expect(endSpy).toHaveBeenCalledTimes(4);
+      expect(observedBufferPagesFlags).toEqual([false, false, false, false]);
+      expect(bufferedRangeSpy).not.toHaveBeenCalled();
+      expect(switchToPageSpy).not.toHaveBeenCalled();
     });
   });
 });
