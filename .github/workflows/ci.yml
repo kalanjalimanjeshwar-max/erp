@@ -39,11 +39,18 @@ jobs:
       - name: Run unit test suite (pretest regenerates Prisma Client)
         run: npm test
 
+      - name: Run DB-independent integration contract tests
+        run: >-
+          npx vitest run
+          tests/integration/api-error-handling.test.ts
+          tests/integration/database-unavailable.test.ts
+          tests/integration/health-endpoints.test.ts
+
       - name: Build production bundle (prebuild regenerates Prisma Client)
         run: npm run build
 
   postgres-integration:
-    name: PostgreSQL 16 Integration Tests (Batch 5B, Phase 1/2, Batch 6, Batch 7 & Batch 9)
+    name: PostgreSQL 16 Integration Tests — Accounting, Controls & Financial Batches
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -99,4 +106,71 @@ jobs:
           tests/integration/batch9-reports-reconciliation-pg.test.ts
           tests/integration/batch9-fiscal-controls-concurrency-pg.test.ts
           tests/integration/batch9-expense-audit-controls-pg.test.ts
+
+  postgres-integration-platform:
+    name: PostgreSQL 16 Integration Tests — Platform, HR/Payroll, Security & Multi-Tenant Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: erp_integration_user
+          POSTGRES_PASSWORD: erp_integration_ci_password
+          POSTGRES_DB: core_erp_integration_test
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U erp_integration_user -d core_erp_integration_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Clean install dependencies (triggers postinstall -> prisma generate)
+        run: npm ci
+
+      - name: Deploy Prisma migrations to disposable PostgreSQL 16 test database
+        env:
+          # Disposable CI-only service container credentials; scoped strictly to this step
+          DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+        run: npx prisma migrate deploy
+
+      - name: Run PostgreSQL 16 platform, HR/payroll, concurrency, RBAC & key-rotation integration suites
+        env:
+          # DATABASE_URL intentionally omitted; run-integration-tests.mjs enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
+          TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+        run: >-
+          node scripts/run-integration-tests.mjs
+          tests/integration/attendance-authorization-and-payroll-lock.test.ts
+          tests/integration/auth-rbac-endpoints.test.ts
+          tests/integration/company-profile-transaction-rollback.test.ts
+          tests/integration/concurrent-bank-account-default.test.ts
+          tests/integration/concurrent-biometric-punch-ingestion.test.ts
+          tests/integration/concurrent-punch-reconciliation.test.ts
+          tests/integration/payroll-month-end-concurrency.test.ts
+          tests/integration/work-policy-revision-constraints.test.ts
+          tests/integration/key-rotation-reencryption.test.ts
+
+      - name: Run PostgreSQL 16 multi-tenant HTTP smoke suite (schedulers disabled)
+        env:
+          # DATABASE_URL intentionally omitted; schedulers explicitly disabled per multi-tenant-http-smoke preflight gates
+          TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+          DISABLE_AUTO_CHECKOUT_SCHEDULER: 'true'
+          DISABLE_PAYROLL_MONTH_END_SCHEDULER: 'true'
+        run: >-
+          node scripts/run-integration-tests.mjs
+          tests/integration/multi-tenant-http-smoke.test.ts
 

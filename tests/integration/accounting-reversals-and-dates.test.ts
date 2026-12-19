@@ -1274,4 +1274,258 @@ describe('PostgreSQL 16 Integration Test: Accounting Reversals (BUG-1) & Calenda
     expect(revRow.closingDebit).toBe('0.0000');
     expect(revRow.closingCredit).toBe('5500.0000');
   });
+
+  it('DEF-04 Leap-Day Boundaries: posts cleanly on 2028-02-29 and enforces exact Feb 29 inclusion vs Mar 1 transition across P&L, Balance Sheet, and Trial Balance on PG16', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+    const tenant = await seedAccountingTenant(client, {
+      name: 'DEF04 Leap Day Reporting Co',
+      timezone: 'UTC',
+    });
+
+    const feb28 = await JournalService.createJournal(tenant.actor, {
+      entryDate: '2028-02-28',
+      narration: 'Pre-leap day revenue',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '1000.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '1000.0000' },
+      ],
+    });
+    const feb29 = await JournalService.createJournal(tenant.actor, {
+      entryDate: '2028-02-29',
+      narration: 'Leap day revenue',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '2500.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '2500.0000' },
+      ],
+    });
+    const mar01 = await JournalService.createJournal(tenant.actor, {
+      entryDate: '2028-03-01',
+      narration: 'March 1 revenue',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '4000.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '4000.0000' },
+      ],
+    });
+
+    // Verify exact PostgreSQL @db.Date storage for 2028-02-29
+    const dbDates = await client.$queryRaw<Array<{ id: string; entry_date: string }>>`
+      SELECT id::text AS id, to_char("entryDate", 'YYYY-MM-DD') AS entry_date
+      FROM "JournalEntry"
+      WHERE id IN (${feb28.id}::uuid, ${feb29.id}::uuid, ${mar01.id}::uuid)
+    `;
+    const dateById = new Map(dbDates.map((r) => [r.id, r.entry_date]));
+    expect(dateById.get(feb29.id)).toBe('2028-02-29');
+
+    // 1. Single-day leap range (2028-02-29..2028-02-29): includes Feb 29 only; Feb 28 in opening; Mar 1 excluded
+    const leapDayPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2028-02-29',
+      toDate: '2028-02-29',
+    });
+    expect(leapDayPnl.totalIncome).toBe('2500.0000');
+    expect(leapDayPnl.netProfit).toBe('2500.0000');
+
+    const leapDayTb = await AccountingReportService.getTrialBalance(tenant.companyId, {
+      fromDate: '2028-02-29',
+      toDate: '2028-02-29',
+    });
+    expect(leapDayTb.isOpeningBalanced).toBe(true);
+    expect(leapDayTb.isPeriodBalanced).toBe(true);
+    expect(leapDayTb.isClosingBalanced).toBe(true);
+    const leapRevRow = leapDayTb.rows.find((r) => r.ledgerId === tenant.revenueLedgerId)!;
+    expect(leapRevRow.openingCredit).toBe('1000.0000');
+    expect(leapRevRow.periodCredit).toBe('2500.0000');
+    expect(leapRevRow.closingCredit).toBe('3500.0000');
+
+    const leapDayBs = await AccountingReportService.getBalanceSheet(tenant.companyId, {
+      asOfDate: '2028-02-29',
+    });
+    expect(leapDayBs.isBalanced).toBe(true);
+    expect(leapDayBs.currentPeriodProfit).toBe('3500.0000');
+    expect(leapDayBs.totalAssets).toBe('18500.0000');
+
+    // 2. Full leap February (2028-02-01..2028-02-29): includes Feb 28 + Feb 29, excludes Mar 1
+    const febPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2028-02-01',
+      toDate: '2028-02-29',
+    });
+    expect(febPnl.totalIncome).toBe('3500.0000');
+    expect(febPnl.netProfit).toBe('3500.0000');
+
+    // 3. Crossing into March 1 (2028-03-01..2028-03-01): Feb 28 + Feb 29 roll into opening; P&L shows Mar 1 only
+    const marPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2028-03-01',
+      toDate: '2028-03-01',
+    });
+    expect(marPnl.totalIncome).toBe('4000.0000');
+    expect(marPnl.netProfit).toBe('4000.0000');
+
+    const marTb = await AccountingReportService.getTrialBalance(tenant.companyId, {
+      fromDate: '2028-03-01',
+      toDate: '2028-03-01',
+    });
+    expect(marTb.isOpeningBalanced).toBe(true);
+    expect(marTb.isPeriodBalanced).toBe(true);
+    expect(marTb.isClosingBalanced).toBe(true);
+    const marRevRow = marTb.rows.find((r) => r.ledgerId === tenant.revenueLedgerId)!;
+    expect(marRevRow.openingCredit).toBe('3500.0000');
+    expect(marRevRow.periodCredit).toBe('4000.0000');
+    expect(marRevRow.closingCredit).toBe('7500.0000');
+
+    const marBs = await AccountingReportService.getBalanceSheet(tenant.companyId, {
+      asOfDate: '2028-03-01',
+    });
+    expect(marBs.isBalanced).toBe(true);
+    expect(marBs.currentPeriodProfit).toBe('7500.0000');
+    expect(marBs.totalAssets).toBe('22500.0000');
+  });
+
+  it('DEF-04 Year Rollover: enforces deterministic Dec 31 -> Jan 1 boundaries across period-only P&L, cumulative Balance Sheet, and 3-section Trial Balance on PG16', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+    const tenant = await seedAccountingTenant(client, {
+      name: 'DEF04 Year Rollover Co',
+      timezone: 'UTC',
+    });
+
+    // Add an Expense ledger so both Income and Expense roll across the Dec 31 -> Jan 1 year boundary
+    const expGroupId = crypto.randomUUID();
+    const expLedgerId = crypto.randomUUID();
+    await client.accountGroup.create({
+      data: {
+        id: expGroupId,
+        companyId: tenant.companyId,
+        code: '5000',
+        name: 'Operating Expenses',
+        rootType: 'EXPENSE',
+        isSystem: false,
+      },
+    });
+    await client.accountLedger.create({
+      data: {
+        id: expLedgerId,
+        companyId: tenant.companyId,
+        groupId: expGroupId,
+        code: '5001',
+        name: 'Office Rent Expense',
+        currency: 'USD',
+        isActive: true,
+        openingBalance: '0.0000',
+        openingBalanceType: 'DEBIT',
+      },
+    });
+
+    // 2025-12-31 activity: Income 6,000, Expense 1,500 -> 2025 net profit = 4,500
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2025-12-31',
+      narration: 'Year-end Dec 31 revenue',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '6000.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '6000.0000' },
+      ],
+    });
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2025-12-31',
+      narration: 'Year-end Dec 31 rent expense',
+      autoPost: true,
+      lines: [
+        { ledgerId: expLedgerId, debit: '1500.0000', credit: '0.0000' },
+        { ledgerId: tenant.cashLedgerId, debit: '0.0000', credit: '1500.0000' },
+      ],
+    });
+
+    // 2026-01-01 activity: Income 3,000, Expense 800 -> Jan 1 net profit = 2,200
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2026-01-01',
+      narration: 'New Year Jan 1 revenue',
+      autoPost: true,
+      lines: [
+        { ledgerId: tenant.cashLedgerId, debit: '3000.0000', credit: '0.0000' },
+        { ledgerId: tenant.revenueLedgerId, debit: '0.0000', credit: '3000.0000' },
+      ],
+    });
+    await JournalService.createJournal(tenant.actor, {
+      entryDate: '2026-01-01',
+      narration: 'New Year Jan 1 rent expense',
+      autoPost: true,
+      lines: [
+        { ledgerId: expLedgerId, debit: '800.0000', credit: '0.0000' },
+        { ledgerId: tenant.cashLedgerId, debit: '0.0000', credit: '800.0000' },
+      ],
+    });
+
+    // 1. End of 2025 (2025-12-01..2025-12-31 / asOf 2025-12-31): strictly excludes 2026-01-01
+    const decPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2025-12-01',
+      toDate: '2025-12-31',
+    });
+    expect(decPnl.totalIncome).toBe('6000.0000');
+    expect(decPnl.totalExpense).toBe('1500.0000');
+    expect(decPnl.netProfit).toBe('4500.0000');
+
+    const decBs = await AccountingReportService.getBalanceSheet(tenant.companyId, {
+      asOfDate: '2025-12-31',
+    });
+    expect(decBs.isBalanced).toBe(true);
+    expect(decBs.currentPeriodProfit).toBe('4500.0000');
+    expect(decBs.totalAssets).toBe('19500.0000');
+    expect(decBs.totalLiabilitiesAndEquity).toBe('19500.0000');
+
+    const decTb = await AccountingReportService.getTrialBalance(tenant.companyId, {
+      fromDate: '2025-12-01',
+      toDate: '2025-12-31',
+    });
+    expect(decTb.isOpeningBalanced).toBe(true);
+    expect(decTb.isPeriodBalanced).toBe(true);
+    expect(decTb.isClosingBalanced).toBe(true);
+    expect(decTb.rows.find((r) => r.ledgerId === tenant.revenueLedgerId)?.closingCredit).toBe('6000.0000');
+    expect(decTb.rows.find((r) => r.ledgerId === expLedgerId)?.closingDebit).toBe('1500.0000');
+
+    // 2. Start of 2026 (2026-01-01..2026-01-31 / asOf 2026-01-01):
+    //    - P&L is strictly period-only (2026-01-01 activity: 3,000 - 800 = 2,200)
+    //    - Balance Sheet reflects cumulative unclosed profit (4,500 + 2,200 = 6,700)
+    //    - Trial Balance carries 2025-12-31 into Opening, isolates 2026-01-01 in Period, and sums in Closing
+    const janPnl = await AccountingReportService.getProfitAndLoss(tenant.companyId, {
+      fromDate: '2026-01-01',
+      toDate: '2026-01-31',
+    });
+    expect(janPnl.totalIncome).toBe('3000.0000');
+    expect(janPnl.totalExpense).toBe('800.0000');
+    expect(janPnl.netProfit).toBe('2200.0000');
+
+    const janBs = await AccountingReportService.getBalanceSheet(tenant.companyId, {
+      asOfDate: '2026-01-01',
+    });
+    expect(janBs.isBalanced).toBe(true);
+    expect(janBs.currentPeriodProfit).toBe('6700.0000');
+    expect(janBs.totalAssets).toBe('21700.0000');
+    expect(janBs.totalLiabilitiesAndEquity).toBe('21700.0000');
+
+    const janTb = await AccountingReportService.getTrialBalance(tenant.companyId, {
+      fromDate: '2026-01-01',
+      toDate: '2026-01-31',
+    });
+    expect(janTb.isOpeningBalanced).toBe(true);
+    expect(janTb.isPeriodBalanced).toBe(true);
+    expect(janTb.isClosingBalanced).toBe(true);
+    expect(janTb.isBalanced).toBe(true);
+
+    const janRevRow = janTb.rows.find((r) => r.ledgerId === tenant.revenueLedgerId)!;
+    expect(janRevRow.openingCredit).toBe('6000.0000');
+    expect(janRevRow.periodCredit).toBe('3000.0000');
+    expect(janRevRow.closingCredit).toBe('9000.0000');
+
+    const janExpRow = janTb.rows.find((r) => r.ledgerId === expLedgerId)!;
+    expect(janExpRow.openingDebit).toBe('1500.0000');
+    expect(janExpRow.periodDebit).toBe('800.0000');
+    expect(janExpRow.closingDebit).toBe('2300.0000');
+
+    const janCashRow = janTb.rows.find((r) => r.ledgerId === tenant.cashLedgerId)!;
+    expect(janCashRow.openingDebit).toBe('9500.0000'); // 5,000 OB + 6,000 - 1,500
+    expect(janCashRow.periodDebit).toBe('3000.0000');
+    expect(janCashRow.periodCredit).toBe('800.0000');
+    expect(janCashRow.closingDebit).toBe('11700.0000');
+  });
 });
