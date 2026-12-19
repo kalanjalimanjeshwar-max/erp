@@ -194,7 +194,7 @@ apiRouter.get('/invoices/:id', requireAuth, requirePermission('INVOICE', 'VIEW')
 apiRouter.post('/invoices', requireAuth, requirePermission('INVOICE', 'CREATE'), BillingController.create);
 apiRouter.patch('/invoices/:id', requireAuth, requirePermission('INVOICE', 'EDIT'), BillingController.update);
 apiRouter.post('/invoices/:id/issue', requireAuth, requirePermission('INVOICE', 'APPROVE'), BillingController.issue);
-apiRouter.post('/invoices/:id/void', requireAuth, requirePermission('INVOICE', 'EDIT'), BillingController.void);
+apiRouter.post('/invoices/:id/void', requireAuth, requirePermission('INVOICE', 'APPROVE'), BillingController.void);
 
 // 11b. Document Export Endpoints (PDF & Word .docx)
 apiRouter.post('/documents/export/pdf', requireAuth, DocumentExportController.exportPdf);

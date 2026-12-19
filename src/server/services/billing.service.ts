@@ -17,6 +17,7 @@ import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { BrandingAssetService } from './branding-asset.service.js';
+import { PermissionService } from './permission.service.js';
 import {
   isPgUniqueViolation,
   lockAccountingRowForUpdate,
@@ -1354,6 +1355,27 @@ export class BillingService {
     reason: string,
     correlationId?: string
   ): Promise<InvoiceItem> {
+    let canApproveInvoice = false;
+    try {
+      canApproveInvoice = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'INVOICE',
+        'APPROVE'
+      );
+    } catch {
+      canApproveInvoice = false;
+    }
+
+    if (!canApproveInvoice) {
+      const err = new Error(
+        'Forbidden: INVOICE:APPROVE permission is required to void invoices.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const actorUserId = actor.userId || actor.id;
     const now = new Date();
     const trimmedReason = reason.trim();

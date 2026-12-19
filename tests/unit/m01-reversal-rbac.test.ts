@@ -40,8 +40,10 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
     tokenVersion: 1,
   });
 
+  const employeeA = makeUser('EMPLOYEE', companyA, 'emp-a');
   const viceAdminA = makeUser('VICE_ADMIN', companyA, 'va-a');
   const adminA = makeUser('ADMIN', companyA, 'admin-a');
+  const superAdminA = makeUser('SUPER_ADMIN', companyA, 'super-a');
   const adminB = makeUser('ADMIN', companyB, 'admin-b');
 
   // Dynamic tenant RolePermission override table consulted by REAL PermissionService.hasPermission()
@@ -553,8 +555,8 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       expect(tx.journalEntry.create).toHaveBeenCalledTimes(1);
     });
 
-    it('13. BillingService.voidInvoice succeeds via HTTP with INVOICE:EDIT even when ACCOUNTING:APPROVE is explicitly denied', async () => {
-      setOverride(companyA, 'VICE_ADMIN', 'INVOICE', 'EDIT', true);
+    it('13. BillingService.voidInvoice succeeds via HTTP with INVOICE:APPROVE even when ACCOUNTING:APPROVE is explicitly denied', async () => {
+      setOverride(companyA, 'VICE_ADMIN', 'INVOICE', 'APPROVE', true);
       setOverride(companyA, 'VICE_ADMIN', 'ACCOUNTING', 'APPROVE', false);
       authenticateAs(viceAdminA);
 
@@ -596,6 +598,159 @@ describe('M-01 — Journal & Contra Reversal RBAC, Service-Layer Fail-Closed Enf
       expect(res.body?.status).toBe('VOID');
       expect(tx.journalEntry.updateMany).toHaveBeenCalledTimes(1);
       expect(tx.journalEntry.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('13b. DEF-02 — denies VICE_ADMIN with INVOICE:EDIT only (HTTP & direct service) for both DRAFT and ISSUED invoices without opening a transaction or reversing journals', async () => {
+      setOverride(companyA, 'VICE_ADMIN', 'INVOICE', 'EDIT', true);
+      authenticateAs(viceAdminA);
+
+      const txSpy = vi.spyOn(prisma, '$transaction');
+      const reverseSpy = vi.spyOn(JournalService, 'reverseJournal');
+
+      // HTTP route blocks INVOICE:EDIT-only actor before controller/service runs
+      const httpRes = await request(app)
+        .post(`/api/invoices/${INVOICE_ID}/void`)
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
+        .send({ reason: 'Attempt void with EDIT only' });
+
+      expect(httpRes.status).toBe(403);
+      expect(httpRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      // Direct service invocation also blocks INVOICE:EDIT-only actor (defense in depth)
+      await expect(
+        BillingService.voidInvoice(viceAdminA, INVOICE_ID, 'Direct service void with EDIT only')
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      // Neither HTTP nor direct service call opened a DB transaction or invoked journal reversal
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(reverseSpy).not.toHaveBeenCalled();
+    });
+
+    it('13c. DEF-02 — explicit DB INVOICE:APPROVE DENY blocks ADMIN even when INVOICE:EDIT is allowed (HTTP & direct service)', async () => {
+      setOverride(companyA, 'ADMIN', 'INVOICE', 'EDIT', true);
+      setOverride(companyA, 'ADMIN', 'INVOICE', 'APPROVE', false);
+      authenticateAs(adminA);
+
+      const txSpy = vi.spyOn(prisma, '$transaction');
+      const reverseSpy = vi.spyOn(JournalService, 'reverseJournal');
+
+      const httpRes = await request(app)
+        .post(`/api/invoices/${INVOICE_ID}/void`)
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
+        .send({ reason: 'Denied admin void attempt' });
+
+      expect(httpRes.status).toBe(403);
+      expect(httpRes.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+      await expect(
+        BillingService.voidInvoice(adminA, INVOICE_ID, 'Direct denied admin void attempt')
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(reverseSpy).not.toHaveBeenCalled();
+    });
+
+    it('13d. DEF-02 — default EMPLOYEE and default VICE_ADMIN are denied (HTTP & direct service), and DB permission errors fail closed', async () => {
+      const txSpy = vi.spyOn(prisma, '$transaction');
+      const reverseSpy = vi.spyOn(JournalService, 'reverseJournal');
+
+      for (const deniedActor of [employeeA, viceAdminA]) {
+        authenticateAs(deniedActor);
+        const res = await request(app)
+          .post(`/api/invoices/${INVOICE_ID}/void`)
+          .set(SAME_ORIGIN_COOKIE_HEADERS)
+          .send({ reason: 'Unauthorized role void attempt' });
+
+        expect(res.status).toBe(403);
+        expect(res.body?.error?.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+
+        await expect(
+          BillingService.voidInvoice(deniedActor, INVOICE_ID, 'Direct unauthorized void attempt')
+        ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      }
+
+      // Fail-closed when permission lookup throws a database error
+      rolePermissionError = new Error('Simulated DB timeout');
+      await expect(
+        BillingService.voidInvoice(adminA, INVOICE_ID, 'DB error fail-closed check')
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      rolePermissionError = null;
+
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(reverseSpy).not.toHaveBeenCalled();
+    });
+
+    it('13e. DEF-02 — default ADMIN and SUPER_ADMIN succeed for both DRAFT and ISSUED invoice voids via HTTP & service', async () => {
+      // Even if ADMIN is later denied in another test, verify default ADMIN & SUPER_ADMIN both work
+      const setupInvoiceTx = (status: 'DRAFT' | 'ISSUED') => {
+        const invJournal = buildPostedJournalRow({
+          id: JOURNAL_ID,
+          voucherNumber: 'JV-2026-0311',
+          idempotencyKey: `INVOICE_ISSUE:${INVOICE_ID}`,
+        });
+        const { tx } = buildReversalTx(invJournal, REVERSAL_JOURNAL_ID, 'JV-2026-0312');
+        tx.invoice = {
+          findUnique: vi.fn().mockResolvedValue({
+            id: INVOICE_ID,
+            companyId: companyA,
+            invoiceNumber: `INV-2026-${status}`,
+            status,
+            amountPaid: '0.0000',
+            totalAmount: '1000.0000',
+            journalEntryId: status === 'ISSUED' ? JOURNAL_ID : null,
+          }),
+          findFirst: vi.fn().mockResolvedValue({ id: INVOICE_ID, invoiceNumber: `INV-2026-${status}` }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        };
+        tx.receiptAllocation = { count: vi.fn().mockResolvedValue(0) };
+        return tx;
+      };
+
+      vi.spyOn(BillingService, 'getInvoiceById').mockResolvedValue({
+        id: INVOICE_ID,
+        invoiceNumber: 'INV-2026-VOID',
+        status: 'VOID',
+      } as any);
+
+      // 1. Default ADMIN voids DRAFT invoice via HTTP (no journal reversal since unposted)
+      authenticateAs(adminA);
+      const draftTxAdmin = setupInvoiceTx('DRAFT');
+      vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(draftTxAdmin));
+      const adminDraftRes = await request(app)
+        .post(`/api/invoices/${INVOICE_ID}/void`)
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
+        .send({ reason: 'Draft cancelled by default ADMIN' });
+      expect(adminDraftRes.status).toBe(200);
+      expect(adminDraftRes.body?.status).toBe('VOID');
+      expect(draftTxAdmin.invoice.updateMany).toHaveBeenCalledTimes(1);
+      expect(draftTxAdmin.journalEntry.create).not.toHaveBeenCalled();
+
+      // 2. Default ADMIN voids ISSUED invoice via HTTP (reverses journal)
+      const issuedTxAdmin = setupInvoiceTx('ISSUED');
+      vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(issuedTxAdmin));
+      const adminIssuedRes = await request(app)
+        .post(`/api/invoices/${INVOICE_ID}/void`)
+        .set(SAME_ORIGIN_COOKIE_HEADERS)
+        .send({ reason: 'Issued voided by default ADMIN' });
+      expect(adminIssuedRes.status).toBe(200);
+      expect(adminIssuedRes.body?.status).toBe('VOID');
+      expect(issuedTxAdmin.journalEntry.create).toHaveBeenCalledTimes(1);
+
+      // 3. SUPER_ADMIN voids both DRAFT and ISSUED invoices (unaffected by ADMIN DENY override)
+      setOverride(companyA, 'ADMIN', 'INVOICE', 'APPROVE', false);
+      authenticateAs(superAdminA);
+      for (const status of ['DRAFT', 'ISSUED'] as const) {
+        const superTx = setupInvoiceTx(status);
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(superTx));
+        const superRes = await request(app)
+          .post(`/api/invoices/${INVOICE_ID}/void`)
+          .set(SAME_ORIGIN_COOKIE_HEADERS)
+          .send({ reason: `${status} voided by SUPER_ADMIN` });
+        expect(superRes.status).toBe(200);
+        expect(superRes.body?.status).toBe('VOID');
+        expect(superTx.invoice.updateMany).toHaveBeenCalledTimes(1);
+        expect(superTx.journalEntry.create).toHaveBeenCalledTimes(status === 'ISSUED' ? 1 : 0);
+      }
     });
 
     it('14. rejects forged plain-object internal contexts and bare txClient on JournalService.reverseJournal (both RBAC and subledger reversal guard)', async () => {
