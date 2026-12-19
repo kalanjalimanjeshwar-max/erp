@@ -55,7 +55,7 @@
     "pdfkit": "^0.20.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0",
+    "vite": "~8.3.8",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -89,7 +89,7 @@
     "qs": "6.16.2"
   },
   "optionalDependencies": {
-    "@rolldown/binding-win32-x64-msvc": "1.2.13",
+    "@rolldown/binding-win32-x64-msvc": "1.2.19",
     "lightningcss-win32-x64-msvc": "1.32.0",
     "@tailwindcss/oxide-win32-x64-msvc": "4.3.3"
   }
