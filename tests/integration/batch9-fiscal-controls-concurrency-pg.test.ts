@@ -57,6 +57,7 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       { label: 'auditLog', run: () => client.auditLog.deleteMany({ where: { companyId } }) },
       { label: 'companySettingsChangeRequest', run: () => client.companySettingsChangeRequest.deleteMany({ where: { companyId } }) },
       { label: 'companySetting', run: () => client.companySetting.deleteMany({ where: { companyId } }) },
+      { label: 'paymentVoucher', run: () => client.paymentVoucher.deleteMany({ where: { companyId } }) },
       { label: 'journalLine', run: () => client.journalLine.deleteMany({ where: { companyId } }) },
       { label: 'journalEntry', run: () => client.journalEntry.deleteMany({ where: { companyId } }) },
       { label: 'fiscalPeriod', run: () => client.fiscalPeriod.deleteMany({ where: { companyId } }) },
@@ -450,7 +451,7 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       ],
     });
 
-    await client.companyBankAccount.create({
+    const bankAccount = await client.companyBankAccount.create({
       data: {
         companyId,
         bankName: 'DEF-04 Operating Bank',
@@ -485,7 +486,7 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
       tokenVersion: 1,
     };
 
-    return { companyId, superAdmin, admin, cashId, bankId, revId };
+    return { companyId, superAdmin, admin, cashId, bankId, bankAccountId: bankAccount.id, revId };
   };
 
   // =========================================================================
@@ -1115,4 +1116,330 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Fiscal Periods, Concurrency & 
     expect(leapJournal.entryDate).toBe('2028-02-29');
     expect(leapJournal.fiscalPeriodId).toBe(feb2028?.id);
   });
+
+  // =========================================================================
+  // DEF-06A PG16: Batched FiscalPeriod listPeriods() Blocker Parity & Query Count
+  // =========================================================================
+  it('DEF-06A PG16: executes strictly 2 batched $queryRaw calls for 12 and 24 OPEN periods, enforces >5 sample ordering/counts, zero-seeds empty periods, and matches getBlockersForPeriodId() with 100% parity', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+    const { companyId, superAdmin, cashId, bankId, bankAccountId } = await seedControlTenant(
+      client,
+      { name: 'DEF-06A Batched 24-Period Co' }
+    );
+
+    const fy2026 = await FiscalPeriodService.generateFiscalYearPeriods(superAdmin, {
+      fiscalYear: 2026,
+      startMonth: 1,
+    });
+    expect(fy2026).toHaveLength(12);
+
+    // Seed 7 DRAFT journals in Jan 2026 (deliberately unsorted + same-date tie-break on voucherNumber ASC)
+    // plus non-blocking POSTED and REVERSED journals that MUST be excluded.
+    await client.journalEntry.createMany({
+      data: [
+        { companyId, voucherNumber: 'JV-06A-007', entryDate: new Date('2026-01-29T00:00:00.000Z'), narration: 'Draft 7', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-003B', entryDate: new Date('2026-01-10T00:00:00.000Z'), narration: 'Draft tie B', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-001', entryDate: new Date('2026-01-01T00:00:00.000Z'), narration: 'Draft start', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-003A', entryDate: new Date('2026-01-10T00:00:00.000Z'), narration: 'Draft tie A', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-006', entryDate: new Date('2026-01-25T00:00:00.000Z'), narration: 'Draft 6', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-002', entryDate: new Date('2026-01-05T00:00:00.000Z'), narration: 'Draft 2', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-005', entryDate: new Date('2026-01-18T00:00:00.000Z'), narration: 'Draft 5', status: 'DRAFT', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        // Non-blocking statuses in Jan 2026
+        { companyId, voucherNumber: 'JV-06A-POSTED', entryDate: new Date('2026-01-02T00:00:00.000Z'), narration: 'Posted excluded', status: 'POSTED', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'JV-06A-REVERSED', entryDate: new Date('2026-01-03T00:00:00.000Z'), narration: 'Reversed excluded', status: 'REVERSED', totalDebit: '10.0000', totalCredit: '10.0000', createdByUserId: superAdmin.id },
+        // Single draft journal in Mar 2026
+        { companyId, voucherNumber: 'JV-06A-MAR-1', entryDate: new Date('2026-03-15T00:00:00.000Z'), narration: 'March draft', status: 'DRAFT', totalDebit: '25.0000', totalCredit: '25.0000', createdByUserId: superAdmin.id },
+      ],
+    });
+
+    // Seed 7 blocking PaymentVouchers (DRAFT + APPROVED) in Jan 2026 + non-blocking POSTED/REVERSED/CANCELLED
+    await client.paymentVoucher.createMany({
+      data: [
+        { companyId, voucherNumber: 'PV-06A-007', voucherDate: new Date('2026-01-31T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV 7', status: 'DRAFT', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-003B', voucherDate: new Date('2026-01-10T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV tie B', status: 'APPROVED', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-001', voucherDate: new Date('2026-01-01T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV 1', status: 'DRAFT', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-003A', voucherDate: new Date('2026-01-10T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV tie A', status: 'DRAFT', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-006', voucherDate: new Date('2026-01-24T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV 6', status: 'APPROVED', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-002', voucherDate: new Date('2026-01-04T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV 2', status: 'APPROVED', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-005', voucherDate: new Date('2026-01-19T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV 5', status: 'DRAFT', createdByUserId: superAdmin.id },
+        // Non-blocking statuses in Jan 2026
+        { companyId, voucherNumber: 'PV-06A-POSTED', voucherDate: new Date('2026-01-02T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV posted', status: 'POSTED', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-REVERSED', voucherDate: new Date('2026-01-02T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV reversed', status: 'REVERSED', createdByUserId: superAdmin.id },
+        { companyId, voucherNumber: 'PV-06A-CANCELLED', voucherDate: new Date('2026-01-02T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: cashId, bankAccountId, paymentFromLedgerId: bankId, amount: '100.0000', narration: 'PV cancelled', status: 'CANCELLED', createdByUserId: superAdmin.id },
+      ],
+    });
+
+    const queryRawSpy = vi.spyOn(client, '$queryRaw');
+    const jvCountSpy = vi.spyOn(client.journalEntry, 'count');
+    const jvFindManySpy = vi.spyOn(client.journalEntry, 'findMany');
+    const pvCountSpy = vi.spyOn(client.paymentVoucher, 'count');
+    const pvFindManySpy = vi.spyOn(client.paymentVoucher, 'findMany');
+
+    try {
+      // 12 OPEN periods -> strictly 2 $queryRaw calls, 0 sequential per-period calls
+      const listed12 = await FiscalPeriodService.listPeriods(companyId);
+      expect(listed12).toHaveLength(12);
+      expect(queryRawSpy).toHaveBeenCalledTimes(2);
+      expect(jvCountSpy).not.toHaveBeenCalled();
+      expect(jvFindManySpy).not.toHaveBeenCalled();
+      expect(pvCountSpy).not.toHaveBeenCalled();
+      expect(pvFindManySpy).not.toHaveBeenCalled();
+
+      const jan = listed12.find((p) => p.fiscalYear === 2026 && p.periodNumber === 1)!;
+      expect(jan.blockers?.draftJournalCount).toBe(7);
+      expect(jan.blockers?.sampleDraftJournals).toHaveLength(5);
+      expect(jan.blockers?.sampleDraftJournals.map((s) => `${s.entryDate}:${s.voucherNumber}`)).toEqual([
+        '2026-01-01:JV-06A-001',
+        '2026-01-05:JV-06A-002',
+        '2026-01-10:JV-06A-003A',
+        '2026-01-10:JV-06A-003B',
+        '2026-01-18:JV-06A-005',
+      ]);
+
+      expect(jan.blockers?.draftOrApprovedPaymentVoucherCount).toBe(7);
+      expect(jan.blockers?.samplePaymentVouchers).toHaveLength(5);
+      expect(
+        jan.blockers?.samplePaymentVouchers.map((s) => `${s.voucherDate}:${s.voucherNumber}:${s.status}`)
+      ).toEqual([
+        '2026-01-01:PV-06A-001:DRAFT',
+        '2026-01-04:PV-06A-002:APPROVED',
+        '2026-01-10:PV-06A-003A:DRAFT',
+        '2026-01-10:PV-06A-003B:APPROVED',
+        '2026-01-19:PV-06A-005:DRAFT',
+      ]);
+
+      const mar = listed12.find((p) => p.fiscalYear === 2026 && p.periodNumber === 3)!;
+      expect(mar.blockers?.draftJournalCount).toBe(1);
+      expect(mar.blockers?.draftOrApprovedPaymentVoucherCount).toBe(0);
+      expect(mar.blockers?.sampleDraftJournals).toHaveLength(1);
+      expect(mar.blockers?.samplePaymentVouchers).toEqual([]);
+
+      // Empty open periods receive explicit zero-count blocker summaries
+      const feb = listed12.find((p) => p.fiscalYear === 2026 && p.periodNumber === 2)!;
+      expect(feb.blockers).toEqual({
+        draftJournalCount: 0,
+        draftOrApprovedPaymentVoucherCount: 0,
+        sampleDraftJournals: [],
+        samplePaymentVouchers: [],
+      });
+
+      // Exact 100% parity with single-period getBlockersForPeriodId() across all 12 periods
+      for (const period of listed12) {
+        const single = await FiscalPeriodService.getBlockersForPeriodId(companyId, period.id);
+        expect(period.blockers).toEqual(single);
+      }
+
+      // Generate second fiscal year (24 OPEN periods total) and verify constant 2 $queryRaw calls
+      const fy2027 = await FiscalPeriodService.generateFiscalYearPeriods(superAdmin, {
+        fiscalYear: 2027,
+        startMonth: 1,
+      });
+      expect(fy2027).toHaveLength(12);
+
+      queryRawSpy.mockClear();
+      jvCountSpy.mockClear();
+      jvFindManySpy.mockClear();
+      pvCountSpy.mockClear();
+      pvFindManySpy.mockClear();
+
+      const listed24 = await FiscalPeriodService.listPeriods(companyId);
+      expect(listed24).toHaveLength(24);
+      expect(queryRawSpy).toHaveBeenCalledTimes(2);
+      expect(jvCountSpy).not.toHaveBeenCalled();
+      expect(jvFindManySpy).not.toHaveBeenCalled();
+      expect(pvCountSpy).not.toHaveBeenCalled();
+      expect(pvFindManySpy).not.toHaveBeenCalled();
+      expect(listed24.find((p) => p.fiscalYear === 2026 && p.periodNumber === 1)?.blockers).toEqual(
+        jan.blockers
+      );
+      expect(listed24.find((p) => p.fiscalYear === 2027 && p.periodNumber === 12)?.blockers).toEqual({
+        draftJournalCount: 0,
+        draftOrApprovedPaymentVoucherCount: 0,
+        sampleDraftJournals: [],
+        samplePaymentVouchers: [],
+      });
+    } finally {
+      queryRawSpy.mockRestore();
+      jvCountSpy.mockRestore();
+      jvFindManySpy.mockRestore();
+      pvCountSpy.mockRestore();
+      pvFindManySpy.mockRestore();
+    }
+  });
+
+  // =========================================================================
+  // DEF-06A PG16: Boundaries, Adjacent/Overlapping Periods, CLOSED/LOCKED & Tenant Isolation
+  // =========================================================================
+  it('DEF-06A PG16: enforces inclusive date boundaries, adjacent & overlapping periods, CLOSED/LOCKED omission, zero-open short-circuit, and strict multi-tenant isolation', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+    const tenantA = await seedControlTenant(client, { name: 'DEF-06A Tenant A' });
+    const tenantB = await seedControlTenant(client, { name: 'DEF-06A Tenant B' });
+
+    const janA = await FiscalPeriodService.createPeriod(tenantA.superAdmin, {
+      periodName: 'Jan 2026',
+      fiscalYear: 2026,
+      periodNumber: 1,
+      startDate: '2026-01-01',
+      endDate: '2026-01-31',
+    });
+    const febA = await FiscalPeriodService.createPeriod(tenantA.superAdmin, {
+      periodName: 'Feb 2026',
+      fiscalYear: 2026,
+      periodNumber: 2,
+      startDate: '2026-02-01',
+      endDate: '2026-02-28',
+    });
+    const marA = await FiscalPeriodService.createPeriod(tenantA.superAdmin, {
+      periodName: 'Mar 2026',
+      fiscalYear: 2026,
+      periodNumber: 3,
+      startDate: '2026-03-01',
+      endDate: '2026-03-31',
+    });
+    const aprA = await FiscalPeriodService.createPeriod(tenantA.superAdmin, {
+      periodName: 'Apr 2026',
+      fiscalYear: 2026,
+      periodNumber: 4,
+      startDate: '2026-04-01',
+      endDate: '2026-04-30',
+    });
+
+    // Close Mar 2026 and Lock Apr 2026 before creating boundary drafts
+    await FiscalPeriodService.closePeriod(tenantA.admin, marA.id);
+    await FiscalPeriodService.lockPeriod(tenantA.superAdmin, aprA.id);
+
+    // Insert an overlapping OPEN period directly in PostgreSQL to verify overlapping-period attribution
+    const overlapA = await client.fiscalPeriod.create({
+      data: {
+        companyId: tenantA.companyId,
+        periodName: 'Mid Q1 Overlap',
+        fiscalYear: 2026,
+        periodNumber: 99,
+        startDate: new Date('2026-01-15T00:00:00.000Z'),
+        endDate: new Date('2026-02-15T00:00:00.000Z'),
+        status: 'OPEN',
+        isLocked: false,
+      },
+    });
+
+    // Seed boundary drafts for Tenant A (including out-of-range, exact boundaries, and CLOSED/LOCKED dates)
+    await client.journalEntry.createMany({
+      data: [
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-BEFORE', entryDate: new Date('2025-12-31T00:00:00.000Z'), narration: 'Before Jan', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-JAN-START', entryDate: new Date('2026-01-01T00:00:00.000Z'), narration: 'Jan start', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-JAN-END', entryDate: new Date('2026-01-31T00:00:00.000Z'), narration: 'Jan end', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-FEB-START', entryDate: new Date('2026-02-01T00:00:00.000Z'), narration: 'Feb start', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-FEB-END', entryDate: new Date('2026-02-28T00:00:00.000Z'), narration: 'Feb end', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'JV-A-AFTER', entryDate: new Date('2026-05-01T00:00:00.000Z'), narration: 'After Apr', status: 'DRAFT', totalDebit: '50.0000', totalCredit: '50.0000', createdByUserId: tenantA.superAdmin.id },
+      ],
+    });
+
+    await client.paymentVoucher.createMany({
+      data: [
+        { companyId: tenantA.companyId, voucherNumber: 'PV-A-BEFORE', voucherDate: new Date('2025-12-31T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: tenantA.cashId, bankAccountId: tenantA.bankAccountId, paymentFromLedgerId: tenantA.bankId, amount: '75.0000', narration: 'Before Jan', status: 'DRAFT', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'PV-A-JAN-END', voucherDate: new Date('2026-01-31T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: tenantA.cashId, bankAccountId: tenantA.bankAccountId, paymentFromLedgerId: tenantA.bankId, amount: '75.0000', narration: 'Jan end', status: 'APPROVED', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'PV-A-FEB-START', voucherDate: new Date('2026-02-01T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: tenantA.cashId, bankAccountId: tenantA.bankAccountId, paymentFromLedgerId: tenantA.bankId, amount: '75.0000', narration: 'Feb start', status: 'DRAFT', createdByUserId: tenantA.superAdmin.id },
+        { companyId: tenantA.companyId, voucherNumber: 'PV-A-AFTER', voucherDate: new Date('2026-05-01T00:00:00.000Z'), category: 'EXPENSE_PAYMENT', paidToLedgerId: tenantA.cashId, bankAccountId: tenantA.bankAccountId, paymentFromLedgerId: tenantA.bankId, amount: '75.0000', narration: 'After Apr', status: 'APPROVED', createdByUserId: tenantA.superAdmin.id },
+      ],
+    });
+
+    // Seed identical-date blockers in Tenant B — must NEVER leak into Tenant A
+    await client.journalEntry.create({
+      data: {
+        companyId: tenantB.companyId,
+        voucherNumber: 'JV-B-LEAK-CHECK',
+        entryDate: new Date('2026-01-15T00:00:00.000Z'),
+        narration: 'Tenant B draft must stay isolated',
+        status: 'DRAFT',
+        totalDebit: '99.0000',
+        totalCredit: '99.0000',
+        createdByUserId: tenantB.superAdmin.id,
+      },
+    });
+    await client.paymentVoucher.create({
+      data: {
+        companyId: tenantB.companyId,
+        voucherNumber: 'PV-B-LEAK-CHECK',
+        voucherDate: new Date('2026-01-15T00:00:00.000Z'),
+        category: 'EXPENSE_PAYMENT',
+        paidToLedgerId: tenantB.cashId,
+        bankAccountId: tenantB.bankAccountId,
+        paymentFromLedgerId: tenantB.bankId,
+        amount: '99.0000',
+        narration: 'Tenant B PV must stay isolated',
+        status: 'APPROVED',
+        createdByUserId: tenantB.superAdmin.id,
+      },
+    });
+
+    const listedA = await FiscalPeriodService.listPeriods(tenantA.companyId);
+    const byId = new Map(listedA.map((p) => [p.id, p]));
+
+    // Jan 2026: exact inclusive startDate & endDate only (no 2025-12-31, no 2026-02-01, no Tenant B)
+    expect(byId.get(janA.id)?.blockers?.draftJournalCount).toBe(2);
+    expect(byId.get(janA.id)?.blockers?.sampleDraftJournals.map((s) => s.voucherNumber)).toEqual([
+      'JV-A-JAN-START',
+      'JV-A-JAN-END',
+    ]);
+    expect(byId.get(janA.id)?.blockers?.draftOrApprovedPaymentVoucherCount).toBe(1);
+    expect(byId.get(janA.id)?.blockers?.samplePaymentVouchers.map((s) => s.voucherNumber)).toEqual([
+      'PV-A-JAN-END',
+    ]);
+
+    // Feb 2026: exact inclusive startDate & endDate only (no 2026-01-31)
+    expect(byId.get(febA.id)?.blockers?.draftJournalCount).toBe(2);
+    expect(byId.get(febA.id)?.blockers?.sampleDraftJournals.map((s) => s.voucherNumber)).toEqual([
+      'JV-A-FEB-START',
+      'JV-A-FEB-END',
+    ]);
+    expect(byId.get(febA.id)?.blockers?.draftOrApprovedPaymentVoucherCount).toBe(1);
+    expect(byId.get(febA.id)?.blockers?.samplePaymentVouchers.map((s) => s.voucherNumber)).toEqual([
+      'PV-A-FEB-START',
+    ]);
+
+    // Overlapping OPEN period (2026-01-15..2026-02-15) receives both Jan 31 & Feb 1 blockers
+    expect(byId.get(overlapA.id)?.blockers?.draftJournalCount).toBe(2);
+    expect(byId.get(overlapA.id)?.blockers?.sampleDraftJournals.map((s) => s.voucherNumber)).toEqual([
+      'JV-A-JAN-END',
+      'JV-A-FEB-START',
+    ]);
+    expect(byId.get(overlapA.id)?.blockers?.draftOrApprovedPaymentVoucherCount).toBe(2);
+    expect(byId.get(overlapA.id)?.blockers?.samplePaymentVouchers.map((s) => s.voucherNumber)).toEqual([
+      'PV-A-JAN-END',
+      'PV-A-FEB-START',
+    ]);
+
+    // CLOSED and LOCKED periods omit blockers entirely
+    expect(byId.get(marA.id)?.blockers).toBeUndefined();
+    expect('blockers' in (byId.get(marA.id) as object)).toBe(false);
+    expect(byId.get(aprA.id)?.blockers).toBeUndefined();
+    expect('blockers' in (byId.get(aprA.id) as object)).toBe(false);
+
+    // 100% parity with single-period getBlockersForPeriodId() for every OPEN unlocked period
+    for (const openId of [janA.id, febA.id, overlapA.id]) {
+      const single = await FiscalPeriodService.getBlockersForPeriodId(tenantA.companyId, openId);
+      expect(byId.get(openId)?.blockers).toEqual(single);
+    }
+
+    // Zero OPEN unlocked periods short-circuits with 0 $queryRaw calls (Tenant B has 0 periods; create 1 CLOSED period)
+    const closedB = await FiscalPeriodService.createPeriod(tenantB.superAdmin, {
+      periodName: 'Jun 2026',
+      fiscalYear: 2026,
+      periodNumber: 6,
+      startDate: '2026-06-01',
+      endDate: '2026-06-30',
+    });
+    await FiscalPeriodService.closePeriod(tenantB.admin, closedB.id);
+
+    const queryRawSpy = vi.spyOn(client, '$queryRaw');
+    try {
+      const listedB = await FiscalPeriodService.listPeriods(tenantB.companyId);
+      expect(listedB).toHaveLength(1);
+      expect(listedB[0].blockers).toBeUndefined();
+      expect(queryRawSpy).not.toHaveBeenCalled();
+    } finally {
+      queryRawSpy.mockRestore();
+    }
+  });
 });
+

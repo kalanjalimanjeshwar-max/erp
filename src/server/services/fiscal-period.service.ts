@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import {
   AuthUser,
@@ -61,6 +62,46 @@ async function lockFiscalPeriodRowForUpdate(
 
 function formatDateOnly(d: Date): string {
   return d.toISOString().slice(0, 10);
+}
+
+interface BatchedJournalBlockerRow {
+  periodId: string;
+  count: number | bigint | string;
+  samples: unknown;
+}
+
+interface BatchedPaymentVoucherBlockerRow {
+  periodId: string;
+  count: number | bigint | string;
+  samples: unknown;
+}
+
+function createEmptyBlockerSummary(): FiscalPeriodBlockerSummary {
+  return {
+    draftJournalCount: 0,
+    draftOrApprovedPaymentVoucherCount: 0,
+    sampleDraftJournals: [],
+    samplePaymentVouchers: [],
+  };
+}
+
+function parseJsonArray(value: unknown): any[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function normalizeDateOnlyString(value: unknown): string {
+  if (value instanceof Date) return formatDateOnly(value);
+  if (typeof value === 'string') return value.slice(0, 10);
+  return '';
 }
 
 const MONTH_NAMES = [
@@ -226,6 +267,153 @@ export class FiscalPeriodService {
   }
 
   /**
+   * Batched close-blocker aggregation for multiple OPEN unlocked fiscal periods.
+   * Executes strictly two parameterized PostgreSQL queries in parallel (draft journals +
+   * draft/approved payment vouchers) to eliminate the sequential N+1 lookup in listPeriods().
+   */
+  private static async getBatchedPeriodBlockers(
+    companyId: string,
+    openPeriodIds: string[]
+  ): Promise<Map<string, FiscalPeriodBlockerSummary>> {
+    const uniqueOpenPeriodIds = Array.from(new Set(openPeriodIds));
+    const blockersByPeriodId = new Map<string, FiscalPeriodBlockerSummary>();
+
+    if (uniqueOpenPeriodIds.length === 0) {
+      return blockersByPeriodId;
+    }
+
+    if (!isCanonicalUuid(companyId) || !uniqueOpenPeriodIds.every((id) => isCanonicalUuid(id))) {
+      throw createFiscalPeriodError(
+        'Valid UUID identifiers are required for FiscalPeriod blocker queries.',
+        400,
+        'INVALID_UUID'
+      );
+    }
+
+    if (typeof (prisma as any).$queryRaw !== 'function') {
+      throw createFiscalPeriodError(
+        'Batched FiscalPeriod blocker query execution ($queryRaw) is unavailable.',
+        500,
+        'BATCH_BLOCKERS_UNAVAILABLE'
+      );
+    }
+
+    for (const periodId of uniqueOpenPeriodIds) {
+      blockersByPeriodId.set(periodId, createEmptyBlockerSummary());
+    }
+
+    const periodIdList = Prisma.join(uniqueOpenPeriodIds.map((id) => Prisma.sql`${id}::uuid`));
+
+    const [journalRows, paymentVoucherRows] = await Promise.all([
+      prisma.$queryRaw<BatchedJournalBlockerRow[]>`
+        WITH matched AS (
+          SELECT
+            fp."id" AS "periodId",
+            j."id" AS "id",
+            j."voucherNumber" AS "voucherNumber",
+            to_char(j."entryDate", 'YYYY-MM-DD') AS "entryDate",
+            ROW_NUMBER() OVER (
+              PARTITION BY fp."id"
+              ORDER BY j."entryDate" ASC, j."voucherNumber" ASC
+            ) AS rn
+          FROM "FiscalPeriod" fp
+          INNER JOIN "JournalEntry" j
+            ON j."companyId" = fp."companyId"
+           AND j."status" = 'DRAFT'::"JournalStatus"
+           AND j."entryDate" >= fp."startDate"
+           AND j."entryDate" <= fp."endDate"
+          WHERE fp."companyId" = ${companyId}::uuid
+            AND fp."id" IN (${periodIdList})
+        )
+        SELECT
+          "periodId",
+          COUNT(*)::int AS "count",
+          COALESCE(
+            json_agg(
+              json_build_object(
+                'id', "id",
+                'voucherNumber', "voucherNumber",
+                'entryDate', "entryDate"
+              )
+              ORDER BY rn ASC
+            ) FILTER (WHERE rn <= 5),
+            '[]'::json
+          ) AS "samples"
+        FROM matched
+        GROUP BY "periodId"
+      `,
+      prisma.$queryRaw<BatchedPaymentVoucherBlockerRow[]>`
+        WITH matched AS (
+          SELECT
+            fp."id" AS "periodId",
+            pv."id" AS "id",
+            pv."voucherNumber" AS "voucherNumber",
+            to_char(pv."voucherDate", 'YYYY-MM-DD') AS "voucherDate",
+            pv."status"::text AS "status",
+            ROW_NUMBER() OVER (
+              PARTITION BY fp."id"
+              ORDER BY pv."voucherDate" ASC, pv."voucherNumber" ASC
+            ) AS rn
+          FROM "FiscalPeriod" fp
+          INNER JOIN "PaymentVoucher" pv
+            ON pv."companyId" = fp."companyId"
+           AND pv."status" IN ('DRAFT'::"PaymentVoucherStatus", 'APPROVED'::"PaymentVoucherStatus")
+           AND pv."voucherDate" >= fp."startDate"
+           AND pv."voucherDate" <= fp."endDate"
+          WHERE fp."companyId" = ${companyId}::uuid
+            AND fp."id" IN (${periodIdList})
+        )
+        SELECT
+          "periodId",
+          COUNT(*)::int AS "count",
+          COALESCE(
+            json_agg(
+              json_build_object(
+                'id', "id",
+                'voucherNumber', "voucherNumber",
+                'voucherDate', "voucherDate",
+                'status', "status"
+              )
+              ORDER BY rn ASC
+            ) FILTER (WHERE rn <= 5),
+            '[]'::json
+          ) AS "samples"
+        FROM matched
+        GROUP BY "periodId"
+      `,
+    ]);
+
+    for (const row of Array.isArray(journalRows) ? journalRows : []) {
+      const summary = blockersByPeriodId.get(row.periodId);
+      if (!summary) continue;
+      summary.draftJournalCount = Number(row.count ?? 0);
+      summary.sampleDraftJournals = parseJsonArray(row.samples)
+        .slice(0, 5)
+        .map((j: any) => ({
+          id: String(j.id ?? ''),
+          voucherNumber: String(j.voucherNumber ?? ''),
+          entryDate: normalizeDateOnlyString(j.entryDate),
+        }));
+    }
+
+    for (const row of Array.isArray(paymentVoucherRows) ? paymentVoucherRows : []) {
+      const summary = blockersByPeriodId.get(row.periodId);
+      if (!summary) continue;
+      summary.draftOrApprovedPaymentVoucherCount = Number(row.count ?? 0);
+      summary.samplePaymentVouchers = parseJsonArray(row.samples)
+        .slice(0, 5)
+        .map((pv: any) => ({
+          id: String(pv.id ?? ''),
+          voucherNumber: String(pv.voucherNumber ?? ''),
+          voucherDate: normalizeDateOnlyString(pv.voucherDate),
+          status: String(pv.status ?? ''),
+        }));
+    }
+
+    return blockersByPeriodId;
+  }
+
+  /**
    * Lists all fiscal periods for a company with journal counts and close-blocker summaries for OPEN periods.
    */
   static async listPeriods(companyId: string): Promise<FiscalPeriodItem[]> {
@@ -256,22 +444,26 @@ export class FiscalPeriodService {
       }
     }
 
-    const items: FiscalPeriodItem[] = [];
-    for (const p of periods) {
-      let blockers: FiscalPeriodBlockerSummary | undefined;
-      if (p.status === 'OPEN' && !p.isLocked) {
-        blockers = await this.getPeriodBlockers(prisma, companyId, p.startDate, p.endDate);
-      }
-      items.push(
-        this.mapPeriodItem(p, {
-          journalCount: (p as any)._count?.journals ?? 0,
-          blockers,
-          closedByUserName: p.closedByUserId ? userNameById.get(p.closedByUserId) ?? null : null,
-        })
-      );
-    }
+    const openPeriodIds = periods
+      .filter((p: any) => p.status === 'OPEN' && !p.isLocked)
+      .map((p: any) => p.id);
 
-    return items;
+    const blockersByPeriodId =
+      openPeriodIds.length > 0
+        ? await this.getBatchedPeriodBlockers(companyId, openPeriodIds)
+        : new Map<string, FiscalPeriodBlockerSummary>();
+
+    return periods.map((p: any) => {
+      const isOpenUnlocked = p.status === 'OPEN' && !p.isLocked;
+      const blockers = isOpenUnlocked
+        ? blockersByPeriodId.get(p.id) ?? createEmptyBlockerSummary()
+        : undefined;
+      return this.mapPeriodItem(p, {
+        journalCount: (p as any)._count?.journals ?? 0,
+        blockers,
+        closedByUserName: p.closedByUserId ? userNameById.get(p.closedByUserId) ?? null : null,
+      });
+    });
   }
 
   /**

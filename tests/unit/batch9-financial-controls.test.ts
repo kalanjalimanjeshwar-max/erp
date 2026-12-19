@@ -777,4 +777,293 @@ describe('Batch 9 — Financial Controls (BR-3 Fiscal Periods, BR-4 COA Lock, BR
       );
     });
   });
+
+  // =========================================================================
+  // DEF-06A: Batched FiscalPeriod listPeriods() Blocker Aggregation
+  // =========================================================================
+  describe('DEF-06A: Batched FiscalPeriod listPeriods() Blocker Aggregation', () => {
+    const makePeriod = (
+      index: number,
+      overrides: Partial<{
+        id: string;
+        fiscalYear: number;
+        periodNumber: number;
+        startDate: Date;
+        endDate: Date;
+        status: 'OPEN' | 'CLOSED' | 'LOCKED';
+        isLocked: boolean;
+        closedByUserId: string | null;
+        journalCount: number;
+      }> = {}
+    ) => {
+      const hex = String(index).padStart(4, '0');
+      const month = ((index - 1) % 12) + 1;
+      const year = overrides.fiscalYear ?? (index <= 12 ? 2026 : 2027);
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const mm = String(month).padStart(2, '0');
+      const dd = String(lastDay).padStart(2, '0');
+      return {
+        id: overrides.id ?? `aaaa${hex}-1111-4111-8111-111111111111`,
+        companyId,
+        periodName: `P${month} ${year}`,
+        fiscalYear: year,
+        periodNumber: overrides.periodNumber ?? month,
+        startDate: overrides.startDate ?? new Date(`${year}-${mm}-01T00:00:00.000Z`),
+        endDate: overrides.endDate ?? new Date(`${year}-${mm}-${dd}T00:00:00.000Z`),
+        status: overrides.status ?? 'OPEN',
+        isLocked: overrides.isLocked ?? false,
+        closedAt: null,
+        closedByUserId: overrides.closedByUserId ?? null,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        _count: { journals: overrides.journalCount ?? 0 },
+      };
+    };
+
+    it('uses strictly 2 $queryRaw calls (0 sequential count/findMany calls) for 12 and 24 OPEN periods and seeds zero counts for empty periods', async () => {
+      const periods12 = Array.from({ length: 12 }, (_, idx) => makePeriod(idx + 1, { journalCount: idx }));
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce(periods12 as any);
+      vi.mocked(prisma.$queryRaw)
+        .mockResolvedValueOnce([
+          {
+            periodId: periods12[0].id,
+            count: 2,
+            samples: [
+              { id: 'jv-1', voucherNumber: 'JV-2026-00001', entryDate: '2026-01-05' },
+              { id: 'jv-2', voucherNumber: 'JV-2026-00002', entryDate: '2026-01-18' },
+            ],
+          },
+        ] as any)
+        .mockResolvedValueOnce([
+          {
+            periodId: periods12[5].id,
+            count: 1,
+            samples: [
+              { id: 'pv-1', voucherNumber: 'PV-2026-00001', voucherDate: '2026-06-15', status: 'APPROVED' },
+            ],
+          },
+        ] as any);
+
+      const res12 = await FiscalPeriodService.listPeriods(companyId);
+
+      expect(res12).toHaveLength(12);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(prisma.journalEntry.count).not.toHaveBeenCalled();
+      expect(prisma.journalEntry.findMany).not.toHaveBeenCalled();
+      expect(prisma.paymentVoucher.count).not.toHaveBeenCalled();
+      expect(prisma.paymentVoucher.findMany).not.toHaveBeenCalled();
+
+      // Populated period 1 (journals)
+      expect(res12[0].blockers).toEqual({
+        draftJournalCount: 2,
+        draftOrApprovedPaymentVoucherCount: 0,
+        sampleDraftJournals: [
+          { id: 'jv-1', voucherNumber: 'JV-2026-00001', entryDate: '2026-01-05' },
+          { id: 'jv-2', voucherNumber: 'JV-2026-00002', entryDate: '2026-01-18' },
+        ],
+        samplePaymentVouchers: [],
+      });
+
+      // Populated period 6 (payment vouchers)
+      expect(res12[5].blockers).toEqual({
+        draftJournalCount: 0,
+        draftOrApprovedPaymentVoucherCount: 1,
+        sampleDraftJournals: [],
+        samplePaymentVouchers: [
+          { id: 'pv-1', voucherNumber: 'PV-2026-00001', voucherDate: '2026-06-15', status: 'APPROVED' },
+        ],
+      });
+
+      // Empty open periods receive explicit zero-seeded blocker summary
+      for (const idx of [1, 2, 3, 4, 6, 7, 8, 9, 10, 11]) {
+        expect(res12[idx].blockers).toEqual({
+          draftJournalCount: 0,
+          draftOrApprovedPaymentVoucherCount: 0,
+          sampleDraftJournals: [],
+          samplePaymentVouchers: [],
+        });
+      }
+
+      // 24 OPEN periods must ALSO execute strictly 2 $queryRaw calls (constant O(1))
+      vi.mocked(prisma.$queryRaw).mockClear();
+      const periods24 = Array.from({ length: 24 }, (_, idx) => makePeriod(idx + 1));
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce(periods24 as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([] as any).mockResolvedValueOnce([] as any);
+
+      const res24 = await FiscalPeriodService.listPeriods(companyId);
+      expect(res24).toHaveLength(24);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(prisma.journalEntry.count).not.toHaveBeenCalled();
+      expect(prisma.paymentVoucher.count).not.toHaveBeenCalled();
+      expect(res24.every((p) => p.blockers?.draftJournalCount === 0 && p.blockers?.draftOrApprovedPaymentVoucherCount === 0)).toBe(true);
+    });
+
+    it('preserves exact counts > 5, limits samples to first 5 ordered items, and handles both JSON array and JSON string driver payloads', async () => {
+      const p1 = makePeriod(1);
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([p1] as any);
+
+      const sixJournalSamples = Array.from({ length: 6 }, (_, i) => ({
+        id: `jv-${i + 1}`,
+        voucherNumber: `JV-2026-0000${i + 1}`,
+        entryDate: `2026-01-0${i + 1}`,
+      }));
+      const sixPvSamples = Array.from({ length: 6 }, (_, i) => ({
+        id: `pv-${i + 1}`,
+        voucherNumber: `PV-2026-0000${i + 1}`,
+        voucherDate: `2026-01-0${i + 1}`,
+        status: i % 2 === 0 ? 'DRAFT' : 'APPROVED',
+      }));
+
+      vi.mocked(prisma.$queryRaw)
+        .mockResolvedValueOnce([
+          {
+            periodId: p1.id,
+            count: BigInt(7),
+            samples: sixJournalSamples,
+          },
+        ] as any)
+        .mockResolvedValueOnce([
+          {
+            periodId: p1.id,
+            count: '8',
+            samples: JSON.stringify(sixPvSamples),
+          },
+        ] as any);
+
+      const [result] = await FiscalPeriodService.listPeriods(companyId);
+
+      expect(result.blockers?.draftJournalCount).toBe(7);
+      expect(result.blockers?.sampleDraftJournals).toHaveLength(5);
+      expect(result.blockers?.sampleDraftJournals.map((s) => s.voucherNumber)).toEqual([
+        'JV-2026-00001',
+        'JV-2026-00002',
+        'JV-2026-00003',
+        'JV-2026-00004',
+        'JV-2026-00005',
+      ]);
+
+      expect(result.blockers?.draftOrApprovedPaymentVoucherCount).toBe(8);
+      expect(result.blockers?.samplePaymentVouchers).toHaveLength(5);
+      expect(result.blockers?.samplePaymentVouchers.map((s) => ({ v: s.voucherNumber, st: s.status }))).toEqual([
+        { v: 'PV-2026-00001', st: 'DRAFT' },
+        { v: 'PV-2026-00002', st: 'APPROVED' },
+        { v: 'PV-2026-00003', st: 'DRAFT' },
+        { v: 'PV-2026-00004', st: 'APPROVED' },
+        { v: 'PV-2026-00005', st: 'DRAFT' },
+      ]);
+    });
+
+    it('omits blockers for CLOSED and LOCKED periods and skips $queryRaw completely when no OPEN unlocked periods exist', async () => {
+      const openUnlocked = makePeriod(1, { status: 'OPEN', isLocked: false });
+      const closedPeriod = makePeriod(2, { status: 'CLOSED', isLocked: false });
+      const lockedPeriod = makePeriod(3, { status: 'LOCKED', isLocked: true });
+      const openButLocked = makePeriod(4, { status: 'OPEN', isLocked: true });
+
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([
+        openUnlocked,
+        closedPeriod,
+        lockedPeriod,
+        openButLocked,
+      ] as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([] as any).mockResolvedValueOnce([] as any);
+
+      const mixed = await FiscalPeriodService.listPeriods(companyId);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(mixed[0].blockers).toEqual({
+        draftJournalCount: 0,
+        draftOrApprovedPaymentVoucherCount: 0,
+        sampleDraftJournals: [],
+        samplePaymentVouchers: [],
+      });
+      expect(mixed[1].blockers).toBeUndefined();
+      expect('blockers' in mixed[1]).toBe(false);
+      expect(mixed[2].blockers).toBeUndefined();
+      expect('blockers' in mixed[2]).toBe(false);
+      expect(mixed[3].blockers).toBeUndefined();
+      expect('blockers' in mixed[3]).toBe(false);
+
+      // Verify only openUnlocked.id was included in the bound SQL parameters
+      const firstCallArgs = vi.mocked(prisma.$queryRaw).mock.calls[0];
+      const boundParamsJson = JSON.stringify(firstCallArgs.slice(1));
+      expect(boundParamsJson).toContain(openUnlocked.id);
+      expect(boundParamsJson).not.toContain(closedPeriod.id);
+      expect(boundParamsJson).not.toContain(lockedPeriod.id);
+      expect(boundParamsJson).not.toContain(openButLocked.id);
+
+      // All CLOSED / LOCKED -> 0 $queryRaw calls
+      vi.mocked(prisma.$queryRaw).mockClear();
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([closedPeriod, lockedPeriod] as any);
+      const closedOnly = await FiscalPeriodService.listPeriods(companyId);
+      expect(closedOnly).toHaveLength(2);
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      expect(closedOnly[0].blockers).toBeUndefined();
+      expect(closedOnly[1].blockers).toBeUndefined();
+
+      // Empty list -> 0 $queryRaw calls
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([] as any);
+      const empty = await FiscalPeriodService.listPeriods(companyId);
+      expect(empty).toEqual([]);
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('enforces parameterized tenant scoping, inclusive SQL date boundaries, UUID validation, and never silently falls back to sequential N+1 queries', async () => {
+      const p1 = makePeriod(1);
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([p1] as any);
+      vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([] as any).mockResolvedValueOnce([] as any);
+
+      await FiscalPeriodService.listPeriods(companyId);
+
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      const [journalTemplate, journalCompanyParam] = vi.mocked(prisma.$queryRaw).mock.calls[0];
+      const [pvTemplate, pvCompanyParam] = vi.mocked(prisma.$queryRaw).mock.calls[1];
+
+      const journalSql = Array.isArray(journalTemplate) ? journalTemplate.join('?') : '';
+      const pvSql = Array.isArray(pvTemplate) ? pvTemplate.join('?') : '';
+
+      // Tenant ID passed as bound parameter, never interpolated into raw SQL text
+      expect(journalCompanyParam).toBe(companyId);
+      expect(pvCompanyParam).toBe(companyId);
+      expect(journalSql).not.toContain(companyId);
+      expect(pvSql).not.toContain(companyId);
+
+      // Verify exact inclusive boundaries, tenant join, enum filters, ordering, and top-5 limit
+      expect(journalSql).toContain('j."companyId" = fp."companyId"');
+      expect(journalSql).toContain(`j."status" = 'DRAFT'::"JournalStatus"`);
+      expect(journalSql).toContain('j."entryDate" >= fp."startDate"');
+      expect(journalSql).toContain('j."entryDate" <= fp."endDate"');
+      expect(journalSql).toContain('ORDER BY j."entryDate" ASC, j."voucherNumber" ASC');
+      expect(journalSql).toContain('FILTER (WHERE rn <= 5)');
+
+      expect(pvSql).toContain('pv."companyId" = fp."companyId"');
+      expect(pvSql).toContain(`pv."status" IN ('DRAFT'::"PaymentVoucherStatus", 'APPROVED'::"PaymentVoucherStatus")`);
+      expect(pvSql).toContain('pv."voucherDate" >= fp."startDate"');
+      expect(pvSql).toContain('pv."voucherDate" <= fp."endDate"');
+      expect(pvSql).toContain('ORDER BY pv."voucherDate" ASC, pv."voucherNumber" ASC');
+      expect(pvSql).toContain('FILTER (WHERE rn <= 5)');
+
+      // Invalid UUID fails fast with 400 INVALID_UUID without running SQL
+      vi.mocked(prisma.$queryRaw).mockClear();
+      vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([p1] as any);
+      await expect(FiscalPeriodService.listPeriods('not-a-uuid')).rejects.toMatchObject({
+        statusCode: 400,
+        code: 'INVALID_UUID',
+      });
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+
+      // Missing $queryRaw throws explicit error instead of silently falling back to N+1 queries
+      const originalQueryRaw = (prisma as any).$queryRaw;
+      try {
+        (prisma as any).$queryRaw = undefined;
+        vi.mocked(prisma.fiscalPeriod.findMany).mockResolvedValueOnce([p1] as any);
+        await expect(FiscalPeriodService.listPeriods(companyId)).rejects.toMatchObject({
+          statusCode: 500,
+          code: 'BATCH_BLOCKERS_UNAVAILABLE',
+        });
+        expect(prisma.journalEntry.count).not.toHaveBeenCalled();
+        expect(prisma.paymentVoucher.count).not.toHaveBeenCalled();
+      } finally {
+        (prisma as any).$queryRaw = originalQueryRaw;
+      }
+    });
+  });
 });
+
