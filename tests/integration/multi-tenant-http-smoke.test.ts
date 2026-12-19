@@ -1465,7 +1465,15 @@ describe('COREERP Multi-Tenant HTTP Smoke Test (PostgreSQL 16 Isolated + Option 
       const adminBCookie = await ensureActorCookie('adminB');
 
       const logoutRes = await sendSmokeHttpRequest(
-        { method: 'POST', path: '/api/auth/logout', cookie: logoutCookie },
+        {
+          method: 'POST',
+          path: '/api/auth/logout',
+          cookie: logoutCookie,
+          headers: {
+            Origin: `http://${SMOKE_HOST}:${SMOKE_PORT}`,
+            'X-Requested-With': 'CoreERP',
+          },
+        },
         getSecretsToRedact()
       );
       expect(logoutRes.status).toBe(200);
