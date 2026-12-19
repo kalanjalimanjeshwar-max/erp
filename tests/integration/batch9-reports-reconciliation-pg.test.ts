@@ -4,6 +4,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import {
   configureIntegrationPrismaClient,
+  createPrismaClient,
   getPrismaClient,
   prisma,
   resetPrismaClientForTesting,
@@ -68,6 +69,8 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Reports & Reconciliation', () 
       { label: 'customer', run: () => client.customer.deleteMany({ where: { companyId } }) },
       { label: 'journalLine', run: () => client.journalLine.deleteMany({ where: { companyId } }) },
       { label: 'journalEntry', run: () => client.journalEntry.deleteMany({ where: { companyId } }) },
+      { label: 'fiscalPeriod', run: () => client.fiscalPeriod.deleteMany({ where: { companyId } }) },
+      { label: 'companySetting', run: () => client.companySetting.deleteMany({ where: { companyId } }) },
       { label: 'documentNumberSequence', run: () => client.documentNumberSequence.deleteMany({ where: { companyId } }) },
       { label: 'accountLedger', run: () => client.accountLedger.deleteMany({ where: { companyId } }) },
       { label: 'accountGroup', run: () => client.accountGroup.deleteMany({ where: { companyId } }) },
@@ -714,6 +717,535 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Reports & Reconciliation', () 
     });
     expect(pdfExp.rowCount).toBe(58);
     expect(pdfExp.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+  });
+
+  // =========================================================================
+  // DEF-06C PG16: Shared RepeatableRead Snapshot Consistency & SAVEPOINT Recovery
+  // =========================================================================
+  it('DEF-06C PG16: executes all six diagnostic checks inside one RepeatableRead snapshot immune to concurrent writes on an independent connection with strict tenant isolation', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+
+    const seedBalancedTenant = async (label: string) => {
+      const companyId = crypto.randomUUID();
+      const userId = crypto.randomUUID();
+      const short = companyId.slice(0, 8);
+      createdCompanyIds.add(companyId);
+
+      await client.company.create({
+        data: {
+          id: companyId,
+          code: `D6C-${short}`,
+          name: `DEF-06C ${label}`,
+          currency: 'USD',
+          timezone: 'UTC',
+        },
+      });
+      await client.user.create({
+        data: {
+          id: userId,
+          companyId,
+          email: `sa-${short}@def06c.local`,
+          passwordHash: 'not-used-in-service-test',
+          fullName: `DEF-06C Admin ${label}`,
+          role: 'SUPER_ADMIN',
+          isActive: true,
+        },
+      });
+
+      const grpAsset = crypto.randomUUID();
+      const grpEquity = crypto.randomUUID();
+      const grpIncome = crypto.randomUUID();
+      await client.accountGroup.createMany({
+        data: [
+          { id: grpAsset, companyId, code: '1000', name: 'Assets', rootType: 'ASSET' },
+          { id: grpEquity, companyId, code: '3000', name: 'Equity', rootType: 'EQUITY' },
+          { id: grpIncome, companyId, code: '4000', name: 'Income', rootType: 'INCOME' },
+        ],
+      });
+
+      const cashId = crypto.randomUUID();
+      const arId = crypto.randomUUID();
+      const capId = crypto.randomUUID();
+      const revId = crypto.randomUUID();
+      await client.accountLedger.createMany({
+        data: [
+          {
+            id: cashId,
+            companyId,
+            groupId: grpAsset,
+            code: '1001',
+            name: 'Cash',
+            currency: 'USD',
+            openingBalance: '1000.0000',
+            openingBalanceType: 'DEBIT',
+          },
+          {
+            id: arId,
+            companyId,
+            groupId: grpAsset,
+            code: '1100',
+            name: 'Accounts Receivable',
+            currency: 'USD',
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+          },
+          {
+            id: capId,
+            companyId,
+            groupId: grpEquity,
+            code: '3001',
+            name: 'Capital',
+            currency: 'USD',
+            openingBalance: '1000.0000',
+            openingBalanceType: 'CREDIT',
+          },
+          {
+            id: revId,
+            companyId,
+            groupId: grpIncome,
+            code: '4001',
+            name: 'Sales Revenue',
+            currency: 'USD',
+            openingBalance: '0.0000',
+            openingBalanceType: 'CREDIT',
+          },
+        ],
+      });
+
+      await client.companySetting.create({
+        data: {
+          companyId,
+          key: 'DEFAULT_RECEIVABLES_LEDGER_ID',
+          value: arId,
+        },
+      });
+
+      const customer = await client.customer.create({
+        data: {
+          companyId,
+          code: `CUST-${short}`,
+          name: `Customer ${label}`,
+          currency: 'USD',
+          receivableLedgerId: arId,
+        },
+      });
+
+      // Seed 1 balanced AR invoice + linked GL journal (AR subledger = 250.0000 == AR GL = 250.0000)
+      const invJournal = await client.journalEntry.create({
+        data: {
+          companyId,
+          voucherNumber: `JV-06C-${short}-1`,
+          entryDate: new Date('2026-03-10T00:00:00.000Z'),
+          narration: 'Initial reconciled AR invoice',
+          status: 'POSTED',
+          totalDebit: '250.0000',
+          totalCredit: '250.0000',
+          postedAt: new Date('2026-03-10T12:00:00.000Z'),
+          postedByUserId: userId,
+          createdByUserId: userId,
+          lines: {
+            create: [
+              {
+                companyId,
+                ledgerId: arId,
+                lineNumber: 1,
+                debit: '250.0000',
+                credit: '0.0000',
+                description: 'Dr AR',
+              },
+              {
+                companyId,
+                ledgerId: revId,
+                lineNumber: 2,
+                debit: '0.0000',
+                credit: '250.0000',
+                description: 'Cr Revenue',
+              },
+            ],
+          },
+        },
+      });
+
+      await client.invoice.create({
+        data: {
+          companyId,
+          customerId: customer.id,
+          customerName: customer.name,
+          invoiceNumber: `INV-06C-${short}-1`,
+          invoiceDate: new Date('2026-03-10T00:00:00.000Z'),
+          dueDate: new Date('2026-04-10T00:00:00.000Z'),
+          currency: 'USD',
+          subtotal: '250.0000',
+          taxTotal: '0.0000',
+          total: '250.0000',
+          balanceDue: '250.0000',
+          status: 'ISSUED',
+          journalEntryId: invJournal.id,
+          createdByUserId: userId,
+        },
+      });
+
+      // Seed 1 clean non-overlapping FiscalPeriod
+      await client.fiscalPeriod.create({
+        data: {
+          companyId,
+          periodName: 'Mar 2026',
+          fiscalYear: 2026,
+          periodNumber: 3,
+          startDate: new Date('2026-03-01T00:00:00.000Z'),
+          endDate: new Date('2026-03-31T00:00:00.000Z'),
+          status: 'OPEN',
+        },
+      });
+
+      return { companyId, userId, grpAsset, cashId, arId, revId, customer };
+    };
+
+    const tenantA = await seedBalancedTenant('TenantA');
+    const tenantB = await seedBalancedTenant('TenantB');
+    const concurrentWriter = createPrismaClient(testDbUrl!);
+
+    // Pause diagnostics AFTER Check 1 acquires the PostgreSQL 16 RepeatableRead snapshot,
+    // immediately before Check 2 executes, and commit concurrent anomalies on an independent connection.
+    const originalValidateOpeningBalances =
+      AccountingReportService.validateOpeningBalances.bind(AccountingReportService);
+    let concurrentWritesCommitted = false;
+    let receivedTxClientDifferentFromGlobal = false;
+
+    const validateSpy = vi
+      .spyOn(AccountingReportService, 'validateOpeningBalances')
+      .mockImplementation(async (cid, db) => {
+        if (cid === tenantA.companyId && !concurrentWritesCommitted) {
+          receivedTxClientDifferentFromGlobal = Boolean(db && db !== prisma);
+
+          // Commit concurrent anomalies across Checks 1, 2, 3, 4, 5, 6 on independent PG16 connection
+          await concurrentWriter.journalEntry.create({
+            data: {
+              companyId: tenantA.companyId,
+              voucherNumber: 'JV-06C-CONCURRENT-UNBAL',
+              entryDate: new Date('2026-03-15T00:00:00.000Z'),
+              narration: 'Concurrent unbalanced journal committed mid-diagnostics',
+              status: 'POSTED',
+              totalDebit: '900.0000',
+              totalCredit: '800.0000',
+              postedAt: new Date('2026-03-15T12:00:00.000Z'),
+              postedByUserId: tenantA.userId,
+              createdByUserId: tenantA.userId,
+              lines: {
+                create: [
+                  {
+                    companyId: tenantA.companyId,
+                    ledgerId: tenantA.cashId,
+                    lineNumber: 1,
+                    debit: '900.0000',
+                    credit: '0.0000',
+                    description: 'Dr Cash',
+                  },
+                  {
+                    companyId: tenantA.companyId,
+                    ledgerId: tenantA.revId,
+                    lineNumber: 2,
+                    debit: '0.0000',
+                    credit: '800.0000',
+                    description: 'Cr Rev',
+                  },
+                ],
+              },
+            },
+          });
+
+          // Check 2 anomaly: unbalance Cash opening balance
+          await concurrentWriter.accountLedger.update({
+            where: { id: tenantA.cashId },
+            data: { openingBalance: '1500.0000' },
+          });
+
+          // Check 3 + Check 4 anomalies: orphaned issued invoice & orphaned posted receipt
+          await concurrentWriter.invoice.create({
+            data: {
+              companyId: tenantA.companyId,
+              customerId: tenantA.customer.id,
+              customerName: tenantA.customer.name,
+              invoiceNumber: 'INV-06C-ORPHAN-MID',
+              invoiceDate: new Date('2026-03-15T00:00:00.000Z'),
+              dueDate: new Date('2026-04-15T00:00:00.000Z'),
+              currency: 'USD',
+              subtotal: '400.0000',
+              taxTotal: '0.0000',
+              total: '400.0000',
+              balanceDue: '400.0000',
+              status: 'ISSUED',
+              journalEntryId: null,
+              createdByUserId: tenantA.userId,
+            },
+          });
+
+          await concurrentWriter.customerReceipt.create({
+            data: {
+              companyId: tenantA.companyId,
+              customerId: tenantA.customer.id,
+              receiptNumber: 'RCP-06C-ORPHAN-MID',
+              receiptDate: new Date('2026-03-16T00:00:00.000Z'),
+              amount: '150.0000',
+              paymentMethod: 'CASH',
+              receivingLedgerId: tenantA.cashId,
+              receivableLedgerId: tenantA.arId,
+              status: 'POSTED',
+              journalEntryId: null,
+              createdByUserId: tenantA.userId,
+            },
+          });
+
+          // Check 5 anomaly: active foreign-currency ledger
+          await concurrentWriter.accountLedger.create({
+            data: {
+              companyId: tenantA.companyId,
+              groupId: tenantA.grpAsset,
+              code: '1099',
+              name: 'EUR Foreign Cash',
+              currency: 'EUR',
+              isActive: true,
+              openingBalance: '0.0000',
+              openingBalanceType: 'DEBIT',
+            },
+          });
+
+          // Check 6 anomaly: overlapping fiscal period
+          await concurrentWriter.fiscalPeriod.create({
+            data: {
+              companyId: tenantA.companyId,
+              periodName: 'Mar-Apr Overlap 2026',
+              fiscalYear: 2026,
+              periodNumber: 4,
+              startDate: new Date('2026-03-15T00:00:00.000Z'),
+              endDate: new Date('2026-04-15T00:00:00.000Z'),
+              status: 'OPEN',
+            },
+          });
+
+          concurrentWritesCommitted = true;
+        }
+        return originalValidateOpeningBalances(cid, db);
+      });
+
+    try {
+      const snapshotReport = await FinancialControlReportService.getFinancialIntegrityDiagnostics(
+        tenantA.companyId,
+        { asOfDate: '2026-03-31' }
+      );
+
+      expect(concurrentWritesCommitted).toBe(true);
+      expect(receivedTxClientDifferentFromGlobal).toBe(true);
+
+      // Every single check in the in-flight diagnostics MUST observe the pre-commit MVCC snapshot
+      expect(snapshotReport.overallStatus).toBe('PASS');
+      for (const code of [
+        'UNBALANCED_JOURNALS',
+        'OPENING_BALANCE_EQUILIBRIUM',
+        'ORPHANED_SUBLEDGER_POSTINGS',
+        'AR_SUBLEDGER_GL_RECONCILIATION',
+        'SINGLE_CURRENCY_CONSOLIDATION',
+        'FISCAL_PERIOD_OVERLAP',
+      ]) {
+        const chk = snapshotReport.checks.find((c) => c.code === code);
+        expect(chk?.status).toBe('PASS');
+        expect(chk?.count).toBe(0);
+      }
+
+      // A subsequent fresh diagnostics call on Tenant A sees all newly committed anomalies
+      const postCommitReport = await FinancialControlReportService.getFinancialIntegrityDiagnostics(
+        tenantA.companyId,
+        { asOfDate: '2026-03-31' }
+      );
+      expect(postCommitReport.overallStatus).toBe('FAIL');
+      expect(postCommitReport.checks.find((c) => c.code === 'UNBALANCED_JOURNALS')).toMatchObject({
+        status: 'FAIL',
+        count: 1,
+      });
+      expect(
+        postCommitReport.checks.find((c) => c.code === 'OPENING_BALANCE_EQUILIBRIUM')
+      ).toMatchObject({
+        status: 'FAIL',
+        count: 1,
+      });
+      expect(
+        postCommitReport.checks.find((c) => c.code === 'ORPHANED_SUBLEDGER_POSTINGS')
+      ).toMatchObject({
+        status: 'FAIL',
+        count: 2,
+      });
+      expect(
+        postCommitReport.checks.find((c) => c.code === 'AR_SUBLEDGER_GL_RECONCILIATION')
+      ).toMatchObject({
+        status: 'WARN',
+        count: 1,
+      });
+      expect(
+        postCommitReport.checks.find((c) => c.code === 'SINGLE_CURRENCY_CONSOLIDATION')
+      ).toMatchObject({
+        status: 'WARN',
+        count: 1,
+      });
+      expect(postCommitReport.checks.find((c) => c.code === 'FISCAL_PERIOD_OVERLAP')).toMatchObject(
+        {
+          status: 'FAIL',
+          count: 1,
+        }
+      );
+
+      // Strict tenant isolation: Tenant B remains completely unaffected by Tenant A's anomalies
+      const tenantBReport = await FinancialControlReportService.getFinancialIntegrityDiagnostics(
+        tenantB.companyId,
+        { asOfDate: '2026-03-31' }
+      );
+      expect(tenantBReport.overallStatus).toBe('PASS');
+      expect(tenantBReport.checks.every((c) => c.status === 'PASS' && c.count === 0)).toBe(true);
+    } finally {
+      validateSpy.mockRestore();
+      await concurrentWriter.$disconnect();
+    }
+  });
+
+  it('DEF-06C PG16: recovers from a genuine PostgreSQL statement error inside Check 4 via SAVEPOINT without 25P02 so Checks 5 and 6 succeed on the same RepeatableRead transaction', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+
+    const companyId = crypto.randomUUID();
+    const userId = crypto.randomUUID();
+    const short = companyId.slice(0, 8);
+    createdCompanyIds.add(companyId);
+
+    await client.company.create({
+      data: {
+        id: companyId,
+        code: `D6CS-${short}`,
+        name: 'DEF-06C Savepoint Tenant',
+        currency: 'USD',
+        timezone: 'UTC',
+      },
+    });
+    await client.user.create({
+      data: {
+        id: userId,
+        companyId,
+        email: `sa-${short}@def06csp.local`,
+        passwordHash: 'not-used-in-service-test',
+        fullName: 'DEF-06C Savepoint Admin',
+        role: 'SUPER_ADMIN',
+        isActive: true,
+      },
+    });
+
+    const grpAsset = crypto.randomUUID();
+    const grpEquity = crypto.randomUUID();
+    await client.accountGroup.createMany({
+      data: [
+        { id: grpAsset, companyId, code: '1000', name: 'Assets', rootType: 'ASSET' },
+        { id: grpEquity, companyId, code: '3000', name: 'Equity', rootType: 'EQUITY' },
+      ],
+    });
+
+    await client.accountLedger.createMany({
+      data: [
+        {
+          companyId,
+          groupId: grpAsset,
+          code: '1001',
+          name: 'Cash',
+          currency: 'USD',
+          isActive: true,
+          openingBalance: '500.0000',
+          openingBalanceType: 'DEBIT',
+        },
+        {
+          companyId,
+          groupId: grpEquity,
+          code: '3001',
+          name: 'Capital',
+          currency: 'USD',
+          isActive: true,
+          openingBalance: '500.0000',
+          openingBalanceType: 'CREDIT',
+        },
+        // Check 5 anomaly: EUR ledger to prove Check 5 executes real PG16 SQL after Check 4 rollback
+        {
+          companyId,
+          groupId: grpAsset,
+          code: '1099',
+          name: 'EUR Bank Account',
+          currency: 'EUR',
+          isActive: true,
+          openingBalance: '0.0000',
+          openingBalanceType: 'DEBIT',
+        },
+      ],
+    });
+
+    // Check 6 anomaly: overlapping fiscal periods to prove Check 6 executes real PG16 SQL after Check 4 rollback
+    await client.fiscalPeriod.createMany({
+      data: [
+        {
+          companyId,
+          periodName: 'Mar 2026',
+          fiscalYear: 2026,
+          periodNumber: 3,
+          startDate: new Date('2026-03-01T00:00:00.000Z'),
+          endDate: new Date('2026-03-31T00:00:00.000Z'),
+          status: 'OPEN',
+        },
+        {
+          companyId,
+          periodName: 'Overlap Mar-Apr 2026',
+          fiscalYear: 2026,
+          periodNumber: 4,
+          startDate: new Date('2026-03-20T00:00:00.000Z'),
+          endDate: new Date('2026-04-30T00:00:00.000Z'),
+          status: 'OPEN',
+        },
+      ],
+    });
+
+    // Induce a genuine PostgreSQL 16 SQLSTATE 22P02 error INSIDE Check 4's active SAVEPOINT
+    const arHelperSpy = vi
+      .spyOn(FinancialControlReportService as any, 'computeCustomerReceivablesAging')
+      .mockImplementationOnce(async (txDb: any) => {
+        await txDb.$queryRawUnsafe(`SELECT 'not-a-valid-uuid'::uuid`);
+        throw new Error('Expected PostgreSQL 16 to reject invalid uuid syntax');
+      });
+
+    try {
+      const report = await FinancialControlReportService.getFinancialIntegrityDiagnostics(
+        companyId,
+        { asOfDate: '2026-03-31' }
+      );
+
+      // Must NOT fail with PostgreSQL 25P02; Checks 1-3 PASS, Check 4 WARN, Check 5 WARN, Check 6 FAIL
+      expect(report.overallStatus).toBe('FAIL');
+      expect(report.checks.find((c) => c.code === 'UNBALANCED_JOURNALS')?.status).toBe('PASS');
+      expect(report.checks.find((c) => c.code === 'OPENING_BALANCE_EQUILIBRIUM')?.status).toBe(
+        'PASS'
+      );
+      expect(report.checks.find((c) => c.code === 'ORPHANED_SUBLEDGER_POSTINGS')?.status).toBe(
+        'PASS'
+      );
+      expect(report.checks.find((c) => c.code === 'AR_SUBLEDGER_GL_RECONCILIATION')).toEqual({
+        code: 'AR_SUBLEDGER_GL_RECONCILIATION',
+        title: 'Accounts Receivable Subledger vs. GL Reconciliation',
+        status: 'WARN',
+        summary: 'Unable to evaluate AR reconciliation due to incomplete AR configuration.',
+        count: 1,
+        details: [],
+      });
+      expect(report.checks.find((c) => c.code === 'SINGLE_CURRENCY_CONSOLIDATION')).toMatchObject({
+        status: 'WARN',
+        count: 1,
+      });
+      expect(report.checks.find((c) => c.code === 'FISCAL_PERIOD_OVERLAP')).toMatchObject({
+        status: 'FAIL',
+        count: 1,
+      });
+    } finally {
+      arHelperSpy.mockRestore();
+    }
   });
 });
 

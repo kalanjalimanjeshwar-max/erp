@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import {
   BalanceType,
@@ -130,8 +131,11 @@ export class AccountingReportService {
    * Validates if opening balances across all company ledgers balance
    * Phase 4 Section 4 Requirement + Batch 9 A5 accurate counts
    */
-  static async validateOpeningBalances(companyId: string): Promise<OpeningBalanceValidationResult> {
-    const ledgers = await prisma.accountLedger.findMany({
+  static async validateOpeningBalances(
+    companyId: string,
+    db: Prisma.TransactionClient | typeof prisma = prisma
+  ): Promise<OpeningBalanceValidationResult> {
+    const ledgers = await db.accountLedger.findMany({
       where: { companyId },
     });
 

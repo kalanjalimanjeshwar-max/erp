@@ -1,4 +1,6 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
+import { executeInPgSavepoint, isRetryablePgTransactionError } from '../db/tx-safety.js';
 import {
   AccountRootType,
   BalanceType,
@@ -38,11 +40,28 @@ const JOURNAL_SOURCE_INCLUDE = {
   paymentVoucherReversals: { select: { id: true }, take: 1 },
 };
 
-async function runInRepeatableReadSnapshot<T>(work: (db: any) => Promise<T>): Promise<T> {
+export const DIAGNOSTICS_REPEATABLE_READ_TIMEOUT_MS = 15_000;
+const DIAGNOSTICS_AR_SAVEPOINT_NAME = 'sp_diag_ar_reconciliation';
+
+async function runInRepeatableReadSnapshot<T>(
+  work: (db: any) => Promise<T>,
+  txOptions?: { timeout?: number; maxWait?: number }
+): Promise<T> {
   if (typeof (prisma as any).$transaction === 'function') {
-    return (prisma as any).$transaction(async (tx: any) => work(tx), {
+    const options: {
+      isolationLevel: 'RepeatableRead';
+      timeout?: number;
+      maxWait?: number;
+    } = {
       isolationLevel: 'RepeatableRead',
-    });
+    };
+    if (txOptions?.timeout !== undefined) {
+      options.timeout = txOptions.timeout;
+    }
+    if (txOptions?.maxWait !== undefined) {
+      options.maxWait = txOptions.maxWait;
+    }
+    return (prisma as any).$transaction(async (tx: any) => work(tx), options);
   }
   return work(prisma);
 }
@@ -532,7 +551,21 @@ export class FinancialControlReportService {
     companyId: string,
     filters?: { asOfDate?: string }
   ): Promise<CustomerReceivablesAgingReport> {
-    return runInRepeatableReadSnapshot(async (db) => {
+    return runInRepeatableReadSnapshot((db) =>
+      this.computeCustomerReceivablesAging(db, companyId, filters)
+    );
+  }
+
+  /**
+   * Shared transaction-bound Customer Receivables & Aging computation.
+   * Executes exclusively against the supplied `db` client so standalone callers and
+   * Financial Integrity Diagnostics (Check 4) share a single RepeatableRead snapshot.
+   */
+  private static async computeCustomerReceivablesAging(
+    db: Prisma.TransactionClient | typeof prisma | any,
+    companyId: string,
+    filters?: { asOfDate?: string }
+  ): Promise<CustomerReceivablesAgingReport> {
       const todayStr = await resolveCompanyTodayStr(companyId, db);
       const parsedAsOf = parseCalendarDate(filters?.asOfDate || todayStr, 'asOfDate');
       const currency = await resolveCompanyCurrency(companyId, db);
@@ -867,7 +900,6 @@ export class FinancialControlReportService {
           arLedgerCount: arIdArray.length,
         },
       };
-    });
   }
 
   /**
@@ -1245,280 +1277,325 @@ export class FinancialControlReportService {
     companyId: string,
     filters?: { asOfDate?: string }
   ): Promise<FinancialIntegrityDiagnosticsReport> {
-    const todayStr = await resolveCompanyTodayStr(companyId, prisma);
-    const parsedAsOf = parseCalendarDate(filters?.asOfDate || todayStr, 'asOfDate');
-    const checks: FinancialIntegrityCheckItem[] = [];
+    return runInRepeatableReadSnapshot(
+      async (db) => {
+        const todayStr = await resolveCompanyTodayStr(companyId, db);
+        const parsedAsOf = parseCalendarDate(filters?.asOfDate || todayStr, 'asOfDate');
+        const checks: FinancialIntegrityCheckItem[] = [];
 
-    // Check 1: Unbalanced Posted/Reversed Journals (header & line re-summation)
-    const unbalancedDetails: Array<Record<string, unknown>> = [];
-    const postedJournals = await prisma.journalEntry.findMany({
-      where: {
-        companyId,
-        status: { in: [...EFFECTIVE_JOURNAL_STATUSES] },
-      },
-      select: {
-        id: true,
-        voucherNumber: true,
-        entryDate: true,
-        totalDebit: true,
-        totalCredit: true,
-      },
-    });
-    const lineTotalsByJournal = new Map<string, { debit: Decimal; credit: Decimal }>();
-    if (postedJournals.length > 0) {
-      if (typeof (prisma.journalLine as any).groupBy === 'function') {
-        const grouped = await (prisma.journalLine as any).groupBy({
-          by: ['journalId'],
+        // Check 1: Unbalanced Posted/Reversed Journals (header & line re-summation)
+        const unbalancedDetails: Array<Record<string, unknown>> = [];
+        const postedJournals = await db.journalEntry.findMany({
           where: {
             companyId,
-            journal: { status: { in: [...EFFECTIVE_JOURNAL_STATUSES] } },
+            status: { in: [...EFFECTIVE_JOURNAL_STATUSES] },
           },
-          _sum: { debit: true, credit: true },
+          select: {
+            id: true,
+            voucherNumber: true,
+            entryDate: true,
+            totalDebit: true,
+            totalCredit: true,
+          },
         });
-        for (const g of grouped) {
-          lineTotalsByJournal.set(g.journalId, {
-            debit: AccountingMath.from(g._sum?.debit ?? 0),
-            credit: AccountingMath.from(g._sum?.credit ?? 0),
-          });
+        const lineTotalsByJournal = new Map<string, { debit: Decimal; credit: Decimal }>();
+        if (postedJournals.length > 0) {
+          if (typeof (db.journalLine as any)?.groupBy === 'function') {
+            const grouped = await (db.journalLine as any).groupBy({
+              by: ['journalId'],
+              where: {
+                companyId,
+                journal: { status: { in: [...EFFECTIVE_JOURNAL_STATUSES] } },
+              },
+              _sum: { debit: true, credit: true },
+            });
+            for (const g of grouped) {
+              lineTotalsByJournal.set(g.journalId, {
+                debit: AccountingMath.from(g._sum?.debit ?? 0),
+                credit: AccountingMath.from(g._sum?.credit ?? 0),
+              });
+            }
+          } else {
+            const lines = await db.journalLine.findMany({
+              where: {
+                companyId,
+                journal: { status: { in: [...EFFECTIVE_JOURNAL_STATUSES] } },
+              },
+              select: { journalId: true, debit: true, credit: true },
+            });
+            for (const l of lines) {
+              const cur = lineTotalsByJournal.get(l.journalId) || {
+                debit: new Decimal(0),
+                credit: new Decimal(0),
+              };
+              cur.debit = cur.debit.plus(AccountingMath.from(l.debit));
+              cur.credit = cur.credit.plus(AccountingMath.from(l.credit));
+              lineTotalsByJournal.set(l.journalId, cur);
+            }
+          }
         }
-      } else {
-        const lines = await prisma.journalLine.findMany({
-          where: {
-            companyId,
-            journal: { status: { in: [...EFFECTIVE_JOURNAL_STATUSES] } },
-          },
-          select: { journalId: true, debit: true, credit: true },
-        });
-        for (const l of lines) {
-          const cur = lineTotalsByJournal.get(l.journalId) || {
+        for (const j of postedJournals) {
+          const hdrDr = AccountingMath.from(j.totalDebit);
+          const hdrCr = AccountingMath.from(j.totalCredit);
+          const lineSums = lineTotalsByJournal.get(j.id) || {
             debit: new Decimal(0),
             credit: new Decimal(0),
           };
-          cur.debit = cur.debit.plus(AccountingMath.from(l.debit));
-          cur.credit = cur.credit.plus(AccountingMath.from(l.credit));
-          lineTotalsByJournal.set(l.journalId, cur);
+          if (
+            !AccountingMath.equals(hdrDr, hdrCr) ||
+            !AccountingMath.equals(lineSums.debit, lineSums.credit) ||
+            !AccountingMath.equals(hdrDr, lineSums.debit)
+          ) {
+            unbalancedDetails.push({
+              journalId: j.id,
+              voucherNumber: j.voucherNumber,
+              headerDebit: AccountingMath.format(hdrDr),
+              headerCredit: AccountingMath.format(hdrCr),
+              lineDebit: AccountingMath.format(lineSums.debit),
+              lineCredit: AccountingMath.format(lineSums.credit),
+            });
+          }
         }
-      }
-    }
-    for (const j of postedJournals) {
-      const hdrDr = AccountingMath.from(j.totalDebit);
-      const hdrCr = AccountingMath.from(j.totalCredit);
-      const lineSums = lineTotalsByJournal.get(j.id) || {
-        debit: new Decimal(0),
-        credit: new Decimal(0),
-      };
-      if (
-        !AccountingMath.equals(hdrDr, hdrCr) ||
-        !AccountingMath.equals(lineSums.debit, lineSums.credit) ||
-        !AccountingMath.equals(hdrDr, lineSums.debit)
-      ) {
-        unbalancedDetails.push({
-          journalId: j.id,
-          voucherNumber: j.voucherNumber,
-          headerDebit: AccountingMath.format(hdrDr),
-          headerCredit: AccountingMath.format(hdrCr),
-          lineDebit: AccountingMath.format(lineSums.debit),
-          lineCredit: AccountingMath.format(lineSums.credit),
+        checks.push({
+          code: 'UNBALANCED_JOURNALS',
+          title: 'Posted Journal Double-Entry Equilibrium',
+          status: unbalancedDetails.length > 0 ? 'FAIL' : 'PASS',
+          summary:
+            unbalancedDetails.length > 0
+              ? `${unbalancedDetails.length} posted/reversed journal(s) have debit/credit imbalance or header mismatch.`
+              : `All ${postedJournals.length} posted/reversed journals balance cleanly.`,
+          count: unbalancedDetails.length,
+          details: unbalancedDetails.slice(0, 25),
         });
-      }
-    }
-    checks.push({
-      code: 'UNBALANCED_JOURNALS',
-      title: 'Posted Journal Double-Entry Equilibrium',
-      status: unbalancedDetails.length > 0 ? 'FAIL' : 'PASS',
-      summary:
-        unbalancedDetails.length > 0
-          ? `${unbalancedDetails.length} posted/reversed journal(s) have debit/credit imbalance or header mismatch.`
-          : `All ${postedJournals.length} posted/reversed journals balance cleanly.`,
-      count: unbalancedDetails.length,
-      details: unbalancedDetails.slice(0, 25),
-    });
 
-    // Check 2: Opening Balance Equilibrium
-    const openingCheck = await AccountingReportService.validateOpeningBalances(companyId);
-    checks.push({
-      code: 'OPENING_BALANCE_EQUILIBRIUM',
-      title: 'Chart of Accounts Opening Balance Equilibrium',
-      status: openingCheck.isBalanced ? 'PASS' : 'FAIL',
-      summary: openingCheck.isBalanced
-        ? `Opening balances are balanced (Dr ${openingCheck.totalOpeningDebit} = Cr ${openingCheck.totalOpeningCredit}).`
-        : `Opening balance discrepancy of ${openingCheck.discrepancy} across ${openingCheck.nonZeroOpeningLedgersCount ?? 0} non-zero ledger(s).`,
-      count: openingCheck.isBalanced ? 0 : 1,
-      details: openingCheck.isBalanced
-        ? []
-        : [
-            {
-              totalOpeningDebit: openingCheck.totalOpeningDebit,
-              totalOpeningCredit: openingCheck.totalOpeningCredit,
-              discrepancy: openingCheck.discrepancy,
-            },
-          ],
-    });
-
-    // Check 3: Orphaned Posted Subledger Records (missing journalEntryId)
-    const [orphanInvoices, orphanReceipts, orphanPvs, orphanClaims] = await Promise.all([
-      typeof prisma.invoice?.findMany === 'function'
-        ? prisma.invoice.findMany({
-            where: {
-              companyId,
-              status: { notIn: ['DRAFT', 'VOID'] },
-              journalEntryId: null,
-            },
-            select: { id: true, invoiceNumber: true, status: true },
-            take: 10,
-          })
-        : Promise.resolve([]),
-      typeof prisma.customerReceipt?.findMany === 'function'
-        ? prisma.customerReceipt.findMany({
-            where: { companyId, status: 'POSTED', journalEntryId: null },
-            select: { id: true, receiptNumber: true },
-            take: 10,
-          })
-        : Promise.resolve([]),
-      typeof prisma.paymentVoucher?.findMany === 'function'
-        ? prisma.paymentVoucher.findMany({
-            where: { companyId, status: 'POSTED', journalEntryId: null },
-            select: { id: true, voucherNumber: true },
-            take: 10,
-          })
-        : Promise.resolve([]),
-      typeof prisma.expenseClaim?.findMany === 'function'
-        ? prisma.expenseClaim.findMany({
-            where: {
-              companyId,
-              status: { in: ['CREDITED_TO_LEDGER', 'PAID'] },
-              journalEntryId: null,
-            },
-            select: { id: true, claimNumber: true, status: true },
-            take: 10,
-          })
-        : Promise.resolve([]),
-    ]);
-    const orphanDetails: Array<Record<string, unknown>> = [
-      ...orphanInvoices.map((i) => ({ module: 'INVOICE', id: i.id, ref: i.invoiceNumber, status: i.status })),
-      ...orphanReceipts.map((r) => ({ module: 'RECEIPT', id: r.id, ref: r.receiptNumber })),
-      ...orphanPvs.map((p) => ({ module: 'PAYMENT_VOUCHER', id: p.id, ref: p.voucherNumber })),
-      ...orphanClaims.map((c) => ({ module: 'EXPENSE_CLAIM', id: c.id, ref: c.claimNumber, status: c.status })),
-    ];
-    checks.push({
-      code: 'ORPHANED_SUBLEDGER_POSTINGS',
-      title: 'Subledger-to-GL Posting Link Integrity',
-      status: orphanDetails.length > 0 ? 'FAIL' : 'PASS',
-      summary:
-        orphanDetails.length > 0
-          ? `${orphanDetails.length} posted subledger document(s) are missing a linked JournalEntry.`
-          : 'All posted invoices, receipts, payment vouchers, and expense claims link to GL journals.',
-      count: orphanDetails.length,
-      details: orphanDetails,
-    });
-
-    // Check 4: AR Subledger vs AR GL Reconciliation
-    let arCheck: FinancialIntegrityCheckItem;
-    try {
-      const arReport = await this.getCustomerReceivablesAging(companyId, {
-        asOfDate: parsedAsOf.dateStr,
-      });
-      arCheck = {
-        code: 'AR_SUBLEDGER_GL_RECONCILIATION',
-        title: 'Accounts Receivable Subledger vs. GL Reconciliation',
-        status: arReport.glReconciliation.isReconciled ? 'PASS' : 'WARN',
-        summary: arReport.glReconciliation.isReconciled
-          ? `AR subledger (${arReport.glReconciliation.subledgerNetReceivable}) matches AR GL (${arReport.glReconciliation.arGlBalance}).`
-          : `AR subledger (${arReport.glReconciliation.subledgerNetReceivable}) differs from AR GL (${arReport.glReconciliation.arGlBalance}) by ${arReport.glReconciliation.variance}.`,
-        count: arReport.glReconciliation.isReconciled ? 0 : 1,
-        details: arReport.glReconciliation.isReconciled ? [] : [arReport.glReconciliation],
-      };
-    } catch {
-      arCheck = {
-        code: 'AR_SUBLEDGER_GL_RECONCILIATION',
-        title: 'Accounts Receivable Subledger vs. GL Reconciliation',
-        status: 'WARN',
-        summary: 'Unable to evaluate AR reconciliation due to incomplete AR configuration.',
-        count: 1,
-        details: [],
-      };
-    }
-    checks.push(arCheck);
-
-    // Check 5: Multi-Currency Consolidation Guardrail Check (BR-5)
-    const ledgers = await prisma.accountLedger.findMany({
-      where: { companyId },
-      select: { id: true, code: true, name: true, currency: true, isActive: true, openingBalance: true },
-    });
-    const baseCurrency = await resolveCompanyCurrency(companyId, prisma);
-    const mismatchedLedgers = ledgers.filter((l) => {
-      const isActive = l.isActive !== false;
-      const hasOpening = !AccountingMath.isZero(AccountingMath.from(l.openingBalance));
-      if (!isActive && !hasOpening) return false;
-      const lCur = (l.currency || baseCurrency).trim().toUpperCase();
-      return lCur !== baseCurrency;
-    });
-    checks.push({
-      code: 'SINGLE_CURRENCY_CONSOLIDATION',
-      title: 'Single-Currency Consolidation Readiness (BR-5)',
-      status: mismatchedLedgers.length > 0 ? 'WARN' : 'PASS',
-      summary:
-        mismatchedLedgers.length > 0
-          ? `${mismatchedLedgers.length} active/non-zero ledger(s) use a currency other than company base currency (${baseCurrency}). Consolidated TB/P&L/BS will return HTTP 422.`
-          : `All active/non-zero ledgers match company base currency (${baseCurrency}).`,
-      count: mismatchedLedgers.length,
-      details: mismatchedLedgers.slice(0, 20).map((l) => ({
-        ledgerId: l.id,
-        code: l.code,
-        name: l.name,
-        currency: l.currency,
-        companyCurrency: baseCurrency,
-      })),
-    });
-
-    // Check 6: Fiscal Period Date Overlap Check
-    const periods =
-      typeof prisma.fiscalPeriod?.findMany === 'function'
-        ? await prisma.fiscalPeriod.findMany({
-            where: { companyId },
-            orderBy: [{ startDate: 'asc' }],
-          })
-        : [];
-    const overlaps: Array<Record<string, unknown>> = [];
-    for (let i = 1; i < periods.length; i++) {
-      const prev = periods[i - 1];
-      const cur = periods[i];
-      if (new Date(cur.startDate).getTime() <= new Date(prev.endDate).getTime()) {
-        overlaps.push({
-          periodA: prev.periodName,
-          periodB: cur.periodName,
-          prevEndDate: new Date(prev.endDate).toISOString().split('T')[0],
-          curStartDate: new Date(cur.startDate).toISOString().split('T')[0],
+        // Check 2: Opening Balance Equilibrium
+        const openingCheck = await AccountingReportService.validateOpeningBalances(companyId, db);
+        checks.push({
+          code: 'OPENING_BALANCE_EQUILIBRIUM',
+          title: 'Chart of Accounts Opening Balance Equilibrium',
+          status: openingCheck.isBalanced ? 'PASS' : 'FAIL',
+          summary: openingCheck.isBalanced
+            ? `Opening balances are balanced (Dr ${openingCheck.totalOpeningDebit} = Cr ${openingCheck.totalOpeningCredit}).`
+            : `Opening balance discrepancy of ${openingCheck.discrepancy} across ${openingCheck.nonZeroOpeningLedgersCount ?? 0} non-zero ledger(s).`,
+          count: openingCheck.isBalanced ? 0 : 1,
+          details: openingCheck.isBalanced
+            ? []
+            : [
+                {
+                  totalOpeningDebit: openingCheck.totalOpeningDebit,
+                  totalOpeningCredit: openingCheck.totalOpeningCredit,
+                  discrepancy: openingCheck.discrepancy,
+                },
+              ],
         });
-      }
-    }
-    checks.push({
-      code: 'FISCAL_PERIOD_OVERLAP',
-      title: 'Fiscal Period Date Coverage & Non-Overlap',
-      status: overlaps.length > 0 ? 'FAIL' : 'PASS',
-      summary:
-        overlaps.length > 0
-          ? `${overlaps.length} overlapping fiscal period range(s) detected.`
-          : `${periods.length} configured fiscal period(s) have non-overlapping date ranges.`,
-      count: overlaps.length,
-      details: overlaps,
-    });
 
-    let overallStatus: FinancialIntegrityCheckStatus = 'PASS';
-    if (checks.some((c) => c.status === 'FAIL')) {
-      overallStatus = 'FAIL';
-    } else if (checks.some((c) => c.status === 'WARN')) {
-      overallStatus = 'WARN';
-    }
+        // Check 3: Orphaned Posted Subledger Records (missing journalEntryId)
+        const [orphanInvoices, orphanReceipts, orphanPvs, orphanClaims] = await Promise.all([
+          typeof db.invoice?.findMany === 'function'
+            ? db.invoice.findMany({
+                where: {
+                  companyId,
+                  status: { notIn: ['DRAFT', 'VOID'] },
+                  journalEntryId: null,
+                },
+                select: { id: true, invoiceNumber: true, status: true },
+                take: 10,
+              })
+            : Promise.resolve([]),
+          typeof db.customerReceipt?.findMany === 'function'
+            ? db.customerReceipt.findMany({
+                where: { companyId, status: 'POSTED', journalEntryId: null },
+                select: { id: true, receiptNumber: true },
+                take: 10,
+              })
+            : Promise.resolve([]),
+          typeof db.paymentVoucher?.findMany === 'function'
+            ? db.paymentVoucher.findMany({
+                where: { companyId, status: 'POSTED', journalEntryId: null },
+                select: { id: true, voucherNumber: true },
+                take: 10,
+              })
+            : Promise.resolve([]),
+          typeof db.expenseClaim?.findMany === 'function'
+            ? db.expenseClaim.findMany({
+                where: {
+                  companyId,
+                  status: { in: ['CREDITED_TO_LEDGER', 'PAID'] },
+                  journalEntryId: null,
+                },
+                select: { id: true, claimNumber: true, status: true },
+                take: 10,
+              })
+            : Promise.resolve([]),
+        ]);
+        const orphanDetails: Array<Record<string, unknown>> = [
+          ...orphanInvoices.map((i: any) => ({
+            module: 'INVOICE',
+            id: i.id,
+            ref: i.invoiceNumber,
+            status: i.status,
+          })),
+          ...orphanReceipts.map((r: any) => ({
+            module: 'RECEIPT',
+            id: r.id,
+            ref: r.receiptNumber,
+          })),
+          ...orphanPvs.map((p: any) => ({
+            module: 'PAYMENT_VOUCHER',
+            id: p.id,
+            ref: p.voucherNumber,
+          })),
+          ...orphanClaims.map((c: any) => ({
+            module: 'EXPENSE_CLAIM',
+            id: c.id,
+            ref: c.claimNumber,
+            status: c.status,
+          })),
+        ];
+        checks.push({
+          code: 'ORPHANED_SUBLEDGER_POSTINGS',
+          title: 'Subledger-to-GL Posting Link Integrity',
+          status: orphanDetails.length > 0 ? 'FAIL' : 'PASS',
+          summary:
+            orphanDetails.length > 0
+              ? `${orphanDetails.length} posted subledger document(s) are missing a linked JournalEntry.`
+              : 'All posted invoices, receipts, payment vouchers, and expense claims link to GL journals.',
+          count: orphanDetails.length,
+          details: orphanDetails,
+        });
 
-    return {
-      companyId,
-      asOfDate: parsedAsOf.dateStr,
-      generatedAt: new Date().toISOString(),
-      readOnlyNotice:
-        'Read-only diagnostic report. No financial records were modified or auto-repaired.',
-      overallStatus,
-      checks,
-    };
+        // Check 4: AR Subledger vs AR GL Reconciliation (SAVEPOINT-protected on shared RepeatableRead tx)
+        let arCheck: FinancialIntegrityCheckItem;
+        const arOutcome = await executeInPgSavepoint(
+          db,
+          DIAGNOSTICS_AR_SAVEPOINT_NAME,
+          () =>
+            this.computeCustomerReceivablesAging(db, companyId, {
+              asOfDate: parsedAsOf.dateStr,
+            })
+        );
+        if (arOutcome.ok) {
+          const arReport = arOutcome.value;
+          arCheck = {
+            code: 'AR_SUBLEDGER_GL_RECONCILIATION',
+            title: 'Accounts Receivable Subledger vs. GL Reconciliation',
+            status: arReport.glReconciliation.isReconciled ? 'PASS' : 'WARN',
+            summary: arReport.glReconciliation.isReconciled
+              ? `AR subledger (${arReport.glReconciliation.subledgerNetReceivable}) matches AR GL (${arReport.glReconciliation.arGlBalance}).`
+              : `AR subledger (${arReport.glReconciliation.subledgerNetReceivable}) differs from AR GL (${arReport.glReconciliation.arGlBalance}) by ${arReport.glReconciliation.variance}.`,
+            count: arReport.glReconciliation.isReconciled ? 0 : 1,
+            details: arReport.glReconciliation.isReconciled ? [] : [arReport.glReconciliation],
+          };
+        } else {
+          const hasPgSavepointSupport = Boolean(
+            db && typeof db.$executeRawUnsafe === 'function'
+          );
+          if (
+            isRetryablePgTransactionError(arOutcome.error) ||
+            (hasPgSavepointSupport && !arOutcome.rolledBack)
+          ) {
+            throw arOutcome.error;
+          }
+          arCheck = {
+            code: 'AR_SUBLEDGER_GL_RECONCILIATION',
+            title: 'Accounts Receivable Subledger vs. GL Reconciliation',
+            status: 'WARN',
+            summary: 'Unable to evaluate AR reconciliation due to incomplete AR configuration.',
+            count: 1,
+            details: [],
+          };
+        }
+        checks.push(arCheck);
+
+        // Check 5: Multi-Currency Consolidation Guardrail Check (BR-5)
+        const ledgers = await db.accountLedger.findMany({
+          where: { companyId },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            currency: true,
+            isActive: true,
+            openingBalance: true,
+          },
+        });
+        const baseCurrency = await resolveCompanyCurrency(companyId, db);
+        const mismatchedLedgers = ledgers.filter((l: any) => {
+          const isActive = l.isActive !== false;
+          const hasOpening = !AccountingMath.isZero(AccountingMath.from(l.openingBalance));
+          if (!isActive && !hasOpening) return false;
+          const lCur = (l.currency || baseCurrency).trim().toUpperCase();
+          return lCur !== baseCurrency;
+        });
+        checks.push({
+          code: 'SINGLE_CURRENCY_CONSOLIDATION',
+          title: 'Single-Currency Consolidation Readiness (BR-5)',
+          status: mismatchedLedgers.length > 0 ? 'WARN' : 'PASS',
+          summary:
+            mismatchedLedgers.length > 0
+              ? `${mismatchedLedgers.length} active/non-zero ledger(s) use a currency other than company base currency (${baseCurrency}). Consolidated TB/P&L/BS will return HTTP 422.`
+              : `All active/non-zero ledgers match company base currency (${baseCurrency}).`,
+          count: mismatchedLedgers.length,
+          details: mismatchedLedgers.slice(0, 20).map((l: any) => ({
+            ledgerId: l.id,
+            code: l.code,
+            name: l.name,
+            currency: l.currency,
+            companyCurrency: baseCurrency,
+          })),
+        });
+
+        // Check 6: Fiscal Period Date Overlap Check
+        const periods =
+          typeof db.fiscalPeriod?.findMany === 'function'
+            ? await db.fiscalPeriod.findMany({
+                where: { companyId },
+                orderBy: [{ startDate: 'asc' }],
+              })
+            : [];
+        const overlaps: Array<Record<string, unknown>> = [];
+        for (let i = 1; i < periods.length; i++) {
+          const prev = periods[i - 1];
+          const cur = periods[i];
+          if (new Date(cur.startDate).getTime() <= new Date(prev.endDate).getTime()) {
+            overlaps.push({
+              periodA: prev.periodName,
+              periodB: cur.periodName,
+              prevEndDate: new Date(prev.endDate).toISOString().split('T')[0],
+              curStartDate: new Date(cur.startDate).toISOString().split('T')[0],
+            });
+          }
+        }
+        checks.push({
+          code: 'FISCAL_PERIOD_OVERLAP',
+          title: 'Fiscal Period Date Coverage & Non-Overlap',
+          status: overlaps.length > 0 ? 'FAIL' : 'PASS',
+          summary:
+            overlaps.length > 0
+              ? `${overlaps.length} overlapping fiscal period range(s) detected.`
+              : `${periods.length} configured fiscal period(s) have non-overlapping date ranges.`,
+          count: overlaps.length,
+          details: overlaps,
+        });
+
+        let overallStatus: FinancialIntegrityCheckStatus = 'PASS';
+        if (checks.some((c) => c.status === 'FAIL')) {
+          overallStatus = 'FAIL';
+        } else if (checks.some((c) => c.status === 'WARN')) {
+          overallStatus = 'WARN';
+        }
+
+        return {
+          companyId,
+          asOfDate: parsedAsOf.dateStr,
+          generatedAt: new Date().toISOString(),
+          readOnlyNotice:
+            'Read-only diagnostic report. No financial records were modified or auto-repaired.',
+          overallStatus,
+          checks,
+        };
+      },
+      { timeout: DIAGNOSTICS_REPEATABLE_READ_TIMEOUT_MS }
+    );
   }
 }
