@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import net from 'node:net';
 import crypto from 'node:crypto';
@@ -12,7 +12,11 @@ import {
 import { JournalService } from '../../src/server/services/journal.service.js';
 import { AccountingReportService } from '../../src/server/services/accounting-report.service.js';
 import { FinancialControlReportService } from '../../src/server/services/financial-control-report.service.js';
-import type { AuthUser } from '../../src/shared/types.js';
+import {
+  ReportExportService,
+  REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+} from '../../src/server/services/report-export.service.js';
+import type { AuthUser, JournalSourceModule } from '../../src/shared/types.js';
 
 /**
  * Real PostgreSQL 16 Integration Test Suite:
@@ -313,4 +317,403 @@ describe('PostgreSQL 16 Integration Test: Batch 9 Reports & Reconciliation', () 
       code: 'MIXED_CURRENCY_CONSOLIDATION_UNSUPPORTED',
     });
   });
+
+  // =========================================================================
+  // DEF-06B PG16: Day Book Multi-Module DB Filtering, Pagination & Export Parity
+  // =========================================================================
+  it('DEF-06B PG16: enforces DB-level sourceModule equivalence across all 7 modules, inclusive boundaries, tenant isolation, stable multi-page traversal, and chunked export parity', async (ctx) => {
+    const client = await assertDatabaseSafety(ctx);
+
+    const seedTenant = async (label: string) => {
+      const companyId = crypto.randomUUID();
+      const userId = crypto.randomUUID();
+      const short = companyId.slice(0, 8);
+      createdCompanyIds.add(companyId);
+
+      await client.company.create({
+        data: {
+          id: companyId,
+          code: `D6B-${short}`,
+          name: `DEF-06B ${label}`,
+          currency: 'USD',
+          timezone: 'UTC',
+        },
+      });
+      await client.user.create({
+        data: {
+          id: userId,
+          companyId,
+          email: `sa-${short}@def06b.local`,
+          fullName: `DEF-06B Admin ${label}`,
+          passwordHash: '$2a$10$abcdefghijklmnopqrstuuNOPASSWORDHASHFORTESTONLY123456',
+          role: 'SUPER_ADMIN',
+          isActive: true,
+        },
+      });
+
+      const grpAsset = crypto.randomUUID();
+      const grpIncome = crypto.randomUUID();
+      await client.accountGroup.createMany({
+        data: [
+          { id: grpAsset, companyId, code: '1000', name: 'Assets', rootType: 'ASSET' },
+          { id: grpIncome, companyId, code: '4000', name: 'Income', rootType: 'INCOME' },
+        ],
+      });
+
+      const cashId = crypto.randomUUID();
+      const revId = crypto.randomUUID();
+      await client.accountLedger.createMany({
+        data: [
+          {
+            id: cashId,
+            companyId,
+            groupId: grpAsset,
+            code: '1001',
+            name: 'Cash',
+            currency: 'USD',
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+          },
+          {
+            id: revId,
+            companyId,
+            groupId: grpIncome,
+            code: '4001',
+            name: 'Revenue',
+            currency: 'USD',
+            openingBalance: '0.0000',
+            openingBalanceType: 'CREDIT',
+          },
+        ],
+      });
+
+      const actor: AuthUser = {
+        id: userId,
+        userId,
+        companyId,
+        email: `sa-${short}@def06b.local`,
+        fullName: `DEF-06B Admin ${label}`,
+        role: 'SUPER_ADMIN',
+        isActive: true,
+        tokenVersion: 1,
+      };
+      return { companyId, userId, cashId, revId, actor };
+    };
+
+    const tenantA = await seedTenant('TenantA');
+    const tenantB = await seedTenant('TenantB');
+
+    const createJournalWithLines = async (
+      t: Awaited<ReturnType<typeof seedTenant>>,
+      params: {
+        voucherNumber: string;
+        entryDate: string;
+        amount: string;
+        status?: 'DRAFT' | 'POSTED' | 'REVERSED';
+        idempotencyKey?: string | null;
+        narration?: string;
+      }
+    ) => {
+      return client.journalEntry.create({
+        data: {
+          companyId: t.companyId,
+          voucherNumber: params.voucherNumber,
+          entryDate: new Date(`${params.entryDate}T00:00:00.000Z`),
+          narration: params.narration ?? `Entry ${params.voucherNumber}`,
+          status: params.status ?? 'POSTED',
+          idempotencyKey: params.idempotencyKey ?? null,
+          totalDebit: params.amount,
+          totalCredit: params.amount,
+          postedAt: (params.status ?? 'POSTED') === 'DRAFT' ? null : new Date(`${params.entryDate}T12:00:00.000Z`),
+          postedByUserId: (params.status ?? 'POSTED') === 'DRAFT' ? null : t.userId,
+          createdByUserId: t.userId,
+          lines: {
+            create: [
+              {
+                companyId: t.companyId,
+                ledgerId: t.cashId,
+                lineNumber: 1,
+                debit: params.amount,
+                credit: '0.0000',
+                description: `Dr ${params.voucherNumber}`,
+              },
+              {
+                companyId: t.companyId,
+                ledgerId: t.revId,
+                lineNumber: 2,
+                debit: '0.0000',
+                credit: params.amount,
+                description: `Cr ${params.voucherNumber}`,
+              },
+            ],
+          },
+        },
+      });
+    };
+
+    // Seed 29 effective journals in Tenant A across [2026-03-01 .. 2026-03-31] covering ALL 7 modules:
+    //  - 4 CONTRA (including 1 CV- entry that ALSO links to an Invoice to prove CONTRA > INVOICE precedence)
+    //  - 4 PAYMENT_VOUCHER (via PV_POST: prefix)
+    //  - 4 EXPENSE_CLAIM (2 EXPENSE_AP: + 2 EXPENSE_PAY:)
+    //  - 4 INVOICE (2 INVOICE_ISSUE: + 2 linked Invoice rows)
+    //  - 4 RECEIPT (2 RECEIPT:/RECEIPT_ID: + 2 linked CustomerReceipt rows)
+    //  - 4 PAYROLL (via PAYROLL- prefix)
+    //  - 5 MANUAL (3 with idempotencyKey=NULL + 1 with custom key + 1 REVERSED)
+    // Plus 1 DRAFT inside range & 2 POSTED outside range (2026-02-28 and 2026-04-01).
+    const customerA = await client.customer.create({
+      data: {
+        companyId: tenantA.companyId,
+        code: 'CUST-06B',
+        name: 'DEF-06B Customer',
+        currency: 'USD',
+      },
+    });
+
+    const specs: Array<{
+      voucherNumber: string;
+      entryDate: string;
+      amount: string;
+      status?: 'DRAFT' | 'POSTED' | 'REVERSED';
+      idempotencyKey?: string | null;
+      linkInvoice?: boolean;
+      linkReceipt?: boolean;
+    }> = [
+      // Boundary startDate (2026-03-01)
+      { voucherNumber: 'CV-2026-0001', entryDate: '2026-03-01', amount: '100.0000', linkInvoice: true }, // CONTRA > INVOICE
+      { voucherNumber: 'CV-2026-0002', entryDate: '2026-03-02', amount: '110.0000' },
+      { voucherNumber: 'CV-2026-0003', entryDate: '2026-03-03', amount: '120.0000' },
+      { voucherNumber: 'CV-2026-0004', entryDate: '2026-03-04', amount: '130.0000' },
+      { voucherNumber: 'JV-2026-0005', entryDate: '2026-03-05', amount: '140.0000', idempotencyKey: 'PV_POST:1' },
+      { voucherNumber: 'JV-2026-0006', entryDate: '2026-03-06', amount: '150.0000', idempotencyKey: 'PV_POST:2' },
+      { voucherNumber: 'JV-2026-0007', entryDate: '2026-03-07', amount: '160.0000', idempotencyKey: 'PV_POST:3' },
+      { voucherNumber: 'JV-2026-0008', entryDate: '2026-03-08', amount: '170.0000', idempotencyKey: 'PV_POST:4' },
+      { voucherNumber: 'JV-2026-0009', entryDate: '2026-03-09', amount: '180.0000', idempotencyKey: 'EXPENSE_AP:1' },
+      { voucherNumber: 'JV-2026-0010', entryDate: '2026-03-10', amount: '190.0000', idempotencyKey: 'EXPENSE_PAY:2' },
+      { voucherNumber: 'JV-2026-0011', entryDate: '2026-03-10', amount: '200.0000', idempotencyKey: 'EXPENSE_AP:3' },
+      { voucherNumber: 'JV-2026-0012', entryDate: '2026-03-10', amount: '210.0000', idempotencyKey: 'EXPENSE_PAY:4' },
+      { voucherNumber: 'JV-2026-0013', entryDate: '2026-03-13', amount: '220.0000', idempotencyKey: 'INVOICE_ISSUE:1' },
+      { voucherNumber: 'JV-2026-0014', entryDate: '2026-03-14', amount: '230.0000', idempotencyKey: 'INVOICE_ISSUE:2' },
+      { voucherNumber: 'JV-2026-0015', entryDate: '2026-03-15', amount: '240.0000', linkInvoice: true },
+      { voucherNumber: 'JV-2026-0016', entryDate: '2026-03-16', amount: '250.0000', linkInvoice: true },
+      { voucherNumber: 'JV-2026-0017', entryDate: '2026-03-17', amount: '260.0000', idempotencyKey: 'RECEIPT:1' },
+      { voucherNumber: 'JV-2026-0018', entryDate: '2026-03-18', amount: '270.0000', idempotencyKey: 'RECEIPT_ID:2' },
+      { voucherNumber: 'JV-2026-0019', entryDate: '2026-03-19', amount: '280.0000', linkReceipt: true },
+      { voucherNumber: 'JV-2026-0020', entryDate: '2026-03-20', amount: '290.0000', linkReceipt: true },
+      { voucherNumber: 'JV-2026-0021', entryDate: '2026-03-21', amount: '300.0000', idempotencyKey: 'PAYROLL-1' },
+      { voucherNumber: 'JV-2026-0022', entryDate: '2026-03-22', amount: '310.0000', idempotencyKey: 'PAYROLL-2' },
+      { voucherNumber: 'JV-2026-0023', entryDate: '2026-03-23', amount: '320.0000', idempotencyKey: 'PAYROLL-3' },
+      { voucherNumber: 'JV-2026-0024', entryDate: '2026-03-24', amount: '330.0000', idempotencyKey: 'PAYROLL-4' },
+      { voucherNumber: 'JV-2026-0025', entryDate: '2026-03-25', amount: '340.0000', idempotencyKey: null },
+      { voucherNumber: 'JV-2026-0026', entryDate: '2026-03-26', amount: '350.0000', idempotencyKey: null },
+      { voucherNumber: 'JV-2026-0027', entryDate: '2026-03-27', amount: '360.0000', idempotencyKey: 'CUSTOM-MANUAL-KEY' },
+      { voucherNumber: 'JV-2026-0028', entryDate: '2026-03-28', amount: '370.0000', idempotencyKey: null, status: 'REVERSED' },
+      // Boundary endDate (2026-03-31)
+      { voucherNumber: 'JV-2026-0029', entryDate: '2026-03-31', amount: '380.0000', idempotencyKey: null },
+    ];
+
+    let invSeq = 1;
+    let rcpSeq = 1;
+    for (const s of specs) {
+      const je = await createJournalWithLines(tenantA, s);
+      if (s.linkInvoice) {
+        await client.invoice.create({
+          data: {
+            companyId: tenantA.companyId,
+            customerId: customerA.id,
+            customerName: customerA.name,
+            invoiceNumber: `INV-06B-${invSeq++}`,
+            invoiceDate: new Date(`${s.entryDate}T00:00:00.000Z`),
+            dueDate: new Date(`${s.entryDate}T00:00:00.000Z`),
+            currency: 'USD',
+            subtotal: s.amount,
+            taxTotal: '0.0000',
+            total: s.amount,
+            balanceDue: s.amount,
+            status: 'ISSUED',
+            journalEntryId: je.id,
+            createdByUserId: tenantA.userId,
+          },
+        });
+      }
+      if (s.linkReceipt) {
+        await client.customerReceipt.create({
+          data: {
+            companyId: tenantA.companyId,
+            customerId: customerA.id,
+            receiptNumber: `RCP-06B-${rcpSeq++}`,
+            receiptDate: new Date(`${s.entryDate}T00:00:00.000Z`),
+            amount: s.amount,
+            paymentMethod: 'CASH',
+            receivingLedgerId: tenantA.cashId,
+            receivableLedgerId: tenantA.revId,
+            status: 'POSTED',
+            journalEntryId: je.id,
+            createdByUserId: tenantA.userId,
+          },
+        });
+      }
+    }
+
+    // Out-of-range & non-effective records in Tenant A (MUST be excluded)
+    await createJournalWithLines(tenantA, {
+      voucherNumber: 'JV-2026-BEFORE',
+      entryDate: '2026-02-28',
+      amount: '999.0000',
+    });
+    await createJournalWithLines(tenantA, {
+      voucherNumber: 'JV-2026-AFTER',
+      entryDate: '2026-04-01',
+      amount: '999.0000',
+    });
+    await createJournalWithLines(tenantA, {
+      voucherNumber: 'JV-2026-DRAFT',
+      entryDate: '2026-03-15',
+      amount: '999.0000',
+      status: 'DRAFT',
+    });
+
+    // Tenant B records in identical date range (MUST remain strictly isolated)
+    await createJournalWithLines(tenantB, {
+      voucherNumber: 'JV-B-0001',
+      entryDate: '2026-03-15',
+      amount: '5555.0000',
+      idempotencyKey: null,
+    });
+    await createJournalWithLines(tenantB, {
+      voucherNumber: 'CV-B-0001',
+      entryDate: '2026-03-15',
+      amount: '6666.0000',
+    });
+
+    // 1. Full baseline check (29 entries, 58 lines, exact boundaries & tenant isolation)
+    const full = await FinancialControlReportService.getDayBook(tenantA.companyId, {
+      fromDate: '2026-03-01',
+      toDate: '2026-03-31',
+      page: 1,
+      limit: 100,
+    });
+    expect(full.entryCount).toBe(29);
+    expect(full.lineCount).toBe(58);
+    expect(full.entries).toHaveLength(29);
+    expect(full.isBalanced).toBe(true);
+    expect(full.totalDebit).toBe('6960.0000');
+    expect(full.totalCredit).toBe('6960.0000');
+    expect(full.entries.some((e) => e.voucherNumber.includes('BEFORE') || e.voucherNumber.includes('AFTER') || e.voucherNumber.includes('DRAFT') || e.voucherNumber.startsWith('JV-B-') || e.voucherNumber.startsWith('CV-B-'))).toBe(false);
+
+    // 2. 100% equivalence across ALL 7 sourceModule DB filters vs deriveSourceModule()
+    const allModules: JournalSourceModule[] = [
+      'CONTRA',
+      'PAYMENT_VOUCHER',
+      'EXPENSE_CLAIM',
+      'INVOICE',
+      'RECEIPT',
+      'PAYROLL',
+      'MANUAL',
+    ];
+    let sumModuleEntries = 0;
+    for (const mod of allModules) {
+      const filtered = await FinancialControlReportService.getDayBook(tenantA.companyId, {
+        fromDate: '2026-03-01',
+        toDate: '2026-03-31',
+        sourceModule: mod,
+        page: 1,
+        limit: 100,
+      });
+      const expectedEntries = full.entries.filter((e) => e.sourceModule === mod);
+      expect(filtered.entryCount).toBe(expectedEntries.length);
+      expect(filtered.entries.map((e) => e.journalId)).toEqual(expectedEntries.map((e) => e.journalId));
+      expect(filtered.lineCount).toBe(expectedEntries.reduce((acc, e) => acc + e.lines.length, 0));
+      sumModuleEntries += filtered.entryCount;
+    }
+    // Partition property: sum across all 7 disjoint modules equals total entryCount (29)
+    expect(sumModuleEntries).toBe(29);
+
+    // 3. Multi-page traversal (limit = 7 -> 5 pages: 7, 7, 7, 7, 1) with zero gaps/duplicates & stable order
+    const collectedIds: string[] = [];
+    const collectedOrderKeys: string[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const pg = await FinancialControlReportService.getDayBook(tenantA.companyId, {
+        fromDate: '2026-03-01',
+        toDate: '2026-03-31',
+        page,
+        limit: 7,
+      });
+      // Full-period KPIs remain identical on every page
+      expect(pg.entryCount).toBe(29);
+      expect(pg.lineCount).toBe(58);
+      expect(pg.totalDebit).toBe('6960.0000');
+      expect(pg.totalCredit).toBe('6960.0000');
+      expect(pg.isBalanced).toBe(true);
+      expect(pg.pagination).toEqual({
+        page,
+        limit: 7,
+        totalEntries: 29,
+        totalPages: 5,
+        hasMore: page < 5,
+      });
+      expect(pg.entries).toHaveLength(page < 5 ? 7 : 1);
+      for (const e of pg.entries) {
+        collectedIds.push(e.journalId);
+        collectedOrderKeys.push(`${e.entryDate}|${e.voucherNumber}|${e.journalId}`);
+      }
+    }
+    expect(new Set(collectedIds).size).toBe(29);
+    expect(collectedIds).toEqual(full.entries.map((e) => e.journalId));
+    expect(collectedOrderKeys).toEqual([...collectedOrderKeys].sort());
+
+    // 4. Chunked export parity & pre-hydration 413 cap enforcement on real PostgreSQL 16
+    const chunkedExport = await FinancialControlReportService.getDayBookForExport(
+      tenantA.companyId,
+      { fromDate: '2026-03-01', toDate: '2026-03-31' },
+      { chunkSize: 8, maxRows: 50_000 }
+    );
+    expect(chunkedExport.entryCount).toBe(29);
+    expect(chunkedExport.lineCount).toBe(58);
+    expect(chunkedExport.entries.map((e) => e.journalId)).toEqual(full.entries.map((e) => e.journalId));
+    expect(chunkedExport.totalDebit).toBe('6960.0000');
+
+    // Pre-hydration 413 cap: maxRows = 57 rejects 58-line export without calling journalEntry.findMany
+    const findManySpy = vi.spyOn(client.journalEntry, 'findMany');
+    try {
+      await expect(
+        FinancialControlReportService.getDayBookForExport(
+          tenantA.companyId,
+          { fromDate: '2026-03-01', toDate: '2026-03-31' },
+          { maxRows: 57 }
+        )
+      ).rejects.toMatchObject({
+        statusCode: 413,
+        code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+      });
+      expect(findManySpy).not.toHaveBeenCalled();
+    } finally {
+      findManySpy.mockRestore();
+    }
+
+    // Complete CSV, XLSX, and PDF exports via ReportExportService match all 58 lines
+    const csvExp = await ReportExportService.exportReport(tenantA.actor, 'day-book', {
+      format: 'csv',
+      fromDate: '2026-03-01',
+      toDate: '2026-03-31',
+    });
+    expect(csvExp.rowCount).toBe(58);
+    expect(csvExp.buffer.toString('utf8')).toContain('6960.0000');
+
+    const xlsxExp = await ReportExportService.exportReport(tenantA.actor, 'day-book', {
+      format: 'xlsx',
+      fromDate: '2026-03-01',
+      toDate: '2026-03-31',
+    });
+    expect(xlsxExp.rowCount).toBe(58);
+    expect(xlsxExp.buffer[0]).toBe(0x50);
+
+    const pdfExp = await ReportExportService.exportReport(tenantA.actor, 'day-book', {
+      format: 'pdf',
+      fromDate: '2026-03-01',
+      toDate: '2026-03-31',
+    });
+    expect(pdfExp.rowCount).toBe(58);
+    expect(pdfExp.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+  });
 });
+

@@ -86,7 +86,9 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
   const [asOfDate, setAsOfDate] = useState(() =>
     formatDateInTimezone(new Date(), companyProfile?.timezone, '2026-01-01')
   );
+  const DAY_BOOK_PAGE_LIMIT = 100;
   const [dayBookSourceModule, setDayBookSourceModule] = useState<JournalSourceModule | ''>('');
+  const [dayBookPage, setDayBookPage] = useState<number>(1);
 
   // Loading & error
   const [isLoading, setIsLoading] = useState(false);
@@ -235,6 +237,8 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
           fromDate: fromDate || undefined,
           toDate: toDate || undefined,
           sourceModule: dayBookSourceModule || undefined,
+          page: dayBookPage,
+          limit: DAY_BOOK_PAGE_LIMIT,
         });
         setDayBook(data);
       } else if (activeTab === 'trial-balance') {
@@ -306,6 +310,7 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
     cashLedgerId,
     bankLedgerId,
     dayBookSourceModule,
+    dayBookPage,
   ]);
 
   useEffect(() => {
@@ -624,7 +629,10 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
               <input
                 type="date"
                 value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
+                onChange={(e) => {
+                  setFromDate(e.target.value);
+                  setDayBookPage(1);
+                }}
                 className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
                 title="From Date"
               />
@@ -632,7 +640,10 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
               <input
                 type="date"
                 value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
+                onChange={(e) => {
+                  setToDate(e.target.value);
+                  setDayBookPage(1);
+                }}
                 className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
                 title="To Date"
               />
@@ -644,7 +655,10 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
               <span className="text-slate-400">Source:</span>
               <select
                 value={dayBookSourceModule}
-                onChange={(e) => setDayBookSourceModule(e.target.value as JournalSourceModule | '')}
+                onChange={(e) => {
+                  setDayBookSourceModule(e.target.value as JournalSourceModule | '');
+                  setDayBookPage(1);
+                }}
                 className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
               >
                 <option value="">All Modules</option>
@@ -1705,6 +1719,35 @@ export const FinancialReportsPage: React.FC<FinancialReportsPageProps> = ({
                 </tbody>
               </table>
             </div>
+            {dayBook.pagination && dayBook.pagination.totalPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-950/60 border-t border-slate-800 text-xs text-slate-300">
+                <div>
+                  Page <span className="font-mono font-semibold text-slate-100">{dayBook.pagination.page}</span> of{' '}
+                  <span className="font-mono font-semibold text-slate-100">{dayBook.pagination.totalPages}</span>{' '}
+                  <span className="text-slate-400">
+                    ({dayBook.entries.length} of {dayBook.pagination.totalEntries} entries shown)
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={dayBook.pagination.page <= 1 || isLoading}
+                    onClick={() => setDayBookPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 font-medium transition"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!dayBook.pagination.hasMore || dayBook.pagination.page >= dayBook.pagination.totalPages || isLoading}
+                    onClick={() => setDayBookPage((p) => p + 1)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 font-medium transition"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

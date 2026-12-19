@@ -3,7 +3,12 @@ import { CoaService } from '../services/coa.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { JournalService } from '../services/journal.service.js';
 import { AccountingReportService } from '../services/accounting-report.service.js';
-import { FinancialControlReportService } from '../services/financial-control-report.service.js';
+import {
+  DAY_BOOK_DEFAULT_LIMIT,
+  DAY_BOOK_DEFAULT_PAGE,
+  DAY_BOOK_MAX_LIMIT,
+  FinancialControlReportService,
+} from '../services/financial-control-report.service.js';
 import { PermissionService } from '../services/permission.service.js';
 import {
   AccountRootType,
@@ -616,10 +621,63 @@ export class AccountingController {
         sourceModule = rawSourceModule as JournalSourceModule;
       }
 
+      const parseStrictIntQuery = (raw: unknown): number | undefined => {
+        if (raw === undefined || raw === '') return undefined;
+        if (typeof raw !== 'string') return NaN;
+        const trimmed = raw.trim();
+        if (!/^-?\d+$/.test(trimmed)) return NaN;
+        return Number(trimmed);
+      };
+
+      const rawPage = parseStrictIntQuery(req.query.page);
+      const rawLimit = parseStrictIntQuery(req.query.limit);
+      const rawOffset = parseStrictIntQuery(req.query.offset);
+
+      if (rawPage !== undefined && (!Number.isInteger(rawPage) || rawPage < 1)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_PAGINATION',
+            message: 'page must be a positive integer.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      if (
+        rawLimit !== undefined &&
+        (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > DAY_BOOK_MAX_LIMIT)
+      ) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_PAGINATION',
+            message: `limit must be an integer between 1 and ${DAY_BOOK_MAX_LIMIT}.`,
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      if (rawOffset !== undefined && (!Number.isInteger(rawOffset) || rawOffset < 0)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_PAGINATION',
+            message: 'offset must be a non-negative integer.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const limit = rawLimit ?? DAY_BOOK_DEFAULT_LIMIT;
+      const page =
+        rawPage ??
+        (rawOffset !== undefined ? Math.floor(rawOffset / limit) + 1 : DAY_BOOK_DEFAULT_PAGE);
+
       const report = await FinancialControlReportService.getDayBook(companyId, {
         fromDate,
         toDate,
         sourceModule,
+        page,
+        limit,
       });
       res.status(200).json(report);
     } catch (error) {

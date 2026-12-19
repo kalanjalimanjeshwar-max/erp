@@ -828,11 +828,19 @@ export const api = {
     ),
 
   // Batch 9: Extended Financial Reports
-  getDayBook: (params?: { fromDate?: string; toDate?: string; sourceModule?: JournalSourceModule }) => {
+  getDayBook: (params?: {
+    fromDate?: string;
+    toDate?: string;
+    sourceModule?: JournalSourceModule;
+    page?: number;
+    limit?: number;
+  }) => {
     const searchParams = new URLSearchParams();
     if (params?.fromDate) searchParams.append('fromDate', params.fromDate);
     if (params?.toDate) searchParams.append('toDate', params.toDate);
     if (params?.sourceModule) searchParams.append('sourceModule', params.sourceModule);
+    if (params?.page !== undefined) searchParams.append('page', String(params.page));
+    if (params?.limit !== undefined) searchParams.append('limit', String(params.limit));
     const qs = searchParams.toString();
     return request<DayBookReport>(`/api/accounting/reports/day-book${qs ? `?${qs}` : ''}`);
   },

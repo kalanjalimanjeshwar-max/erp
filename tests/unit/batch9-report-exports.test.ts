@@ -16,7 +16,9 @@ import {
 import { AccountingReportService } from '../../src/server/services/accounting-report.service.js';
 import { AuditService } from '../../src/server/services/audit.service.js';
 import { EmployeeStatementService } from '../../src/server/services/employee-statement.service.js';
+import { FinancialControlReportService } from '../../src/server/services/financial-control-report.service.js';
 import { PermissionService } from '../../src/server/services/permission.service.js';
+import { Decimal } from '../../src/server/accounting/decimal-math.js';
 import { prisma } from '../../src/server/db/client.js';
 import type {
   AuthUser,
@@ -570,4 +572,234 @@ describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', (
       expect(getStmtSpy).toHaveBeenCalledTimes(3);
     });
   });
+
+  // =========================================================================
+  // 5. DEF-06B — Day Book Chunked Export & Pre-Hydration 50,000-Row Cap
+  // =========================================================================
+  describe('DEF-06B — Day Book Chunked Export & Pre-Hydration 50,000-Row Limit Enforcement', () => {
+    const makeRawDayBookJournal = (idx: number, amount: string) => ({
+      id: `00000000-0000-4000-8000-${String(idx).padStart(12, '0')}`,
+      companyId,
+      voucherNumber: `JV-2026-${String(idx).padStart(4, '0')}`,
+      entryDate: new Date(`2026-02-${String(10 + idx).padStart(2, '0')}T00:00:00.000Z`),
+      status: 'POSTED',
+      narration: `Day Book Entry ${idx}`,
+      reference: `REF-${idx}`,
+      idempotencyKey: null,
+      postedAt: new Date(`2026-02-${String(10 + idx).padStart(2, '0')}T12:00:00.000Z`),
+      createdByUser: { fullName: 'Alice' },
+      postedByUser: { fullName: 'Bob' },
+      lines: [
+        {
+          id: `jl-${idx}-1`,
+          lineNumber: 1,
+          ledgerId: 'ldr-cash',
+          debit: new Decimal(amount),
+          credit: new Decimal('0.0000'),
+          description: `Debit line ${idx}`,
+          ledger: { code: '1001', name: 'Cash', group: { rootType: 'ASSET' } },
+        },
+        {
+          id: `jl-${idx}-2`,
+          lineNumber: 2,
+          ledgerId: 'ldr-rev',
+          debit: new Decimal('0.0000'),
+          credit: new Decimal(amount),
+          description: `Credit line ${idx}`,
+          ledger: { code: '4001', name: 'Revenue', group: { rootType: 'INCOME' } },
+        },
+      ],
+    });
+
+    const spyRepeatableTx = () =>
+      vi
+        .spyOn(prisma, '$transaction')
+        .mockImplementation((async (cb: any) => (typeof cb === 'function' ? cb(prisma) : cb)) as any);
+
+    it('exports complete Day Book across CSV, XLSX, and PDF with exact row ordering and TOTALS summary (without modifying PDF rendering)', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      spyRepeatableTx();
+      const j1 = makeRawDayBookJournal(1, '100.0000');
+      const j2 = makeRawDayBookJournal(2, '250.0000');
+      const j3 = makeRawDayBookJournal(3, '150.0000');
+
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValue(3);
+      vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValue({
+        _count: { _all: 6 },
+        _sum: {
+          debit: new Decimal('500.0000'),
+          credit: new Decimal('500.0000'),
+        },
+      } as any);
+      vi.spyOn(prisma.journalEntry, 'findMany').mockResolvedValue([j1, j2, j3] as any);
+
+      // CSV
+      const csvRes = await ReportExportService.exportReport(adminActor, 'day-book', {
+        format: 'csv',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+        sourceModule: 'ALL' as any,
+      });
+      expect(csvRes.contentType).toContain('text/csv');
+      expect(csvRes.rowCount).toBe(6);
+      const csvText = csvRes.buffer.toString('utf8');
+      expect(csvText).toContain('Date,Voucher,Module,Status,Code,Ledger,Narration,Debit,Credit');
+      const idx1 = csvText.indexOf('JV-2026-0001');
+      const idx2 = csvText.indexOf('JV-2026-0002');
+      const idx3 = csvText.indexOf('JV-2026-0003');
+      expect(idx1).toBeGreaterThan(-1);
+      expect(idx2).toBeGreaterThan(idx1);
+      expect(idx3).toBeGreaterThan(idx2);
+      expect(csvText).toContain('TOTALS');
+      expect(csvText).toContain('3 entries / 6 lines');
+      expect(csvText).toContain('500.0000');
+
+      // XLSX
+      const xlsxRes = await ReportExportService.exportReport(adminActor, 'day-book', {
+        format: 'xlsx',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(xlsxRes.contentType).toContain('spreadsheetml');
+      expect(xlsxRes.rowCount).toBe(6);
+      expect(xlsxRes.buffer[0]).toBe(0x50);
+      expect(xlsxRes.buffer[1]).toBe(0x4b);
+
+      // PDF (valid %PDF- header preserved; no DEF-06D changes)
+      const pdfRes = await ReportExportService.exportReport(adminActor, 'day-book', {
+        format: 'pdf',
+        fromDate: '2026-02-01',
+        toDate: '2026-02-28',
+      });
+      expect(pdfRes.contentType).toBe('application/pdf');
+      expect(pdfRes.rowCount).toBe(6);
+      expect(pdfRes.buffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    });
+
+    it('hydrates complete Day Book export across multiple bounded DB chunks inside one RepeatableRead snapshot', async () => {
+      const txSpy = spyRepeatableTx();
+      const j1 = makeRawDayBookJournal(1, '100.0000');
+      const j2 = makeRawDayBookJournal(2, '200.0000');
+      const j3 = makeRawDayBookJournal(3, '300.0000');
+      const j4 = makeRawDayBookJournal(4, '400.0000');
+      const j5 = makeRawDayBookJournal(5, '500.0000');
+
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValueOnce(5);
+      vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValueOnce({
+        _count: { _all: 10 },
+        _sum: {
+          debit: new Decimal('1500.0000'),
+          credit: new Decimal('1500.0000'),
+        },
+      } as any);
+      const findManySpy = vi
+        .spyOn(prisma.journalEntry, 'findMany')
+        .mockResolvedValueOnce([j1, j2] as any)
+        .mockResolvedValueOnce([j3, j4] as any)
+        .mockResolvedValueOnce([j5] as any);
+
+      const report = await FinancialControlReportService.getDayBookForExport(
+        companyId,
+        { fromDate: '2026-02-01', toDate: '2026-02-28' },
+        { chunkSize: 2, maxRows: MAX_REPORT_EXPORT_ROWS }
+      );
+
+      expect(txSpy).toHaveBeenCalledTimes(1);
+      expect(txSpy).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'RepeatableRead' });
+      expect(findManySpy).toHaveBeenCalledTimes(3);
+      expect(findManySpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          skip: 0,
+          take: 2,
+          orderBy: [{ entryDate: 'asc' }, { voucherNumber: 'asc' }, { id: 'asc' }],
+        })
+      );
+      expect(findManySpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ skip: 2, take: 2 }));
+      expect(findManySpy).toHaveBeenNthCalledWith(3, expect.objectContaining({ skip: 4, take: 1 }));
+      expect(report.entries.map((e) => e.voucherNumber)).toEqual([
+        'JV-2026-0001',
+        'JV-2026-0002',
+        'JV-2026-0003',
+        'JV-2026-0004',
+        'JV-2026-0005',
+      ]);
+      expect(report.entryCount).toBe(5);
+      expect(report.lineCount).toBe(10);
+      expect(report.totalDebit).toBe('1500.0000');
+      expect(report.totalCredit).toBe('1500.0000');
+      expect(report.isBalanced).toBe(true);
+    });
+
+    it('rejects 50,001 Day Book lines with HTTP 413 BEFORE calling journalEntry.findMany, and accepts exact 50,000-line boundary', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      spyRepeatableTx();
+
+      // 50,001 lines -> HTTP 413 REPORT_EXPORT_ROW_LIMIT_EXCEEDED without hydrating entries
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValue(25_001);
+      vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValue({
+        _count: { _all: MAX_REPORT_EXPORT_ROWS + 1 },
+        _sum: {
+          debit: new Decimal('1000000.0000'),
+          credit: new Decimal('1000000.0000'),
+        },
+      } as any);
+      const findManySpy = vi.spyOn(prisma.journalEntry, 'findMany').mockResolvedValue([] as any);
+
+      for (const format of ['csv', 'xlsx', 'pdf'] as ReportExportFormat[]) {
+        await expect(
+          ReportExportService.exportReport(adminActor, 'day-book', {
+            format,
+            fromDate: '2026-01-01',
+            toDate: '2026-12-31',
+          })
+        ).rejects.toMatchObject({
+          statusCode: 413,
+          code: REPORT_EXPORT_LIMIT_EXCEEDED_CODE,
+        });
+      }
+      expect(findManySpy).not.toHaveBeenCalled();
+
+      // Exact 50,000-line boundary is ALLOWED (pre-hydration guard passes)
+      vi.spyOn(prisma.journalEntry, 'count').mockResolvedValueOnce(1);
+      vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValueOnce({
+        _count: { _all: MAX_REPORT_EXPORT_ROWS },
+        _sum: {
+          debit: new Decimal('100.0000'),
+          credit: new Decimal('100.0000'),
+        },
+      } as any);
+      findManySpy.mockResolvedValueOnce([makeRawDayBookJournal(1, '100.0000')] as any);
+
+      const atLimit = await FinancialControlReportService.getDayBookForExport(
+        companyId,
+        { fromDate: '2026-01-01', toDate: '2026-12-31' },
+        { maxRows: MAX_REPORT_EXPORT_ROWS }
+      );
+      expect(findManySpy).toHaveBeenCalledTimes(1);
+      expect(atLimit.lineCount).toBe(MAX_REPORT_EXPORT_ROWS);
+    });
+
+    it('rejects invalid sourceModule on Day Book export with HTTP 400 VALIDATION_ERROR without querying DB', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      const countSpy = vi.spyOn(prisma.journalEntry, 'count');
+      const findManySpy = vi.spyOn(prisma.journalEntry, 'findMany');
+
+      await expect(
+        ReportExportService.exportReport(adminActor, 'day-book', {
+          format: 'csv',
+          fromDate: '2026-02-01',
+          toDate: '2026-02-28',
+          sourceModule: 'REVERSAL' as any,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+      });
+
+      expect(countSpy).not.toHaveBeenCalled();
+      expect(findManySpy).not.toHaveBeenCalled();
+    });
+  });
 });
+

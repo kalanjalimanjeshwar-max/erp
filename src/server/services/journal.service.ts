@@ -581,16 +581,30 @@ export class JournalService {
   }
 
   /**
-   * Builds a SQL NULL-safe Prisma filter clause for JournalEntry.sourceModule.
+   * Builds a SQL NULL-safe Prisma filter clause for JournalEntry.sourceModule that is
+   * mathematically equivalent to `deriveSourceModule()` under the strict precedence order:
+   * CONTRA > PAYMENT_VOUCHER > EXPENSE_CLAIM > INVOICE > RECEIPT > PAYROLL > MANUAL.
    */
-  private static buildSourceModuleWhereClause(sourceModule: JournalSourceModule): Record<string, any> {
+  static buildSourceModuleWhereClause(sourceModule: JournalSourceModule): Record<string, any> {
+    const notContra = { NOT: { voucherNumber: { startsWith: 'CV-' } } };
+    const excludeIdempotencyPrefixes = (prefixes: string[]) => ({
+      OR: [
+        { idempotencyKey: null },
+        {
+          AND: prefixes.map((prefix) => ({
+            NOT: { idempotencyKey: { startsWith: prefix } },
+          })),
+        },
+      ],
+    });
+
     switch (sourceModule) {
       case 'CONTRA':
         return { voucherNumber: { startsWith: 'CV-' } };
       case 'PAYMENT_VOUCHER':
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
             {
               OR: [
                 { paymentVouchers: { some: {} } },
@@ -603,7 +617,10 @@ export class JournalService {
       case 'EXPENSE_CLAIM':
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            excludeIdempotencyPrefixes(['PV_POST:']),
             {
               OR: [
                 { expenseClaims: { some: {} } },
@@ -617,7 +634,12 @@ export class JournalService {
       case 'INVOICE':
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            { expenseClaims: { none: {} } },
+            { expensePaymentClaims: { none: {} } },
+            excludeIdempotencyPrefixes(['PV_POST:', 'EXPENSE_AP:', 'EXPENSE_PAY:']),
             {
               OR: [
                 { invoices: { some: {} } },
@@ -629,7 +651,13 @@ export class JournalService {
       case 'RECEIPT':
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            { expenseClaims: { none: {} } },
+            { expensePaymentClaims: { none: {} } },
+            { invoices: { none: {} } },
+            excludeIdempotencyPrefixes(['PV_POST:', 'EXPENSE_AP:', 'EXPENSE_PAY:', 'INVOICE_ISSUE:']),
             {
               OR: [
                 { receipts: { some: {} } },
@@ -642,7 +670,21 @@ export class JournalService {
       case 'PAYROLL':
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            { expenseClaims: { none: {} } },
+            { expensePaymentClaims: { none: {} } },
+            { invoices: { none: {} } },
+            { receipts: { none: {} } },
+            excludeIdempotencyPrefixes([
+              'PV_POST:',
+              'EXPENSE_AP:',
+              'EXPENSE_PAY:',
+              'INVOICE_ISSUE:',
+              'RECEIPT:',
+              'RECEIPT_ID:',
+            ]),
             {
               OR: [
                 { payslips: { some: {} } },
@@ -655,7 +697,7 @@ export class JournalService {
       default:
         return {
           AND: [
-            { NOT: { voucherNumber: { startsWith: 'CV-' } } },
+            notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
             { expenseClaims: { none: {} } },
@@ -663,22 +705,15 @@ export class JournalService {
             { invoices: { none: {} } },
             { receipts: { none: {} } },
             { payslips: { none: {} } },
-            {
-              OR: [
-                { idempotencyKey: null },
-                {
-                  AND: [
-                    { NOT: { idempotencyKey: { startsWith: 'PV_POST:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'EXPENSE_AP:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'EXPENSE_PAY:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'INVOICE_ISSUE:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'RECEIPT:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'RECEIPT_ID:' } } },
-                    { NOT: { idempotencyKey: { startsWith: 'PAYROLL-' } } },
-                  ],
-                },
-              ],
-            },
+            excludeIdempotencyPrefixes([
+              'PV_POST:',
+              'EXPENSE_AP:',
+              'EXPENSE_PAY:',
+              'INVOICE_ISSUE:',
+              'RECEIPT:',
+              'RECEIPT_ID:',
+              'PAYROLL-',
+            ]),
           ],
         };
     }

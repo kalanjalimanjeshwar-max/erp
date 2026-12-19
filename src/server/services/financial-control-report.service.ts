@@ -100,10 +100,186 @@ async function aggregateJournalLinesByLedger(
   return map;
 }
 
+export const DAY_BOOK_DEFAULT_PAGE = 1;
+export const DAY_BOOK_DEFAULT_LIMIT = 100;
+export const DAY_BOOK_MAX_LIMIT = 1000;
+export const DAY_BOOK_EXPORT_CHUNK_SIZE = 250;
+export const DAY_BOOK_MAX_EXPORT_ROWS = 50_000;
+export const DAY_BOOK_EXPORT_LIMIT_EXCEEDED_CODE = 'REPORT_EXPORT_ROW_LIMIT_EXCEEDED';
+
+const DAY_BOOK_ORDER_BY = [
+  { entryDate: 'asc' as const },
+  { voucherNumber: 'asc' as const },
+  { id: 'asc' as const },
+];
+
+const DAY_BOOK_INCLUDE = {
+  createdByUser: { select: { fullName: true } },
+  postedByUser: { select: { fullName: true } },
+  ...JOURNAL_SOURCE_INCLUDE,
+  lines: {
+    orderBy: { lineNumber: 'asc' as const },
+    include: {
+      ledger: {
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          group: { select: { rootType: true } },
+        },
+      },
+    },
+  },
+};
+
+function createDayBookError(message: string, statusCode: number, code: string): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number; code?: string }).statusCode = statusCode;
+  (err as { statusCode?: number; code?: string }).code = code;
+  return err;
+}
+
 export class FinancialControlReportService {
   /**
+   * Shared Prisma WHERE builder for Day Book queries (interactive + export).
+   * Enforces tenant isolation, POSTED/REVERSED status, inclusive calendar date range,
+   * and database-level sourceModule filtering equivalent to JournalService.deriveSourceModule().
+   */
+  private static buildDayBookWhere(
+    companyId: string,
+    fromStartOfDayUtc: Date,
+    toNextDayUtc: Date,
+    sourceModule?: JournalSourceModule
+  ): Record<string, any> {
+    const where: Record<string, any> = {
+      companyId,
+      status: { in: [...EFFECTIVE_JOURNAL_STATUSES] },
+      entryDate: {
+        gte: fromStartOfDayUtc,
+        lt: toNextDayUtc,
+      },
+    };
+    if (sourceModule) {
+      where.AND = [JournalService.buildSourceModuleWhereClause(sourceModule)];
+    }
+    return where;
+  }
+
+  /**
+   * Maps a hydrated JournalEntry (with lines/ledgers/users/source relations) into a DayBookEntry.
+   */
+  private static mapDayBookEntry(
+    j: any,
+    expectedSourceModule?: JournalSourceModule
+  ): { entry: DayBookEntry; entryDebit: Decimal; entryCredit: Decimal } | null {
+    const sourceModule = JournalService.deriveSourceModule(j);
+    if (expectedSourceModule && sourceModule !== expectedSourceModule) {
+      return null;
+    }
+
+    let entryDebit = new Decimal(0);
+    let entryCredit = new Decimal(0);
+    const mappedLines = (j.lines || []).map((l: any) => {
+      const d = AccountingMath.from(l.debit);
+      const c = AccountingMath.from(l.credit);
+      entryDebit = entryDebit.plus(d);
+      entryCredit = entryCredit.plus(c);
+      return {
+        lineId: l.id,
+        lineNumber: l.lineNumber,
+        ledgerId: l.ledgerId,
+        ledgerCode: l.ledger?.code ?? null,
+        ledgerName: l.ledger?.name ?? '',
+        rootType: (l.ledger?.group?.rootType || 'ASSET') as AccountRootType,
+        debit: AccountingMath.format(d),
+        credit: AccountingMath.format(c),
+        description: l.description ?? null,
+      };
+    });
+
+    return {
+      entryDebit,
+      entryCredit,
+      entry: {
+        journalId: j.id,
+        voucherNumber: j.voucherNumber,
+        entryDate:
+          j.entryDate instanceof Date
+            ? j.entryDate.toISOString().split('T')[0]
+            : String(j.entryDate).slice(0, 10),
+        sourceModule,
+        status: j.status as JournalStatus,
+        narration: j.narration || '',
+        reference: j.reference ?? null,
+        totalDebit: AccountingMath.format(entryDebit),
+        totalCredit: AccountingMath.format(entryCredit),
+        createdByUserName: j.createdByUser?.fullName ?? null,
+        postedByUserName: j.postedByUser?.fullName ?? null,
+        postedAt: j.postedAt ? new Date(j.postedAt).toISOString() : null,
+        lines: mappedLines,
+      },
+    };
+  }
+
+  /**
+   * Executes DB-level entry count and full-period line count / debit / credit aggregates
+   * against the active snapshot transaction. Returns `hasDbTotals: false` only when partial
+   * unit-test mocks do not supply count/aggregate return values.
+   */
+  private static async fetchDayBookSummaryTotals(
+    db: any,
+    companyId: string,
+    where: Record<string, any>
+  ): Promise<{
+    hasDbTotals: boolean;
+    entryCount: number;
+    lineCount: number;
+    totalDebit: Decimal;
+    totalCredit: Decimal;
+  }> {
+    const [rawEntryCount, rawLineAgg] = await Promise.all([
+      typeof db.journalEntry?.count === 'function'
+        ? db.journalEntry.count({ where })
+        : Promise.resolve(undefined),
+      typeof db.journalLine?.aggregate === 'function'
+        ? db.journalLine.aggregate({
+            where: {
+              companyId,
+              journal: where,
+            },
+            _count: { _all: true },
+            _sum: { debit: true, credit: true },
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    if (typeof rawEntryCount === 'number' && rawLineAgg && typeof rawLineAgg === 'object') {
+      const countAll =
+        typeof rawLineAgg._count === 'number'
+          ? rawLineAgg._count
+          : Number(rawLineAgg._count?._all ?? 0);
+      return {
+        hasDbTotals: true,
+        entryCount: rawEntryCount,
+        lineCount: countAll,
+        totalDebit: AccountingMath.from(rawLineAgg._sum?.debit ?? 0),
+        totalCredit: AccountingMath.from(rawLineAgg._sum?.credit ?? 0),
+      };
+    }
+
+    return {
+      hasDbTotals: false,
+      entryCount: 0,
+      lineCount: 0,
+      totalDebit: new Decimal(0),
+      totalCredit: new Decimal(0),
+    };
+  }
+
+  /**
    * BR-6 Report 1: Chronological Day Book (all posted/reversed journals in date range,
-   * optionally filtered by sourceModule).
+   * optionally filtered by sourceModule at the database level, with bounded-by-default pagination
+   * and full-period database-aggregated summary totals within a RepeatableRead snapshot).
    */
   static async getDayBook(
     companyId: string,
@@ -111,8 +287,28 @@ export class FinancialControlReportService {
       fromDate?: string;
       toDate?: string;
       sourceModule?: JournalSourceModule;
+      page?: number;
+      limit?: number;
     }
   ): Promise<DayBookReport> {
+    const page = filters?.page ?? DAY_BOOK_DEFAULT_PAGE;
+    const limit = filters?.limit ?? DAY_BOOK_DEFAULT_LIMIT;
+
+    if (!Number.isInteger(page) || page < 1) {
+      throw createDayBookError(
+        'Invalid page parameter: must be a positive integer.',
+        400,
+        'INVALID_PAGINATION'
+      );
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > DAY_BOOK_MAX_LIMIT) {
+      throw createDayBookError(
+        `Invalid limit parameter: must be an integer between 1 and ${DAY_BOOK_MAX_LIMIT}.`,
+        400,
+        'INVALID_PAGINATION'
+      );
+    }
+
     return runInRepeatableReadSnapshot(async (db) => {
       const todayStr = await resolveCompanyTodayStr(companyId, db);
       const effectiveFrom = filters?.fromDate || todayStr;
@@ -122,91 +318,46 @@ export class FinancialControlReportService {
         toDate: effectiveTo,
       });
       const currency = await resolveCompanyCurrency(companyId, db);
+      const where = this.buildDayBookWhere(
+        companyId,
+        from!.startOfDayUtc,
+        to!.nextDayUtc,
+        filters?.sourceModule
+      );
 
-      const rawEntries = await db.journalEntry.findMany({
-        where: {
-          companyId,
-          status: { in: [...EFFECTIVE_JOURNAL_STATUSES] },
-          entryDate: {
-            gte: from!.startOfDayUtc,
-            lt: to!.nextDayUtc,
-          },
-        },
-        orderBy: [{ entryDate: 'asc' }, { voucherNumber: 'asc' }],
-        include: {
-          createdByUser: { select: { fullName: true } },
-          postedByUser: { select: { fullName: true } },
-          ...JOURNAL_SOURCE_INCLUDE,
-          lines: {
-            orderBy: { lineNumber: 'asc' },
-            include: {
-              ledger: {
-                select: {
-                  id: true,
-                  code: true,
-                  name: true,
-                  group: { select: { rootType: true } },
-                },
-              },
-            },
-          },
-        },
-      });
+      const skip = (page - 1) * limit;
+      const summary = await this.fetchDayBookSummaryTotals(db, companyId, where);
+
+      const rawEntries =
+        summary.hasDbTotals && summary.entryCount === 0
+          ? []
+          : await db.journalEntry.findMany({
+              where,
+              orderBy: DAY_BOOK_ORDER_BY,
+              skip,
+              take: limit,
+              include: DAY_BOOK_INCLUDE,
+            });
 
       const entries: DayBookEntry[] = [];
-      let totalDebit = new Decimal(0);
-      let totalCredit = new Decimal(0);
-      let lineCount = 0;
+      let pageDebit = new Decimal(0);
+      let pageCredit = new Decimal(0);
+      let pageLineCount = 0;
 
-      for (const j of rawEntries) {
-        const sourceModule = JournalService.deriveSourceModule(j);
-        if (filters?.sourceModule && sourceModule !== filters.sourceModule) {
-          continue;
-        }
-
-        let entryDebit = new Decimal(0);
-        let entryCredit = new Decimal(0);
-        const mappedLines = (j.lines || []).map((l: any) => {
-          const d = AccountingMath.from(l.debit);
-          const c = AccountingMath.from(l.credit);
-          entryDebit = entryDebit.plus(d);
-          entryCredit = entryCredit.plus(c);
-          lineCount++;
-          return {
-            lineId: l.id,
-            lineNumber: l.lineNumber,
-            ledgerId: l.ledgerId,
-            ledgerCode: l.ledger?.code ?? null,
-            ledgerName: l.ledger?.name ?? '',
-            rootType: (l.ledger?.group?.rootType || 'ASSET') as AccountRootType,
-            debit: AccountingMath.format(d),
-            credit: AccountingMath.format(c),
-            description: l.description ?? null,
-          };
-        });
-
-        totalDebit = totalDebit.plus(entryDebit);
-        totalCredit = totalCredit.plus(entryCredit);
-
-        entries.push({
-          journalId: j.id,
-          voucherNumber: j.voucherNumber,
-          entryDate:
-            j.entryDate instanceof Date
-              ? j.entryDate.toISOString().split('T')[0]
-              : String(j.entryDate).slice(0, 10),
-          sourceModule,
-          status: j.status as JournalStatus,
-          narration: j.narration || '',
-          reference: j.reference ?? null,
-          totalDebit: AccountingMath.format(entryDebit),
-          totalCredit: AccountingMath.format(entryCredit),
-          createdByUserName: j.createdByUser?.fullName ?? null,
-          postedByUserName: j.postedByUser?.fullName ?? null,
-          postedAt: j.postedAt ? new Date(j.postedAt).toISOString() : null,
-          lines: mappedLines,
-        });
+      for (const j of rawEntries || []) {
+        const mapped = this.mapDayBookEntry(j, filters?.sourceModule);
+        if (!mapped) continue;
+        pageDebit = pageDebit.plus(mapped.entryDebit);
+        pageCredit = pageCredit.plus(mapped.entryCredit);
+        pageLineCount += mapped.entry.lines.length;
+        entries.push(mapped.entry);
       }
+
+      const entryCount = summary.hasDbTotals ? summary.entryCount : entries.length;
+      const lineCount = summary.hasDbTotals ? summary.lineCount : pageLineCount;
+      const totalDebit = summary.hasDbTotals ? summary.totalDebit : pageDebit;
+      const totalCredit = summary.hasDbTotals ? summary.totalCredit : pageCredit;
+      const totalPages = entryCount === 0 ? 0 : Math.ceil(entryCount / limit);
 
       return {
         companyId,
@@ -215,7 +366,156 @@ export class FinancialControlReportService {
         toDate: to!.dateStr,
         sourceModule: filters?.sourceModule || 'ALL',
         entries,
-        entryCount: entries.length,
+        entryCount,
+        lineCount,
+        totalDebit: AccountingMath.format(totalDebit),
+        totalCredit: AccountingMath.format(totalCredit),
+        isBalanced: AccountingMath.equals(totalDebit, totalCredit),
+        pagination: {
+          page,
+          limit,
+          totalEntries: entryCount,
+          totalPages,
+          hasMore: page < totalPages,
+        },
+      };
+    });
+  }
+
+  /**
+   * Dedicated complete Day Book loader for authoritative server exports (CSV / XLSX / PDF).
+   * 1. Computes total matching JournalLine count BEFORE hydrating any journal entries.
+   * 2. Rejects exports exceeding `maxRows` with HTTP 413 REPORT_EXPORT_ROW_LIMIT_EXCEEDED
+   *    without executing the expensive journalEntry.findMany hydration query.
+   * 3. Hydrates all matching entries using bounded database chunks within one RepeatableRead snapshot.
+   */
+  static async getDayBookForExport(
+    companyId: string,
+    filters?: {
+      fromDate?: string;
+      toDate?: string;
+      sourceModule?: JournalSourceModule;
+    },
+    options?: {
+      maxRows?: number;
+      chunkSize?: number;
+    }
+  ): Promise<DayBookReport> {
+    const maxRows = options?.maxRows ?? DAY_BOOK_MAX_EXPORT_ROWS;
+    const chunkSize = options?.chunkSize ?? DAY_BOOK_EXPORT_CHUNK_SIZE;
+
+    if (!Number.isInteger(maxRows) || maxRows < 1) {
+      throw createDayBookError('Invalid maxRows export configuration.', 400, 'VALIDATION_ERROR');
+    }
+    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > DAY_BOOK_MAX_LIMIT) {
+      throw createDayBookError('Invalid chunkSize export configuration.', 400, 'VALIDATION_ERROR');
+    }
+
+    return runInRepeatableReadSnapshot(async (db) => {
+      const todayStr = await resolveCompanyTodayStr(companyId, db);
+      const effectiveFrom = filters?.fromDate || todayStr;
+      const effectiveTo = filters?.toDate || todayStr;
+      const { from, to } = parseReportDateRange({
+        fromDate: effectiveFrom,
+        toDate: effectiveTo,
+      });
+      const currency = await resolveCompanyCurrency(companyId, db);
+      const where = this.buildDayBookWhere(
+        companyId,
+        from!.startOfDayUtc,
+        to!.nextDayUtc,
+        filters?.sourceModule
+      );
+
+      // Step 1: Pre-hydration row-limit enforcement (DB aggregate only; never hydrates entries if over cap)
+      const summary = await this.fetchDayBookSummaryTotals(db, companyId, where);
+      if (summary.hasDbTotals && summary.lineCount > maxRows) {
+        throw createDayBookError(
+          `Export contains ${summary.lineCount.toLocaleString()} rows, exceeding the maximum allowed limit of ${maxRows.toLocaleString()} rows. Narrow the date range or filters to export without truncation.`,
+          413,
+          DAY_BOOK_EXPORT_LIMIT_EXCEEDED_CODE
+        );
+      }
+
+      if (summary.hasDbTotals && summary.entryCount === 0) {
+        return {
+          companyId,
+          currency,
+          fromDate: from!.dateStr,
+          toDate: to!.dateStr,
+          sourceModule: filters?.sourceModule || 'ALL',
+          entries: [],
+          entryCount: 0,
+          lineCount: 0,
+          totalDebit: AccountingMath.format(new Decimal(0)),
+          totalCredit: AccountingMath.format(new Decimal(0)),
+          isBalanced: true,
+        };
+      }
+
+      // Step 2: Bounded chunked hydration within the same RepeatableRead snapshot
+      const entries: DayBookEntry[] = [];
+      let hydratedDebit = new Decimal(0);
+      let hydratedCredit = new Decimal(0);
+      let hydratedLineCount = 0;
+      let offset = 0;
+
+      while (true) {
+        const take = summary.hasDbTotals
+          ? Math.min(chunkSize, summary.entryCount - offset)
+          : chunkSize;
+        if (take <= 0) break;
+
+        const rawBatch = await db.journalEntry.findMany({
+          where,
+          orderBy: DAY_BOOK_ORDER_BY,
+          skip: offset,
+          take,
+          include: DAY_BOOK_INCLUDE,
+        });
+
+        if (!Array.isArray(rawBatch) || rawBatch.length === 0) {
+          break;
+        }
+
+        for (const j of rawBatch) {
+          const mapped = this.mapDayBookEntry(j, filters?.sourceModule);
+          if (!mapped) continue;
+          hydratedLineCount += mapped.entry.lines.length;
+          if (hydratedLineCount > maxRows) {
+            throw createDayBookError(
+              `Export contains more than ${maxRows.toLocaleString()} rows, exceeding the maximum allowed limit of ${maxRows.toLocaleString()} rows. Narrow the date range or filters to export without truncation.`,
+              413,
+              DAY_BOOK_EXPORT_LIMIT_EXCEEDED_CODE
+            );
+          }
+          hydratedDebit = hydratedDebit.plus(mapped.entryDebit);
+          hydratedCredit = hydratedCredit.plus(mapped.entryCredit);
+          entries.push(mapped.entry);
+        }
+
+        offset += rawBatch.length;
+        if (rawBatch.length < take) {
+          break;
+        }
+        if (summary.hasDbTotals && offset >= summary.entryCount) {
+          break;
+        }
+      }
+
+      const entryCount = summary.hasDbTotals ? summary.entryCount : entries.length;
+      const lineCount = summary.hasDbTotals ? summary.lineCount : hydratedLineCount;
+      const totalDebit = summary.hasDbTotals ? summary.totalDebit : hydratedDebit;
+      const totalCredit = summary.hasDbTotals ? summary.totalCredit : hydratedCredit;
+
+      return {
+        companyId,
+        currency,
+        fromDate: from!.dateStr,
+        toDate: to!.dateStr,
+        sourceModule: filters?.sourceModule || 'ALL',
+        entries,
+        entryCount,
         lineCount,
         totalDebit: AccountingMath.format(totalDebit),
         totalCredit: AccountingMath.format(totalCredit),

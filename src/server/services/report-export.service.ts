@@ -20,6 +20,16 @@ import { isCanonicalUuid } from '../db/tx-safety.js';
 export const MAX_REPORT_EXPORT_ROWS = 50_000;
 export const REPORT_EXPORT_LIMIT_EXCEEDED_CODE = 'REPORT_EXPORT_ROW_LIMIT_EXCEEDED';
 
+const VALID_DAY_BOOK_SOURCE_MODULES = new Set<JournalSourceModule>([
+  'MANUAL',
+  'CONTRA',
+  'INVOICE',
+  'RECEIPT',
+  'PAYMENT_VOUCHER',
+  'EXPENSE_CLAIM',
+  'PAYROLL',
+]);
+
 export interface TabularReportExportModel {
   reportTitle: string;
   subtitle: string;
@@ -506,11 +516,30 @@ export class ReportExportService {
 
       case 'day-book': {
         await this.requirePermission(actor, 'ACCOUNTING', 'VIEW');
-        const report = await FinancialControlReportService.getDayBook(companyId, {
-          fromDate: query.fromDate,
-          toDate: query.toDate,
-          sourceModule: query.sourceModule as JournalSourceModule | undefined,
-        });
+        const rawSourceModule =
+          typeof query.sourceModule === 'string' && query.sourceModule.trim()
+            ? query.sourceModule.trim()
+            : undefined;
+        let sourceModule: JournalSourceModule | undefined;
+        if (rawSourceModule && rawSourceModule !== 'ALL') {
+          if (!VALID_DAY_BOOK_SOURCE_MODULES.has(rawSourceModule as JournalSourceModule)) {
+            throw createExportError(
+              `Invalid sourceModule filter "${rawSourceModule}".`,
+              400,
+              'VALIDATION_ERROR'
+            );
+          }
+          sourceModule = rawSourceModule as JournalSourceModule;
+        }
+        const report = await FinancialControlReportService.getDayBookForExport(
+          companyId,
+          {
+            fromDate: query.fromDate,
+            toDate: query.toDate,
+            sourceModule,
+          },
+          { maxRows: MAX_REPORT_EXPORT_ROWS }
+        );
         const rows: Array<Array<string | number | null>> = [];
         for (const entry of report.entries) {
           for (const line of entry.lines) {

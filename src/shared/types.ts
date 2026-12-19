@@ -3169,6 +3169,14 @@ export interface DayBookEntry {
   lines: DayBookLine[];
 }
 
+export interface DayBookPagination {
+  page: number;
+  limit: number;
+  totalEntries: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
 export interface DayBookReport {
   companyId: string;
   currency: string;
@@ -3181,6 +3189,7 @@ export interface DayBookReport {
   totalDebit: string;
   totalCredit: string;
   isBalanced: boolean;
+  pagination?: DayBookPagination;
 }
 
 export interface ReceivablesAgingBuckets {
