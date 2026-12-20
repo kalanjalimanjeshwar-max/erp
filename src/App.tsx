@@ -722,7 +722,7 @@ export default function App() {
         {currentTab === 'receipts' &&
           (showOfflineNotice || !currentUser ? (
             <DatabaseDisconnectedNotice
-              moduleName="Customer Payment Receipts & Allocation"
+              moduleName="Receipt Vouchers"
               phaseTag="Phase 5 Operational"
               readiness={dbReadiness}
               isAuthenticated={!!currentUser}

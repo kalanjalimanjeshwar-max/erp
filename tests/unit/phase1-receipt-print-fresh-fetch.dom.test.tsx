@@ -401,7 +401,7 @@ describe('Phase 1 Task B — ReceiptsPage Fresh Receipt Fetch Before Print', () 
 
     // Open Create modal
     fireEvent.click(screen.getByRole('button', { name: /Record Receipt/i }));
-    expect(await screen.findByText(/Record Customer Receipt/i)).toBeTruthy();
+    expect(await screen.findByText(/New Receipt Voucher/i)).toBeTruthy();
 
     // Close Create modal and open Void modal
     const cancelBtn = screen.getByRole('button', { name: /Cancel/i });

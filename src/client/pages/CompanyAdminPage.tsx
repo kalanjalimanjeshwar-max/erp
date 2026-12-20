@@ -1798,7 +1798,7 @@ export const CompanyAdminPage: React.FC<CompanyAdminPageProps> = ({ currentUser,
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 max-w-xl">
-                When enabled, authorized users can create, issue, and print sales invoices with atomic double-entry General Ledger integration. When disabled, sales invoices cannot be drafted or issued, and the invoice navigation is hidden. Other accounting workflows (Quotations, Customer Receipts, Contra entries, and Journal Vouchers) remain fully accessible.
+                When enabled, authorized users can create, issue, and print sales invoices with atomic double-entry General Ledger integration. When disabled, sales invoices cannot be drafted or issued, and the invoice navigation is hidden. Other accounting workflows (Quotations, Receipt Vouchers, Contra entries, and Journal Vouchers) remain fully accessible.
               </p>
             </div>
 

@@ -1007,7 +1007,7 @@ export const InvoicesPage: React.FC<InvoicesPageProps> = ({
                         <button
                           onClick={() => onRecordPayment(inv)}
                           className="px-2 py-1 bg-emerald-600/80 hover:bg-emerald-600 text-white rounded text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
-                          title="Record Customer Receipt"
+                          title="Record Receipt Voucher"
                         >
                           <DollarSign className="w-3 h-3" /> Pay
                         </button>

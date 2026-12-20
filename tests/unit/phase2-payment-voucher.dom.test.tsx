@@ -202,7 +202,7 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     cleanup();
   });
 
-  it('places Payment Vouchers alongside Customer Receipts in Business Operations (NOT Core Accounting)', () => {
+  it('places Payment Vouchers alongside Receipt Vouchers in Business Operations (NOT Core Accounting)', () => {
     render(
       <Sidebar
         currentTab="payments"
@@ -216,7 +216,7 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     const businessOpsHeader = screen.getByText('Business Operations');
     const businessOpsSection = businessOpsHeader.closest('div')?.parentElement;
     expect(businessOpsSection).toBeTruthy();
-    expect(businessOpsSection?.textContent).toContain('Customer Receipts');
+    expect(businessOpsSection?.textContent).toContain('Receipt Vouchers');
     expect(businessOpsSection?.textContent).toContain('Payment Vouchers');
 
     const coreAccountingHeader = screen.getByText('Core Accounting');

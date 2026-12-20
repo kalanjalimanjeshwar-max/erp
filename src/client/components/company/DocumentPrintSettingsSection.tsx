@@ -79,7 +79,7 @@ interface DocumentPrintSettingsSectionProps {
 const DOC_TYPE_TABS: Array<{ id: AllDocumentPrintType; label: string }> = [
   { id: 'QUOTATION', label: 'Quotations' },
   { id: 'INVOICE', label: 'Sales Invoices' },
-  { id: 'RECEIPT', label: 'Customer Receipts' },
+  { id: 'RECEIPT', label: 'Receipt Vouchers' },
   { id: 'PAYMENT_VOUCHER', label: 'Payment Vouchers' },
   { id: 'CONTRA', label: 'Contra Vouchers' },
   { id: 'JOURNAL', label: 'Journal Vouchers' },

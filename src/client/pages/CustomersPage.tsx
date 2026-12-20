@@ -960,7 +960,7 @@ export const CustomersPage: React.FC<CustomersPageProps> = ({
                 This action will <strong className="text-rose-300">permanently remove</strong> this customer record from the directory and cannot be undone.
               </p>
               <p className="text-slate-400">
-                Permanent deletion is only allowed when the customer has no linked sales invoices, customer receipts, quotations, or accounting journal history. Protected financial records are never deleted.
+                Permanent deletion is only allowed when the customer has no linked sales invoices, receipt vouchers, quotations, or accounting journal history. Protected financial records are never deleted.
               </p>
             </div>
 

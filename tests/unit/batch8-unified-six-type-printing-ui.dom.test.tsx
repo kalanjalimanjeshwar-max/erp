@@ -552,7 +552,7 @@ describe('Batch 8 — Unified Six-Type Printing UI & Portal Isolation', () => {
     // Wait for loading to complete and check all 6 tabs exist
     expect(await screen.findByRole('button', { name: 'Quotations' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sales Invoices' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Customer Receipts' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Receipt Vouchers' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Payment Vouchers' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Contra Vouchers' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Journal Vouchers' })).toBeTruthy();

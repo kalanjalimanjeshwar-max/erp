@@ -35,6 +35,10 @@ import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
 import { formatPaymentMethodLabel } from '../../shared/export/document-branding.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { InlineCustomerModal } from '../components/customers/InlineCustomerModal.tsx';
+import {
+  TallyVoucherEntryModal,
+  TallyVoucherAccountingPreview,
+} from '../components/vouchers/TallyVoucherEntryModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -603,7 +607,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
       } else {
-        setErrorMessage('Failed to record customer receipt.');
+        setErrorMessage('Failed to record receipt voucher.');
       }
     } finally {
       setIsSubmitting(false);
@@ -697,6 +701,73 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   };
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) || null;
+  const selectedReceivingLedger =
+    eligibleReceivingLedgers.find((l) => l.id === receivingLedgerId) || null;
+
+  const formattedReceiptAmount = formatMoney(receiptAmountNum, baseCurrency, {
+    decimals: roundingPrecision,
+  });
+  const formattedAllocatedTotal = formatMoney(totalAllocated, baseCurrency, {
+    decimals: roundingPrecision,
+  });
+  const formattedUnallocatedAmount = formatMoney(unallocatedAmount, baseCurrency, {
+    decimals: roundingPrecision,
+  });
+
+  const receiptAccountingPreview: TallyVoucherAccountingPreview = {
+    heading: 'Live Double-Entry Preview (Informational)',
+    postingNote: 'Posts immediately on save',
+    lines: [
+      {
+        id: 'receipt-debit',
+        side: 'DR',
+        accountLabel: selectedReceivingLedger
+          ? `${selectedReceivingLedger.code ? `[${selectedReceivingLedger.code}] ` : ''}${selectedReceivingLedger.name}`
+          : 'Receiving Cash / Bank Ledger (select above)',
+        detail: selectedReceivingLedger
+          ? selectedReceivingLedger.category === 'BANK'
+            ? `Bank Account${selectedReceivingLedger.bankName ? ` · ${selectedReceivingLedger.bankName}` : ''}`
+            : 'Cash Ledger'
+          : 'Inward payment debit account',
+        formattedAmount: formattedReceiptAmount,
+      },
+      {
+        id: 'receipt-credit',
+        side: 'CR',
+        accountLabel: selectedCustomer?.receivableLedgerName
+          ? `${selectedCustomer.receivableLedgerName} (${selectedCustomer.name})`
+          : selectedCustomer
+          ? `Accounts Receivable (${selectedCustomer.name})`
+          : 'Customer Receivable Ledger (select customer)',
+        detail:
+          totalAllocated > 0 && unallocatedAmount > 0
+            ? `${formattedAllocatedTotal} invoice allocation + ${formattedUnallocatedAmount} on account`
+            : totalAllocated > 0
+            ? `${formattedAllocatedTotal} allocated against open invoices`
+            : receiptAmountNum > 0
+            ? `${formattedUnallocatedAmount} recorded on account`
+            : 'Customer accounts receivable credit',
+        formattedAmount: formattedReceiptAmount,
+        tone: 'credit',
+      },
+    ],
+    totalDebitFormatted: formattedReceiptAmount,
+    totalCreditFormatted: formattedReceiptAmount,
+    metrics: [
+      {
+        label: 'Allocated to Invoices',
+        value: formattedAllocatedTotal,
+        tone: totalAllocated > 0 ? 'positive' : 'default',
+      },
+      {
+        label: 'On Account (Unallocated)',
+        value: formattedUnallocatedAmount,
+        tone: unallocatedAmount > 0 ? 'warning' : 'default',
+      },
+    ],
+    disclaimer:
+      'Informational preview only. Saving this voucher atomically posts a balanced General Ledger entry and settles any allocated invoices.',
+  };
 
   return (
     <div className="space-y-6">
@@ -705,7 +776,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         <div>
           <h2 className="text-xl font-bold tracking-tight text-slate-100 flex items-center gap-2">
             <DollarSign className="w-6 h-6 text-emerald-400" />
-            Customer Receipts & Payments
+            Receipt Vouchers
           </h2>
           <p className="text-xs text-slate-400 mt-1">
             Record customer inward payments, allocate against outstanding invoices, and post automatic double-entry journal vouchers.
@@ -734,7 +805,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0 text-amber-400" />
             <span>
-              <strong>Preview Mode Active:</strong> Customer receipts, invoice allocations, and double-entry accounting records are simulated in-memory and will not be persisted to the PostgreSQL database.
+              <strong>Preview Mode Active:</strong> Receipt vouchers, invoice allocations, and double-entry accounting records are simulated in-memory and will not be persisted to the PostgreSQL database.
             </span>
           </div>
         </div>
@@ -840,7 +911,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       {/* Receipts Table */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
         {isLoading ? (
-          <div className="p-12 text-center text-xs text-slate-400">Loading customer receipts...</div>
+          <div className="p-12 text-center text-xs text-slate-400">Loading receipt vouchers...</div>
         ) : receipts.length === 0 ? (
           <div className="p-12 text-center space-y-3">
             <DollarSign className="w-10 h-10 text-slate-600 mx-auto" />
@@ -952,324 +1023,318 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         )}
       </div>
 
-      {/* Create Receipt Modal */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full p-6 space-y-5 shadow-2xl my-6">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2 text-emerald-400">
-                <DollarSign className="w-6 h-6" />
-                <h3 className="text-base font-bold text-white">Record Customer Receipt</h3>
+      {/* Create Receipt Modal (Shared Tally-Style Voucher Shell) */}
+      <TallyVoucherEntryModal
+        isOpen={isCreateModalOpen}
+        mode="RECEIPT"
+        title="New Receipt Voucher"
+        subtitle="Select the receiving Cash/Bank ledger, choose a customer, optionally settle open invoices, and post immediately to the General Ledger."
+        voucherTypeLabel="Receipt Voucher"
+        voucherNumberDisplay="Auto-generated"
+        statusBadge="Immediate Posting"
+        closeAriaLabel="Close New Receipt Voucher Modal"
+        disableEscapeClose={isNewCustomerModalOpen}
+        onClose={closeCreateModal}
+        onSubmit={handleCreateSubmit}
+        dateControl={
+          <div>
+            <label htmlFor="receipt-date-input" className="block text-xs font-medium text-slate-300 mb-1">
+              Receipt Date <span className="text-rose-400">*</span>
+            </label>
+            <input
+              id="receipt-date-input"
+              type="date"
+              required
+              value={receiptDate}
+              onChange={(e) => setReceiptDate(e.target.value)}
+              className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        }
+        feedbackRegion={
+          modalFeedback ? (
+            <div
+              role={modalFeedback.type === 'error' ? 'alert' : 'status'}
+              className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                modalFeedback.type === 'success'
+                  ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+                  : 'bg-rose-950/50 border-rose-800 text-rose-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {modalFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span>{modalFeedback.message}</span>
               </div>
               <button
                 type="button"
-                onClick={closeCreateModal}
-                className="text-slate-400 hover:text-white cursor-pointer"
-                aria-label="Close Record Customer Receipt Modal"
+                onClick={() => setModalFeedback(null)}
+                className="cursor-pointer text-slate-400 hover:text-white shrink-0"
+                aria-label="Dismiss notification"
               >
-                <X className="w-5 h-5" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
-
-            {modalFeedback && (
-              <div
-                className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
-                  modalFeedback.type === 'success'
-                    ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
-                    : 'bg-rose-950/50 border-rose-800 text-rose-200'
-                }`}
+          ) : undefined
+        }
+        accountHeader={
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label
+                htmlFor="receipt-receiving-ledger"
+                className="block text-xs font-medium text-slate-300 mb-1"
               >
-                <div className="flex items-center gap-2">
-                  {modalFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                  )}
-                  <span>{modalFeedback.message}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setModalFeedback(null)}
-                  className="cursor-pointer text-slate-400 hover:text-white shrink-0"
-                  aria-label="Dismiss notification"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+                Deposited To (Cash/Bank Ledger) <span className="text-rose-400">*</span>
+              </label>
+              <select
+                id="receipt-receiving-ledger"
+                required
+                value={receivingLedgerId}
+                onChange={(e) => setReceivingLedgerId(e.target.value)}
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">-- Choose Cash / Mapped Bank Account --</option>
+                {eligibleReceivingLedgers.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.code ? `[${l.code}] ` : ''}
+                    {l.name} ({l.category === 'BANK' ? (l.bankName || 'Bank') : 'Cash'})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="receipt-payment-method"
+                className="block text-xs font-medium text-slate-300 mb-1"
+              >
+                Payment Method
+              </label>
+              <select
+                id="receipt-payment-method"
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="BANK_TRANSFER">Bank Wire / Transfer</option>
+                <option value="CASH">Cash</option>
+                <option value="CHEQUE">Cheque / Check</option>
+                <option value="CREDIT_CARD">Credit / Debit Card</option>
+                <option value="OTHER">Other</option>
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="receipt-reference-input"
+                className="block text-xs font-medium text-slate-300 mb-1"
+              >
+                Reference / Transaction #
+              </label>
+              <input
+                id="receipt-reference-input"
+                type="text"
+                placeholder="e.g. Wire Ref #, Chq #1024"
+                value={referenceNumber}
+                onChange={(e) => setReferenceNumber(e.target.value)}
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+          </div>
+        }
+        particularsHeading="Particulars — Customer & Invoice Settlement"
+        particularsMeta={
+          <span className="font-mono tabular-nums text-slate-300">
+            Allocated:{' '}
+            <span className="text-emerald-400 font-bold">{formattedAllocatedTotal}</span> /{' '}
+            {formattedReceiptAmount}
+            {unallocatedAmount > 0 && (
+              <span className="text-slate-400 ml-2">
+                ({formattedUnallocatedAmount} on account)
+              </span>
             )}
-
-            <form onSubmit={handleCreateSubmit} className="space-y-5">
-              {/* Customer, Date & Total Amount */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-4">
-                <div className="sm:col-span-2 md:col-span-6">
-                  <label htmlFor="receipt-customer-select" className="block text-xs font-medium text-slate-300 mb-1">
-                    Customer <span className="text-rose-400">*</span>
-                  </label>
-                  <div className="flex flex-col sm:flex-row items-stretch gap-2">
-                    <select
-                      id="receipt-customer-select"
-                      required
-                      value={selectedCustomerId}
-                      onChange={(e) => handleCustomerChange(e.target.value)}
-                      className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                    >
-                      <option value="">-- Choose Customer --</option>
-                      {customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} {c.code ? `(${c.code})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => setIsNewCustomerModalOpen(true)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>New Customer</span>
-                    </button>
-                  </div>
-                  {selectedCustomer &&
-                    (selectedCustomer.email || selectedCustomer.phone || selectedCustomer.taxId) && (
-                      <p className="text-[11px] text-slate-400 mt-1 truncate">
-                        {[
-                          selectedCustomer.code,
-                          selectedCustomer.taxId,
-                          selectedCustomer.email,
-                          selectedCustomer.phone,
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-                    )}
-                </div>
-
-                <div className="sm:col-span-1 md:col-span-3">
-                  <label htmlFor="receipt-date-input" className="block text-xs font-medium text-slate-300 mb-1">
-                    Receipt Date <span className="text-rose-400">*</span>
-                  </label>
-                  <input
-                    id="receipt-date-input"
-                    type="date"
-                    required
-                    value={receiptDate}
-                    onChange={(e) => setReceiptDate(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-
-                <div className="sm:col-span-1 md:col-span-3">
-                  <label htmlFor="receipt-amount-input" className="block text-xs font-medium text-slate-300 mb-1">
-                    Amount Received ({currencySymbol}) <span className="text-rose-400">*</span>
-                  </label>
-                  <input
-                    id="receipt-amount-input"
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    required
-                    placeholder="0.00"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono font-semibold focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-
-              {/* Payment Method, Ref & Receiving Account */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Payment Method
-                  </label>
+          </span>
+        }
+        particularsBody={
+          <>
+            {/* Customer & Amount Received */}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+              <div className="md:col-span-8">
+                <label htmlFor="receipt-customer-select" className="block text-xs font-medium text-slate-300 mb-1">
+                  Customer <span className="text-rose-400">*</span>
+                </label>
+                <div className="flex flex-col sm:flex-row items-stretch gap-2">
                   <select
-                    value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  >
-                    <option value="BANK_TRANSFER">Bank Wire / Transfer</option>
-                    <option value="CASH">Cash</option>
-                    <option value="CHEQUE">Cheque / Check</option>
-                    <option value="CREDIT_CARD">Credit / Debit Card</option>
-                    <option value="OTHER">Other</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Reference / Transaction #
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Wire Ref #, Chq #1024"
-                    value={referenceNumber}
-                    onChange={(e) => setReferenceNumber(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Deposited To (Cash/Bank Ledger) <span className="text-rose-400">*</span>
-                  </label>
-                  <select
+                    id="receipt-customer-select"
                     required
-                    value={receivingLedgerId}
-                    onChange={(e) => setReceivingLedgerId(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                    value={selectedCustomerId}
+                    onChange={(e) => handleCustomerChange(e.target.value)}
+                    className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
-                    <option value="">-- Choose Cash / Mapped Bank Account --</option>
-                    {eligibleReceivingLedgers.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.code ? `[${l.code}] ` : ''}
-                        {l.name} ({l.category === 'BANK' ? (l.bankName || 'Bank') : 'Cash'})
+                    <option value="">-- Choose Customer --</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} {c.code ? `(${c.code})` : ''}
                       </option>
                     ))}
                   </select>
-                </div>
-              </div>
-
-              {/* Invoice Allocations Section */}
-              <div className="space-y-3 pt-2 border-t border-slate-800">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Outstanding Invoices to Settle
-                  </h4>
-                  <div className="text-xs font-mono text-slate-300 tabular-nums">
-                    Allocated: <span className="text-emerald-400 font-bold">{formatMoney(totalAllocated, baseCurrency, { decimals: roundingPrecision })}</span> / {formatMoney(receiptAmountNum, baseCurrency, { decimals: roundingPrecision })}
-                    {unallocatedAmount > 0 && (
-                      <span className="text-slate-500 ml-2">({formatMoney(unallocatedAmount, baseCurrency, { decimals: roundingPrecision })} on account)</span>
-                    )}
-                  </div>
-                </div>
-
-                {invoicesError && (
-                  <div
-                    role="alert"
-                    className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center justify-between gap-2"
+                  <button
+                    type="button"
+                    onClick={() => setIsNewCustomerModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <div className="flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                      <span>{invoicesError}</span>
-                    </div>
-                    {selectedCustomerId && (
-                      <button
-                        type="button"
-                        onClick={() => void fetchCustomerInvoices(selectedCustomerId)}
-                        className="px-2.5 py-1 bg-rose-900/70 hover:bg-rose-800 text-rose-100 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Retry
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {isLoadingInvoices ? (
-                  <div className="p-4 text-center text-xs text-slate-400">Loading customer invoices...</div>
-                ) : invoicesError ? null : customerInvoices.length === 0 ? (
-                  <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 text-center text-xs text-slate-400">
-                    {selectedCustomerId
-                      ? 'No outstanding open invoices for this customer. Payment can still be recorded on account.'
-                      : 'Please select a customer above to view unpaid invoices.'}
-                  </div>
-                ) : (
-                  <div className="border border-slate-800 rounded-xl overflow-hidden">
-                    <table className="w-full text-left text-xs text-slate-300">
-                      <thead className="bg-slate-800/80 text-slate-400 uppercase text-[10px] font-semibold">
-                        <tr>
-                          <th className="py-2 px-3">Invoice #</th>
-                          <th className="py-2 px-3">Date</th>
-                          <th className="py-2 px-3 text-right">Total</th>
-                          <th className="py-2 px-3 text-right">Balance Due</th>
-                          <th className="py-2 px-3 text-right w-40">Amount to Settle</th>
-                          <th className="py-2 px-2 text-center w-24">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800">
-                        {customerInvoices.map((inv, idx) => (
-                          <tr key={inv.invoiceId} className="hover:bg-slate-800/20">
-                            <td className="py-2 px-3 font-mono font-medium text-indigo-300">
-                              {inv.invoiceNumber}
-                            </td>
-                            <td className="py-2 px-3 text-slate-400">{inv.invoiceDate}</td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums">{formatMoney(inv.total, baseCurrency, { decimals: roundingPrecision })}</td>
-                            <td className="py-2 px-3 text-right font-mono font-semibold text-amber-400 tabular-nums">
-                              {formatMoney(inv.balanceDue, baseCurrency, { decimals: roundingPrecision })}
-                            </td>
-                            <td className="py-2 px-3 text-right">
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                max={parseFloat(inv.balanceDue)}
-                                value={inv.amountToAllocate}
-                                onChange={(e) => handleAllocateAmountChange(idx, e.target.value)}
-                                className="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 font-mono text-right focus:outline-none focus:border-emerald-500"
-                              />
-                            </td>
-                            <td className="py-2 px-2 text-center">
-                              <button
-                                type="button"
-                                onClick={() => allocateInFull(idx)}
-                                className="text-[10px] text-emerald-400 hover:text-emerald-300 px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800 cursor-pointer"
-                              >
-                                Pay Full
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>New Customer</span>
+                  </button>
+                </div>
+                {selectedCustomer &&
+                  (selectedCustomer.email || selectedCustomer.phone || selectedCustomer.taxId) && (
+                    <p className="text-[11px] text-slate-400 mt-1 truncate">
+                      {[
+                        selectedCustomer.code,
+                        selectedCustomer.taxId,
+                        selectedCustomer.email,
+                        selectedCustomer.phone,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  )}
               </div>
 
-              {/* Notes */}
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">Notes</label>
-                <textarea
-                  rows={2}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Optional internal remarks or receipt narration"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+              <div className="md:col-span-4">
+                <label htmlFor="receipt-amount-input" className="block text-xs font-medium text-slate-300 mb-1">
+                  Amount Received ({currencySymbol}) <span className="text-rose-400">*</span>
+                </label>
+                <input
+                  id="receipt-amount-input"
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  placeholder="0.00"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono font-semibold focus:outline-none focus:border-emerald-500"
                 />
               </div>
+            </div>
 
-              {/* Double-Entry Reminder */}
-              <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-800 text-xs text-emerald-200">
-                <div className="font-semibold flex items-center gap-1.5">
-                  <ShieldAlert className="w-4 h-4 text-emerald-400" /> Automatic General Journal Posting
+            {/* Invoice Allocations Section */}
+            <div className="space-y-3 pt-3 border-t border-slate-800">
+              <div className="flex items-center justify-between">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Outstanding Invoices to Settle
+                </h5>
+              </div>
+
+              {invoicesError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{invoicesError}</span>
+                  </div>
+                  {selectedCustomerId && (
+                    <button
+                      type="button"
+                      onClick={() => void fetchCustomerInvoices(selectedCustomerId)}
+                      className="px-2.5 py-1 bg-rose-900/70 hover:bg-rose-800 text-rose-100 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
-                <p className="text-[11px] text-slate-300 mt-1">
-                  Saving this receipt will immediately post an atomic balanced double-entry voucher:
-                  Debit Cash/Bank ({formatMoney(receiptAmountNum, baseCurrency, { decimals: roundingPrecision })}) &amp; Credit Accounts Receivable ({formatMoney(receiptAmountNum, baseCurrency, { decimals: roundingPrecision })}).
-                </p>
-              </div>
+              )}
 
-              {/* Actions */}
-              <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={closeCreateModal}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
-                >
-                  {isSubmitting ? 'Recording & Posting...' : 'Record Payment & Post'}
-                </button>
-              </div>
-            </form>
+              {isLoadingInvoices ? (
+                <div className="p-4 text-center text-xs text-slate-400">Loading customer invoices...</div>
+              ) : invoicesError ? null : customerInvoices.length === 0 ? (
+                <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 text-center text-xs text-slate-400">
+                  {selectedCustomerId
+                    ? 'No outstanding open invoices for this customer. Payment can still be recorded on account.'
+                    : 'Please select a customer above to view unpaid invoices.'}
+                </div>
+              ) : (
+                <div className="border border-slate-800 rounded-xl overflow-hidden">
+                  <table className="w-full text-left text-xs text-slate-300">
+                    <thead className="bg-slate-800/80 text-slate-400 uppercase text-[10px] font-semibold">
+                      <tr>
+                        <th className="py-2 px-3">Invoice #</th>
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-3 text-right">Total</th>
+                        <th className="py-2 px-3 text-right">Balance Due</th>
+                        <th className="py-2 px-3 text-right w-40">Amount to Settle</th>
+                        <th className="py-2 px-2 text-center w-24">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {customerInvoices.map((inv, idx) => (
+                        <tr key={inv.invoiceId} className="hover:bg-slate-800/20">
+                          <td className="py-2 px-3 font-mono font-medium text-indigo-300">
+                            {inv.invoiceNumber}
+                          </td>
+                          <td className="py-2 px-3 text-slate-400">{inv.invoiceDate}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">{formatMoney(inv.total, baseCurrency, { decimals: roundingPrecision })}</td>
+                          <td className="py-2 px-3 text-right font-mono font-semibold text-amber-400 tabular-nums">
+                            {formatMoney(inv.balanceDue, baseCurrency, { decimals: roundingPrecision })}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max={parseFloat(inv.balanceDue)}
+                              value={inv.amountToAllocate}
+                              onChange={(e) => handleAllocateAmountChange(idx, e.target.value)}
+                              className="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 font-mono text-right focus:outline-none focus:border-emerald-500"
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => allocateInFull(idx)}
+                              className="text-[10px] text-emerald-400 hover:text-emerald-300 px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800 cursor-pointer"
+                            >
+                              Pay Full
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        }
+        accountingPreview={receiptAccountingPreview}
+        narrationArea={
+          <div>
+            <label htmlFor="receipt-notes-input" className="block text-xs font-medium text-slate-300 mb-1">
+              Narration / Notes
+            </label>
+            <textarea
+              id="receipt-notes-input"
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Optional internal remarks or receipt narration"
+              className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+            />
           </div>
-        </div>
-      )}
+        }
+        submitLabel="Record Payment & Post"
+        submittingLabel="Recording & Posting..."
+        isSubmitting={isSubmitting}
+      />
 
-      {/* Reusable New Customer Modal (layered above Record Customer Receipt without form nesting) */}
+      {/* Reusable New Customer Modal (layered above New Receipt Voucher without form nesting) */}
       <InlineCustomerModal
         isOpen={isCreateModalOpen && isNewCustomerModalOpen}
         onClose={() => setIsNewCustomerModalOpen(false)}

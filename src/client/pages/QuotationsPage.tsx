@@ -35,6 +35,7 @@ import {
 import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
 import { CustomerSelectorWithCreate } from '../components/customers/CustomerSelectorWithCreate.tsx';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
+import { TallyVoucherEntryModal } from '../components/vouchers/TallyVoucherEntryModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -659,7 +660,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
       )}
 
       {/* Messages */}
-      {errorMessage && (
+      {!isCreateModalOpen && errorMessage && (
         <div className="bg-red-950/60 border border-red-800/60 rounded-xl p-3.5 text-xs text-red-200 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
@@ -912,314 +913,348 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
         </div>
       </div>
 
-      {/* 1. Create / Edit Quotation Modal */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-4xl shadow-2xl p-6 space-y-5 my-8">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                  <FileText className="w-5 h-5 text-indigo-400" />
-                  {editingQuotation
-                    ? `Edit Draft Quotation — ${editingQuotation.quotationNumber}`
-                    : 'Create Sales Quotation'}
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Accounting-neutral commercial estimate with exact decimal calculations
-                </p>
+      {/* 1. Create / Edit Quotation Modal (Shared Tally-Style Voucher Shell — Strictly Non-Accounting) */}
+      <TallyVoucherEntryModal
+        isOpen={isCreateModalOpen}
+        mode="QUOTATION"
+        title={
+          editingQuotation
+            ? `Edit Draft Quotation — ${editingQuotation.quotationNumber}`
+            : 'Create Sales Quotation'
+        }
+        subtitle="Accounting-neutral commercial estimate with exact decimal calculations"
+        voucherTypeLabel="Quotation"
+        voucherNumberDisplay={editingQuotation ? editingQuotation.quotationNumber : 'Auto-generated'}
+        statusBadge={editingQuotation ? 'Draft · Edit (Non-Accounting)' : 'Draft · Non-Accounting'}
+        closeAriaLabel={
+          editingQuotation
+            ? 'Close Edit Draft Quotation Modal'
+            : 'Close Create Sales Quotation Modal'
+        }
+        disableEscapeClose={Boolean(draftPreviewQuotation)}
+        onClose={() => {
+          setIsCreateModalOpen(false);
+          resetForm();
+        }}
+        onSubmit={handleSaveQuotation}
+        maxWidthClass="max-w-4xl"
+        feedbackRegion={
+          errorMessage ? (
+            <div
+              role="alert"
+              className="bg-red-950/60 border border-red-800/60 rounded-xl p-3 text-xs text-red-200 flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                <span>{errorMessage}</span>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setIsCreateModalOpen(false);
-                  resetForm();
-                }}
-                className="text-slate-400 hover:text-slate-200 cursor-pointer"
+                onClick={() => setErrorMessage(null)}
+                className="text-red-400 hover:text-red-200 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
-
-            <form onSubmit={handleSaveQuotation} className="space-y-4">
-              {/* Customer Selector with Inline + New Customer */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-                <div className="lg:col-span-2">
-                  <CustomerSelectorWithCreate
-                    customers={customers}
-                    selectedCustomerId={selectedCustomerId}
-                    onSelectCustomer={handleCustomerSelect}
-                    onCustomerCreated={handleCustomerCreated}
-                    currentUser={currentUser}
-                    companyProfile={companyProfile}
-                    label="Customer"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Document Title</label>
-                  <input
-                    type="text"
-                    value={documentTitle}
-                    onChange={(e) => setDocumentTitle(e.target.value)}
-                    placeholder="e.g. Quotation or Estimate"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {/* Customer Name, Tax ID & Dates */}
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Customer Name <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="Customer / Business Name"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Quote Date</label>
-                  <input
-                    type="date"
-                    required
-                    value={quotationDate}
-                    onChange={(e) => setQuotationDate(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Valid Until</label>
-                  <input
-                    type="date"
-                    required
-                    value={validUntilDate}
-                    onChange={(e) => setValidUntilDate(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">GSTIN / Tax ID</label>
-                  <input
-                    type="text"
-                    value={customerTaxId}
-                    onChange={(e) => setCustomerTaxId(e.target.value.toUpperCase())}
-                    placeholder="Optional tax ID"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 font-mono uppercase focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
-                  <input
-                    type="email"
-                    value={customerEmail}
-                    onChange={(e) => setCustomerEmail(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Phone</label>
-                  <input
-                    type="text"
-                    value={customerPhone}
-                    onChange={(e) => setCustomerPhone(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Billing Address</label>
-                  <input
-                    type="text"
-                    value={customerAddress}
-                    onChange={(e) => setCustomerAddress(e.target.value)}
-                    placeholder="Street, City, State, PIN"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {/* Line Items Table */}
-              <div className="border border-slate-800 rounded-xl overflow-hidden">
-                <div className="bg-slate-950/70 p-3 flex items-center justify-between border-b border-slate-800">
-                  <span className="text-xs font-semibold text-slate-200">Line Items</span>
-                  <button
-                    type="button"
-                    onClick={handleAddLine}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Add Item</span>
-                  </button>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
-                      <tr>
-                        <th className="py-2.5 px-3 w-8">#</th>
-                        <th className="py-2.5 px-3 w-1/3">Description</th>
-                        <th className="py-2.5 px-3 w-20 text-right">Qty</th>
-                        <th className="py-2.5 px-3 w-28 text-right">Unit Price ({currencySymbol})</th>
-                        <th className="py-2.5 px-3 w-24 text-right">Discount ({currencySymbol})</th>
-                        <th className="py-2.5 px-3 w-20 text-right">Tax (%)</th>
-                        <th className="py-2.5 px-3 w-10"></th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800 bg-slate-900/40">
-                      {draftLines.map((line, idx) => (
-                        <tr key={idx}>
-                          <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="text"
-                              required
-                              placeholder="Service or product description"
-                              value={line.itemDescription}
-                              onChange={(e) => handleLineChange(idx, 'itemDescription', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              min="0.0001"
-                              step="any"
-                              required
-                              value={line.quantity}
-                              onChange={(e) => handleLineChange(idx, 'quantity', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              required
-                              placeholder="0.00"
-                              value={line.unitPrice}
-                              onChange={(e) => handleLineChange(idx, 'unitPrice', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={line.discountAmount}
-                              onChange={(e) => handleLineChange(idx, 'discountAmount', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={line.taxRate}
-                              onChange={(e) => handleLineChange(idx, 'taxRate', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3 text-center">
-                            {draftLines.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveLine(idx)}
-                                className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Calculation summary bar */}
-                <div className="bg-slate-950 p-3 border-t border-slate-800 flex flex-wrap items-center justify-end gap-6 text-xs font-mono tabular-nums">
-                  <div>Subtotal: <span className="text-slate-200 font-bold">{formatMoney(totals.sub, baseCurrency, { decimals: roundingPrecision })}</span></div>
-                  <div>Discount: <span className="text-rose-400 font-bold">{formatMoney(-totals.disc, baseCurrency, { decimals: roundingPrecision })}</span></div>
-                  <div>Tax: <span className="text-slate-200 font-bold">{formatMoney(totals.tax, baseCurrency, { decimals: roundingPrecision })}</span></div>
-                  <div className="text-sm">Total: <span className="text-emerald-400 font-bold">{formatMoney(totals.grand, baseCurrency, { decimals: roundingPrecision })}</span></div>
-                </div>
-              </div>
-
-              {/* Notes & Terms */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Customer Notes</label>
-                  <textarea
-                    rows={2}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">Terms &amp; Conditions</label>
-                  <textarea
-                    rows={2}
-                    value={terms}
-                    onChange={(e) => setTerms(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={handlePreviewDraft}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Eye className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>Preview</span>
-                </button>
-
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsCreateModalOpen(false);
-                      resetForm();
-                    }}
-                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-md whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {isSubmitting
-                      ? 'Saving...'
-                      : editingQuotation
-                      ? 'Update Draft Quotation'
-                      : 'Save Draft Quotation'}
-                  </button>
-                </div>
-              </div>
-            </form>
+          ) : undefined
+        }
+        dateControl={
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">Quote Date</label>
+            <input
+              type="date"
+              required
+              value={quotationDate}
+              onChange={(e) => setQuotationDate(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+            />
           </div>
-        </div>
-      )}
+        }
+        accountHeader={
+          <div className="space-y-3">
+            {/* Customer Selector with Inline + New Customer */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              <div className="lg:col-span-2">
+                <CustomerSelectorWithCreate
+                  customers={customers}
+                  selectedCustomerId={selectedCustomerId}
+                  onSelectCustomer={handleCustomerSelect}
+                  onCustomerCreated={handleCustomerCreated}
+                  currentUser={currentUser}
+                  companyProfile={companyProfile}
+                  label="Customer"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Document Title</label>
+                <input
+                  type="text"
+                  value={documentTitle}
+                  onChange={(e) => setDocumentTitle(e.target.value)}
+                  placeholder="e.g. Quotation or Estimate"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            {/* Customer Name, Valid Until & Tax ID */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Customer Name <span className="text-red-400">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Customer / Business Name"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Valid Until</label>
+                <input
+                  type="date"
+                  required
+                  value={validUntilDate}
+                  onChange={(e) => setValidUntilDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">GSTIN / Tax ID</label>
+                <input
+                  type="text"
+                  value={customerTaxId}
+                  onChange={(e) => setCustomerTaxId(e.target.value.toUpperCase())}
+                  placeholder="Optional tax ID"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 font-mono uppercase focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                <input
+                  type="email"
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Phone</label>
+                <input
+                  type="text"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Billing Address</label>
+                <input
+                  type="text"
+                  value={customerAddress}
+                  onChange={(e) => setCustomerAddress(e.target.value)}
+                  placeholder="Street, City, State, PIN"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+          </div>
+        }
+        particularsHeading="Line Items"
+        particularsMeta={
+          <button
+            type="button"
+            onClick={handleAddLine}
+            className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Add Item</span>
+          </button>
+        }
+        particularsBody={
+          <div className="border border-slate-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3 w-8">#</th>
+                    <th className="py-2.5 px-3 w-1/3">Description</th>
+                    <th className="py-2.5 px-3 w-20 text-right">Qty</th>
+                    <th className="py-2.5 px-3 w-28 text-right">Unit Price ({currencySymbol})</th>
+                    <th className="py-2.5 px-3 w-24 text-right">Discount ({currencySymbol})</th>
+                    <th className="py-2.5 px-3 w-20 text-right">Tax (%)</th>
+                    <th className="py-2.5 px-3 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800 bg-slate-900/40">
+                  {draftLines.map((line, idx) => (
+                    <tr key={idx}>
+                      <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="text"
+                          required
+                          placeholder="Service or product description"
+                          value={line.itemDescription}
+                          onChange={(e) => handleLineChange(idx, 'itemDescription', e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                        />
+                      </td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="number"
+                          min="0.0001"
+                          step="any"
+                          required
+                          value={line.quantity}
+                          onChange={(e) => handleLineChange(idx, 'quantity', e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          required
+                          placeholder="0.00"
+                          value={line.unitPrice}
+                          onChange={(e) => handleLineChange(idx, 'unitPrice', e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={line.discountAmount}
+                          onChange={(e) => handleLineChange(idx, 'discountAmount', e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </td>
+                      <td className="py-2 px-3">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={line.taxRate}
+                          onChange={(e) => handleLineChange(idx, 'taxRate', e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </td>
+                      <td className="py-2 px-3 text-center">
+                        {draftLines.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveLine(idx)}
+                            className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        }
+        summaryPanel={
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+            <div className="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200">
+                Commercial Quotation Summary
+              </span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-300 bg-sky-950/70 border border-sky-800/60 px-2 py-0.5 rounded">
+                Non-Accounting Document
+              </span>
+            </div>
+            <div className="p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-6 text-xs font-mono tabular-nums">
+                <div>
+                  Subtotal:{' '}
+                  <span className="text-slate-200 font-bold">
+                    {formatMoney(totals.sub, baseCurrency, { decimals: roundingPrecision })}
+                  </span>
+                </div>
+                <div>
+                  Discount:{' '}
+                  <span className="text-rose-400 font-bold">
+                    {formatMoney(-totals.disc, baseCurrency, { decimals: roundingPrecision })}
+                  </span>
+                </div>
+                <div>
+                  Tax:{' '}
+                  <span className="text-slate-200 font-bold">
+                    {formatMoney(totals.tax, baseCurrency, { decimals: roundingPrecision })}
+                  </span>
+                </div>
+                <div className="text-sm">
+                  Total:{' '}
+                  <span className="text-emerald-400 font-bold">
+                    {formatMoney(totals.grand, baseCurrency, { decimals: roundingPrecision })}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-start gap-1.5 text-[11px] text-slate-400 pt-2 border-t border-slate-800/60">
+                <ShieldAlert className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Accounting-neutral commercial estimate. Saving or updating this quotation creates zero journal entries and does not modify General Ledger balances.
+                </span>
+              </div>
+            </div>
+          </div>
+        }
+        narrationArea={
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">Customer Notes</label>
+              <textarea
+                rows={2}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">Terms &amp; Conditions</label>
+              <textarea
+                rows={2}
+                value={terms}
+                onChange={(e) => setTerms(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+        }
+        footerLeftActions={
+          <button
+            type="button"
+            onClick={handlePreviewDraft}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-xl text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Preview</span>
+          </button>
+        }
+        submitLabel={editingQuotation ? 'Update Draft Quotation' : 'Save Draft Quotation'}
+        submittingLabel="Saving..."
+        isSubmitting={isSubmitting}
+        submitButtonClassName="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-md whitespace-nowrap shrink-0 cursor-pointer"
+      />
 
       {/* 2. Printable Quotation Modal (Saved Quotation) */}
       {viewingQuotation && (

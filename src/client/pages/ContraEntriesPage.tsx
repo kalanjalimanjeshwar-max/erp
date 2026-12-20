@@ -37,6 +37,10 @@ import {
   previewStore,
   PREVIEW_ACCOUNT_LEDGERS,
 } from '../services/previewStore.ts';
+import {
+  TallyVoucherEntryModal,
+  TallyVoucherAccountingPreview,
+} from '../components/vouchers/TallyVoucherEntryModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -566,7 +570,7 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
       </div>
 
       {/* Notifications */}
-      {errorMessage && (
+      {!isCreateModalOpen && errorMessage && (
         <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
@@ -847,122 +851,287 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
       </div>
 
       {/* ======================================================== */}
-      {/* CREATE CONTRA ENTRY MODAL */}
+      {/* CREATE CONTRA ENTRY MODAL (Shared Tally-Style Voucher Shell) */}
       {/* ======================================================== */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden my-8">
-            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-indigo-600/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
-                  <ArrowLeftRight className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-100">Record Internal Contra Transfer</h3>
-                  <p className="text-[11px] text-slate-400">
-                    Debit destination account &amp; credit source account for identical amounts (CV-YYYY-XXXX).
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={handleCloseCreateModal}
-                className="text-slate-400 hover:text-slate-200 cursor-pointer p-1"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {(() => {
+        const parsedTransferAmount = parseFloat(amount);
+        const safeTransferAmount =
+          Number.isFinite(parsedTransferAmount) && parsedTransferAmount > 0
+            ? parsedTransferAmount
+            : 0;
+        const formattedTransferAmount = formatMoney(safeTransferAmount, currencyCode, {
+          decimals: roundingPrecision,
+        });
+        const isSameAccountSelected = Boolean(
+          sourceLedgerId && destinationLedgerId && sourceLedgerId === destinationLedgerId
+        );
+        const contraTypeLabel =
+          contraType === 'CASH_TO_BANK'
+            ? 'Cash to Bank'
+            : contraType === 'BANK_TO_CASH'
+            ? 'Bank to Cash'
+            : contraType === 'BANK_TO_BANK'
+            ? 'Bank to Bank'
+            : 'Cash to Cash';
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSubmitContra(false);
-              }}
-              className="p-5 space-y-5"
-            >
-              {/* Transfer Type Preset Selector */}
+        const contraAccountingPreview: TallyVoucherAccountingPreview = {
+          heading: 'Live Double-Entry Preview (Contra Transfer)',
+          postingNote: canApproveAccounting
+            ? 'Save as Draft or Post Immediately (CV-YYYY-XXXX)'
+            : 'Saves as DRAFT pending ACCOUNTING:APPROVE posting',
+          lines: [
+            {
+              id: 'contra-dr-dest',
+              side: 'DR',
+              accountLabel: selectedDest
+                ? `${selectedDest.code ? `[${selectedDest.code}] ` : ''}${selectedDest.name}`
+                : 'Select destination Cash/Bank ledger',
+              detail: 'Destination Account (Inflow — Funds In)',
+              formattedAmount: formattedTransferAmount,
+            },
+            {
+              id: 'contra-cr-source',
+              side: 'CR',
+              accountLabel: selectedSource
+                ? `${selectedSource.code ? `[${selectedSource.code}] ` : ''}${selectedSource.name}`
+                : 'Select source Cash/Bank ledger',
+              detail: 'Source Account (Outflow — Funds Out)',
+              formattedAmount: formattedTransferAmount,
+            },
+          ],
+          totalLabel: isSameAccountSelected
+            ? 'Invalid (Same Account Selected)'
+            : 'Total (Balanced Entry)',
+          totalDebitFormatted: formattedTransferAmount,
+          totalCreditFormatted: formattedTransferAmount,
+          metrics: [
+            { label: 'Modality', value: contraTypeLabel, tone: 'default' },
+            {
+              label: 'Validation',
+              value: isSameAccountSelected
+                ? 'Source & Destination Identical'
+                : selectedSource && selectedDest && safeTransferAmount > 0
+                ? 'Balanced Transfer'
+                : 'Select Accounts & Amount',
+              tone: isSameAccountSelected
+                ? 'warning'
+                : selectedSource && selectedDest && safeTransferAmount > 0
+                ? 'positive'
+                : 'default',
+            },
+          ],
+        };
+
+        const isContraActionDisabled =
+          eligibleLedgers.length < 2 ||
+          !sourceLedgerId ||
+          !destinationLedgerId ||
+          sourceLedgerId === destinationLedgerId;
+
+        return (
+          <TallyVoucherEntryModal
+            isOpen={isCreateModalOpen}
+            mode="CONTRA"
+            title="Record Internal Contra Transfer"
+            subtitle="Debit destination account & credit source account for identical amounts (CV-YYYY-XXXX)."
+            voucherTypeLabel="Contra Voucher"
+            voucherNumberDisplay="Auto-generated"
+            statusBadge={canApproveAccounting ? 'Draft or Post' : 'Draft Only'}
+            closeAriaLabel="Close Record Internal Contra Transfer Modal"
+            onClose={handleCloseCreateModal}
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSubmitContra(false);
+            }}
+            maxWidthClass="max-w-3xl"
+            feedbackRegion={
+              errorMessage || eligibleLedgers.length < 2 || isSameAccountSelected ? (
+                <div className="space-y-2">
+                  {errorMessage && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                        <span>{errorMessage}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setErrorMessage(null)}
+                        className="cursor-pointer text-rose-400 hover:text-rose-200"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                  {eligibleLedgers.length < 2 && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
+                      At least two eligible accounts are required for Contra transfers. Bank accounts must be active and linked to a ledger in Company Bank Accounts, and Cash ledgers must be active Cash asset accounts.
+                    </div>
+                  )}
+                  {isSameAccountSelected && (
+                    <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-medium">
+                      Error: Source and destination accounts cannot be identical.
+                    </div>
+                  )}
+                </div>
+              ) : undefined
+            }
+            dateControl={
               <div>
-                <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-                  Transfer Modality Preset
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Posting Date <span className="text-rose-400">*</span>
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleTransferTypeChange('CASH_TO_BANK')}
-                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                      contraType === 'CASH_TO_BANK'
-                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" /> Cash to Bank
-                    </div>
-                    <div className="text-[10px] opacity-75 mt-0.5">Cash Deposit</div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleTransferTypeChange('BANK_TO_CASH')}
-                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                      contraType === 'BANK_TO_CASH'
-                        ? 'bg-amber-600/20 border-amber-500 text-amber-300'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <ArrowDownLeft className="w-3.5 h-3.5 text-amber-400" /> Bank to Cash
-                    </div>
-                    <div className="text-[10px] opacity-75 mt-0.5">Withdrawal</div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleTransferTypeChange('BANK_TO_BANK')}
-                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                      contraType === 'BANK_TO_BANK'
-                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <Landmark className="w-3.5 h-3.5 text-indigo-400" /> Bank to Bank
-                    </div>
-                    <div className="text-[10px] opacity-75 mt-0.5">Account Transfer</div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleTransferTypeChange('CASH_TO_CASH')}
-                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                      contraType === 'CASH_TO_CASH'
-                        ? 'bg-violet-600/20 border-violet-500 text-violet-300'
-                        : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <Wallet className="w-3.5 h-3.5 text-violet-400" /> Cash to Cash
-                    </div>
-                    <div className="text-[10px] opacity-75 mt-0.5">Till Replenish</div>
-                  </button>
-                </div>
+                <input
+                  type="date"
+                  required
+                  value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
               </div>
+            }
+            accountHeader={
+              <div className="space-y-3">
+                {/* Transfer Type Preset Selector */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
+                    Transfer Modality Preset
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleTransferTypeChange('CASH_TO_BANK')}
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                        contraType === 'CASH_TO_BANK'
+                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" /> Cash to Bank
+                      </div>
+                      <div className="text-[10px] opacity-75 mt-0.5">Cash Deposit</div>
+                    </button>
 
-              {/* Date & Amount */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <button
+                      type="button"
+                      onClick={() => handleTransferTypeChange('BANK_TO_CASH')}
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                        contraType === 'BANK_TO_CASH'
+                          ? 'bg-amber-600/20 border-amber-500 text-amber-300'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        <ArrowDownLeft className="w-3.5 h-3.5 text-amber-400" /> Bank to Cash
+                      </div>
+                      <div className="text-[10px] opacity-75 mt-0.5">Withdrawal</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleTransferTypeChange('BANK_TO_BANK')}
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                        contraType === 'BANK_TO_BANK'
+                          ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        <Landmark className="w-3.5 h-3.5 text-indigo-400" /> Bank to Bank
+                      </div>
+                      <div className="text-[10px] opacity-75 mt-0.5">Account Transfer</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleTransferTypeChange('CASH_TO_CASH')}
+                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                        contraType === 'CASH_TO_CASH'
+                          ? 'bg-violet-600/20 border-violet-500 text-violet-300'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        <Wallet className="w-3.5 h-3.5 text-violet-400" /> Cash to Cash
+                      </div>
+                      <div className="text-[10px] opacity-75 mt-0.5">Till Replenish</div>
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Posting Date <span className="text-rose-400">*</span>
+                    Transaction Reference (Optional)
                   </label>
                   <input
-                    type="date"
-                    required
-                    value={entryDate}
-                    onChange={(e) => setEntryDate(e.target.value)}
+                    type="text"
+                    placeholder="e.g. Deposit Slip #1234, Cheque #8891, Wire Ref"
+                    value={reference}
+                    onChange={(e) => setReference(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
+              </div>
+            }
+            particularsHeading="Source & Destination Cash/Bank Accounts"
+            particularsBody={
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {/* Source Account (Credit) */}
+                  <div>
+                    <label className="block text-xs font-medium text-rose-400 mb-1 flex items-center justify-between">
+                      <span>Source Account (Credited — Funds Out) *</span>
+                      <span className="text-[10px] text-slate-500 font-mono">Cr</span>
+                    </label>
+                    <select
+                      required
+                      value={sourceLedgerId}
+                      onChange={(e) => setSourceLedgerId(e.target.value)}
+                      className="w-full bg-slate-950 border border-rose-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-rose-500"
+                    >
+                      <option value="">-- Select Source Cash/Bank Ledger --</option>
+                      {eligibleLedgers.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name} [{l.code || 'Ledger'}] ({l.category}
+                          {l.bankName ? ` • ${l.bankName}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Funds will be deducted from this eligible Cash or mapped Bank ledger.
+                    </p>
+                  </div>
 
-                <div>
+                  {/* Destination Account (Debit) */}
+                  <div>
+                    <label className="block text-xs font-medium text-emerald-400 mb-1 flex items-center justify-between">
+                      <span>Destination Account (Debited — Funds In) *</span>
+                      <span className="text-[10px] text-slate-500 font-mono">Dr</span>
+                    </label>
+                    <select
+                      required
+                      value={destinationLedgerId}
+                      onChange={(e) => setDestinationLedgerId(e.target.value)}
+                      className="w-full bg-slate-950 border border-emerald-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                    >
+                      <option value="">-- Select Destination Cash/Bank Ledger --</option>
+                      {eligibleLedgers.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name} [{l.code || 'Ledger'}] ({l.category}
+                          {l.bankName ? ` • ${l.bankName}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Funds will be deposited into this eligible Cash or mapped Bank ledger.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="max-w-sm">
                   <label className="block text-xs font-medium text-slate-300 mb-1">
                     Transfer Amount ({currencyCode}) <span className="text-rose-400">*</span>
                   </label>
@@ -983,174 +1152,44 @@ export const ContraEntriesPage: React.FC<ContraEntriesPageProps> = ({
                   </div>
                 </div>
               </div>
-
-              {/* Account Selection */}
-              {eligibleLedgers.length < 2 && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
-                  At least two eligible accounts are required for Contra transfers. Bank accounts must be active and linked to a ledger in Company Bank Accounts, and Cash ledgers must be active Cash asset accounts.
-                </div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Source Account (Credit) */}
-                <div>
-                  <label className="block text-xs font-medium text-rose-400 mb-1 flex items-center justify-between">
-                    <span>Source Account (Credited — Funds Out) *</span>
-                    <span className="text-[10px] text-slate-500 font-mono">Cr</span>
-                  </label>
-                  <select
-                    required
-                    value={sourceLedgerId}
-                    onChange={(e) => setSourceLedgerId(e.target.value)}
-                    className="w-full bg-slate-950 border border-rose-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-rose-500"
-                  >
-                    <option value="">-- Select Source Cash/Bank Ledger --</option>
-                    {eligibleLedgers.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.name} [{l.code || 'Ledger'}] ({l.category}
-                        {l.bankName ? ` • ${l.bankName}` : ''})
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-[10px] text-slate-500 mt-1">
-                    Funds will be deducted from this eligible Cash or mapped Bank ledger.
-                  </p>
-                </div>
-
-                {/* Destination Account (Debit) */}
-                <div>
-                  <label className="block text-xs font-medium text-emerald-400 mb-1 flex items-center justify-between">
-                    <span>Destination Account (Debited — Funds In) *</span>
-                    <span className="text-[10px] text-slate-500 font-mono">Dr</span>
-                  </label>
-                  <select
-                    required
-                    value={destinationLedgerId}
-                    onChange={(e) => setDestinationLedgerId(e.target.value)}
-                    className="w-full bg-slate-950 border border-emerald-500/40 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  >
-                    <option value="">-- Select Destination Cash/Bank Ledger --</option>
-                    {eligibleLedgers.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.name} [{l.code || 'Ledger'}] ({l.category}
-                        {l.bankName ? ` • ${l.bankName}` : ''})
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-[10px] text-slate-500 mt-1">
-                    Funds will be deposited into this eligible Cash or mapped Bank ledger.
-                  </p>
-                </div>
+            }
+            accountingPreview={contraAccountingPreview}
+            narrationArea={
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Narration / Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Transfer vault cash to main checking account"
+                  value={narration}
+                  onChange={(e) => setNarration(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
               </div>
-
-              {/* Dynamic Double-Entry Flow Visualizer */}
-              {selectedSource && selectedDest && (
-                <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Double-Entry Flow Verification
-                  </div>
-                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-                    <div className="flex-1 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300 w-full sm:w-auto">
-                      <div className="text-[10px] text-rose-400 uppercase font-semibold">Credit (Outflow)</div>
-                      <div className="font-bold truncate">{selectedSource.name}</div>
-                      <div className="text-[10px] font-mono text-slate-400">
-                        Amount: {formatMoney(amount || '0', currencyCode, { decimals: roundingPrecision })}
-                      </div>
-                    </div>
-
-                    <ArrowRight className="w-4 h-4 text-slate-500 shrink-0 hidden sm:block" />
-
-                    <div className="flex-1 p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 w-full sm:w-auto">
-                      <div className="text-[10px] text-emerald-400 uppercase font-semibold">Debit (Inflow)</div>
-                      <div className="font-bold truncate">{selectedDest.name}</div>
-                      <div className="text-[10px] font-mono text-slate-400">
-                        Amount: {formatMoney(amount || '0', currencyCode, { decimals: roundingPrecision })}
-                      </div>
-                    </div>
-                  </div>
-                  {sourceLedgerId === destinationLedgerId && (
-                    <div className="text-[11px] text-rose-400 font-medium">
-                      ⚠️ Error: Source and destination accounts cannot be identical.
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Reference & Narration */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Transaction Reference (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Deposit Slip #1234, Cheque #8891, Wire Ref"
-                    value={reference}
-                    onChange={(e) => setReference(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Narration / Notes (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Transfer vault cash to main checking account"
-                    value={narration}
-                    onChange={(e) => setNarration(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {/* Action Buttons */}
-              <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-2.5">
+            }
+            cancelDisabled={isSubmitting}
+            submitLabel="Save as Draft"
+            submittingLabel="Saving..."
+            isSubmitting={isSubmitting}
+            submitDisabled={isContraActionDisabled}
+            submitButtonClassName="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-700/50 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+            footerExtraActions={
+              canApproveAccounting ? (
                 <button
                   type="button"
-                  onClick={handleCloseCreateModal}
-                  disabled={isSubmitting}
-                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition cursor-pointer"
+                  onClick={() => handleSubmitContra(true)}
+                  disabled={isSubmitting || isContraActionDisabled}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer disabled:opacity-50"
                 >
-                  Cancel
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isSubmitting ? 'Posting...' : 'Post Immediately'}</span>
                 </button>
-
-                <button
-                  type="submit"
-                  disabled={
-                    isSubmitting ||
-                    eligibleLedgers.length < 2 ||
-                    !sourceLedgerId ||
-                    !destinationLedgerId ||
-                    sourceLedgerId === destinationLedgerId
-                  }
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-700/50 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-                >
-                  Save as Draft
-                </button>
-
-                {canApproveAccounting && (
-                  <button
-                    type="button"
-                    onClick={() => handleSubmitContra(true)}
-                    disabled={
-                      isSubmitting ||
-                      eligibleLedgers.length < 2 ||
-                      !sourceLedgerId ||
-                      !destinationLedgerId ||
-                      sourceLedgerId === destinationLedgerId
-                    }
-                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition cursor-pointer disabled:opacity-50"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{isSubmitting ? 'Posting...' : 'Post Immediately'}</span>
-                  </button>
-                )}
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+              ) : undefined
+            }
+          />
+        );
+      })()}
 
       {/* ======================================================== */}
       {/* VIEW VOUCHER MODAL */}

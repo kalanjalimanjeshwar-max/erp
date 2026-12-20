@@ -23,6 +23,11 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
+import {
+  TallyVoucherEntryModal,
+  TallyVoucherAccountingPreview,
+  TallyVoucherPreviewLine,
+} from '../components/vouchers/TallyVoucherEntryModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -338,6 +343,104 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       createsOrIncreasesDebit: parsedAmount > 0 && projectedSigned < -0.00005,
     };
   }, [isContinuousEmployeeLedger, selectedLedger, parsedAmount]);
+
+  const selectedAdvanceLedger = useMemo(() => {
+    if (!eligibleResponse || !advanceLedgerId) return null;
+    return eligibleResponse.advanceLedgers.find((al) => al.id === advanceLedgerId) || null;
+  }, [eligibleResponse, advanceLedgerId]);
+
+  const paymentAccountingPreview: TallyVoucherAccountingPreview = useMemo(() => {
+    const previewCurrency = selectedLedger?.currency || baseCurrency;
+    const formattedTotal = formatMoney(parsedAmount, previewCurrency);
+    const paidToLabel = selectedLedger
+      ? `${selectedLedger.code ? `[${selectedLedger.code}] ` : ''}${selectedLedger.name}`
+      : 'Paid To Ledger (select below)';
+    const advanceLabel = selectedAdvanceLedger
+      ? `${selectedAdvanceLedger.code ? `[${selectedAdvanceLedger.code}] ` : ''}${selectedAdvanceLedger.name}`
+      : 'Advance / On Account Asset Ledger (select below)';
+    const bankCreditLabel = selectedBankAccount?.ledgerId
+      ? `${selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}${selectedBankAccount.ledgerName}`
+      : selectedBankAccount
+      ? `${selectedBankAccount.bankName} — Unmapped GL`
+      : 'Payment From Bank GL (select bank account)';
+
+    const lines: TallyVoucherPreviewLine[] = [];
+
+    if (excessBreakdown.isExcess) {
+      if (excessBreakdown.settlement > 0) {
+        lines.push({
+          id: 'pv-debit-settlement',
+          side: 'DR',
+          accountLabel: paidToLabel,
+          detail: 'Payable Settlement',
+          formattedAmount: formatMoney(excessBreakdown.settlement, previewCurrency),
+        });
+      }
+      lines.push({
+        id: 'pv-debit-advance',
+        side: 'DR',
+        accountLabel: advanceLabel,
+        detail: 'Excess as Advance / On Account',
+        formattedAmount: formatMoney(excessBreakdown.excess, previewCurrency),
+        tone: 'advance',
+      });
+    } else {
+      lines.push({
+        id: 'pv-debit-primary',
+        side: 'DR',
+        accountLabel: paidToLabel,
+        detail: isContinuousEmployeeLedger
+          ? 'Direct Debit to Employee Main Ledger (Single Account)'
+          : PAYMENT_VOUCHER_CATEGORY_LABELS[category],
+        formattedAmount: formattedTotal,
+      });
+    }
+
+    lines.push({
+      id: 'pv-credit-bank',
+      side: 'CR',
+      accountLabel: bankCreditLabel,
+      detail: selectedBankAccount
+        ? `${selectedBankAccount.bankName} (${selectedBankAccount.accountNumber})`
+        : 'Mapped Bank / Cash Credit GL',
+      formattedAmount: formattedTotal,
+      tone: 'credit',
+    });
+
+    return {
+      heading: 'Live Double-Entry Preview (Informational)',
+      postingNote: 'Draft only — posts upon Four-Eyes Approval & Posting',
+      lines,
+      totalDebitFormatted: formattedTotal,
+      totalCreditFormatted: formattedTotal,
+      metrics: excessBreakdown.isExcess
+        ? [
+            {
+              label: 'Payable Settlement (Dr)',
+              value: formatMoney(excessBreakdown.settlement, previewCurrency),
+              tone: 'positive',
+            },
+            {
+              label: 'Advance / On Account (Dr)',
+              value: formatMoney(excessBreakdown.excess, previewCurrency),
+              tone: 'warning',
+            },
+          ]
+        : undefined,
+      disclaimer:
+        'Informational preview only. Saving creates or updates a Draft Payment Voucher; authoritative Journal Lines are posted by the backend upon Four-Eyes Approval & Posting.',
+    };
+  }, [
+    selectedLedger,
+    selectedAdvanceLedger,
+    selectedBankAccount,
+    baseCurrency,
+    formatMoney,
+    parsedAmount,
+    excessBreakdown,
+    isContinuousEmployeeLedger,
+    category,
+  ]);
 
   const isSelectedBankUnmapped = Boolean(selectedBankAccount && !selectedBankAccount.ledgerId);
   const isEditingInactiveBank = Boolean(
@@ -1090,536 +1193,524 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
         </div>
       </div>
 
-      {/* Create / Edit Payment Voucher Modal */}
-      {isFormOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl w-full max-w-2xl p-6 my-8">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-800">
-              <div>
-                <h2 className="text-base font-bold text-slate-100">
-                  {editingVoucher
-                    ? `Edit Draft Payment Voucher (${editingVoucher.voucherNumber})`
-                    : 'New General Payment Voucher'}
-                </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Select payment category first to filter eligible existing active ledgers. Strictly one Paid To Ledger per voucher.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsFormOpen(false)}
-                className="text-slate-400 hover:text-slate-200 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+      {/* Create / Edit Payment Voucher Modal (Shared Tally-Style Voucher Shell) */}
+      <TallyVoucherEntryModal
+        isOpen={isFormOpen}
+        mode="PAYMENT"
+        title={
+          editingVoucher
+            ? `Edit Draft Payment Voucher (${editingVoucher.voucherNumber})`
+            : 'New General Payment Voucher'
+        }
+        subtitle="Select payment category first to filter eligible existing active ledgers. Strictly one Paid To Ledger per voucher."
+        voucherTypeLabel="Payment Voucher"
+        voucherNumberDisplay={editingVoucher ? editingVoucher.voucherNumber : 'Auto-generated'}
+        statusBadge={editingVoucher ? 'Draft · Edit' : 'Draft · Maker-Checker'}
+        closeAriaLabel={
+          editingVoucher
+            ? 'Close Edit Draft Payment Voucher Modal'
+            : 'Close New General Payment Voucher Modal'
+        }
+        onClose={() => setIsFormOpen(false)}
+        onSubmit={handleFormSubmit}
+        dateControl={
+          <div>
+            <label
+              htmlFor="pv-date"
+              className="block text-xs font-medium text-slate-300 mb-1"
+            >
+              Voucher Date <span className="text-red-400">*</span>
+            </label>
+            <input
+              id="pv-date"
+              type="date"
+              required
+              value={voucherDate}
+              onChange={(e) => setVoucherDate(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        }
+        feedbackRegion={
+          formError ? (
+            <div
+              role="alert"
+              className="bg-red-950/70 border border-red-800/70 rounded-lg p-3 text-xs text-red-200 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <span>{formError}</span>
             </div>
-
-            <form onSubmit={handleFormSubmit} className="space-y-4 mt-4">
-              {formError && (
-                <div
-                  role="alert"
-                  className="bg-red-950/70 border border-red-800/70 rounded-lg p-3 text-xs text-red-200 flex items-start gap-2"
-                >
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <span>{formError}</span>
-                </div>
-              )}
-
-              {/* Row 1: Category & Voucher Date */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="md:col-span-2">
-                  <label
-                    htmlFor="pv-category"
-                    className="block text-xs font-medium text-slate-300 mb-1"
-                  >
-                    1. Payment Category <span className="text-red-400">*</span>
-                  </label>
-                  <select
-                    id="pv-category"
-                    required
-                    value={category}
-                    onChange={(e) =>
-                      handleCategoryChange(e.target.value as PaymentVoucherCategory)
-                    }
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                  >
-                    {PAYMENT_VOUCHER_CATEGORIES.map((c) => (
-                      <option key={c.value} value={c.value}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </select>
-                  {activeCategoryMeta && (
-                    <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
-                      <Info className="w-3 h-3 text-emerald-400 shrink-0" />
-                      <span>{activeCategoryMeta.accountingHint}</span>
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="pv-date"
-                    className="block text-xs font-medium text-slate-300 mb-1"
-                  >
-                    Voucher Date <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    id="pv-date"
-                    type="date"
-                    required
-                    value={voucherDate}
-                    onChange={(e) => setVoucherDate(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-
-              {/* Row 2: Paid To Ledger (Filtered by Category) */}
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label
-                    htmlFor="pv-paid-to-ledger"
-                    className="block text-xs font-medium text-slate-300"
-                  >
-                    2. Paid To Ledger (Single 1:1 Account) <span className="text-red-400">*</span>
-                  </label>
-                  {isLoadingEligible && (
-                    <span className="text-[11px] text-emerald-400">Loading eligible ledgers...</span>
-                  )}
-                </div>
-                <select
-                  id="pv-paid-to-ledger"
-                  required
-                  value={paidToLedgerId}
-                  onChange={(e) => {
-                    setPaidToLedgerId(e.target.value);
-                    setAdvanceLedgerId('');
-                  }}
-                  disabled={isLoadingEligible}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                >
-                  <option value="">
-                    {eligibleResponse && eligibleResponse.ledgers.length === 0
-                      ? 'No eligible active ledgers classified for this category'
-                      : 'Select an eligible active ledger...'}
-                  </option>
-                  {(eligibleResponse?.ledgers || []).map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.code ? `[${l.code}] ` : ''}
-                      {l.name} ({l.groupName})
-                      {l.allowsContinuousDebit
-                        ? ` — Balance: ${formatSignedBalance(
-                            l.netPayableBalance ?? l.outstandingBalance,
-                            l.currentBalanceType,
-                            l.currency
-                          )}`
-                        : l.supportsOutstandingBalance
-                        ? ` — Outstanding: ${formatMoney(l.outstandingBalance, l.currency)}`
-                        : ' — Direct / N/A'}
+          ) : undefined
+        }
+        accountHeader={
+          <div className="space-y-3">
+            <div>
+              <label
+                htmlFor="pv-bank-account"
+                className="block text-xs font-medium text-slate-300 mb-1"
+              >
+                3. Payment From Bank / Cash Account <span className="text-red-400">*</span>
+              </label>
+              <select
+                id="pv-bank-account"
+                required
+                value={bankAccountId}
+                onChange={(e) => setBankAccountId(e.target.value)}
+                className={`w-full bg-slate-950 border rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none ${
+                  isSelectedBankUnmapped || isEditingInactiveBank
+                    ? 'border-red-500 focus:border-red-400'
+                    : 'border-slate-800 focus:border-emerald-500'
+                }`}
+              >
+                <option value="">Select company bank / cash account...</option>
+                {editingVoucher &&
+                  !bankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId) && (
+                    <option
+                      key={editingVoucher.bankAccountId}
+                      value={editingVoucher.bankAccountId}
+                    >
+                      {editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)
                     </option>
-                  ))}
-                </select>
-
-                {!isLoadingEligible &&
-                  eligibleResponse &&
-                  eligibleResponse.ledgers.length === 0 && (
-                    <div className="mt-2 p-2.5 bg-amber-950/40 border border-amber-800/50 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2">
-                      <span>
-                        No existing active ledgers are classified for{' '}
-                        <strong>{PAYMENT_VOUCHER_CATEGORY_LABELS[category]}</strong>. Classify an existing ledger in Chart of Accounts.
-                      </span>
-                      {onNavigateToCoa && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsFormOpen(false);
-                            onNavigateToCoa();
-                          }}
-                          className="px-2 py-1 bg-amber-900/60 hover:bg-amber-800/70 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
-                        >
-                          Open COA
-                        </button>
-                      )}
-                    </div>
                   )}
+                {bankAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.bankName} ({acc.accountNumber}) —{' '}
+                    {acc.ledgerId
+                      ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
+                      : 'UNMAPPED GL (Blocked)'}
+                  </option>
+                ))}
+              </select>
 
-                {/* Outstanding / Continuous Employee Balance Readout */}
-                {selectedLedger && (
-                  <div
-                    data-testid="pv-outstanding-panel"
-                    className="mt-2 p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-1.5 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        {isContinuousEmployeeLedger && continuousEmployeePreview ? (
-                          <>
-                            <span className="text-slate-400">Employee Main Ledger Balance: </span>
-                            <strong
-                              className={`font-mono ${
-                                continuousEmployeePreview.currentType === 'DEBIT'
-                                  ? 'text-amber-300'
-                                  : continuousEmployeePreview.currentType === 'CREDIT'
-                                  ? 'text-emerald-300'
-                                  : 'text-slate-300'
-                              }`}
-                            >
-                              {formatSignedBalance(
-                                continuousEmployeePreview.currentSigned,
-                                continuousEmployeePreview.currentType,
-                                selectedLedger.currency
-                              )}
-                            </strong>
-                          </>
-                        ) : (
-                          <>
-                            <span className="text-slate-400">Available Payable Balance: </span>
-                            {selectedLedger.supportsOutstandingBalance ? (
-                              <strong className="font-mono text-emerald-300">
-                                {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
-                              </strong>
-                            ) : (
-                              <strong className="text-slate-300">Not Applicable</strong>
-                            )}
-                          </>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Root Type: <span className="font-mono text-slate-200">{selectedLedger.rootType}</span>
-                      </div>
-                    </div>
-
-                    {isContinuousEmployeeLedger && (
-                      <div className="text-[11px] text-sky-300/90">
-                        Continuous Employee Main Ledger: full salary payment directly debits this ledger (mid-month or excess payments carry forward as a DEBIT balance to reduce next month&apos;s payable salary).
-                      </div>
-                    )}
-
-                    {selectedLedger.reservedExpenseClaimAmount &&
-                      Number(selectedLedger.reservedExpenseClaimAmount) > 0 && (
-                        <div
-                          data-testid="pv-reserved-claim-notice"
-                          className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/40 rounded px-2.5 py-1.5"
-                        >
-                          Reserved for Open Expense Claims:{' '}
-                          <strong className="font-mono">
-                            {formatMoney(
-                              selectedLedger.reservedExpenseClaimAmount,
-                              selectedLedger.currency
-                            )}
-                          </strong>{' '}
-                          {category === 'SALARY_EMPLOYEE'
-                            ? '(legacy Accounts Approved claims must be settled via Expense Claims → Record Payment).'
-                            : '(settle approved claims via Expense Claims → Record Payment; excess above available payable requires an Advance / On Account ledger).'}
-                        </div>
-                      )}
-                  </div>
-                )}
-              </div>
-
-              {/* Row 3: Amount & Payment Mode */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="pv-amount"
-                    className="block text-xs font-medium text-slate-300 mb-1"
-                  >
-                    Payment Amount <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    id="pv-amount"
-                    type="number"
-                    step="0.0001"
-                    min="0.0001"
-                    required
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="pv-method"
-                    className="block text-xs font-medium text-slate-300 mb-1"
-                  >
-                    Payment Mode <span className="text-red-400">*</span>
-                  </label>
-                  <select
-                    id="pv-method"
-                    required
-                    value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                  >
-                    {PAYMENT_METHODS.map((m) => (
-                      <option key={m.value} value={m.value}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Continuous Employee Main Ledger Settlement Preview (SALARY_EMPLOYEE individual ledger) */}
-              {isContinuousEmployeeLedger && continuousEmployeePreview && parsedAmount > 0 && (
-                <div
-                  data-testid="pv-continuous-settlement-panel"
-                  className="p-3.5 bg-sky-950/35 border border-sky-700/50 rounded-xl space-y-2"
-                >
-                  <div className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
-                    <Info className="w-4 h-4 text-sky-400 shrink-0" />
-                    Direct Settlement on Employee Main Ledger (Single Account)
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                    <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
-                      <div className="text-slate-400">Direct Debit to Employee Ledger</div>
-                      <div className="text-emerald-300 font-semibold">
-                        {formatMoney(parsedAmount, selectedLedger?.currency)}
-                      </div>
-                    </div>
-                    <div className="bg-slate-950/70 rounded p-2 border border-sky-800/50">
-                      <div className="text-slate-400">Projected Post-Payment Balance</div>
-                      <div
-                        className={`font-semibold ${
-                          continuousEmployeePreview.projectedType === 'DEBIT'
-                            ? 'text-amber-300'
-                            : 'text-emerald-300'
-                        }`}
-                      >
-                        {formatSignedBalance(
-                          continuousEmployeePreview.projectedSigned,
-                          continuousEmployeePreview.projectedType,
-                          selectedLedger?.currency
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  {continuousEmployeePreview.createsOrIncreasesDebit && (
-                    <p className="text-[11px] text-amber-200/90">
-                      Payment exceeds current CR balance. The net DEBIT balance will carry forward on the Employee Main Ledger and reduce next month&apos;s payable salary — no separate Employee Advance ledger is required.
-                    </p>
-                  )}
-                </div>
+              {selectedBankAccount && selectedBankAccount.ledgerId && (
+                <p className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
+                  <Landmark className="w-3.5 h-3.5 shrink-0" />
+                  Mapped Credit GL:{' '}
+                  {selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}
+                  {selectedBankAccount.ledgerName}
+                </p>
               )}
 
-              {/* Pooled Payroll Payable Overpayment Block */}
-              {pooledSalaryOverpay && (
+              {isEditingInactiveBank && (
                 <div
-                  data-testid="pv-pooled-salary-warning"
+                  data-testid="pv-inactive-bank-warning"
                   role="alert"
-                  className="p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-200 flex items-start gap-2"
+                  className="mt-2 p-2.5 bg-red-950/60 border border-red-800/70 rounded-lg text-[11px] text-red-200 flex items-start gap-2"
                 >
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                   <span>
-                    Continuous DEBIT is not permitted on the pooled company-level Payroll Payable control ledger (available:{' '}
-                    <strong className="font-mono">
-                      {formatMoney(pooledSalaryOverpay.outstanding, selectedLedger?.currency)}
-                    </strong>
-                    ). Select an individual Employee Main Ledger for mid-month or excess salary payments.
+                    The bank account saved on this draft (
+                    <strong>{editingVoucher?.bankAccountName}</strong>) is inactive and no longer
+                    available for payments. Select an active mapped bank/cash account above before
+                    saving.
                   </span>
                 </div>
               )}
 
-              {/* Excess Payment Split Notice & Advance Ledger Selector (Non-Salary Payable Ledgers) */}
-              {excessBreakdown.isExcess && (
-                <div
-                  data-testid="pv-excess-panel"
-                  className="p-3.5 bg-amber-950/40 border border-amber-700/60 rounded-xl space-y-2.5"
-                >
-                  <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
-                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-                    Excess Payment Detected — Advance / On Account Split Required
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                    <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
-                      <div className="text-slate-400">Payable Settlement (Dr)</div>
-                      <div className="text-emerald-300 font-semibold">
-                        {formatMoney(excessBreakdown.settlement)}
-                      </div>
-                    </div>
-                    <div className="bg-slate-950/70 rounded p-2 border border-amber-800/50">
-                      <div className="text-slate-400">Excess as Advance / On Account (Dr)</div>
-                      <div className="text-amber-300 font-semibold">
-                        {formatMoney(excessBreakdown.excess)}
-                      </div>
-                    </div>
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="pv-advance-ledger"
-                      className="block text-xs font-medium text-amber-200 mb-1"
+              {isSelectedBankUnmapped && (
+                <div className="mt-2 p-2.5 bg-red-950/60 border border-red-800/70 rounded-lg text-[11px] text-red-200 flex items-center justify-between gap-2">
+                  <span>
+                    This bank account is not mapped to an active General Ledger account. Payments are blocked until mapped.
+                  </span>
+                  {onNavigateToCompanySettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsFormOpen(false);
+                        onNavigateToCompanySettings();
+                      }}
+                      className="px-2 py-1 bg-red-900/70 hover:bg-red-800 rounded text-red-100 font-semibold shrink-0 cursor-pointer"
                     >
-                      Advance / On Account Asset Ledger <span className="text-red-400">*</span>
-                    </label>
-                    <select
-                      id="pv-advance-ledger"
-                      required
-                      value={advanceLedgerId}
-                      onChange={(e) => setAdvanceLedgerId(e.target.value)}
-                      className="w-full bg-slate-950 border border-amber-700/70 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
-                    >
-                      <option value="">Select Advance / On Account Asset ledger...</option>
-                      {(eligibleResponse?.advanceLedgers || []).map((al) => (
-                        <option key={al.id} value={al.id}>
-                          {al.code ? `[${al.code}] ` : ''}
-                          {al.name} ({al.groupName})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                      Map Bank GL
+                    </button>
+                  )}
                 </div>
               )}
+            </div>
 
-              {/* Row 4: Payment From Bank/Cash Account */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 <label
-                  htmlFor="pv-bank-account"
+                  htmlFor="pv-method"
                   className="block text-xs font-medium text-slate-300 mb-1"
                 >
-                  3. Payment From Bank / Cash Account <span className="text-red-400">*</span>
+                  Payment Mode <span className="text-red-400">*</span>
                 </label>
                 <select
-                  id="pv-bank-account"
+                  id="pv-method"
                   required
-                  value={bankAccountId}
-                  onChange={(e) => setBankAccountId(e.target.value)}
-                  className={`w-full bg-slate-950 border rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none ${
-                    isSelectedBankUnmapped || isEditingInactiveBank
-                      ? 'border-red-500 focus:border-red-400'
-                      : 'border-slate-800 focus:border-emerald-500'
-                  }`}
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                 >
-                  <option value="">Select company bank / cash account...</option>
-                  {editingVoucher &&
-                    !bankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId) && (
-                      <option
-                        key={editingVoucher.bankAccountId}
-                        value={editingVoucher.bankAccountId}
-                      >
-                        {editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)
-                      </option>
-                    )}
-                  {bankAccounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.bankName} ({acc.accountNumber}) —{' '}
-                      {acc.ledgerId
-                        ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
-                        : 'UNMAPPED GL (Blocked)'}
+                  {PAYMENT_METHODS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
                     </option>
                   ))}
                 </select>
+              </div>
 
-                {selectedBankAccount && selectedBankAccount.ledgerId && (
-                  <p className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
-                    <Landmark className="w-3.5 h-3.5 shrink-0" />
-                    Mapped Credit GL:{' '}
-                    {selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}
-                    {selectedBankAccount.ledgerName}
+              <div>
+                <label
+                  htmlFor="pv-reference"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Transaction / Reference #
+                </label>
+                <input
+                  id="pv-reference"
+                  type="text"
+                  maxLength={128}
+                  value={referenceNumber}
+                  onChange={(e) => setReferenceNumber(e.target.value)}
+                  placeholder="UTR / Cheque / Ref #"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+          </div>
+        }
+        particularsHeading="Particulars — Category, Paid To Ledger & Amount"
+        particularsMeta={
+          <span className="font-mono text-slate-300">
+            1:1 Paid To Account
+          </span>
+        }
+        particularsBody={
+          <>
+            {/* Row 1: Category & Payment Amount */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="md:col-span-2">
+                <label
+                  htmlFor="pv-category"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  1. Payment Category <span className="text-red-400">*</span>
+                </label>
+                <select
+                  id="pv-category"
+                  required
+                  value={category}
+                  onChange={(e) =>
+                    handleCategoryChange(e.target.value as PaymentVoucherCategory)
+                  }
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                >
+                  {PAYMENT_VOUCHER_CATEGORIES.map((c) => (
+                    <option key={c.value} value={c.value}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                {activeCategoryMeta && (
+                  <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
+                    <Info className="w-3 h-3 text-emerald-400 shrink-0" />
+                    <span>{activeCategoryMeta.accountingHint}</span>
                   </p>
                 )}
+              </div>
 
-                {isEditingInactiveBank && (
-                  <div
-                    data-testid="pv-inactive-bank-warning"
-                    role="alert"
-                    className="mt-2 p-2.5 bg-red-950/60 border border-red-800/70 rounded-lg text-[11px] text-red-200 flex items-start gap-2"
-                  >
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                    <span>
-                      The bank account saved on this draft (
-                      <strong>{editingVoucher?.bankAccountName}</strong>) is inactive and no longer
-                      available for payments. Select an active mapped bank/cash account above before
-                      saving.
-                    </span>
-                  </div>
+              <div>
+                <label
+                  htmlFor="pv-amount"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Payment Amount <span className="text-red-400">*</span>
+                </label>
+                <input
+                  id="pv-amount"
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  required
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono font-semibold focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+
+            {/* Row 2: Paid To Ledger (Filtered by Category) */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label
+                  htmlFor="pv-paid-to-ledger"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  2. Paid To Ledger (Single 1:1 Account) <span className="text-red-400">*</span>
+                </label>
+                {isLoadingEligible && (
+                  <span className="text-[11px] text-emerald-400">Loading eligible ledgers...</span>
                 )}
+              </div>
+              <select
+                id="pv-paid-to-ledger"
+                required
+                value={paidToLedgerId}
+                onChange={(e) => {
+                  setPaidToLedgerId(e.target.value);
+                  setAdvanceLedgerId('');
+                }}
+                disabled={isLoadingEligible}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">
+                  {eligibleResponse && eligibleResponse.ledgers.length === 0
+                    ? 'No eligible active ledgers classified for this category'
+                    : 'Select an eligible active ledger...'}
+                </option>
+                {(eligibleResponse?.ledgers || []).map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.code ? `[${l.code}] ` : ''}
+                    {l.name} ({l.groupName})
+                    {l.allowsContinuousDebit
+                      ? ` — Balance: ${formatSignedBalance(
+                          l.netPayableBalance ?? l.outstandingBalance,
+                          l.currentBalanceType,
+                          l.currency
+                        )}`
+                      : l.supportsOutstandingBalance
+                      ? ` — Outstanding: ${formatMoney(l.outstandingBalance, l.currency)}`
+                      : ' — Direct / N/A'}
+                  </option>
+                ))}
+              </select>
 
-                {isSelectedBankUnmapped && (
-                  <div className="mt-2 p-2.5 bg-red-950/60 border border-red-800/70 rounded-lg text-[11px] text-red-200 flex items-center justify-between gap-2">
+              {!isLoadingEligible &&
+                eligibleResponse &&
+                eligibleResponse.ledgers.length === 0 && (
+                  <div className="mt-2 p-2.5 bg-amber-950/40 border border-amber-800/50 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2">
                     <span>
-                      This bank account is not mapped to an active General Ledger account. Payments are blocked until mapped.
+                      No existing active ledgers are classified for{' '}
+                      <strong>{PAYMENT_VOUCHER_CATEGORY_LABELS[category]}</strong>. Classify an existing ledger in Chart of Accounts.
                     </span>
-                    {onNavigateToCompanySettings && (
+                    {onNavigateToCoa && (
                       <button
                         type="button"
                         onClick={() => {
                           setIsFormOpen(false);
-                          onNavigateToCompanySettings();
+                          onNavigateToCoa();
                         }}
-                        className="px-2 py-1 bg-red-900/70 hover:bg-red-800 rounded text-red-100 font-semibold shrink-0 cursor-pointer"
+                        className="px-2 py-1 bg-amber-900/60 hover:bg-amber-800/70 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
                       >
-                        Map Bank GL
+                        Open COA
                       </button>
                     )}
                   </div>
                 )}
-              </div>
 
-              {/* Row 5: Reference & Narration */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* Outstanding / Continuous Employee Balance Readout */}
+              {selectedLedger && (
+                <div
+                  data-testid="pv-outstanding-panel"
+                  className="mt-2 p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-1.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      {isContinuousEmployeeLedger && continuousEmployeePreview ? (
+                        <>
+                          <span className="text-slate-400">Employee Main Ledger Balance: </span>
+                          <strong
+                            className={`font-mono ${
+                              continuousEmployeePreview.currentType === 'DEBIT'
+                                ? 'text-amber-300'
+                                : continuousEmployeePreview.currentType === 'CREDIT'
+                                ? 'text-emerald-300'
+                                : 'text-slate-300'
+                            }`}
+                          >
+                            {formatSignedBalance(
+                              continuousEmployeePreview.currentSigned,
+                              continuousEmployeePreview.currentType,
+                              selectedLedger.currency
+                            )}
+                          </strong>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-slate-400">Available Payable Balance: </span>
+                          {selectedLedger.supportsOutstandingBalance ? (
+                            <strong className="font-mono text-emerald-300">
+                              {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
+                            </strong>
+                          ) : (
+                            <strong className="text-slate-300">Not Applicable</strong>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Root Type: <span className="font-mono text-slate-200">{selectedLedger.rootType}</span>
+                    </div>
+                  </div>
+
+                  {isContinuousEmployeeLedger && (
+                    <div className="text-[11px] text-sky-300/90">
+                      Continuous Employee Main Ledger: full salary payment directly debits this ledger (mid-month or excess payments carry forward as a DEBIT balance to reduce next month&apos;s payable salary).
+                    </div>
+                  )}
+
+                  {selectedLedger.reservedExpenseClaimAmount &&
+                    Number(selectedLedger.reservedExpenseClaimAmount) > 0 && (
+                      <div
+                        data-testid="pv-reserved-claim-notice"
+                        className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/40 rounded px-2.5 py-1.5"
+                      >
+                        Reserved for Open Expense Claims:{' '}
+                        <strong className="font-mono">
+                          {formatMoney(
+                            selectedLedger.reservedExpenseClaimAmount,
+                            selectedLedger.currency
+                          )}
+                        </strong>{' '}
+                        {category === 'SALARY_EMPLOYEE'
+                          ? '(legacy Accounts Approved claims must be settled via Expense Claims → Record Payment).'
+                          : '(settle approved claims via Expense Claims → Record Payment; excess above available payable requires an Advance / On Account ledger).'}
+                      </div>
+                    )}
+                </div>
+              )}
+            </div>
+
+            {/* Continuous Employee Main Ledger Settlement Preview (SALARY_EMPLOYEE individual ledger) */}
+            {isContinuousEmployeeLedger && continuousEmployeePreview && parsedAmount > 0 && (
+              <div
+                data-testid="pv-continuous-settlement-panel"
+                className="p-3.5 bg-sky-950/35 border border-sky-700/50 rounded-xl space-y-2"
+              >
+                <div className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
+                  <Info className="w-4 h-4 text-sky-400 shrink-0" />
+                  Direct Settlement on Employee Main Ledger (Single Account)
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                  <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
+                    <div className="text-slate-400">Direct Debit to Employee Ledger</div>
+                    <div className="text-emerald-300 font-semibold">
+                      {formatMoney(parsedAmount, selectedLedger?.currency)}
+                    </div>
+                  </div>
+                  <div className="bg-slate-950/70 rounded p-2 border border-sky-800/50">
+                    <div className="text-slate-400">Projected Post-Payment Balance</div>
+                    <div
+                      className={`font-semibold ${
+                        continuousEmployeePreview.projectedType === 'DEBIT'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {formatSignedBalance(
+                        continuousEmployeePreview.projectedSigned,
+                        continuousEmployeePreview.projectedType,
+                        selectedLedger?.currency
+                      )}
+                    </div>
+                  </div>
+                </div>
+                {continuousEmployeePreview.createsOrIncreasesDebit && (
+                  <p className="text-[11px] text-amber-200/90">
+                    Payment exceeds current CR balance. The net DEBIT balance will carry forward on the Employee Main Ledger and reduce next month&apos;s payable salary — no separate Employee Advance ledger is required.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Pooled Payroll Payable Overpayment Block */}
+            {pooledSalaryOverpay && (
+              <div
+                data-testid="pv-pooled-salary-warning"
+                role="alert"
+                className="p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>
+                  Continuous DEBIT is not permitted on the pooled company-level Payroll Payable control ledger (available:{' '}
+                  <strong className="font-mono">
+                    {formatMoney(pooledSalaryOverpay.outstanding, selectedLedger?.currency)}
+                  </strong>
+                  ). Select an individual Employee Main Ledger for mid-month or excess salary payments.
+                </span>
+              </div>
+            )}
+
+            {/* Excess Payment Split Notice & Advance Ledger Selector (Non-Salary Payable Ledgers) */}
+            {excessBreakdown.isExcess && (
+              <div
+                data-testid="pv-excess-panel"
+                className="p-3.5 bg-amber-950/40 border border-amber-700/60 rounded-xl space-y-2.5"
+              >
+                <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                  Excess Payment Detected — Advance / On Account Split Required
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                  <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
+                    <div className="text-slate-400">Payable Settlement (Dr)</div>
+                    <div className="text-emerald-300 font-semibold">
+                      {formatMoney(excessBreakdown.settlement)}
+                    </div>
+                  </div>
+                  <div className="bg-slate-950/70 rounded p-2 border border-amber-800/50">
+                    <div className="text-slate-400">Excess as Advance / On Account (Dr)</div>
+                    <div className="text-amber-300 font-semibold">
+                      {formatMoney(excessBreakdown.excess)}
+                    </div>
+                  </div>
+                </div>
                 <div>
                   <label
-                    htmlFor="pv-reference"
-                    className="block text-xs font-medium text-slate-300 mb-1"
+                    htmlFor="pv-advance-ledger"
+                    className="block text-xs font-medium text-amber-200 mb-1"
                   >
-                    Transaction / Reference #
+                    Advance / On Account Asset Ledger <span className="text-red-400">*</span>
                   </label>
-                  <input
-                    id="pv-reference"
-                    type="text"
-                    maxLength={128}
-                    value={referenceNumber}
-                    onChange={(e) => setReferenceNumber(e.target.value)}
-                    placeholder="UTR / Cheque / Ref #"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <label
-                    htmlFor="pv-narration"
-                    className="block text-xs font-medium text-slate-300 mb-1"
-                  >
-                    Narration <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    id="pv-narration"
-                    type="text"
+                  <select
+                    id="pv-advance-ledger"
                     required
-                    value={narration}
-                    onChange={(e) => setNarration(e.target.value)}
-                    placeholder="e.g. Monthly salary settlement / Supplier invoice payment"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
+                    value={advanceLedgerId}
+                    onChange={(e) => setAdvanceLedgerId(e.target.value)}
+                    className="w-full bg-slate-950 border border-amber-700/70 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                  >
+                    <option value="">Select Advance / On Account Asset ledger...</option>
+                    {(eligibleResponse?.advanceLedgers || []).map((al) => (
+                      <option key={al.id} value={al.id}>
+                        {al.code ? `[${al.code}] ` : ''}
+                        {al.name} ({al.groupName})
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
-
-              <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setIsFormOpen(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting || isSelectedBankUnmapped || isEditingInactiveBank}
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {isSubmitting
-                    ? 'Saving...'
-                    : editingVoucher
-                    ? 'Save Draft Changes'
-                    : 'Create Draft Voucher'}
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </form>
+            )}
+          </>
+        }
+        accountingPreview={paymentAccountingPreview}
+        narrationArea={
+          <div>
+            <label
+              htmlFor="pv-narration"
+              className="block text-xs font-medium text-slate-300 mb-1"
+            >
+              Narration <span className="text-red-400">*</span>
+            </label>
+            <input
+              id="pv-narration"
+              type="text"
+              required
+              value={narration}
+              onChange={(e) => setNarration(e.target.value)}
+              placeholder="e.g. Monthly salary settlement / Supplier invoice payment"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            />
           </div>
-        </div>
-      )}
+        }
+        submitLabel={editingVoucher ? 'Save Draft Changes' : 'Create Draft Voucher'}
+        submittingLabel="Saving..."
+        isSubmitting={isSubmitting}
+        submitDisabled={isSelectedBankUnmapped || isEditingInactiveBank}
+        submitIcon={<ArrowRight className="w-3.5 h-3.5" />}
+      />
 
       {/* Detail Modal */}
       {selectedVoucher && (

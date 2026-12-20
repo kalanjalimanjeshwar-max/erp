@@ -33,6 +33,11 @@ import {
   PREVIEW_ACCOUNT_LEDGERS,
   previewStore,
 } from '../services/previewStore.ts';
+import {
+  TallyVoucherEntryModal,
+  TallyVoucherAccountingPreview,
+  TallyVoucherPreviewLine,
+} from '../components/vouchers/TallyVoucherEntryModal.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -563,7 +568,7 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
       )}
 
       {/* Messages */}
-      {errorMessage && (
+      {!isCreateModalOpen && errorMessage && (
         <div className="bg-red-950/60 border border-red-800/60 rounded-xl p-3.5 text-xs text-red-200 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
@@ -813,44 +818,102 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
         </div>
       </div>
 
-      {/* 1. Create Journal Voucher Modal */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-4xl shadow-2xl p-6 space-y-5 my-8">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                  <Plus className="w-5 h-5 text-indigo-400" />
-                  Create Double-Entry Journal Voucher
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Postings are strictly balanced at database level with Decimal(18,4) precision
-                </p>
-              </div>
-              <button
-                onClick={handleCloseCreateModal}
-                className="text-slate-400 hover:text-slate-200 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {/* 1. Create Journal Voucher Modal (Shared Tally-Style Voucher Shell) */}
+      {(() => {
+        const previewLines: TallyVoucherPreviewLine[] = draftLines.map((line, idx) => {
+          const ledger = ledgers.find((l) => l.id === line.ledgerId);
+          const deb = parseFloat(line.debit) || 0;
+          const cred = parseFloat(line.credit) || 0;
+          const side: 'DR' | 'CR' = cred > 0 && deb === 0 ? 'CR' : 'DR';
+          const amt = side === 'DR' ? deb : cred;
+          return {
+            id: `jv-preview-${idx}`,
+            side,
+            accountLabel: ledger
+              ? `${ledger.code ? `[${ledger.code}] ` : ''}${ledger.name} (${ledger.rootType})`
+              : `Line ${idx + 1} — Select Account Ledger`,
+            detail: line.description.trim() || undefined,
+            formattedAmount: formatMoney(amt, baseCurrency, { decimals: 4 }),
+          };
+        });
 
-            <form onSubmit={handleCreateVoucher} className="space-y-5">
-              {/* Header Fields */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Entry Date <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={entryDate}
-                    onChange={(e) => setEntryDate(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                  />
+        const journalAccountingPreview: TallyVoucherAccountingPreview = {
+          heading: 'Live Double-Entry Preview (Manual Journal Voucher)',
+          postingNote: canApproveAccounting
+            ? 'Save as Draft or Post Immediately (Decimal(18,4))'
+            : 'Saves as DRAFT pending ACCOUNTING:APPROVE posting',
+          lines: previewLines,
+          totalLabel: isBalanced ? 'Total (Balanced Entry)' : 'Total (Out of Balance)',
+          totalDebitFormatted: formatMoney(totalDebitModal, baseCurrency, { decimals: 4 }),
+          totalCreditFormatted: formatMoney(totalCreditModal, baseCurrency, { decimals: 4 }),
+          metrics: [
+            {
+              label: 'Status',
+              value: isBalanced ? 'Balanced' : 'Out of Balance',
+              tone: isBalanced ? 'positive' : 'warning',
+            },
+            {
+              label: 'Difference',
+              value: formatMoney(difference, baseCurrency, { decimals: 4 }),
+              tone: isBalanced ? 'positive' : 'warning',
+            },
+            {
+              label: 'Lines',
+              value: String(draftLines.length),
+              tone: 'default',
+            },
+          ],
+        };
+
+        return (
+          <TallyVoucherEntryModal
+            isOpen={isCreateModalOpen}
+            mode="JOURNAL"
+            title="Create Double-Entry Journal Voucher"
+            subtitle="Postings are strictly balanced at database level with Decimal(18,4) precision"
+            voucherTypeLabel="Journal Voucher"
+            voucherNumberDisplay="Auto-generated"
+            statusBadge={canApproveAccounting ? 'Manual · Draft or Post' : 'Manual · Draft Only'}
+            closeAriaLabel="Close Create Double-Entry Journal Voucher Modal"
+            onClose={handleCloseCreateModal}
+            onSubmit={handleCreateVoucher}
+            maxWidthClass="max-w-4xl"
+            feedbackRegion={
+              errorMessage ? (
+                <div
+                  role="alert"
+                  className="bg-red-950/60 border border-red-800/60 rounded-xl p-3 text-xs text-red-200 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>{errorMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMessage(null)}
+                    className="text-red-400 hover:text-red-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-
+              ) : undefined
+            }
+            dateControl={
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Entry Date <span className="text-red-400">*</span>
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            }
+            accountHeader={
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">
                     Reference / Bill No
@@ -863,195 +926,190 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Narration / Description <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Office supplies purchase"
-                    value={narration}
-                    onChange={(e) => setNarration(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
-                  />
+                <div className="flex flex-col justify-end">
+                  <div className="px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400">
+                    Currency: <span className="font-mono font-semibold text-slate-200">{baseCurrency}</span> • Minimum 2 balanced debit/credit lines required
+                  </div>
                 </div>
               </div>
-
-              {/* Posting Lines Table */}
-              <div className="border border-slate-800 rounded-xl overflow-hidden">
-                <div className="bg-slate-950/70 p-3 flex items-center justify-between border-b border-slate-800">
-                  <span className="text-xs font-semibold text-slate-200">
-                    Posting Lines (Minimum 2 required)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleAddLine}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Add Line</span>
-                  </button>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
-                      <tr>
-                        <th className="py-2.5 px-3 w-10">#</th>
-                        <th className="py-2.5 px-3 w-1/3">Account Ledger</th>
-                        <th className="py-2.5 px-3">Line Description</th>
-                        <th className="py-2.5 px-3 w-32 text-right">Debit ({currencySymbol})</th>
-                        <th className="py-2.5 px-3 w-32 text-right">Credit ({currencySymbol})</th>
-                        <th className="py-2.5 px-3 w-10"></th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800 bg-slate-900/40">
-                      {draftLines.map((line, idx) => (
-                        <tr key={idx}>
-                          <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
-                          <td className="py-2 px-3">
-                            <select
-                              required
-                              value={line.ledgerId}
-                              onChange={(e) => handleLineChange(idx, 'ledgerId', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                            >
-                              <option value="">-- Select Ledger --</option>
-                              {ledgers.map((l) => (
-                                <option key={l.id} value={l.id}>
-                                  {l.code ? `[${l.code}] ` : ''}
-                                  {l.name} ({l.rootType})
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="text"
-                              placeholder="Optional item detail"
-                              value={line.description}
-                              onChange={(e) => handleLineChange(idx, 'description', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              step="0.0001"
-                              min="0"
-                              placeholder="0.0000"
-                              value={line.debit}
-                              onChange={(e) => handleLineChange(idx, 'debit', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              step="0.0001"
-                              min="0"
-                              placeholder="0.0000"
-                              value={line.credit}
-                              onChange={(e) => handleLineChange(idx, 'credit', e.target.value)}
-                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                            />
-                          </td>
-                          <td className="py-2 px-3 text-center">
-                            {draftLines.length > 2 && (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveLine(idx)}
-                                className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                    <tfoot className="bg-slate-950 font-mono text-xs border-t border-slate-800">
-                      <tr>
-                        <td colSpan={3} className="py-3 px-3 text-right font-semibold text-slate-300">
-                          Total:
-                        </td>
-                        <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
-                          {formatMoney(totalDebitModal, baseCurrency, { decimals: 4 })}
-                        </td>
-                        <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
-                          {formatMoney(totalCreditModal, baseCurrency, { decimals: 4 })}
-                        </td>
-                        <td></td>
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </div>
-
-              {/* Real-time Balanced State Banner */}
-              <div
-                className={`p-3.5 rounded-xl border flex items-center justify-between text-xs ${
-                  isBalanced
-                    ? 'bg-emerald-950/60 border-emerald-800/60 text-emerald-200'
-                    : 'bg-amber-950/60 border-amber-800/60 text-amber-200'
-                }`}
+            }
+            particularsHeading="Posting Lines (Minimum 2 required)"
+            particularsMeta={
+              <button
+                type="button"
+                onClick={handleAddLine}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition cursor-pointer"
               >
-                <div className="flex items-center gap-2">
-                  {isBalanced ? (
-                    <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                  ) : (
-                    <AlertCircle className="w-5 h-5 text-amber-400" />
-                  )}
-                  <div>
-                    <div className="font-semibold">
-                      {isBalanced ? 'Journal Voucher is Balanced' : 'Journal Voucher is Out of Balance'}
-                    </div>
-                    <div className="text-[11px] opacity-80">
-                      {isBalanced
-                        ? canApproveAccounting
-                          ? 'Total debit matches total credit. Ready to save as draft or post immediately.'
-                          : 'Total debit matches total credit. Ready to save as draft.'
-                        : `Difference: ${formatMoney(difference, baseCurrency, { decimals: 4 })}. Debit and Credit totals must be non-zero and equal.`}
+                <Plus className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Add Line</span>
+              </button>
+            }
+            particularsBody={
+              <div className="space-y-3">
+                <div className="border border-slate-800 rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
+                        <tr>
+                          <th className="py-2.5 px-3 w-10">#</th>
+                          <th className="py-2.5 px-3 w-1/3">Account Ledger</th>
+                          <th className="py-2.5 px-3">Line Description</th>
+                          <th className="py-2.5 px-3 w-32 text-right">Debit ({currencySymbol})</th>
+                          <th className="py-2.5 px-3 w-32 text-right">Credit ({currencySymbol})</th>
+                          <th className="py-2.5 px-3 w-10"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800 bg-slate-900/40">
+                        {draftLines.map((line, idx) => (
+                          <tr key={idx}>
+                            <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
+                            <td className="py-2 px-3">
+                              <select
+                                required
+                                value={line.ledgerId}
+                                onChange={(e) => handleLineChange(idx, 'ledgerId', e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                              >
+                                <option value="">-- Select Ledger --</option>
+                                {ledgers.map((l) => (
+                                  <option key={l.id} value={l.id}>
+                                    {l.code ? `[${l.code}] ` : ''}
+                                    {l.name} ({l.rootType})
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="text"
+                                placeholder="Optional item detail"
+                                value={line.description}
+                                onChange={(e) => handleLineChange(idx, 'description', e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="number"
+                                step="0.0001"
+                                min="0"
+                                placeholder="0.0000"
+                                value={line.debit}
+                                onChange={(e) => handleLineChange(idx, 'debit', e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="number"
+                                step="0.0001"
+                                min="0"
+                                placeholder="0.0000"
+                                value={line.credit}
+                                onChange={(e) => handleLineChange(idx, 'credit', e.target.value)}
+                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                              />
+                            </td>
+                            <td className="py-2 px-3 text-center">
+                              {draftLines.length > 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveLine(idx)}
+                                  className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot className="bg-slate-950 font-mono text-xs border-t border-slate-800">
+                        <tr>
+                          <td colSpan={3} className="py-3 px-3 text-right font-semibold text-slate-300">
+                            Total:
+                          </td>
+                          <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
+                            {formatMoney(totalDebitModal, baseCurrency, { decimals: 4 })}
+                          </td>
+                          <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
+                            {formatMoney(totalCreditModal, baseCurrency, { decimals: 4 })}
+                          </td>
+                          <td></td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Real-time Balanced State Banner */}
+                <div
+                  className={`p-3.5 rounded-xl border flex items-center justify-between text-xs ${
+                    isBalanced
+                      ? 'bg-emerald-950/60 border-emerald-800/60 text-emerald-200'
+                      : 'bg-amber-950/60 border-amber-800/60 text-amber-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    {isBalanced ? (
+                      <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                    ) : (
+                      <AlertCircle className="w-5 h-5 text-amber-400" />
+                    )}
+                    <div>
+                      <div className="font-semibold">
+                        {isBalanced ? 'Journal Voucher is Balanced' : 'Journal Voucher is Out of Balance'}
+                      </div>
+                      <div className="text-[11px] opacity-80">
+                        {isBalanced
+                          ? canApproveAccounting
+                            ? 'Total debit matches total credit. Ready to save as draft or post immediately.'
+                            : 'Total debit matches total credit. Ready to save as draft.'
+                          : `Difference: ${formatMoney(difference, baseCurrency, { decimals: 4 })}. Debit and Credit totals must be non-zero and equal.`}
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
-
-              {/* Action Buttons */}
-              <div className="flex items-center justify-end gap-3 pt-2">
+            }
+            accountingPreview={journalAccountingPreview}
+            narrationArea={
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Narration / Description <span className="text-red-400">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Office supplies purchase"
+                  value={narration}
+                  onChange={(e) => setNarration(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            }
+            cancelDisabled={isSubmitting}
+            submitLabel="Save as Draft Voucher"
+            submittingLabel="Saving Voucher..."
+            isSubmitting={isSubmitting}
+            submitDisabled={!isBalanced}
+            submitButtonClassName="px-5 py-2 bg-slate-800 hover:bg-slate-700 border border-indigo-700/60 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-200 rounded-xl text-xs font-semibold transition cursor-pointer"
+            footerExtraActions={
+              canApproveAccounting ? (
                 <button
                   type="button"
-                  onClick={handleCloseCreateModal}
-                  disabled={isSubmitting}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
+                  onClick={() => submitVoucher(true)}
                   disabled={isSubmitting || !isBalanced}
-                  className="px-5 py-2 bg-slate-800 hover:bg-slate-700 border border-indigo-700/60 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-200 rounded-xl text-xs font-semibold transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer"
                 >
-                  {isSubmitting ? 'Saving Voucher...' : 'Save as Draft Voucher'}
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isSubmitting ? 'Posting Voucher...' : 'Save & Post Immediately'}</span>
                 </button>
-                {canApproveAccounting && (
-                  <button
-                    type="button"
-                    onClick={() => submitVoucher(true)}
-                    disabled={isSubmitting || !isBalanced}
-                    className="inline-flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{isSubmitting ? 'Posting Voucher...' : 'Save & Post Immediately'}</span>
-                  </button>
-                )}
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+              ) : undefined
+            }
+          />
+        );
+      })()}
 
       {/* 2. View Journal Voucher Lines Modal */}
       {viewingJournal && (

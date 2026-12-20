@@ -104,7 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         ...(isSalesInvoiceEnabled
           ? [{ id: 'invoices', label: 'Invoices & Billing', icon: FileText }]
           : []),
-        { id: 'receipts', label: 'Customer Receipts', icon: DollarSign },
+        { id: 'receipts', label: 'Receipt Vouchers', icon: DollarSign },
         ...(canViewPaymentVouchers
           ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
           : []),

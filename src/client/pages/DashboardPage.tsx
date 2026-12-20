@@ -558,7 +558,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-semibold text-slate-200 group-hover:text-emerald-400 transition flex items-center gap-1.5">
                 <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
-                Customer Receipts
+                Receipt Vouchers
               </span>
               <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-400 group-hover:translate-x-1 transition" />
             </div>

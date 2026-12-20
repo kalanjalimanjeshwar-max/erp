@@ -243,11 +243,11 @@ async function openRecordReceiptModal() {
 
   await waitFor(() => {
     expect(apiMocks.getCustomers).toHaveBeenCalledWith({ isActive: true });
-    expect(screen.queryByText(/Loading customer receipts/i)).toBeNull();
+    expect(screen.queryByText(/Loading receipt vouchers/i)).toBeNull();
   });
 
   fireEvent.click(screen.getByRole('button', { name: /Record Receipt/i }));
-  expect(screen.getByText('Record Customer Receipt')).toBeTruthy();
+  expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
 }
 
 describe('Record Customer Receipt — Inline + New Customer Creation', () => {
@@ -429,11 +429,11 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       );
     });
 
-    // 2. Only the New Customer modal closes; Record Customer Receipt modal remains open
+    // 2. Only the New Customer modal closes; New Receipt Voucher modal remains open
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
     });
-    expect(screen.getByText('Record Customer Receipt')).toBeTruthy();
+    expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
 
     // 3. Customer dropdown list refreshed & newly created customer automatically selected
     await waitFor(() => {
@@ -497,10 +497,8 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     const notesInput = screen.getByPlaceholderText(
       /Optional internal remarks or receipt narration/i
     ) as HTMLTextAreaElement;
-    const receiptForm = screen.getByRole('button', { name: /Record Payment & Post/i }).closest('form')!;
-    const formSelects = Array.from(receiptForm.querySelectorAll('select')) as HTMLSelectElement[];
-    const paymentMethodSelect = formSelects[1];
-    const receivingLedgerSelect = formSelects[2];
+    const paymentMethodSelect = screen.getByLabelText(/Payment Method/i) as HTMLSelectElement;
+    const receivingLedgerSelect = screen.getByLabelText(/Deposited To/i) as HTMLSelectElement;
 
     fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
     fireEvent.change(dateInput, { target: { value: '2026-04-18' } });
@@ -553,8 +551,8 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: /^Cancel$/i }));
     expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
 
-    // Record Customer Receipt modal remains open with all entered values and customer options intact
-    expect(screen.getByText('Record Customer Receipt')).toBeTruthy();
+    // New Receipt Voucher modal remains open with all entered values and customer options intact
+    expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
     expect(customerSelect.value).toBe(existingCustomer.id);
     expect(dateInput.value).toBe('2026-04-18');
     expect(amountInput.value).toBe('7500.50');
@@ -947,7 +945,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
     });
-    expect(screen.getByText('Record Customer Receipt')).toBeTruthy();
+    expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
     expect((screen.getByLabelText(/^Customer/i) as HTMLSelectElement).value).toBe(
       existingCustomer.id
     );
