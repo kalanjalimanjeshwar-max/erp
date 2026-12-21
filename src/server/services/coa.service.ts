@@ -1383,7 +1383,8 @@ export class CoaService {
 
   /**
    * Ensures no DRAFT or APPROVED Payment Vouchers reference the target ledger
-   * via `paidToLedgerId`, `advanceLedgerId`, OR `paymentFromLedgerId` (Defect 3C).
+   * via `paidToLedgerId`, `advanceLedgerId`, `paymentFromLedgerId`, OR any
+   * child `PaymentVoucherLine` (`ledgerId` / `advanceLedgerId`) (Defect 3C & Phase 5B).
    */
   public static async assertNoPendingPaymentVouchersForLedger(
     companyId: string,
@@ -1404,6 +1405,13 @@ export class CoaService {
           { paidToLedgerId: ledgerId },
           { advanceLedgerId: ledgerId },
           { paymentFromLedgerId: ledgerId },
+          {
+            lines: {
+              some: {
+                OR: [{ ledgerId }, { advanceLedgerId: ledgerId }],
+              },
+            },
+          },
         ],
       },
     });

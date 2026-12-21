@@ -6,6 +6,8 @@ import {
   JournalStatus,
   JournalEntryItem,
   CreateJournalEntryRequest,
+  UpdateJournalEntryRequest,
+  DeleteVoucherDraftResult,
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
@@ -1305,6 +1307,422 @@ export class JournalService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Updates an unposted DRAFT General Journal voucher atomically under row lock.
+   * Strictly blocks POSTED or REVERSED journals, Contra (CV-) vouchers, and subledger-linked entries.
+   * Re-validates narration, balanced lines, active same-company ledgers, payroll-expense debit guard,
+   * fiscal period, and posting date window while preserving per-line descriptions.
+   */
+  static async updateJournalDraft(
+    actor: AuthUser,
+    journalId: string,
+    input: UpdateJournalEntryRequest,
+    correlationId?: string
+  ): Promise<JournalEntryItem> {
+    const actorUserId = actor.id || actor.userId;
+
+    // Enforce ACCOUNTING:EDIT at service boundary (fail-closed)
+    const canEdit = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'EDIT'
+    );
+    if (!canEdit) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:EDIT permission is required to edit draft journal vouchers.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    if (!input.narration || !input.narration.trim()) {
+      const err = new Error('Journal narration / description is required.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (!input.lines || input.lines.length < 2) {
+      const err = new Error('A journal entry must have at least two lines (Debit and Credit).');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (input.lines.length > 100) {
+      const err = new Error('A journal entry cannot exceed 100 lines.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    let sumDebit = new Decimal(0);
+    let sumCredit = new Decimal(0);
+
+    const parsedLines = input.lines.map((line, index) => {
+      const debit = AccountingMath.from(line.debit || '0');
+      const credit = AccountingMath.from(line.credit || '0');
+
+      if (AccountingMath.lt(debit, 0) || AccountingMath.lt(credit, 0)) {
+        const err = new Error(`Line ${index + 1}: Amounts cannot be negative.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const hasDebit = AccountingMath.gt(debit, 0);
+      const hasCredit = AccountingMath.gt(credit, 0);
+
+      if (hasDebit && hasCredit) {
+        const err = new Error(`Line ${index + 1}: A line cannot have both Debit and Credit amounts.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!hasDebit && !hasCredit) {
+        const err = new Error(`Line ${index + 1}: Either Debit or Credit must be greater than zero.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      sumDebit = sumDebit.plus(debit);
+      sumCredit = sumCredit.plus(credit);
+
+      const trimmedDesc =
+        typeof line.description === 'string' && line.description.trim().length > 0
+          ? line.description.trim()
+          : null;
+      if (trimmedDesc && trimmedDesc.length > 500) {
+        const err = new Error(`Line ${index + 1}: Line description cannot exceed 500 characters.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      return {
+        ledgerId: line.ledgerId,
+        lineNumber: index + 1,
+        debit,
+        credit,
+        description: trimmedDesc,
+      };
+    });
+
+    if (!AccountingMath.gt(sumDebit, 0) || !AccountingMath.equals(sumDebit, sumCredit)) {
+      const err = new Error(
+        `Journal entry is out of balance. Total Debit (${AccountingMath.format(sumDebit)}) must equal Total Credit (${AccountingMath.format(sumCredit)}).`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
+    const entryDate = parsedEntryDate.startOfDayUtc;
+    const entryDateStr = parsedEntryDate.dateStr;
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // 1. Lock journal row FOR UPDATE
+        await this.lockJournalRowForUpdate(tx, actor.companyId, journalId);
+
+        const existing = await tx.journalEntry.findUnique({
+          where: { id: journalId },
+          include: {
+            lines: true,
+            invoices: { select: { id: true }, take: 1 },
+            receipts: { select: { id: true }, take: 1 },
+            payslips: { select: { id: true }, take: 1 },
+            expenseClaims: { select: { id: true }, take: 1 },
+            paymentVouchers: { select: { id: true }, take: 1 },
+          },
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          const err = new Error('Journal entry not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (existing.voucherNumber.startsWith('CV-')) {
+          const err = new Error(
+            `Contra voucher ${existing.voucherNumber} cannot be edited through the General Journal endpoint. Edit it through the Contra Entries workflow instead.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'USE_CONTRA_WORKFLOW';
+          throw err;
+        }
+
+        if (existing.status !== 'DRAFT') {
+          const err = new Error(
+            `Only DRAFT journal vouchers can be edited. Journal ${existing.voucherNumber} is ${existing.status}. Use Reversal to correct posted journals.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'VOUCHER_NOT_DRAFT';
+          throw err;
+        }
+
+        const hasSubledgerLink =
+          (existing.invoices?.length || 0) > 0 ||
+          (existing.receipts?.length || 0) > 0 ||
+          (existing.payslips?.length || 0) > 0 ||
+          (existing.expenseClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0;
+        if (hasSubledgerLink) {
+          const err = new Error(
+            `Journal ${existing.voucherNumber} is a subledger-linked entry and cannot be edited directly.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_LINKED_VOUCHER';
+          throw err;
+        }
+
+        // 2. Enforce posting date window
+        const dateWindowOverride = await this.enforcePostingDateWindow(
+          actor,
+          entryDateStr,
+          input.dateOverrideReason,
+          tx
+        );
+
+        // 3. Lock & validate all referenced ledgers belong to this company, are active,
+        //    and respect protected payroll-expense debit rules
+        const uniqueLedgerIds = Array.from(new Set(parsedLines.map((l) => l.ledgerId))).sort();
+        for (const lid of uniqueLedgerIds) {
+          await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
+        }
+
+        const ledgers = await tx.accountLedger.findMany({
+          where: {
+            id: { in: uniqueLedgerIds },
+            companyId: actor.companyId,
+          },
+          include: { group: true },
+        });
+        const ledgerMap = new Map<string, any>(ledgers.map((l: any) => [l.id, l]));
+
+        for (const line of parsedLines) {
+          const ledger = ledgerMap.get(line.ledgerId);
+          if (!ledger) {
+            const err = new Error(
+              `Line ${line.lineNumber}: Account ledger (${line.ledgerId}) not found in this company.`
+            );
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+          if (!ledger.isActive) {
+            const err = new Error(
+              `Line ${line.lineNumber}: Account ledger "${ledger.name}" is inactive and cannot be used.`
+            );
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+          if (AccountingMath.gt(line.debit, 0)) {
+            await this.assertNotProtectedPayrollExpenseDebit(tx, actor.companyId, ledger);
+          }
+        }
+
+        // 4. Validate fiscal period for the updated entryDate
+        const resolvedFiscalPeriodId = await this.validateFiscalPeriodForDate(
+          actor.companyId,
+          entryDate,
+          input.fiscalPeriodId,
+          tx
+        );
+
+        // 5. Replace lines & update header atomically inside the locked transaction
+        await tx.journalEntry.update({
+          where: { id: journalId },
+          data: {
+            entryDate,
+            fiscalPeriodId: resolvedFiscalPeriodId,
+            narration: input.narration.trim(),
+            reference: input.reference?.trim() || null,
+            totalDebit: sumDebit.toString(),
+            totalCredit: sumCredit.toString(),
+            lines: {
+              deleteMany: {},
+              create: parsedLines.map((l) => ({
+                companyId: actor.companyId,
+                ledgerId: l.ledgerId,
+                lineNumber: l.lineNumber,
+                debit: l.debit.toString(),
+                credit: l.credit.toString(),
+                description: l.description,
+              })),
+            },
+          },
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'JOURNAL_DRAFT_UPDATED',
+            entity: 'JournalEntry',
+            entityId: journalId,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              voucherNumber: existing.voucherNumber,
+              previousTotalDebit: AccountingMath.format(existing.totalDebit),
+              newTotalDebit: AccountingMath.format(sumDebit),
+              previousLineCount: existing.lines?.length ?? 0,
+              newLineCount: parsedLines.length,
+              entryDate: entryDateStr,
+            },
+          },
+          tx
+        );
+
+        if (dateWindowOverride.overridden) {
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'DATE_WINDOW_OVERRIDE_USED',
+              entity: 'JournalEntry',
+              entityId: journalId,
+              severity: 'WARN',
+              correlationId,
+              metadata: {
+                voucherNumber: existing.voucherNumber,
+                entryDate: entryDateStr,
+                companyToday: dateWindowOverride.companyToday,
+                diffDays: dateWindowOverride.diffDays,
+                violationType: dateWindowOverride.violationType,
+                reason: dateWindowOverride.reason,
+                context: 'MANUAL_JOURNAL_DRAFT_UPDATE',
+              },
+            },
+            tx
+          );
+        }
+
+        return this.getJournalById(actor.companyId, journalId, tx);
+      })
+    );
+  }
+
+  /**
+   * Deletes an unposted DRAFT General Journal voucher atomically under row lock.
+   * Strictly blocks POSTED or REVERSED journals, Contra (CV-) vouchers, and subledger-linked entries.
+   * Preserves a permanent transactional audit trail of the deleted draft.
+   */
+  static async deleteJournalDraft(
+    actor: AuthUser,
+    journalId: string,
+    correlationId?: string
+  ): Promise<DeleteVoucherDraftResult> {
+    const actorUserId = actor.id || actor.userId;
+
+    // Enforce ACCOUNTING:DELETE or ACCOUNTING:EDIT at service boundary (fail-closed)
+    const [canDelete, canEdit] = await Promise.all([
+      PermissionService.hasPermission(actor.companyId, actor.role, 'ACCOUNTING', 'DELETE'),
+      PermissionService.hasPermission(actor.companyId, actor.role, 'ACCOUNTING', 'EDIT'),
+    ]);
+    if (!canDelete && !canEdit) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:DELETE or ACCOUNTING:EDIT permission is required to delete draft journal vouchers.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        await this.lockJournalRowForUpdate(tx, actor.companyId, journalId);
+
+        const existing = await tx.journalEntry.findUnique({
+          where: { id: journalId },
+          include: {
+            lines: { select: { id: true } },
+            invoices: { select: { id: true }, take: 1 },
+            receipts: { select: { id: true }, take: 1 },
+            payslips: { select: { id: true }, take: 1 },
+            expenseClaims: { select: { id: true }, take: 1 },
+            paymentVouchers: { select: { id: true }, take: 1 },
+          },
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          const err = new Error('Journal entry not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (existing.voucherNumber.startsWith('CV-')) {
+          const err = new Error(
+            `Contra voucher ${existing.voucherNumber} cannot be deleted through the General Journal endpoint. Delete it through the Contra Entries workflow instead.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'USE_CONTRA_WORKFLOW';
+          throw err;
+        }
+
+        if (existing.status !== 'DRAFT') {
+          const err = new Error(
+            `Only DRAFT journal vouchers can be deleted. Journal ${existing.voucherNumber} is ${existing.status}. Use Reversal for posted journals.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'VOUCHER_NOT_DRAFT';
+          throw err;
+        }
+
+        const hasSubledgerLink =
+          (existing.invoices?.length || 0) > 0 ||
+          (existing.receipts?.length || 0) > 0 ||
+          (existing.payslips?.length || 0) > 0 ||
+          (existing.expenseClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0;
+        if (hasSubledgerLink) {
+          const err = new Error(
+            `Journal ${existing.voucherNumber} is a subledger-linked entry and cannot be deleted directly.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_LINKED_VOUCHER';
+          throw err;
+        }
+
+        const deleted = await tx.journalEntry.deleteMany({
+          where: {
+            id: journalId,
+            companyId: actor.companyId,
+            status: 'DRAFT',
+          },
+        });
+
+        if (deleted.count !== 1) {
+          const err = new Error('Journal entry was already posted or deleted by another request.');
+          (err as { statusCode?: number }).statusCode = 409;
+          throw err;
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'JOURNAL_DRAFT_DELETED',
+            entity: 'JournalEntry',
+            entityId: journalId,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: existing.voucherNumber,
+              entryDate: existing.entryDate.toISOString().split('T')[0],
+              totalDebit: AccountingMath.format(existing.totalDebit),
+              lineCount: existing.lines?.length ?? 0,
+            },
+          },
+          tx
+        );
+
+        return {
+          deleted: true,
+          id: journalId,
+          voucherNumber: existing.voucherNumber,
+        };
+      })
+    );
   }
 
   /**

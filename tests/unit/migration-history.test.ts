@@ -268,6 +268,7 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261206050000_phase2_payment_voucher_schema',
       '20261215000000_batch5b_expense_claim_credited_to_ledger',
       '20261217000000_batch7_quotation_hardening',
+      '20261221000000_phase5_receipt_payment_multi_ledger',
     ]);
   });
 
@@ -547,6 +548,29 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('PaymentVoucher_amount_positive_chk');
     expect(schemaContent).toContain('PaymentVoucher_settlement_nonneg_chk');
     expect(schemaContent).toContain('PaymentVoucher_excess_nonneg_chk');
+  });
+
+  it('should include additive Phase 5B multi-ledger Receipt & Payment Voucher migration (20261221000000_phase5_receipt_payment_multi_ledger)', () => {
+    const dir = path.join(migrationsDir, '20261221000000_phase5_receipt_payment_multi_ledger');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).toContain('CREATE TYPE "ReceiptLineType"');
+    expect(content).toContain('CREATE TABLE IF NOT EXISTS "CustomerReceiptLine"');
+    expect(content).toContain('CREATE TABLE IF NOT EXISTS "PaymentVoucherLine"');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "receivableAmount" DECIMAL(18, 4)');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "payeeName" VARCHAR(128)');
+    expect(content).toContain('ALTER COLUMN "receivableLedgerId" DROP NOT NULL');
+    expect(content).toContain('ALTER COLUMN "paidToLedgerId" DROP NOT NULL');
+    expect(content).toContain('PaymentVoucherLine_settlement_pair_chk');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(UPDATE|DELETE|DROP|TRUNCATE)\b/im);
   });
 });
 

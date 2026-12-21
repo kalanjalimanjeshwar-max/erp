@@ -511,6 +511,23 @@ const sampleJournalEntry: JournalEntryItem = {
   ],
 };
 
+function selectComboboxOption(combo: HTMLElement, textMatch: string | RegExp): void {
+  if (combo.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(combo);
+  }
+  const lb = document.getElementById(combo.getAttribute('aria-controls') || '');
+  if (!lb) throw new Error(`Listbox not open for combobox ${combo.id}`);
+  const opt = within(lb)
+    .getAllByRole('option')
+    .find((o) =>
+      typeof textMatch === 'string'
+        ? (o.textContent || '').includes(textMatch)
+        : textMatch.test(o.textContent || '')
+    );
+  if (!opt) throw new Error(`Combobox option matching ${String(textMatch)} not found`);
+  fireEvent.click(opt);
+}
+
 describe('Shared Tally-Style Five-Voucher Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -565,7 +582,7 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     expect(screen.getByTestId('tally-voucher-footer')).toBeTruthy();
 
     // Existing input IDs preserved
-    const customerSelect = document.getElementById('receipt-customer-select') as HTMLSelectElement;
+    const customerSelect = document.getElementById('receipt-customer-select') as HTMLInputElement;
     const dateInput = document.getElementById('receipt-date-input') as HTMLInputElement;
     const amountInput = document.getElementById('receipt-amount-input') as HTMLInputElement;
     expect(customerSelect).toBeTruthy();
@@ -573,7 +590,7 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     expect(amountInput).toBeTruthy();
 
     // Select customer and enter amount higher than open invoice (600) -> 600 allocated, 400 on account
-    fireEvent.change(customerSelect, { target: { value: sampleCustomer.id } });
+    selectComboboxOption(customerSelect, sampleCustomer.name);
     expect(await screen.findByText('INV-2026-0001')).toBeTruthy();
 
     fireEvent.change(amountInput, { target: { value: '1000' } });
@@ -609,9 +626,7 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     expect(await screen.findByText('REC-2026-0001')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Record Receipt/i }));
-    fireEvent.change(document.getElementById('receipt-customer-select')!, {
-      target: { value: sampleCustomer.id },
-    });
+    selectComboboxOption(document.getElementById('receipt-customer-select')!, sampleCustomer.name);
     fireEvent.change(document.getElementById('receipt-amount-input')!, {
       target: { value: '500' },
     });
@@ -662,21 +677,19 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     }
 
     // 1) Continuous employee ledger & pooled salary warning data-testids preserved
+    const paidToCombo = document.getElementById('pv-paid-to-ledger') as HTMLInputElement;
     await waitFor(() => {
       expect(apiMocks.getPaymentVoucherEligibleLedgers).toHaveBeenCalledWith('SALARY_EMPLOYEE');
+      expect(paidToCombo.disabled).toBe(false);
     });
-    fireEvent.change(document.getElementById('pv-paid-to-ledger')!, {
-      target: { value: 'led-emp-1' },
-    });
+    selectComboboxOption(paidToCombo, 'Asha Rao');
     fireEvent.change(document.getElementById('pv-amount')!, {
       target: { value: '6000' },
     });
     expect(screen.getByTestId('pv-outstanding-panel')).toBeTruthy();
     expect(screen.getByTestId('pv-continuous-settlement-panel')).toBeTruthy();
 
-    fireEvent.change(document.getElementById('pv-paid-to-ledger')!, {
-      target: { value: 'led-pool-1' },
-    });
+    selectComboboxOption(paidToCombo, 'Payroll Payable Control');
     expect(screen.getByTestId('pv-pooled-salary-warning')).toBeTruthy();
 
     // 2) Switch to SUPPLIER_VENDOR -> test 2-line preview (within payable) and 3-line preview (excess + advance)
@@ -685,11 +698,10 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     });
     await waitFor(() => {
       expect(apiMocks.getPaymentVoucherEligibleLedgers).toHaveBeenCalledWith('SUPPLIER_VENDOR');
+      expect(paidToCombo.disabled).toBe(false);
     });
 
-    fireEvent.change(document.getElementById('pv-paid-to-ledger')!, {
-      target: { value: 'led-vendor-1' },
-    });
+    selectComboboxOption(paidToCombo, 'Apex Equipment Vendors');
     expect(screen.getByTestId('pv-reserved-claim-notice')).toBeTruthy();
 
     // Two-line entry (amount 800 <= 1000 outstanding)
@@ -703,9 +715,9 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     // Three-line entry (amount 1400 > 1000 outstanding -> 1000 settlement + 400 advance)
     fireEvent.change(document.getElementById('pv-amount')!, { target: { value: '1400' } });
     expect(screen.getByTestId('pv-excess-panel')).toBeTruthy();
-    const advanceSelect = document.getElementById('pv-advance-ledger') as HTMLSelectElement;
+    const advanceSelect = document.getElementById('pv-advance-ledger') as HTMLInputElement;
     expect(advanceSelect).toBeTruthy();
-    fireEvent.change(advanceSelect, { target: { value: 'led-adv-1' } });
+    selectComboboxOption(advanceSelect, 'Supplier Advances');
 
     expect(within(preview).getAllByTestId('tally-preview-line-dr')).toHaveLength(2);
     expect(within(preview).getAllByTestId('tally-preview-line-cr')).toHaveLength(1);
@@ -902,8 +914,8 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
 
     // Source (combobox[0]) = Petty Cash (CR), Destination (combobox[1]) = HDFC Operating Bank (DR)
     const selects = within(modal).getAllByRole('combobox');
-    fireEvent.change(selects[0], { target: { value: 'led-cash-1' } });
-    fireEvent.change(selects[1], { target: { value: 'led-bank-1' } });
+    selectComboboxOption(selects[0], 'Petty Cash');
+    selectComboboxOption(selects[1], 'HDFC Operating Bank');
     fireEvent.change(within(modal).getByPlaceholderText('0.00'), { target: { value: '2500' } });
 
     const preview = screen.getByTestId('tally-voucher-drcr-preview');
@@ -962,9 +974,9 @@ describe('Shared Tally-Style Five-Voucher Integration', () => {
     const ledgerSelects = within(particulars).getAllByRole('combobox');
     const amountInputs = within(particulars).getAllByPlaceholderText('0.0000');
 
-    fireEvent.change(ledgerSelects[0], { target: { value: 'led-rent-1' } });
+    selectComboboxOption(ledgerSelects[0], 'Office Rent Expense');
     fireEvent.change(amountInputs[0], { target: { value: '1200' } }); // Line 1 Debit
-    fireEvent.change(ledgerSelects[1], { target: { value: 'led-bank-1' } });
+    selectComboboxOption(ledgerSelects[1], 'HDFC Operating Bank');
     fireEvent.change(amountInputs[3], { target: { value: '1200' } }); // Line 2 Credit
 
     const preview = screen.getByTestId('tally-voucher-drcr-preview');

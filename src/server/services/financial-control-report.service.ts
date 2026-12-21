@@ -599,6 +599,13 @@ export class FinancialControlReportService {
               },
               include: {
                 customer: { select: { id: true, code: true, name: true, receivableLedgerId: true } },
+                lines: {
+                  select: {
+                    lineType: true,
+                    ledgerId: true,
+                    amount: true,
+                  },
+                },
                 allocations: {
                   include: {
                     invoice: { select: { id: true, status: true, invoiceDate: true } },
@@ -734,13 +741,39 @@ export class FinancialControlReportService {
         });
       }
 
-      // Compute unallocated customer receipt credits as of asOfDate
+      // Compute unallocated customer receipt credits as of asOfDate.
+      // Phase 5B: Multi-ledger receipts may include DIRECT_REVENUE or OTHER_LEDGER lines;
+      // only the CUSTOMER_RECEIVABLE portion participates in AR aging and AR GL reconciliation.
       for (const rec of receipts) {
-        if (rec.receivableLedgerId) {
+        const recLines = Array.isArray((rec as any).lines) ? (rec as any).lines : [];
+        if (recLines.length > 0) {
+          for (const line of recLines) {
+            if (line.lineType === 'CUSTOMER_RECEIVABLE' && line.ledgerId) {
+              arLedgerIds.add(line.ledgerId);
+            }
+          }
+        } else if (rec.receivableLedgerId) {
           arLedgerIds.add(rec.receivableLedgerId);
         }
         if (rec.customer?.receivableLedgerId) {
           arLedgerIds.add(rec.customer.receivableLedgerId);
+        }
+
+        let arPortion: Decimal;
+        if ((rec as any).receivableAmount !== null && (rec as any).receivableAmount !== undefined) {
+          arPortion = AccountingMath.from((rec as any).receivableAmount).toDecimalPlaces(4);
+        } else if (recLines.length > 0) {
+          arPortion = recLines
+            .reduce(
+              (acc: Decimal, line: any) =>
+                line.lineType === 'CUSTOMER_RECEIVABLE'
+                  ? acc.plus(AccountingMath.from(line.amount))
+                  : acc,
+              new Decimal(0)
+            )
+            .toDecimalPlaces(4);
+        } else {
+          arPortion = AccountingMath.from(rec.amount).toDecimalPlaces(4);
         }
 
         let unallocated: Decimal;
@@ -756,12 +789,15 @@ export class FinancialControlReportService {
               allocatedAsOf = allocatedAsOf.plus(AccountingMath.from(alloc.allocatedAmount));
             }
           }
-          unallocated = AccountingMath.from(rec.amount).minus(allocatedAsOf);
+          unallocated = arPortion.minus(allocatedAsOf);
           if (AccountingMath.lt(unallocated, 0)) {
             unallocated = new Decimal(0);
           }
         } else {
           unallocated = AccountingMath.from(rec.unallocatedAmount);
+          if (AccountingMath.gt(unallocated, arPortion)) {
+            unallocated = arPortion;
+          }
         }
 
         if (AccountingMath.gt(unallocated, 0)) {

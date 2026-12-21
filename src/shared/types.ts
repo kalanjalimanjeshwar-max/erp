@@ -700,6 +700,26 @@ export interface CreateJournalEntryRequest {
   dateOverrideReason?: string | null;
 }
 
+export interface UpdateJournalEntryRequest {
+  entryDate: string; // YYYY-MM-DD
+  fiscalPeriodId?: string | null;
+  narration: string;
+  reference?: string | null;
+  lines: Array<{
+    ledgerId: string;
+    debit: string;
+    credit: string;
+    description?: string | null;
+  }>;
+  dateOverrideReason?: string | null;
+}
+
+export interface DeleteVoucherDraftResult {
+  deleted: true;
+  id: string;
+  voucherNumber: string;
+}
+
 // ==========================================
 // Phase 4.1 Contra Entry Specific Types
 // ==========================================
@@ -710,6 +730,13 @@ export type ContraTransferType =
   | 'BANK_TO_BANK'
   | 'CASH_TO_CASH'
   | 'INTERNAL_TRANSFER';
+
+export interface ContraLineInput {
+  ledgerId: string;
+  debit: string;
+  credit: string;
+  description?: string | null;
+}
 
 export interface ContraEntryItem {
   id: string;
@@ -725,6 +752,8 @@ export interface ContraEntryItem {
   destinationLedgerId: string;
   destinationLedgerName: string;
   destinationLedgerCode?: string | null;
+  sourceLineCount?: number;
+  destinationLineCount?: number;
   amount: string; // formatted Decimal(18, 4)
   totalDebit?: string;
   totalCredit?: string;
@@ -745,15 +774,35 @@ export interface ContraEntryItem {
 
 export interface CreateContraEntryRequest {
   entryDate: string; // YYYY-MM-DD
-  sourceLedgerId: string;
-  destinationLedgerId: string;
-  amount: string;
+  /** Legacy 2-line fields (optional when `lines` is supplied) */
+  sourceLedgerId?: string;
+  destinationLedgerId?: string;
+  amount?: string;
+  sourceDescription?: string | null;
+  destinationDescription?: string | null;
+  /** Multi-line Contra allocations (preferred for multi-account Cash/Bank transfers) */
+  lines?: ContraLineInput[];
   contraType?: ContraTransferType;
   reference?: string | null;
   narration?: string | null;
   fiscalPeriodId?: string | null;
   autoPost?: boolean;
   idempotencyKey?: string | null;
+  dateOverrideReason?: string | null;
+}
+
+export interface UpdateContraEntryRequest {
+  entryDate: string; // YYYY-MM-DD
+  sourceLedgerId?: string;
+  destinationLedgerId?: string;
+  amount?: string;
+  sourceDescription?: string | null;
+  destinationDescription?: string | null;
+  lines?: ContraLineInput[];
+  contraType?: ContraTransferType;
+  reference?: string | null;
+  narration?: string | null;
+  fiscalPeriodId?: string | null;
   dateOverrideReason?: string | null;
 }
 
@@ -779,7 +828,22 @@ export interface ContraEligibleLedgersResponse {
   bankLedgers: ContraEligibleLedgerItem[];
 }
 
-export type ReceiptEligibleLedgersResponse = ContraEligibleLedgersResponse;
+export type ReceiptLineType = 'CUSTOMER_RECEIVABLE' | 'DIRECT_REVENUE' | 'OTHER_LEDGER';
+
+export interface ReceiptCreditEligibleLedgerItem {
+  id: string;
+  code: string | null;
+  name: string;
+  groupId: string;
+  groupName: string;
+  rootType: AccountRootType;
+  allowedLineTypes: ReceiptLineType[];
+  isCustomerReceivable?: boolean;
+}
+
+export interface ReceiptEligibleLedgersResponse extends ContraEligibleLedgersResponse {
+  creditLedgers?: ReceiptCreditEligibleLedgerItem[];
+}
 
 export interface TrialBalanceRow {
   ledgerId: string;
@@ -1276,6 +1340,28 @@ export interface ReceiptAllocationItem {
   allocatedAmount: string;
 }
 
+export interface CustomerReceiptLineItem {
+  id: string;
+  receiptId: string;
+  lineNumber: number;
+  lineType: ReceiptLineType;
+  ledgerId: string;
+  ledgerCode?: string | null;
+  ledgerName: string;
+  ledgerRootType?: AccountRootType;
+  amount: string;
+  description: string | null;
+  referenceNumber: string | null;
+}
+
+export interface CreateCustomerReceiptLineInput {
+  lineType: ReceiptLineType;
+  ledgerId: string;
+  amount: string | number;
+  description?: string | null;
+  referenceNumber?: string | null;
+}
+
 export interface CustomerReceiptItem {
   id: string;
   companyId: string;
@@ -1285,13 +1371,14 @@ export interface CustomerReceiptItem {
   customerName: string;
   currency?: string;
   amount: string;
+  receivableAmount?: string;
   allocatedTotal: string;
   unallocatedAmount: string;
   paymentMethod: PaymentMethod;
   referenceNumber: string | null;
   receivingLedgerId: string;
   receivingLedgerName?: string | null;
-  receivableLedgerId: string;
+  receivableLedgerId: string | null;
   receivableLedgerName?: string | null;
   journalEntryId: string | null;
   journalVoucherNumber?: string | null;
@@ -1304,22 +1391,25 @@ export interface CustomerReceiptItem {
   createdAt: string;
   brandingSnapshot?: DocumentBrandingSnapshot | null;
   allocations: ReceiptAllocationItem[];
+  lines?: CustomerReceiptLineItem[];
+  lineCount?: number;
 }
 
 export interface CreateCustomerReceiptRequest {
   receiptDate: string; // YYYY-MM-DD
   customerId: string;
-  amount: string | number;
+  amount?: string | number; // Required for legacy single-ledger; optional/verified equal when `lines` provided
   paymentMethod: PaymentMethod;
   referenceNumber?: string | null;
   receivingLedgerId: string; // Cash / Bank Account Ledger
-  receivableLedgerId?: string; // Optional: derived or default
+  receivableLedgerId?: string; // Optional: derived or default for legacy single-ledger AR receipts
   notes?: string | null;
   idempotencyKey?: string;
-  allocations: Array<{
+  allocations?: Array<{
     invoiceId: string;
     amount: string | number;
   }>;
+  lines?: CreateCustomerReceiptLineInput[];
 }
 
 // ============================================================================
@@ -2974,13 +3064,47 @@ export interface PaymentVoucherEligibleLedgersResponse {
   }>;
 }
 
+export interface PaymentVoucherLineItem {
+  id: string;
+  paymentVoucherId: string;
+  lineNumber: number;
+  ledgerId: string;
+  ledgerCode?: string | null;
+  ledgerName: string;
+  ledgerRootType?: AccountRootType;
+  ledgerClassification?: PaymentLedgerClassification | null;
+  ledgerEmployeeId?: string | null;
+  isContinuousEmployeeLedger?: boolean;
+  advanceLedgerId?: string | null;
+  advanceLedgerCode?: string | null;
+  advanceLedgerName?: string | null;
+  amount: string;
+  outstandingBalanceSnapshot?: string | null;
+  outstandingBalanceSnapshotType?: 'CREDIT' | 'DEBIT' | 'ZERO';
+  settlementAmount?: string | null;
+  excessAdvanceAmount?: string | null;
+  description?: string | null;
+  referenceNumber?: string | null;
+}
+
+export interface PaymentVoucherLineInput {
+  ledgerId: string;
+  advanceLedgerId?: string | null;
+  amount: string | number;
+  settlementAmount?: string | number | null;
+  excessAdvanceAmount?: string | number | null;
+  description?: string | null;
+  referenceNumber?: string | null;
+}
+
 export interface PaymentVoucherItem {
   id: string;
   companyId: string;
   voucherNumber: string;
   voucherDate: string;
   category: PaymentVoucherCategory;
-  paidToLedgerId: string;
+  payeeName?: string | null;
+  paidToLedgerId: string | null;
   paidToLedgerCode?: string | null;
   paidToLedgerName: string;
   paidToLedgerRootType?: AccountRootType;
@@ -3030,24 +3154,29 @@ export interface PaymentVoucherItem {
   reversalReason?: string | null;
   createdAt: string;
   updatedAt: string;
+  lines?: PaymentVoucherLineItem[];
+  lineCount?: number;
 }
 
 export interface CreatePaymentVoucherRequest {
   voucherDate: string;
   category: PaymentVoucherCategory;
-  paidToLedgerId: string;
+  payeeName?: string | null;
+  paidToLedgerId?: string;
   advanceLedgerId?: string | null;
   bankAccountId: string;
-  amount: string | number;
+  amount?: string | number;
   paymentMethod: PaymentMethod;
   referenceNumber?: string | null;
   narration: string;
   idempotencyKey?: string | null;
+  lines?: PaymentVoucherLineInput[];
 }
 
 export interface UpdatePaymentVoucherRequest {
   voucherDate?: string;
   category?: PaymentVoucherCategory;
+  payeeName?: string | null;
   paidToLedgerId?: string;
   advanceLedgerId?: string | null;
   bankAccountId?: string;
@@ -3055,6 +3184,7 @@ export interface UpdatePaymentVoucherRequest {
   paymentMethod?: PaymentMethod;
   referenceNumber?: string | null;
   narration?: string;
+  lines?: PaymentVoucherLineInput[];
 }
 
 export interface ReversePaymentVoucherRequest {

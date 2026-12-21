@@ -18,9 +18,13 @@ import {
   resolveCompanyTaxId,
   resolveDocumentEffectiveBranding,
   resolveDocumentVisualGeometry,
+  resolveEffectivePrintLayout,
   resolveInvoiceTableColumnValues,
   resolvePrintableBankDetails,
 } from './document-branding.ts';
+import { getDocumentLabel } from '../print-translations.ts';
+import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../payment-classification.ts';
+import type { CompanyProfile, DocumentPrintLayoutConfig, PaymentVoucherItem } from '../types.ts';
 import { createZipArchive } from './zip-writer.ts';
 
 type CellValue =
@@ -554,6 +558,42 @@ export function buildDocumentSpreadsheetRows(context: DocumentExportContext): {
       ]);
     }
   } else {
+    const receiptLines = Array.isArray(docPayload.data.lines) ? docPayload.data.lines : [];
+    const showReceiptLedgerLines =
+      receiptLines.length > 1 ||
+      receiptLines.some((l) => l.lineType !== 'CUSTOMER_RECEIVABLE');
+
+    if (showReceiptLedgerLines) {
+      const lbl = (key: Parameters<typeof getDocumentLabel>[0]) => {
+        const entry = getDocumentLabel(key, layout.language);
+        return entry.secondary ? `${entry.primary} / ${entry.secondary}` : entry.primary;
+      };
+      rows.push([
+        textCell(lbl('ledgerAllocations'), STYLE_SECTION),
+        emptyCell(STYLE_SECTION),
+        emptyCell(STYLE_SECTION),
+        emptyCell(STYLE_SECTION),
+      ]);
+      rows.push([
+        textCell(lbl('ledgerAccount'), STYLE_TABLE_HEADER),
+        textCell(lbl('referenceNumber'), STYLE_TABLE_HEADER),
+        textCell(lbl('narration'), STYLE_TABLE_HEADER),
+        textCell(`${lbl('amount')} (${docCurrency})`, STYLE_TABLE_HEADER),
+      ]);
+      receiptLines.forEach((line) => {
+        const ledgerLabel = line.ledgerCode
+          ? `[${line.ledgerCode}] ${line.ledgerName}`
+          : line.ledgerName;
+        rows.push([
+          textCell(ledgerLabel),
+          textCell(line.referenceNumber || ''),
+          textCell(line.description || ''),
+          numberCell(line.amount, STYLE_CURRENCY),
+        ]);
+      });
+      rows.push([]);
+    }
+
     rows.push([
       textCell('#', STYLE_TABLE_HEADER),
       textCell('Invoice Number', STYLE_TABLE_HEADER),
@@ -683,4 +723,170 @@ export function generateXlsxBlob(context: DocumentExportContext): Blob {
   return new Blob([bytes.buffer as ArrayBuffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
+}
+
+export interface PaymentVoucherXlsxContext {
+  voucher: PaymentVoucherItem;
+  companyProfile?: CompanyProfile | null;
+  layoutOverride?: DocumentPrintLayoutConfig;
+}
+
+/**
+ * Generates structured spreadsheet rows for a Payment Voucher (single or multi-ledger)
+ * using exact stored figures and bilingual headings matching saved print settings.
+ */
+export function buildPaymentVoucherSpreadsheetRows(context: PaymentVoucherXlsxContext): {
+  sheetName: string;
+  rows: CellValue[][];
+  colWidths: number[];
+  currencyFormatCode: string;
+} {
+  const { voucher: pv, companyProfile, layoutOverride } = context;
+  const layout = resolveEffectivePrintLayout('PAYMENT_VOUCHER', companyProfile, layoutOverride);
+  const docCurrency = normalizeCurrencyCode(
+    pv.currency || companyProfile?.currency,
+    companyProfile?.currency || 'INR'
+  );
+  const currencyMeta = getCurrencyMeta(docCurrency);
+  const currencyDecimals =
+    typeof companyProfile?.roundingPrecision === 'number'
+      ? companyProfile.roundingPrecision
+      : currencyMeta.defaultDecimals;
+  const currencyFormatCode = buildExcelCurrencyFormatCode(
+    docCurrency,
+    layout.currencyDisplayMode ?? 'symbol',
+    currencyDecimals
+  );
+
+  const lbl = (key: Parameters<typeof getDocumentLabel>[0]) => {
+    const entry = getDocumentLabel(key, layout.language);
+    return entry.secondary ? `${entry.primary} / ${entry.secondary}` : entry.primary;
+  };
+
+  const rows: CellValue[][] = [];
+  rows.push([textCell(lbl('paymentVoucher'), STYLE_TITLE), emptyCell(), emptyCell(), emptyCell()]);
+  rows.push([]);
+  rows.push([textCell(lbl('voucherNumber'), STYLE_LABEL_BOLD), textCell(pv.voucherNumber)]);
+  rows.push([textCell(lbl('voucherDate'), STYLE_LABEL_BOLD), textCell(pv.voucherDate)]);
+  rows.push([
+    textCell(lbl('category'), STYLE_LABEL_BOLD),
+    textCell(PAYMENT_VOUCHER_CATEGORY_LABELS[pv.category] || pv.category),
+  ]);
+  if (pv.payeeName) {
+    rows.push([textCell(lbl('paidTo'), STYLE_LABEL_BOLD), textCell(pv.payeeName)]);
+  } else {
+    const paidToLabel = pv.paidToLedgerCode
+      ? `[${pv.paidToLedgerCode}] ${pv.paidToLedgerName}`
+      : pv.paidToLedgerName;
+    rows.push([textCell(lbl('paidTo'), STYLE_LABEL_BOLD), textCell(paidToLabel)]);
+  }
+  rows.push([
+    textCell(lbl('paymentFrom'), STYLE_LABEL_BOLD),
+    textCell(
+      [
+        pv.bankAccountName,
+        pv.paymentFromLedgerCode
+          ? `[${pv.paymentFromLedgerCode}] ${pv.paymentFromLedgerName}`
+          : pv.paymentFromLedgerName,
+      ]
+        .filter(Boolean)
+        .join(' | ')
+    ),
+  ]);
+  rows.push([textCell(lbl('status'), STYLE_LABEL_BOLD), textCell(pv.status)]);
+  rows.push([]);
+
+  const pvLines = Array.isArray(pv.lines) ? pv.lines : [];
+  if (pvLines.length > 1) {
+    rows.push([
+      textCell(lbl('ledgerAllocations'), STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+      emptyCell(STYLE_SECTION),
+    ]);
+    rows.push([
+      textCell(lbl('ledgerAccount'), STYLE_TABLE_HEADER),
+      textCell(lbl('referenceNumber'), STYLE_TABLE_HEADER),
+      textCell(lbl('narration'), STYLE_TABLE_HEADER),
+      textCell(`${lbl('amount')} (${docCurrency})`, STYLE_TABLE_HEADER),
+    ]);
+    pvLines.forEach((line) => {
+      const ledgerLabel = line.ledgerCode
+        ? `[${line.ledgerCode}] ${line.ledgerName}`
+        : line.ledgerName;
+      rows.push([
+        textCell(ledgerLabel),
+        textCell(line.referenceNumber || ''),
+        textCell(line.description || ''),
+        numberCell(line.amount, STYLE_CURRENCY),
+      ]);
+    });
+    rows.push([]);
+  }
+
+  rows.push([
+    textCell(`${lbl('total')} (${docCurrency})`, STYLE_LABEL_BOLD),
+    emptyCell(),
+    emptyCell(),
+    numberCell(pv.amount, STYLE_CURRENCY_BOLD),
+  ]);
+
+  if (pv.narration) {
+    rows.push([]);
+    rows.push([textCell(lbl('narration'), STYLE_LABEL_BOLD), textCell(pv.narration)]);
+  }
+
+  return {
+    sheetName: 'PaymentVoucher',
+    rows,
+    colWidths: [34, 20, 36, 22],
+    currencyFormatCode,
+  };
+}
+
+export function generatePaymentVoucherXlsxBytes(context: PaymentVoucherXlsxContext): Uint8Array {
+  const { sheetName, rows, colWidths, currencyFormatCode } =
+    buildPaymentVoucherSpreadsheetRows(context);
+  const enc = new TextEncoder();
+
+  const contentTypesXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="xml" ContentType="application/xml"/>` +
+    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+    `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+    `</Types>`;
+
+  const rootRelsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+    `</Relationships>`;
+
+  const workbookXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<sheets><sheet name="${escapeXml(sheetName)}" sheetId="1" r:id="rId1"/></sheets>` +
+    `</workbook>`;
+
+  const workbookRelsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+    `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+    `</Relationships>`;
+
+  const stylesXml = buildStylesXml(currencyFormatCode);
+  const sheetXml = buildWorksheetXml(rows, colWidths);
+
+  return createZipArchive([
+    { name: '[Content_Types].xml', data: enc.encode(contentTypesXml) },
+    { name: '_rels/.rels', data: enc.encode(rootRelsXml) },
+    { name: 'xl/workbook.xml', data: enc.encode(workbookXml) },
+    { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(workbookRelsXml) },
+    { name: 'xl/styles.xml', data: enc.encode(stylesXml) },
+    { name: 'xl/worksheets/sheet1.xml', data: enc.encode(sheetXml) },
+  ]);
 }

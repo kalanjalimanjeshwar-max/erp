@@ -1175,6 +1175,123 @@ export function createWordDocument(context: DocumentExportContext): Document {
     });
   };
 
+  const shouldShowReceiptLedgerLines = (receiptData: CustomerReceiptItem): boolean => {
+    const lines = Array.isArray(receiptData.lines) ? receiptData.lines : [];
+    return lines.length > 1 || lines.some((l) => l.lineType !== 'CUSTOMER_RECEIVABLE');
+  };
+
+  const buildReceiptLedgerLinesTable = (
+    receiptData: CustomerReceiptItem,
+    opts?: { widthTwips?: number; indentTwips?: number; showHeader?: boolean }
+  ): Table => {
+    const lines = Array.isArray(receiptData.lines) ? receiptData.lines : [];
+    const cols = [
+      { label: formatLabelText('ledgerAccount', layout.language), percent: 34, align: AlignmentType.LEFT },
+      { label: formatLabelText('referenceNumber', layout.language), percent: 18, align: AlignmentType.LEFT },
+      { label: formatLabelText('narration', layout.language), percent: 28, align: AlignmentType.LEFT },
+      { label: formatLabelText('amount', layout.language), percent: 20, align: AlignmentType.RIGHT },
+    ];
+    const fixedWidthTwips =
+      typeof opts?.widthTwips === 'number' && Number.isFinite(opts.widthTwips) && opts.widthTwips > 0
+        ? Math.max(600, opts.widthTwips)
+        : null;
+    const colWidthsTwips = fixedWidthTwips
+      ? [
+          Math.round(fixedWidthTwips * 0.34),
+          Math.round(fixedWidthTwips * 0.18),
+          Math.round(fixedWidthTwips * 0.28),
+          fixedWidthTwips -
+            Math.round(fixedWidthTwips * 0.34) -
+            Math.round(fixedWidthTwips * 0.18) -
+            Math.round(fixedWidthTwips * 0.28),
+        ]
+      : null;
+
+    const headerCells = cols.map(
+      (col, idx) =>
+        new TableCell({
+          width: colWidthsTwips
+            ? { size: colWidthsTwips[idx], type: WidthType.DXA }
+            : { size: col.percent, type: WidthType.PERCENTAGE },
+          shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+          margins: { top: 80, bottom: 80, left: 85, right: 85 },
+          children: [
+            new Paragraph({
+              alignment: col.align,
+              children: makeTextRuns(col.label, {
+                bold: true,
+                size: thTypo.halfPt,
+                color: 'FFFFFF',
+                fontFamily: thTypo.fontFamily,
+              }),
+            }),
+          ],
+        })
+    );
+
+    const dataRows = lines.map((line, idx) => {
+      const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+      const ledgerLabel = line.ledgerCode
+        ? `[${line.ledgerCode}] ${line.ledgerName}`
+        : line.ledgerName;
+      const values = [
+        { text: ledgerLabel, bold: true, color: '0F172A', align: AlignmentType.LEFT },
+        { text: line.referenceNumber || '—', bold: false, color: '475569', align: AlignmentType.LEFT },
+        { text: line.description || '—', bold: false, color: '334155', align: AlignmentType.LEFT },
+        { text: fmt(line.amount), bold: true, color: '0F172A', align: AlignmentType.RIGHT },
+      ];
+      return new TableRow({
+        cantSplit: true,
+        children: values.map(
+          (val, colIdx) =>
+            new TableCell({
+              width: colWidthsTwips
+                ? { size: colWidthsTwips[colIdx], type: WidthType.DXA }
+                : { size: cols[colIdx].percent, type: WidthType.PERCENTAGE },
+              shading: { type: ShadingType.CLEAR, fill },
+              margins: { top: 75, bottom: 75, left: 85, right: 85 },
+              children: [
+                new Paragraph({
+                  alignment: val.align,
+                  children: makeTextRuns(val.text, {
+                    bold: val.bold,
+                    size: 17,
+                    color: val.color,
+                  }),
+                }),
+              ],
+            })
+        ),
+      });
+    });
+
+    const safeIndentTwips =
+      typeof opts?.indentTwips === 'number' && Number.isFinite(opts.indentTwips)
+        ? Math.max(0, opts.indentTwips)
+        : 0;
+    const shouldRenderHeader = opts?.showHeader ?? tableHeadingsVisible;
+
+    return new Table({
+      ...(fixedWidthTwips && colWidthsTwips
+        ? {
+            layout: TableLayoutType.FIXED,
+            width: { size: fixedWidthTwips, type: WidthType.DXA },
+            columnWidths: colWidthsTwips,
+            indent: { size: safeIndentTwips, type: WidthType.DXA },
+          }
+        : {
+            width: { size: 100, type: WidthType.PERCENTAGE },
+          }),
+      borders: cellBorders('CBD5E1'),
+      rows: [
+        ...(shouldRenderHeader
+          ? [new TableRow({ tableHeader: true, cantSplit: true, children: headerCells })]
+          : []),
+        ...dataRows,
+      ],
+    });
+  };
+
   if (useVisual) {
     // =========================================================================
     // UNIFIED VISUAL LAYOUT MODE — Exact Page-Origin OOXML Coordinates (Twips)
@@ -1870,6 +1987,26 @@ export function createWordDocument(context: DocumentExportContext): Document {
             paragraphs: buildReceiptAmountParagraphs(docPayload.data),
           })
         );
+
+        if (shouldShowReceiptLedgerLines(docPayload.data)) {
+          const rLines = docPayload.data.lines || [];
+          estTableHeightMm += 8 + 7 + rLines.length * 7.5;
+          children.push(
+            new Paragraph({
+              indent: { left: tableIndentTwips },
+              spacing: { before: 120, after: 60 },
+              children: makeTextRuns(
+                formatLabelText('ledgerAllocations', layout.language).toUpperCase(),
+                { bold: true, size: 17, color: '475569' }
+              ),
+            }),
+            buildReceiptLedgerLinesTable(docPayload.data, {
+              widthTwips: tableTotalTwips,
+              indentTwips: tableIndentTwips,
+              showHeader: tableHeadingsVisible || renderVisualReceiptFallback,
+            })
+          );
+        }
 
         if (Array.isArray(docPayload.data.allocations) && docPayload.data.allocations.length > 0) {
           estTableHeightMm += 8 + 7 + docPayload.data.allocations.length * 7.5;
@@ -2827,6 +2964,19 @@ export function createWordDocument(context: DocumentExportContext): Document {
         })
       );
 
+      if (shouldShowReceiptLedgerLines(docPayload.data)) {
+        children.push(
+          new Paragraph({
+            spacing: { before: 140, after: 60 },
+            children: makeTextRuns(
+              formatLabelText('ledgerAllocations', layout.language).toUpperCase(),
+              { bold: true, size: 17, color: '475569' }
+            ),
+          }),
+          buildReceiptLedgerLinesTable(docPayload.data)
+        );
+      }
+
       if (Array.isArray(docPayload.data.allocations) && docPayload.data.allocations.length > 0) {
         children.push(
           new Paragraph({
@@ -3632,9 +3782,12 @@ function createVoucherWordDocument(context: VoucherDocxExportContext): Document 
 
   if (docPayload.type === 'PAYMENT_VOUCHER') {
     const pv = docPayload.data;
-    const paidToLabel = pv.paidToLedgerCode
+    const rawPaidToLabel = pv.paidToLedgerCode
       ? `${pv.paidToLedgerCode} — ${pv.paidToLedgerName}`
       : pv.paidToLedgerName;
+    const paidToLabel = pv.payeeName
+      ? `${pv.payeeName}${rawPaidToLabel ? ` (${rawPaidToLabel})` : ''}`
+      : rawPaidToLabel;
     const paymentFromParts = [
       pv.bankAccountName,
       pv.bankAccountMaskedNumber ? `(${pv.bankAccountMaskedNumber})` : null,
@@ -3722,6 +3875,86 @@ function createVoucherWordDocument(context: VoucherDocxExportContext): Document 
       })
     );
 
+    const pvLines = Array.isArray(pv.lines) ? pv.lines : [];
+    if (pvLines.length > 1) {
+      const pvCols = [
+        { label: formatLabelText('ledgerAccount', layout.language), percent: 34, align: AlignmentType.LEFT },
+        { label: formatLabelText('referenceNumber', layout.language), percent: 18, align: AlignmentType.LEFT },
+        { label: formatLabelText('narration', layout.language), percent: 28, align: AlignmentType.LEFT },
+        { label: formatLabelText('amount', layout.language), percent: 20, align: AlignmentType.RIGHT },
+      ];
+      children.push(
+        new Paragraph({
+          spacing: { before: 140, after: 60 },
+          children: makeTextRuns(
+            formatLabelText('ledgerAllocations', layout.language).toUpperCase(),
+            { bold: true, size: 16, color: '475569' }
+          ),
+        }),
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          borders: cellBorders('CBD5E1'),
+          rows: [
+            new TableRow({
+              tableHeader: true,
+              cantSplit: true,
+              children: pvCols.map(
+                (col) =>
+                  new TableCell({
+                    width: { size: col.percent, type: WidthType.PERCENTAGE },
+                    shading: { type: ShadingType.CLEAR, fill: '0F172A' },
+                    margins: { top: 80, bottom: 80, left: 85, right: 85 },
+                    children: [
+                      new Paragraph({
+                        alignment: col.align,
+                        children: makeTextRuns(col.label, {
+                          bold: true,
+                          size: 16,
+                          color: 'FFFFFF',
+                        }),
+                      }),
+                    ],
+                  })
+              ),
+            }),
+            ...pvLines.map((line, idx) => {
+              const fill = idx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+              const ledgerText = line.ledgerCode
+                ? `[${line.ledgerCode}] ${line.ledgerName}`
+                : line.ledgerName;
+              const vals = [
+                { text: ledgerText, bold: true, color: '0F172A', align: AlignmentType.LEFT },
+                { text: line.referenceNumber || '—', bold: false, color: '475569', align: AlignmentType.LEFT },
+                { text: line.description || '—', bold: false, color: '334155', align: AlignmentType.LEFT },
+                { text: fmt(line.amount), bold: true, color: '0F172A', align: AlignmentType.RIGHT },
+              ];
+              return new TableRow({
+                cantSplit: true,
+                children: vals.map(
+                  (v, colIdx) =>
+                    new TableCell({
+                      width: { size: pvCols[colIdx].percent, type: WidthType.PERCENTAGE },
+                      shading: { type: ShadingType.CLEAR, fill },
+                      margins: { top: 75, bottom: 75, left: 85, right: 85 },
+                      children: [
+                        new Paragraph({
+                          alignment: v.align,
+                          children: makeTextRuns(v.text, {
+                            bold: v.bold,
+                            size: 17,
+                            color: v.color,
+                          }),
+                        }),
+                      ],
+                    })
+                ),
+              });
+            }),
+          ],
+        })
+      );
+    }
+
     // Narration box
     children.push(
       new Paragraph({
@@ -3793,6 +4026,13 @@ function createVoucherWordDocument(context: VoucherDocxExportContext): Document 
 
     if (isContra) {
       const cv = docPayload.data;
+      const sourceCount =
+        cv.sourceLineCount ?? (cv.lines || []).filter((l) => Number(l.credit) > 0).length;
+      const destCount =
+        cv.destinationLineCount ?? (cv.lines || []).filter((l) => Number(l.debit) > 0).length;
+      const extraSourcesSuffix = sourceCount > 1 ? ` (+${sourceCount - 1} more)` : '';
+      const extraDestinationsSuffix = destCount > 1 ? ` (+${destCount - 1} more)` : '';
+
       metaRows.push(
         addDetailRow(
           formatLabelText('transferDirection', layout.language),
@@ -3801,13 +4041,19 @@ function createVoucherWordDocument(context: VoucherDocxExportContext): Document 
         ),
         addDetailRow(
           formatLabelText('sourceLedger', layout.language),
-          cv.sourceLedgerCode ? `${cv.sourceLedgerCode} — ${cv.sourceLedgerName}` : cv.sourceLedgerName
+          `${
+            cv.sourceLedgerCode
+              ? `${cv.sourceLedgerCode} — ${cv.sourceLedgerName}`
+              : cv.sourceLedgerName
+          }${extraSourcesSuffix}`
         ),
         addDetailRow(
           formatLabelText('destinationLedger', layout.language),
-          cv.destinationLedgerCode
-            ? `${cv.destinationLedgerCode} — ${cv.destinationLedgerName}`
-            : cv.destinationLedgerName
+          `${
+            cv.destinationLedgerCode
+              ? `${cv.destinationLedgerCode} — ${cv.destinationLedgerName}`
+              : cv.destinationLedgerName
+          }${extraDestinationsSuffix}`
         )
       );
       if (cv.reference) {

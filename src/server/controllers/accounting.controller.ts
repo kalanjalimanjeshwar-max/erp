@@ -18,6 +18,7 @@ import {
   CreateAccountLedgerRequest,
   UpdateAccountLedgerRequest,
   CreateJournalEntryRequest,
+  UpdateJournalEntryRequest,
 } from '../../shared/types.js';
 
 const VALID_JOURNAL_SOURCE_MODULES = new Set<JournalSourceModule>([
@@ -323,6 +324,73 @@ export class AccountingController {
       );
 
       res.status(201).json(journal);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updateJournal(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const journalId = req.params.id;
+      if (!isCanonicalUuid(journalId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_JOURNAL_ID',
+            message: 'Valid Journal Entry ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const raw = (req.body || {}) as Partial<UpdateJournalEntryRequest>;
+      const sanitizedInput: UpdateJournalEntryRequest = {
+        entryDate: raw.entryDate as string,
+        fiscalPeriodId: raw.fiscalPeriodId ?? null,
+        narration: raw.narration as string,
+        reference: raw.reference ?? null,
+        lines: Array.isArray(raw.lines)
+          ? raw.lines.map((line) => ({
+              ledgerId: line.ledgerId,
+              debit: line.debit,
+              credit: line.credit,
+              description: line.description ?? null,
+            }))
+          : [],
+        dateOverrideReason:
+          typeof raw.dateOverrideReason === 'string' ? raw.dateOverrideReason : null,
+      };
+
+      const journal = await JournalService.updateJournalDraft(
+        actor,
+        journalId,
+        sanitizedInput,
+        req.correlationId
+      );
+      res.status(200).json(journal);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async deleteJournal(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const journalId = req.params.id;
+      if (!isCanonicalUuid(journalId)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_JOURNAL_ID',
+            message: 'Valid Journal Entry ID (UUID) is required.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const result = await JournalService.deleteJournalDraft(actor, journalId, req.correlationId);
+      res.status(200).json(result);
     } catch (error) {
       next(error);
     }

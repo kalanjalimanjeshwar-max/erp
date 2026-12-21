@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type {
   AccountLedgerItem,
@@ -351,7 +351,13 @@ describe('Batch 6 UI Hardening — ReceiptsPage (H1/H2/RBAC), JournalEntriesPage
     expect(await screen.findByText('REC-2026-00010')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Record Receipt/i }));
-    fireEvent.change(screen.getByLabelText(/^Customer/i), { target: { value: 'cust-a' } });
+    const customerCombo = screen.getByLabelText(/^Customer/i);
+    fireEvent.click(customerCombo);
+    const custLb = document.getElementById(customerCombo.getAttribute('aria-controls') || '')!;
+    const alphaOpt = within(custLb)
+      .getAllByRole('option')
+      .find((o) => (o.textContent || '').includes('Alpha Industries'))!;
+    fireEvent.click(alphaOpt);
     fireEvent.change(screen.getByLabelText(/Amount Received/i), { target: { value: '500' } });
 
     const submitBtn = screen.getByRole('button', { name: /Record Payment & Post/i });
@@ -439,11 +445,17 @@ describe('Batch 6 UI Hardening — ReceiptsPage (H1/H2/RBAC), JournalEntriesPage
       target: { value: 'Immediate accrual' },
     });
 
-    const modalCombos = screen
-      .getAllByRole('combobox')
-      .filter((el) => !el.getAttribute('aria-label'));
-    fireEvent.change(modalCombos[0], { target: { value: 'ldr-exp-1' } });
-    fireEvent.change(modalCombos[1], { target: { value: 'ldr-cash-1' } });
+    const selectLineLedger = (testId: string, name: string) => {
+      const combo = screen.getByTestId(testId);
+      fireEvent.click(combo);
+      const lb = document.getElementById(combo.getAttribute('aria-controls') || '')!;
+      const opt = within(lb)
+        .getAllByRole('option')
+        .find((o) => (o.textContent || '').includes(name))!;
+      fireEvent.click(opt);
+    };
+    selectLineLedger('journal-line-ledger-0', 'Office Rent Expense');
+    selectLineLedger('journal-line-ledger-1', 'Main Cash Box');
 
     const amountInputs = screen.getAllByPlaceholderText('0.0000');
     fireEvent.change(amountInputs[0], { target: { value: '250' } }); // line 1 debit

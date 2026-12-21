@@ -49,6 +49,7 @@ export const DOCUMENT_PRINT_LABELS = {
   paymentMethod: { en: 'Payment Method', kn: 'ಪಾವತಿ ವಿಧಾನ' },
   referenceNumber: { en: 'Reference No.', kn: 'ಉಲ್ಲೇಖ ಸಂಖ್ಯೆ' },
   invoiceAllocations: { en: 'Invoice Allocations', kn: 'ರಸೀದಿ ಹಂಚಿಕೆ ವಿವರ' },
+  ledgerAllocations: { en: 'Ledger Allocations', kn: 'ಖಾತೆ ಹಂಚಿಕೆ ವಿವರ' },
   bankDetails: { en: 'Bank & Remittance Details', kn: 'ಬ್ಯಾಂಕ್ ಮತ್ತು ಪಾವತಿ ವಿವರಗಳು' },
   bankName: { en: 'Bank Name', kn: 'ಬ್ಯಾಂಕ್ ಹೆಸರು' },
   branchName: { en: 'Branch', kn: 'ಶಾಖೆ' },

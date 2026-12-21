@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   BookOpen,
   Plus,
@@ -10,11 +10,13 @@ import {
   Send,
   Eye,
   Printer,
+  Pencil,
   Trash2,
   X,
   FileSpreadsheet,
   ArrowRight,
   ShieldCheck,
+  Scale,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import {
@@ -25,6 +27,7 @@ import {
   AuthUser,
   CompanyProfile,
   CreateJournalEntryRequest,
+  UpdateJournalEntryRequest,
 } from '../../shared/types.ts';
 import { formatMoney, formatNumberForCurrency, getCurrencySymbol } from '../../shared/currency.ts';
 import { formatDateTimeInTimezone, formatUtcTimestamp, getEffectiveTimeZone } from '../../shared/timezone.ts';
@@ -38,6 +41,11 @@ import {
   TallyVoucherAccountingPreview,
   TallyVoucherPreviewLine,
 } from '../components/vouchers/TallyVoucherEntryModal.tsx';
+import {
+  VoucherComboboxOption,
+  VoucherLedgerCombobox,
+} from '../components/vouchers/VoucherLedgerCombobox.tsx';
+import { focusVoucherGridCell } from '../components/vouchers/useVoucherKeyboardNavigation.ts';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -68,6 +76,15 @@ function resolveJournalSourceModule(journal: JournalEntryItem): JournalSourceMod
   return 'MANUAL';
 }
 
+function isEditableManualDraftJournal(journal: JournalEntryItem): boolean {
+  const sourceModule = resolveJournalSourceModule(journal);
+  return (
+    journal.status === 'DRAFT' &&
+    sourceModule === 'MANUAL' &&
+    !journal.voucherNumber.startsWith('CV-')
+  );
+}
+
 interface JournalEntriesPageProps {
   currentUser: AuthUser;
   companyProfile?: CompanyProfile | null;
@@ -75,12 +92,39 @@ interface JournalEntriesPageProps {
   onInitialVoucherConsumed?: () => void;
 }
 
+let journalLineDraftSeq = 0;
+
+function createJournalLineDraftId(): string {
+  journalLineDraftSeq += 1;
+  return `jv-line-${journalLineDraftSeq}`;
+}
+
 interface JournalLineDraft {
+  clientId: string;
   ledgerId: string;
   debit: string;
   credit: string;
   description: string;
 }
+
+function createEmptyJournalLineDraft(): JournalLineDraft {
+  return {
+    clientId: createJournalLineDraftId(),
+    ledgerId: '',
+    debit: '',
+    credit: '',
+    description: '',
+  };
+}
+
+const COA_ROOT_TYPE_ORDER = ['ASSET', 'LIABILITY', 'EQUITY', 'INCOME', 'EXPENSE'] as const;
+const COA_ROOT_TYPE_LABELS: Record<string, string> = {
+  ASSET: 'Assets',
+  LIABILITY: 'Liabilities',
+  EQUITY: 'Equity',
+  INCOME: 'Income',
+  EXPENSE: 'Expenses',
+};
 
 export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
   currentUser,
@@ -108,27 +152,40 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
 
   // View & Print modals
   const [viewingJournal, setViewingJournal] = useState<JournalEntryItem | null>(null);
+  const [isLoadingViewJournal, setIsLoadingViewJournal] = useState(false);
+  const viewFetchSeqRef = useRef(0);
   const [printingJournal, setPrintingJournal] = useState<JournalEntryItem | null>(null);
   const [loadingPrintJournalId, setLoadingPrintJournalId] = useState<string | null>(null);
   const printFetchSeqRef = useRef(0);
-  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
+  const editFetchSeqRef = useRef(0);
+  useEffect(() => () => {
+    printFetchSeqRef.current += 1;
+    viewFetchSeqRef.current += 1;
+    editFetchSeqRef.current += 1;
+  }, []);
 
   // Reversal modal
   const [reversingJournal, setReversingJournal] = useState<JournalEntryItem | null>(null);
   const [reversalReason, setReversalReason] = useState('');
   const [isReversing, setIsReversing] = useState(false);
 
-  // Create Voucher Modal
+  // Delete Draft modal (in-app confirmation — never window.confirm)
+  const [deletingJournal, setDeletingJournal] = useState<JournalEntryItem | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  // Create / Edit Draft Voucher Modal
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [editingJournal, setEditingJournal] = useState<JournalEntryItem | null>(null);
   const [entryDate, setEntryDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [reference, setReference] = useState('');
   const [narration, setNarration] = useState('');
-  const [draftLines, setDraftLines] = useState<JournalLineDraft[]>([
-    { ledgerId: '', debit: '', credit: '', description: '' },
-    { ledgerId: '', debit: '', credit: '', description: '' },
+  const [draftLines, setDraftLines] = useState<JournalLineDraft[]>(() => [
+    createEmptyJournalLineDraft(),
+    createEmptyJournalLineDraft(),
   ]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const journalGridRef = useRef<HTMLDivElement | null>(null);
   const submissionIdempotencyKeyRef = useRef<{ key: string; autoPost: boolean } | null>(null);
   const pendingOpenVoucherRef = useRef<string | null>(null);
 
@@ -139,6 +196,19 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
       currentUser?.effectivePermissions?.ACCOUNTING?.CREATE === true ||
       (currentUser?.effectivePermissions === undefined &&
         (currentUser?.role === 'ADMIN' || currentUser?.role === 'VICE_ADMIN'))
+  );
+  const canEditAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.EDIT === true ||
+      (currentUser?.effectivePermissions === undefined &&
+        (currentUser?.role === 'ADMIN' || currentUser?.role === 'VICE_ADMIN'))
+  );
+  const canDeleteAccounting = Boolean(
+    isPreview ||
+      currentUser?.role === 'SUPER_ADMIN' ||
+      currentUser?.effectivePermissions?.ACCOUNTING?.DELETE === true ||
+      (currentUser?.effectivePermissions === undefined && currentUser?.role === 'ADMIN')
   );
   const canApproveAccounting = Boolean(
     isPreview ||
@@ -214,6 +284,78 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
     fetchJournalsAndLedgers();
   }, [fetchJournalsAndLedgers]);
 
+  const handleCloseViewJournal = useCallback(() => {
+    viewFetchSeqRef.current += 1;
+    setIsLoadingViewJournal(false);
+    setViewingJournal(null);
+  }, []);
+
+  const handleOpenViewJournal = useCallback(
+    async (journal: JournalEntryItem) => {
+      const seq = ++viewFetchSeqRef.current;
+      setErrorMessage(null);
+      if (isPreview) {
+        const fresh =
+          previewStore.getJournals({}).find((item) => item.id === journal.id) || journal;
+        setViewingJournal(fresh);
+        setIsLoadingViewJournal(false);
+        return;
+      }
+      setViewingJournal(journal);
+      setIsLoadingViewJournal(true);
+      try {
+        const fresh = await api.getJournal(journal.id);
+        if (viewFetchSeqRef.current !== seq) return;
+        setViewingJournal(fresh);
+      } catch (err: unknown) {
+        if (viewFetchSeqRef.current !== seq) return;
+        setErrorMessage(
+          err instanceof ApiError
+            ? err.message
+            : `Failed to refresh latest details for Journal Voucher ${journal.voucherNumber}.`
+        );
+      } finally {
+        if (viewFetchSeqRef.current === seq) {
+          setIsLoadingViewJournal(false);
+        }
+      }
+    },
+    [isPreview]
+  );
+
+  useEffect(() => {
+    if (!viewingJournal || printingJournal) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        handleCloseViewJournal();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [viewingJournal, printingJournal, handleCloseViewJournal]);
+
+  useEffect(() => {
+    if (!reversingJournal || isReversing) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setReversingJournal(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [reversingJournal, isReversing]);
+
+  useEffect(() => {
+    if (!deletingJournal || isDeleting) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDeletingJournal(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [deletingJournal, isDeleting]);
+
   // Auto-open deep-linked voucher once loaded
   useEffect(() => {
     const target = pendingOpenVoucherRef.current;
@@ -222,10 +364,10 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
       (j) => j.voucherNumber.toLowerCase() === target.toLowerCase()
     );
     if (match) {
-      setViewingJournal(match);
+      void handleOpenViewJournal(match);
       pendingOpenVoucherRef.current = null;
     }
-  }, [journals, isLoading]);
+  }, [journals, isLoading, handleOpenViewJournal]);
 
   // Balance calculation for modal lines
   const totalDebitModal = draftLines.reduce((sum, line) => {
@@ -245,56 +387,201 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
     totalCreditModal > 0 &&
     difference < 0.0001;
 
+  const balancingSide: 'debit' | 'credit' | null =
+    difference >= 0.0001 ? (totalDebitModal > totalCreditModal ? 'credit' : 'debit') : null;
+
+  const journalLedgerOptions = useMemo<VoucherComboboxOption[]>(() => {
+    const ordered: AccountLedgerItem[] = [];
+    for (const rootType of COA_ROOT_TYPE_ORDER) {
+      ordered.push(...ledgers.filter((l) => l.rootType === rootType));
+    }
+    ordered.push(
+      ...ledgers.filter(
+        (l) => !COA_ROOT_TYPE_ORDER.includes(l.rootType as (typeof COA_ROOT_TYPE_ORDER)[number])
+      )
+    );
+    return ordered.map((l) => ({
+      id: l.id,
+      label: l.name,
+      code: l.code || null,
+      group: l.groupName || COA_ROOT_TYPE_LABELS[l.rootType] || l.rootType,
+      badge: l.rootType,
+      badgeTone:
+        l.rootType === 'ASSET'
+          ? 'info'
+          : l.rootType === 'INCOME'
+          ? 'positive'
+          : l.rootType === 'EXPENSE'
+          ? 'warning'
+          : 'default',
+      keywords: `${l.rootType} ${COA_ROOT_TYPE_LABELS[l.rootType] || ''} ${l.groupName || ''}`,
+    }));
+  }, [ledgers]);
+
   const handleAddLine = () => {
-    setDraftLines([
-      ...draftLines,
-      { ledgerId: '', debit: '', credit: '', description: '' },
-    ]);
+    const nextRowIndex = draftLines.length;
+    setDraftLines((prev) => [...prev, createEmptyJournalLineDraft()]);
+    focusVoucherGridCell(journalGridRef.current, nextRowIndex, 0);
   };
 
   const handleRemoveLine = (idx: number) => {
     if (draftLines.length <= 2) return;
-    setDraftLines(draftLines.filter((_, i) => i !== idx));
+    const targetRow = Math.min(idx, draftLines.length - 2);
+    setDraftLines((prev) => (prev.length <= 2 ? prev : prev.filter((_, i) => i !== idx)));
+    focusVoucherGridCell(journalGridRef.current, targetRow, 0);
   };
 
-  const handleLineChange = (idx: number, field: keyof JournalLineDraft, val: string) => {
-    const updated = [...draftLines];
-    if (field === 'debit' && val) {
-      updated[idx] = { ...updated[idx], debit: val, credit: '' };
-    } else if (field === 'credit' && val) {
-      updated[idx] = { ...updated[idx], credit: val, debit: '' };
-    } else {
-      updated[idx] = { ...updated[idx], [field]: val };
-    }
-    setDraftLines(updated);
+  const handleLineChange = (
+    idx: number,
+    field: Exclude<keyof JournalLineDraft, 'clientId'>,
+    val: string
+  ) => {
+    setDraftLines((prev) => {
+      const updated = [...prev];
+      if (field === 'debit' && val) {
+        updated[idx] = { ...updated[idx], debit: val, credit: '' };
+      } else if (field === 'credit' && val) {
+        updated[idx] = { ...updated[idx], credit: val, debit: '' };
+      } else {
+        updated[idx] = { ...updated[idx], [field]: val };
+      }
+      return updated;
+    });
+  };
+
+  const handleApplyBalancingRemainder = () => {
+    if (!balancingSide || difference < 0.0001) return;
+    const formattedDiff = difference.toFixed(4);
+    setDraftLines((prev) => {
+      const emptyIdx = prev.findIndex((line) => {
+        const d = parseFloat(line.debit) || 0;
+        const c = parseFloat(line.credit) || 0;
+        return d === 0 && c === 0;
+      });
+      if (emptyIdx >= 0) {
+        const updated = [...prev];
+        updated[emptyIdx] = {
+          ...updated[emptyIdx],
+          debit: balancingSide === 'debit' ? formattedDiff : '',
+          credit: balancingSide === 'credit' ? formattedDiff : '',
+        };
+        return updated;
+      }
+      const nextLine = createEmptyJournalLineDraft();
+      nextLine[balancingSide] = formattedDiff;
+      return [...prev, nextLine];
+    });
+  };
+
+  const resetVoucherForm = () => {
+    setEditingJournal(null);
+    setEntryDate(new Date().toISOString().split('T')[0]);
+    setReference('');
+    setNarration('');
+    setDraftLines([
+      createEmptyJournalLineDraft(),
+      createEmptyJournalLineDraft(),
+    ]);
   };
 
   const handleOpenCreateModal = () => {
     if (!canCreateAccounting) return;
+    editFetchSeqRef.current += 1;
     submissionIdempotencyKeyRef.current = null;
+    if (editingJournal) {
+      resetVoucherForm();
+    }
     setErrorMessage(null);
     setIsCreateModalOpen(true);
   };
 
+  const handleOpenEditJournal = async (journal: JournalEntryItem) => {
+    if (!canEditAccounting || !isEditableManualDraftJournal(journal)) return;
+    const seq = ++editFetchSeqRef.current;
+    submissionIdempotencyKeyRef.current = null;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setActionLoadingId(journal.id);
+
+    try {
+      const fresh = isPreview
+        ? previewStore.getJournalById(journal.id) || journal
+        : await api.getJournal(journal.id);
+      if (editFetchSeqRef.current !== seq) return;
+
+      if (!isEditableManualDraftJournal(fresh)) {
+        setErrorMessage(
+          `Journal Voucher ${fresh.voucherNumber} is no longer an editable manual DRAFT.`
+        );
+        return;
+      }
+
+      setViewingJournal(null);
+      setEditingJournal(fresh);
+      setEntryDate(fresh.entryDate);
+      setReference(fresh.reference || '');
+      setNarration(fresh.narration || '');
+      const hydratedLines: JournalLineDraft[] =
+        fresh.lines && fresh.lines.length >= 2
+          ? fresh.lines.map((l) => {
+              const debNum = parseFloat(l.debit) || 0;
+              const credNum = parseFloat(l.credit) || 0;
+              return {
+                clientId: createJournalLineDraftId(),
+                ledgerId: l.ledgerId,
+                debit: debNum > 0 ? l.debit : '',
+                credit: credNum > 0 ? l.credit : '',
+                description: l.description || '',
+              };
+            })
+          : [createEmptyJournalLineDraft(), createEmptyJournalLineDraft()];
+      setDraftLines(hydratedLines);
+      setIsCreateModalOpen(true);
+    } catch (err: unknown) {
+      if (editFetchSeqRef.current !== seq) return;
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : `Failed to load Journal Voucher ${journal.voucherNumber} for editing.`
+      );
+    } finally {
+      if (editFetchSeqRef.current === seq) {
+        setActionLoadingId(null);
+      }
+    }
+  };
+
   const handleCloseCreateModal = () => {
+    editFetchSeqRef.current += 1;
     submissionIdempotencyKeyRef.current = null;
     setIsCreateModalOpen(false);
+    if (editingJournal) {
+      resetVoucherForm();
+    }
   };
 
   const submitVoucher = async (autoPost: boolean) => {
     setErrorMessage(null);
     setSuccessMessage(null);
 
-    if (!canCreateAccounting) {
-      setErrorMessage('You do not have ACCOUNTING:CREATE permission to create journal vouchers.');
-      return;
-    }
+    const isEditing = Boolean(editingJournal);
+    if (isEditing) {
+      if (!canEditAccounting) {
+        setErrorMessage('You do not have ACCOUNTING:EDIT permission to update draft journal vouchers.');
+        return;
+      }
+    } else {
+      if (!canCreateAccounting) {
+        setErrorMessage('You do not have ACCOUNTING:CREATE permission to create journal vouchers.');
+        return;
+      }
 
-    if (autoPost && !canApproveAccounting) {
-      setErrorMessage(
-        'You do not have ACCOUNTING:APPROVE permission to post journal vouchers immediately. Save as Draft instead.'
-      );
-      return;
+      if (autoPost && !canApproveAccounting) {
+        setErrorMessage(
+          'You do not have ACCOUNTING:APPROVE permission to post journal vouchers immediately. Save as Draft instead.'
+        );
+        return;
+      }
     }
 
     if (!narration.trim()) {
@@ -319,6 +606,52 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
         setErrorMessage(`Line ${i + 1} must have either a debit or credit amount.`);
         return;
       }
+    }
+
+    if (editingJournal) {
+      setIsSubmitting(true);
+      try {
+        const updatePayload: UpdateJournalEntryRequest = {
+          entryDate,
+          reference: reference.trim() || null,
+          narration: narration.trim(),
+          lines: draftLines.map((l) => ({
+            ledgerId: l.ledgerId,
+            debit: l.debit ? parseFloat(l.debit).toFixed(4) : '0.0000',
+            credit: l.credit ? parseFloat(l.credit).toFixed(4) : '0.0000',
+            description: l.description.trim() || null,
+          })),
+        };
+
+        if (isPreview) {
+          const updated = previewStore.updateJournalDraft(
+            editingJournal.id,
+            updatePayload
+          );
+          setSuccessMessage(
+            `[Preview Demo] Journal Voucher ${updated.voucherNumber} draft updated in-memory. Not saved to database.`
+          );
+          setIsCreateModalOpen(false);
+          resetVoucherForm();
+          fetchJournalsAndLedgers();
+          return;
+        }
+
+        const updated = await api.updateJournal(editingJournal.id, updatePayload);
+        setSuccessMessage(`Journal Voucher ${updated.voucherNumber} draft updated successfully.`);
+        setIsCreateModalOpen(false);
+        resetVoucherForm();
+        fetchJournalsAndLedgers();
+      } catch (err: unknown) {
+        if (err instanceof ApiError) {
+          setErrorMessage(err.message);
+        } else {
+          setErrorMessage('Failed to update draft journal entry.');
+        }
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
     }
 
     const effectiveAutoPost = Boolean(autoPost && canApproveAccounting);
@@ -362,12 +695,7 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
         }
         submissionIdempotencyKeyRef.current = null;
         setIsCreateModalOpen(false);
-        setReference('');
-        setNarration('');
-        setDraftLines([
-          { ledgerId: '', debit: '', credit: '', description: '' },
-          { ledgerId: '', debit: '', credit: '', description: '' },
-        ]);
+        resetVoucherForm();
         fetchJournalsAndLedgers();
         return;
       }
@@ -380,13 +708,7 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
       );
       submissionIdempotencyKeyRef.current = null;
       setIsCreateModalOpen(false);
-      // Reset form
-      setReference('');
-      setNarration('');
-      setDraftLines([
-        { ledgerId: '', debit: '', credit: '', description: '' },
-        { ledgerId: '', debit: '', credit: '', description: '' },
-      ]);
+      resetVoucherForm();
       fetchJournalsAndLedgers();
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -396,6 +718,47 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleConfirmDeleteJournal = async () => {
+    if (!deletingJournal || !canDeleteAccounting || !isEditableManualDraftJournal(deletingJournal)) {
+      return;
+    }
+    setIsDeleting(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    try {
+      if (isPreview) {
+        const deleted = previewStore.deleteJournalDraft(deletingJournal.id);
+        if (viewingJournal?.id === deletingJournal.id) {
+          setViewingJournal(null);
+        }
+        setSuccessMessage(
+          `[Preview Demo] Draft Journal Voucher ${deleted.voucherNumber} deleted in-memory.`
+        );
+        setDeletingJournal(null);
+        fetchJournalsAndLedgers();
+        return;
+      }
+
+      const deleted = await api.deleteJournal(deletingJournal.id);
+      if (viewingJournal?.id === deletingJournal.id) {
+        setViewingJournal(null);
+      }
+      setSuccessMessage(`Draft Journal Voucher ${deleted.voucherNumber} deleted successfully.`);
+      setDeletingJournal(null);
+      fetchJournalsAndLedgers();
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage('Failed to delete draft journal voucher.');
+      }
+      setDeletingJournal(null);
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -720,6 +1083,9 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                   const sourceModule = resolveJournalSourceModule(j);
                   const isContraVoucher =
                     sourceModule === 'CONTRA' || j.voucherNumber.startsWith('CV-');
+                  const isEditableDraft = isEditableManualDraftJournal(j);
+                  const canEditRow = isEditableDraft && canEditAccounting;
+                  const canDeleteRow = isEditableDraft && canDeleteAccounting;
                   const canPostRow =
                     j.status === 'DRAFT' && canApproveAccounting && !isContraVoucher;
                   const isDirectlyReversible =
@@ -762,9 +1128,11 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
-                          onClick={() => setViewingJournal(j)}
+                          type="button"
+                          onClick={() => handleOpenViewJournal(j)}
                           className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] font-medium transition cursor-pointer"
                           title="View Lines"
+                          aria-label={`View Journal Voucher ${j.voucherNumber}`}
                         >
                           <Eye className="w-3.5 h-3.5 inline mr-1" />
                           View
@@ -781,6 +1149,36 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                           <Printer className="w-3.5 h-3.5 inline mr-1" />
                           {loadingPrintJournalId === j.id ? 'Loading...' : 'Print'}
                         </button>
+
+                        {canEditRow && (
+                          <button
+                            type="button"
+                            data-testid={`edit-journal-btn-${j.voucherNumber}`}
+                            aria-label={`Edit Draft Journal Voucher ${j.voucherNumber}`}
+                            disabled={actionLoadingId === j.id}
+                            onClick={() => handleOpenEditJournal(j)}
+                            className="px-2 py-1 bg-amber-950/70 hover:bg-amber-900/80 border border-amber-700/60 text-amber-200 rounded text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                            title="Edit Draft Journal Voucher"
+                          >
+                            <Pencil className="w-3.5 h-3.5 inline mr-1" />
+                            Edit
+                          </button>
+                        )}
+
+                        {canDeleteRow && (
+                          <button
+                            type="button"
+                            data-testid={`delete-journal-btn-${j.voucherNumber}`}
+                            aria-label={`Delete Draft Journal Voucher ${j.voucherNumber}`}
+                            disabled={actionLoadingId === j.id}
+                            onClick={() => setDeletingJournal(j)}
+                            className="px-2 py-1 bg-red-950/70 hover:bg-red-900/80 border border-red-800/60 text-red-300 rounded text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                            title="Delete Draft Journal Voucher"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 inline mr-1" />
+                            Delete
+                          </button>
+                        )}
 
                         {canPostRow && (
                           <button
@@ -820,28 +1218,35 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
 
       {/* 1. Create Journal Voucher Modal (Shared Tally-Style Voucher Shell) */}
       {(() => {
-        const previewLines: TallyVoucherPreviewLine[] = draftLines.map((line, idx) => {
-          const ledger = ledgers.find((l) => l.id === line.ledgerId);
-          const deb = parseFloat(line.debit) || 0;
-          const cred = parseFloat(line.credit) || 0;
-          const side: 'DR' | 'CR' = cred > 0 && deb === 0 ? 'CR' : 'DR';
-          const amt = side === 'DR' ? deb : cred;
-          return {
-            id: `jv-preview-${idx}`,
-            side,
-            accountLabel: ledger
-              ? `${ledger.code ? `[${ledger.code}] ` : ''}${ledger.name} (${ledger.rootType})`
-              : `Line ${idx + 1} — Select Account Ledger`,
-            detail: line.description.trim() || undefined,
-            formattedAmount: formatMoney(amt, baseCurrency, { decimals: 4 }),
-          };
-        });
+        const previewLines: TallyVoucherPreviewLine[] = draftLines
+          .filter((line) => {
+            const deb = parseFloat(line.debit) || 0;
+            const cred = parseFloat(line.credit) || 0;
+            return Boolean(line.ledgerId) || deb > 0 || cred > 0;
+          })
+          .map((line, idx) => {
+            const ledger = ledgers.find((l) => l.id === line.ledgerId);
+            const deb = parseFloat(line.debit) || 0;
+            const cred = parseFloat(line.credit) || 0;
+            const side: 'DR' | 'CR' = cred > 0 && deb === 0 ? 'CR' : 'DR';
+            const amt = side === 'DR' ? deb : cred;
+            return {
+              id: `jv-preview-${line.clientId}`,
+              side,
+              accountLabel: ledger
+                ? `${ledger.code ? `[${ledger.code}] ` : ''}${ledger.name} (${ledger.rootType})`
+                : `Line ${idx + 1} — Select Account Ledger`,
+              detail: line.description.trim() || undefined,
+              formattedAmount: formatMoney(amt, baseCurrency, { decimals: 4 }),
+            };
+          });
 
         const journalAccountingPreview: TallyVoucherAccountingPreview = {
           heading: 'Live Double-Entry Preview (Manual Journal Voucher)',
           postingNote: canApproveAccounting
             ? 'Save as Draft or Post Immediately (Decimal(18,4))'
             : 'Saves as DRAFT pending ACCOUNTING:APPROVE posting',
+          layout: 'compact',
           lines: previewLines,
           totalLabel: isBalanced ? 'Total (Balanced Entry)' : 'Total (Out of Balance)',
           totalDebitFormatted: formatMoney(totalDebitModal, baseCurrency, { decimals: 4 }),
@@ -869,12 +1274,30 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
           <TallyVoucherEntryModal
             isOpen={isCreateModalOpen}
             mode="JOURNAL"
-            title="Create Double-Entry Journal Voucher"
-            subtitle="Postings are strictly balanced at database level with Decimal(18,4) precision"
+            title={
+              editingJournal
+                ? `Edit Draft Journal Voucher ${editingJournal.voucherNumber}`
+                : 'Create Double-Entry Journal Voucher'
+            }
+            subtitle={
+              editingJournal
+                ? 'Unposted DRAFT editing — full double-entry balance and fiscal period checks apply on save'
+                : 'Postings are strictly balanced at database level with Decimal(18,4) precision'
+            }
             voucherTypeLabel="Journal Voucher"
-            voucherNumberDisplay="Auto-generated"
-            statusBadge={canApproveAccounting ? 'Manual · Draft or Post' : 'Manual · Draft Only'}
-            closeAriaLabel="Close Create Double-Entry Journal Voucher Modal"
+            voucherNumberDisplay={editingJournal ? editingJournal.voucherNumber : 'Auto-generated'}
+            statusBadge={
+              editingJournal
+                ? 'DRAFT · Editing'
+                : canApproveAccounting
+                ? 'Manual · Draft or Post'
+                : 'Manual · Draft Only'
+            }
+            closeAriaLabel={
+              editingJournal
+                ? `Close Edit Draft Journal Voucher ${editingJournal.voucherNumber} Modal`
+                : 'Close Create Double-Entry Journal Voucher Modal'
+            }
             onClose={handleCloseCreateModal}
             onSubmit={handleCreateVoucher}
             maxWidthClass="max-w-4xl"
@@ -945,157 +1368,175 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
               </button>
             }
             particularsBody={
-              <div className="space-y-3">
-                <div className="border border-slate-800 rounded-xl overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
-                        <tr>
-                          <th className="py-2.5 px-3 w-10">#</th>
-                          <th className="py-2.5 px-3 w-1/3">Account Ledger</th>
-                          <th className="py-2.5 px-3">Line Description</th>
-                          <th className="py-2.5 px-3 w-32 text-right">Debit ({currencySymbol})</th>
-                          <th className="py-2.5 px-3 w-32 text-right">Credit ({currencySymbol})</th>
-                          <th className="py-2.5 px-3 w-10"></th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800 bg-slate-900/40">
-                        {draftLines.map((line, idx) => (
-                          <tr key={idx}>
-                            <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
-                            <td className="py-2 px-3">
-                              <select
-                                required
-                                value={line.ledgerId}
-                                onChange={(e) => handleLineChange(idx, 'ledgerId', e.target.value)}
-                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              <div className="space-y-3" ref={journalGridRef}>
+                <div className="border border-slate-800 rounded-xl overflow-visible">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3 w-10 rounded-tl-xl">#</th>
+                        <th className="py-2.5 px-3 w-[38%]">Account Ledger</th>
+                        <th className="py-2.5 px-3">Line Description</th>
+                        <th className="py-2.5 px-3 w-32 text-right">Debit ({currencySymbol})</th>
+                        <th className="py-2.5 px-3 w-32 text-right">Credit ({currencySymbol})</th>
+                        <th className="py-2.5 px-3 w-10 rounded-tr-xl"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800 bg-slate-900/40">
+                      {draftLines.map((line, idx) => (
+                        <tr key={line.clientId}>
+                          <td className="py-2 px-3 text-slate-400 font-mono text-center">
+                            {idx + 1}
+                          </td>
+                          <td className="py-2 px-3">
+                            <VoucherLedgerCombobox
+                              required
+                              inputTestId={`journal-line-ledger-${idx}`}
+                              ariaLabel={`Line ${idx + 1} account ledger`}
+                              value={line.ledgerId}
+                              options={journalLedgerOptions}
+                              onChange={(nextId) => handleLineChange(idx, 'ledgerId', nextId)}
+                              placeholder="Search ledger by name, code, or group..."
+                              noResultsText="No matching ledgers found."
+                              gridRow={idx}
+                              gridCol={0}
+                              accentColor="violet"
+                            />
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="text"
+                              placeholder="Optional item detail"
+                              data-grid-row={idx}
+                              data-grid-col={1}
+                              value={line.description}
+                              onChange={(e) =>
+                                handleLineChange(idx, 'description', e.target.value)
+                              }
+                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
+                            />
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="number"
+                              step="0.0001"
+                              min="0"
+                              placeholder="0.0000"
+                              data-grid-row={idx}
+                              data-grid-col={2}
+                              value={line.debit}
+                              onChange={(e) => handleLineChange(idx, 'debit', e.target.value)}
+                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                            />
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="number"
+                              step="0.0001"
+                              min="0"
+                              placeholder="0.0000"
+                              data-grid-row={idx}
+                              data-grid-col={3}
+                              value={line.credit}
+                              onChange={(e) => handleLineChange(idx, 'credit', e.target.value)}
+                              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                            />
+                          </td>
+                          <td className="py-2 px-3 text-center">
+                            {draftLines.length > 2 && (
+                              <button
+                                type="button"
+                                aria-label={`Remove posting line ${idx + 1}`}
+                                onClick={() => handleRemoveLine(idx)}
+                                className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
                               >
-                                <option value="">-- Select Ledger --</option>
-                                {ledgers.map((l) => (
-                                  <option key={l.id} value={l.id}>
-                                    {l.code ? `[${l.code}] ` : ''}
-                                    {l.name} ({l.rootType})
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="py-2 px-3">
-                              <input
-                                type="text"
-                                placeholder="Optional item detail"
-                                value={line.description}
-                                onChange={(e) => handleLineChange(idx, 'description', e.target.value)}
-                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
-                              />
-                            </td>
-                            <td className="py-2 px-3">
-                              <input
-                                type="number"
-                                step="0.0001"
-                                min="0"
-                                placeholder="0.0000"
-                                value={line.debit}
-                                onChange={(e) => handleLineChange(idx, 'debit', e.target.value)}
-                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                              />
-                            </td>
-                            <td className="py-2 px-3">
-                              <input
-                                type="number"
-                                step="0.0001"
-                                min="0"
-                                placeholder="0.0000"
-                                value={line.credit}
-                                onChange={(e) => handleLineChange(idx, 'credit', e.target.value)}
-                                className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                              />
-                            </td>
-                            <td className="py-2 px-3 text-center">
-                              {draftLines.length > 2 && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveLine(idx)}
-                                  className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot className="bg-slate-950 font-mono text-xs border-t border-slate-800">
-                        <tr>
-                          <td colSpan={3} className="py-3 px-3 text-right font-semibold text-slate-300">
-                            Total:
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </td>
-                          <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
-                            {formatMoney(totalDebitModal, baseCurrency, { decimals: 4 })}
-                          </td>
-                          <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
-                            {formatMoney(totalCreditModal, baseCurrency, { decimals: 4 })}
-                          </td>
-                          <td></td>
                         </tr>
-                      </tfoot>
-                    </table>
-                  </div>
+                      ))}
+                    </tbody>
+                    <tfoot className="bg-slate-950 font-mono text-xs border-t border-slate-800">
+                      <tr>
+                        <td
+                          colSpan={3}
+                          className="py-3 px-3 text-right font-semibold text-slate-300 rounded-bl-xl"
+                        >
+                          Total:
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
+                          {formatMoney(totalDebitModal, baseCurrency, { decimals: 4 })}
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-emerald-400 tabular-nums">
+                          {formatMoney(totalCreditModal, baseCurrency, { decimals: 4 })}
+                        </td>
+                        <td className="rounded-br-xl"></td>
+                      </tr>
+                    </tfoot>
+                  </table>
                 </div>
 
-                {/* Real-time Balanced State Banner */}
-                <div
-                  className={`p-3.5 rounded-xl border flex items-center justify-between text-xs ${
-                    isBalanced
-                      ? 'bg-emerald-950/60 border-emerald-800/60 text-emerald-200'
-                      : 'bg-amber-950/60 border-amber-800/60 text-amber-200'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    {isBalanced ? (
-                      <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                    ) : (
-                      <AlertCircle className="w-5 h-5 text-amber-400" />
-                    )}
-                    <div>
-                      <div className="font-semibold">
-                        {isBalanced ? 'Journal Voucher is Balanced' : 'Journal Voucher is Out of Balance'}
-                      </div>
-                      <div className="text-[11px] opacity-80">
-                        {isBalanced
-                          ? canApproveAccounting
-                            ? 'Total debit matches total credit. Ready to save as draft or post immediately.'
-                            : 'Total debit matches total credit. Ready to save as draft.'
-                          : `Difference: ${formatMoney(difference, baseCurrency, { decimals: 4 })}. Debit and Credit totals must be non-zero and equal.`}
-                      </div>
+                {/* Optional Click-Only Balancing Remainder Helper */}
+                {balancingSide && (
+                  <div
+                    data-testid="journal-balance-helper"
+                    className="px-3.5 py-2.5 rounded-xl bg-amber-950/40 border border-amber-800/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Scale className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        Out of balance by{' '}
+                        <strong className="font-mono text-amber-100">
+                          {formatMoney(difference, baseCurrency, { decimals: 4 })}
+                        </strong>{' '}
+                        — {balancingSide === 'credit' ? 'Credit' : 'Debit'} remainder needed.
+                      </span>
                     </div>
+                    <button
+                      type="button"
+                      data-testid="journal-auto-balance-btn"
+                      onClick={handleApplyBalancingRemainder}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-100 text-[11px] font-semibold transition cursor-pointer"
+                    >
+                      <Scale className="w-3.5 h-3.5" />
+                      <span>
+                        Fill Balancing {balancingSide === 'credit' ? 'Credit' : 'Debit'} (
+                        {formatMoney(difference, baseCurrency, { decimals: 4 })})
+                      </span>
+                    </button>
                   </div>
-                </div>
+                )}
               </div>
             }
             accountingPreview={journalAccountingPreview}
             narrationArea={
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
+                <label
+                  htmlFor="journal-narration"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
                   Narration / Description <span className="text-red-400">*</span>
                 </label>
-                <input
-                  type="text"
+                <textarea
+                  id="journal-narration"
+                  rows={2}
                   required
                   placeholder="e.g. Office supplies purchase"
                   value={narration}
                   onChange={(e) => setNarration(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500 resize-y"
                 />
               </div>
             }
             cancelDisabled={isSubmitting}
-            submitLabel="Save as Draft Voucher"
-            submittingLabel="Saving Voucher..."
+            submitLabel={editingJournal ? 'Update Draft Voucher' : 'Save as Draft Voucher'}
+            submittingLabel={editingJournal ? 'Updating Draft...' : 'Saving Voucher...'}
             isSubmitting={isSubmitting}
             submitDisabled={!isBalanced}
+            canSubmit={editingJournal ? canEditAccounting : canCreateAccounting}
             submitButtonClassName="px-5 py-2 bg-slate-800 hover:bg-slate-700 border border-indigo-700/60 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-200 rounded-xl text-xs font-semibold transition cursor-pointer"
             footerExtraActions={
-              canApproveAccounting ? (
+              !editingJournal && canApproveAccounting ? (
                 <button
                   type="button"
                   onClick={() => submitVoucher(true)}
@@ -1122,13 +1563,18 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                     {viewingJournal.voucherNumber}
                   </h3>
                   {getStatusBadge(viewingJournal.status)}
+                  {isLoadingViewJournal && (
+                    <span className="text-[10px] text-slate-400">Refreshing...</span>
+                  )}
                 </div>
-                <p className="text-xs text-slate-400 mt-0.5">
+                <p className="text-xs text-slate-400 mt-0.5 whitespace-pre-wrap">
                   Date: {viewingJournal.entryDate} • Narration: {viewingJournal.narration}
                 </p>
               </div>
               <button
-                onClick={() => setViewingJournal(null)}
+                type="button"
+                aria-label="Close Journal Voucher Details"
+                onClick={handleCloseViewJournal}
                 className="text-slate-400 hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1224,7 +1670,27 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
               )}
             </div>
 
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {isEditableManualDraftJournal(viewingJournal) && canEditAccounting && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditJournal(viewingJournal)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-950/80 hover:bg-amber-900 border border-amber-700/60 text-amber-200 rounded-xl text-xs font-semibold cursor-pointer transition"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Draft</span>
+                </button>
+              )}
+              {isEditableManualDraftJournal(viewingJournal) && canDeleteAccounting && (
+                <button
+                  type="button"
+                  onClick={() => setDeletingJournal(viewingJournal)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-red-950/80 hover:bg-red-900 border border-red-800/60 text-red-200 rounded-xl text-xs font-semibold cursor-pointer transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Draft</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={loadingPrintJournalId === viewingJournal.id}
@@ -1235,10 +1701,77 @@ export const JournalEntriesPage: React.FC<JournalEntriesPageProps> = ({
                 <span>{loadingPrintJournalId === viewingJournal.id ? 'Loading...' : 'Print Voucher'}</span>
               </button>
               <button
-                onClick={() => setViewingJournal(null)}
+                type="button"
+                onClick={handleCloseViewJournal}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2b. Delete Draft Confirmation Modal (In-App — Never window.confirm) */}
+      {deletingJournal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete Draft Journal Voucher"
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
+                <Trash2 className="w-5 h-5 text-red-400" />
+                Delete Draft Journal Voucher
+              </h3>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeletingJournal(null)}
+                className="text-slate-400 hover:text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-300">
+              <p>
+                Are you sure you want to permanently delete draft voucher{' '}
+                <span className="font-mono font-bold text-red-300">
+                  {deletingJournal.voucherNumber}
+                </span>{' '}
+                dated <span className="font-mono">{deletingJournal.entryDate}</span> (
+                {formatMoney(deletingJournal.totalDebit, baseCurrency, {
+                  decimals: roundingPrecision,
+                })}
+                )?
+              </p>
+              <p className="text-[11px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
+                Only unposted manual DRAFT vouchers may be deleted. Posted or reversed vouchers are
+                immutable and can never be deleted. This deletion is permanently recorded in the
+                audit log.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeletingJournal(null)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-journal-btn"
+                disabled={isDeleting}
+                onClick={handleConfirmDeleteJournal}
+                className="px-5 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer"
+              >
+                {isDeleting ? 'Deleting...' : 'Confirm Delete Draft'}
               </button>
             </div>
           </div>

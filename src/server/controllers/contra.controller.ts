@@ -1,7 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import { ContraService } from '../services/contra.service.js';
 import { PermissionService } from '../services/permission.service.js';
-import { CreateContraEntryRequest, JournalStatus } from '../../shared/types.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
+import {
+  CreateContraEntryRequest,
+  UpdateContraEntryRequest,
+  JournalStatus,
+} from '../../shared/types.js';
 
 export class ContraController {
   static async getEligibleLedgers(
@@ -77,9 +82,19 @@ export class ContraController {
 
       const sanitizedInput: CreateContraEntryRequest = {
         entryDate: raw.entryDate as string,
-        sourceLedgerId: raw.sourceLedgerId as string,
-        destinationLedgerId: raw.destinationLedgerId as string,
-        amount: raw.amount as string,
+        sourceLedgerId: raw.sourceLedgerId,
+        destinationLedgerId: raw.destinationLedgerId,
+        amount: raw.amount,
+        sourceDescription: raw.sourceDescription ?? null,
+        destinationDescription: raw.destinationDescription ?? null,
+        lines: Array.isArray(raw.lines)
+          ? raw.lines.map((l) => ({
+              ledgerId: typeof l?.ledgerId === 'string' ? l.ledgerId : '',
+              debit: l?.debit != null ? String(l.debit) : '0',
+              credit: l?.credit != null ? String(l.credit) : '0',
+              description: typeof l?.description === 'string' ? l.description : null,
+            }))
+          : undefined,
         contraType: raw.contraType,
         reference: raw.reference ?? null,
         narration: raw.narration ?? null,
@@ -117,6 +132,79 @@ export class ContraController {
       );
 
       res.status(201).json(entry);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async update(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const id = req.params.id;
+      if (!isCanonicalUuid(id)) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Invalid contra voucher identifier.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const raw = (req.body || {}) as Partial<UpdateContraEntryRequest>;
+      const sanitizedInput: UpdateContraEntryRequest = {
+        entryDate: raw.entryDate as string,
+        sourceLedgerId: raw.sourceLedgerId,
+        destinationLedgerId: raw.destinationLedgerId,
+        amount: raw.amount,
+        sourceDescription: raw.sourceDescription ?? null,
+        destinationDescription: raw.destinationDescription ?? null,
+        lines: Array.isArray(raw.lines)
+          ? raw.lines.map((l) => ({
+              ledgerId: typeof l?.ledgerId === 'string' ? l.ledgerId : '',
+              debit: l?.debit != null ? String(l.debit) : '0',
+              credit: l?.credit != null ? String(l.credit) : '0',
+              description: typeof l?.description === 'string' ? l.description : null,
+            }))
+          : undefined,
+        contraType: raw.contraType,
+        reference: raw.reference ?? null,
+        narration: raw.narration ?? null,
+        fiscalPeriodId: raw.fiscalPeriodId ?? null,
+        dateOverrideReason:
+          typeof raw.dateOverrideReason === 'string' ? raw.dateOverrideReason : null,
+      };
+
+      const entry = await ContraService.updateContraDraft(
+        actor,
+        id,
+        sanitizedInput,
+        req.correlationId
+      );
+      res.status(200).json(entry);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async delete(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const actor = req.user!;
+      const id = req.params.id;
+      if (!isCanonicalUuid(id)) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Invalid contra voucher identifier.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const result = await ContraService.deleteContraDraft(actor, id, req.correlationId);
+      res.status(200).json(result);
     } catch (error) {
       next(error);
     }

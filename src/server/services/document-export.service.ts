@@ -327,6 +327,22 @@ interface PersistedReceiptAllocationRow {
   } | null;
 }
 
+interface PersistedReceiptLineRow {
+  id: string;
+  receiptId?: string | null;
+  lineNumber: number;
+  lineType: string;
+  ledgerId: string;
+  amount: PersistedDecimalValue;
+  description?: string | null;
+  referenceNumber?: string | null;
+  ledger?: {
+    id?: string | null;
+    code?: string | null;
+    name?: string | null;
+  } | null;
+}
+
 interface PersistedReceiptRecord {
   id: string;
   companyId: string;
@@ -334,6 +350,7 @@ interface PersistedReceiptRecord {
   receiptDate?: Date | string | null;
   customerId?: string | null;
   amount?: PersistedDecimalValue | null;
+  receivableAmount?: PersistedDecimalValue | null;
   allocatedTotal?: PersistedDecimalValue | null;
   unallocatedAmount?: PersistedDecimalValue | null;
   paymentMethod?: PaymentMethod | null;
@@ -349,11 +366,12 @@ interface PersistedReceiptRecord {
   company?: { currency?: string | null } | null;
   customer?: { name?: string | null } | null;
   receivingLedger?: { name?: string | null } | null;
-  receivableLedger?: { name?: string | null } | null;
+  receivableLedger?: { code?: string | null; name?: string | null } | null;
   createdByUser?: { fullName?: string | null } | null;
   voidedByUser?: { fullName?: string | null } | null;
   journalEntry?: { voucherNumber?: string | null } | null;
   allocations?: PersistedReceiptAllocationRow[] | null;
+  lines?: PersistedReceiptLineRow[] | null;
 }
 
 export interface ExportDocumentRequest {
@@ -637,6 +655,9 @@ export class DocumentExportService {
     const customerName =
       typeof record.customer?.name === 'string' ? record.customer.name.trim() : '';
 
+    const persistedLines = Array.isArray(record.lines) ? record.lines : [];
+    const hasPersistedLines = persistedLines.length > 0;
+
     if (
       !record.id ||
       !record.companyId ||
@@ -646,7 +667,7 @@ export class DocumentExportService {
       !customerName ||
       !record.paymentMethod ||
       !record.receivingLedgerId ||
-      !record.receivableLedgerId ||
+      (!record.receivableLedgerId && !hasPersistedLines) ||
       !record.status
     ) {
       throw createIncompleteReceiptExportError();
@@ -655,6 +676,61 @@ export class DocumentExportService {
     const amount = formatRequiredPersistedReceiptDecimal(record.amount);
     const allocatedTotal = formatRequiredPersistedReceiptDecimal(record.allocatedTotal);
     const unallocatedAmount = formatRequiredPersistedReceiptDecimal(record.unallocatedAmount);
+    const receivableAmount =
+      record.receivableAmount !== null && record.receivableAmount !== undefined
+        ? formatRequiredPersistedReceiptDecimal(record.receivableAmount)
+        : hasPersistedLines
+        ? persistedLines
+            .filter((l) => l.lineType === 'CUSTOMER_RECEIVABLE')
+            .reduce(
+              (acc, l) => acc.plus(new Decimal(formatRequiredPersistedReceiptDecimal(l.amount))),
+              new Decimal(0)
+            )
+            .toFixed(4)
+        : amount;
+
+    const lines = hasPersistedLines
+      ? persistedLines.map((l) => {
+          const lineId = typeof l.id === 'string' ? l.id.trim() : '';
+          const ledgerId = typeof l.ledgerId === 'string' ? l.ledgerId.trim() : '';
+          if (!lineId || !ledgerId || typeof l.lineNumber !== 'number') {
+            throw createIncompleteReceiptExportError();
+          }
+          return {
+            id: lineId,
+            receiptId:
+              typeof l.receiptId === 'string' && l.receiptId.trim()
+                ? l.receiptId.trim()
+                : record.id,
+            lineNumber: l.lineNumber,
+            lineType: (l.lineType || 'CUSTOMER_RECEIVABLE') as
+              | 'CUSTOMER_RECEIVABLE'
+              | 'DIRECT_REVENUE'
+              | 'OTHER_LEDGER',
+            ledgerId,
+            ledgerCode: l.ledger?.code ?? null,
+            ledgerName: l.ledger?.name || '',
+            amount: formatRequiredPersistedReceiptDecimal(l.amount),
+            description: l.description ?? null,
+            referenceNumber: l.referenceNumber ?? null,
+          };
+        })
+      : record.receivableLedgerId
+      ? [
+          {
+            id: `${record.id}:legacy-line-1`,
+            receiptId: record.id,
+            lineNumber: 1,
+            lineType: 'CUSTOMER_RECEIVABLE' as const,
+            ledgerId: record.receivableLedgerId,
+            ledgerCode: record.receivableLedger?.code ?? null,
+            ledgerName: record.receivableLedger?.name || 'Accounts Receivable',
+            amount,
+            description: record.notes ?? null,
+            referenceNumber: record.referenceNumber ?? null,
+          },
+        ]
+      : [];
 
     const createdAtStr =
       record.createdAt instanceof Date
@@ -713,13 +789,14 @@ export class DocumentExportService {
       customerName,
       currency: persistedCurrency,
       amount,
+      receivableAmount,
       allocatedTotal,
       unallocatedAmount,
       paymentMethod: record.paymentMethod,
       referenceNumber: record.referenceNumber ?? null,
       receivingLedgerId: record.receivingLedgerId,
       receivingLedgerName: record.receivingLedger?.name ?? null,
-      receivableLedgerId: record.receivableLedgerId,
+      receivableLedgerId: record.receivableLedgerId ?? null,
       receivableLedgerName: record.receivableLedger?.name ?? null,
       journalEntryId: record.journalEntryId ?? null,
       journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
@@ -731,6 +808,8 @@ export class DocumentExportService {
       createdByUserName: record.createdByUser?.fullName ?? null,
       createdAt: createdAtStr,
       allocations,
+      lines,
+      lineCount: lines.length,
     };
   }
 
@@ -1104,7 +1183,7 @@ export class DocumentExportService {
           company: { select: { currency: true } },
           customer: { select: { name: true } },
           receivingLedger: { select: { name: true } },
-          receivableLedger: { select: { name: true } },
+          receivableLedger: { select: { code: true, name: true } },
           createdByUser: { select: { fullName: true } },
           voidedByUser: { select: { fullName: true } },
           journalEntry: { select: { voucherNumber: true } },
@@ -1112,6 +1191,12 @@ export class DocumentExportService {
             orderBy: { createdAt: 'asc' },
             include: {
               invoice: { select: { invoiceNumber: true, total: true } },
+            },
+          },
+          lines: {
+            orderBy: { lineNumber: 'asc' },
+            include: {
+              ledger: { select: { id: true, code: true, name: true } },
             },
           },
         },
@@ -3047,6 +3132,137 @@ export class DocumentExportService {
       );
       cursorY += amountBannerH + 8;
 
+      // 2b. Multi-Ledger Credit Allocations Table (when > 1 line or non-AR line exists)
+      const receiptLines = Array.isArray(docPayload.data.lines) ? docPayload.data.lines : [];
+      const showReceiptLinesTable =
+        receiptLines.length > 1 ||
+        receiptLines.some((l) => l.lineType !== 'CUSTOMER_RECEIVABLE');
+      if (showReceiptLinesTable) {
+        const linesHeading = formatLabelText('ledgerAllocations', layout.language).toUpperCase();
+        const headingH = measureMixedHeight(linesHeading, tableW, 8.5, true);
+        if (cursorY + headingH + 22 > bottomLimit) {
+          cursorY = startContinuationPage();
+        }
+        cursorY = writeMixedText(linesHeading, tableX, cursorY, {
+          width: tableW,
+          fontSize: 8.5,
+          bold: true,
+          color: '#475569',
+        });
+        cursorY += 4;
+
+        const lineCols: Array<{
+          key: 'ledger' | 'reference' | 'narration' | 'amount';
+          label: string;
+          align: 'left' | 'right';
+          widthPt: number;
+        }> = [
+          {
+            key: 'ledger',
+            label: formatLabelText('ledgerAccount', layout.language),
+            align: 'left',
+            widthPt: tableW * 0.34,
+          },
+          {
+            key: 'reference',
+            label: formatLabelText('referenceNumber', layout.language),
+            align: 'left',
+            widthPt: tableW * 0.18,
+          },
+          {
+            key: 'narration',
+            label: formatLabelText('narration', layout.language),
+            align: 'left',
+            widthPt: tableW * 0.28,
+          },
+          {
+            key: 'amount',
+            label: formatLabelText('amount', layout.language),
+            align: 'right',
+            widthPt: tableW * 0.2,
+          },
+        ];
+
+        const drawLinesHeader = (y: number): number => {
+          if (!tableHeadingsVisible && !useReceiptVisualFallback) return y;
+          let headerH = 18;
+          for (const col of lineCols) {
+            headerH = Math.max(
+              headerH,
+              measureMixedHeight(
+                col.label,
+                Math.max(12, col.widthPt - 10),
+                thTypo.fontSizePt,
+                true
+              ) + 8
+            );
+          }
+          doc.rect(tableX, y, tableW, headerH).fill('#0f172a');
+          let cx = tableX;
+          for (const col of lineCols) {
+            writeMixedText(col.label, cx + 5, y + 4, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: thTypo.fontSizePt,
+              bold: true,
+              color: '#ffffff',
+            });
+            cx += col.widthPt;
+          }
+          return y + headerH;
+        };
+
+        cursorY = drawLinesHeader(cursorY);
+
+        receiptLines.forEach((line, idx) => {
+          const rowValues: Record<'ledger' | 'reference' | 'narration' | 'amount', string> = {
+            ledger: line.ledgerCode ? `[${line.ledgerCode}] ${line.ledgerName}` : line.ledgerName,
+            reference: line.referenceNumber || '—',
+            narration: line.description || '—',
+            amount: fmt(line.amount),
+          };
+          const rowPadY = 5;
+          let rowH = 19;
+          for (const col of lineCols) {
+            const h =
+              measureMixedHeight(
+                rowValues[col.key],
+                Math.max(12, col.widthPt - 10),
+                8.5,
+                col.key === 'ledger' || col.key === 'amount'
+              ) +
+              rowPadY * 2;
+            if (h > rowH) rowH = h;
+          }
+          if (cursorY + rowH > bottomLimit) {
+            cursorY = startContinuationPage();
+            cursorY = drawLinesHeader(cursorY);
+          }
+          if (idx % 2 === 1) {
+            doc.rect(tableX, cursorY, tableW, rowH).fill('#f8fafc');
+          }
+          doc
+            .rect(tableX, cursorY, tableW, rowH)
+            .strokeColor('#e2e8f0')
+            .lineWidth(0.5)
+            .stroke();
+
+          let cx = tableX;
+          for (const col of lineCols) {
+            writeMixedText(rowValues[col.key], cx + 5, cursorY + rowPadY, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: 8.5,
+              bold: col.key === 'ledger' || col.key === 'amount',
+              color: col.key === 'reference' || col.key === 'narration' ? '#334155' : '#0f172a',
+            });
+            cx += col.widthPt;
+          }
+          cursorY += rowH;
+        });
+        cursorY += 8;
+      }
+
       // 3. Invoice Allocations Table (authoritative persisted allocations)
       const allocations = Array.isArray(docPayload.data.allocations)
         ? docPayload.data.allocations
@@ -4359,6 +4575,13 @@ export class DocumentExportService {
         approvedByUser: { select: { fullName: true } },
         postedByUser: { select: { fullName: true } },
         reversedByUser: { select: { fullName: true } },
+        lines: {
+          orderBy: { lineNumber: 'asc' },
+          include: {
+            ledger: { select: { id: true, code: true, name: true } },
+            advanceLedger: { select: { id: true, code: true, name: true } },
+          },
+        },
       },
     })) as any;
 
@@ -4403,15 +4626,71 @@ export class DocumentExportService {
         ? val.trim()
         : null;
 
+    const rawLines: any[] = Array.isArray(record.lines) ? record.lines : [];
+    const mappedLines =
+      rawLines.length > 0
+        ? rawLines.map((l: any) => ({
+            id: l.id,
+            paymentVoucherId: l.paymentVoucherId || record.id,
+            lineNumber: l.lineNumber,
+            ledgerId: l.ledgerId,
+            ledgerCode: l.ledger?.code ?? null,
+            ledgerName: l.ledger?.name || '',
+            amount: this.formatVoucherDecimal(l.amount),
+            description: l.description ?? null,
+            referenceNumber: l.referenceNumber ?? null,
+            advanceLedgerId: l.advanceLedgerId ?? null,
+            advanceLedgerCode: l.advanceLedger?.code ?? null,
+            advanceLedgerName: l.advanceLedger?.name ?? null,
+            settlementAmount:
+              l.settlementAmount !== null && l.settlementAmount !== undefined
+                ? this.formatVoucherDecimal(l.settlementAmount)
+                : null,
+            excessAdvanceAmount:
+              l.excessAdvanceAmount !== null && l.excessAdvanceAmount !== undefined
+                ? this.formatVoucherDecimal(l.excessAdvanceAmount)
+                : null,
+          }))
+        : record.paidToLedgerId
+        ? [
+            {
+              id: `${record.id}:legacy-line-1`,
+              paymentVoucherId: record.id,
+              lineNumber: 1,
+              ledgerId: record.paidToLedgerId,
+              ledgerCode: record.paidToLedger?.code ?? null,
+              ledgerName: record.paidToLedger?.name || '',
+              amount: this.formatVoucherDecimal(record.amount),
+              description: record.narration || null,
+              referenceNumber: record.referenceNumber ?? null,
+              advanceLedgerId: record.advanceLedgerId ?? null,
+              advanceLedgerCode: record.advanceLedger?.code ?? null,
+              advanceLedgerName: record.advanceLedger?.name ?? null,
+              settlementAmount:
+                record.settlementAmount !== null && record.settlementAmount !== undefined
+                  ? this.formatVoucherDecimal(record.settlementAmount)
+                  : null,
+              excessAdvanceAmount:
+                record.excessAdvanceAmount !== null && record.excessAdvanceAmount !== undefined
+                  ? this.formatVoucherDecimal(record.excessAdvanceAmount)
+                  : null,
+            },
+          ]
+        : [];
+    const isMultiLine = mappedLines.length > 1;
+
     return {
       id: record.id,
       companyId: record.companyId,
       voucherNumber: record.voucherNumber,
       voucherDate: toDateStr(record.voucherDate),
       category: record.category as PaymentVoucherCategory,
-      paidToLedgerId: record.paidToLedgerId,
-      paidToLedgerCode: record.paidToLedger?.code ?? null,
-      paidToLedgerName: record.paidToLedger?.name || '',
+      payeeName: record.payeeName ?? null,
+      paidToLedgerId: record.paidToLedgerId ?? null,
+      paidToLedgerCode: isMultiLine ? null : (record.paidToLedger?.code ?? null),
+      paidToLedgerName: isMultiLine
+        ? `Multiple Ledgers (${mappedLines.length})`
+        : record.paidToLedger?.name || '',
       paidToLedgerRootType: rootType,
       paidToLedgerClassification: classification,
       paidToLedgerEmployeeId: ownerEmployeeId,
@@ -4467,6 +4746,8 @@ export class DocumentExportService {
       reversalReason: record.reversalReason ?? null,
       createdAt: toIsoOrNull(record.createdAt) || '',
       updatedAt: toIsoOrNull(record.updatedAt) || '',
+      lines: mappedLines,
+      lineCount: mappedLines.length,
     };
   }
 
@@ -4573,20 +4854,22 @@ export class DocumentExportService {
       : [];
 
     if (docType === 'CONTRA') {
-      const debitLine = (record.lines || []).find((l: any) => {
+      const debitLines = (record.lines || []).filter((l: any) => {
         try {
           return new Decimal(l.debit?.toString?.() ?? '0').gt(0);
         } catch {
           return false;
         }
       });
-      const creditLine = (record.lines || []).find((l: any) => {
+      const creditLines = (record.lines || []).filter((l: any) => {
         try {
           return new Decimal(l.credit?.toString?.() ?? '0').gt(0);
         } catch {
           return false;
         }
       });
+      const debitLine = debitLines[0];
+      const creditLine = creditLines[0];
 
       const mappedBankLedgerIds = new Set<string>();
       if (typeof prisma?.companyBankAccount?.findMany === 'function') {
@@ -4604,16 +4887,44 @@ export class DocumentExportService {
       const destinationLedgerId = debitLine?.ledgerId || '';
       const destinationLedgerName = debitLine?.ledger?.name || 'Unknown Destination';
 
-      const sourceType = this.classifyContraDisplayAccount(
-        sourceLedgerName,
-        creditLine?.ledger?.group?.name,
-        mappedBankLedgerIds.has(sourceLedgerId)
+      const sourceTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+        (creditLines.length > 0 ? creditLines : [creditLine]).filter(Boolean).map((l: any) =>
+          this.classifyContraDisplayAccount(
+            l?.ledger?.name || '',
+            l?.ledger?.group?.name,
+            mappedBankLedgerIds.has(l?.ledgerId || '')
+          )
+        )
       );
-      const destType = this.classifyContraDisplayAccount(
-        destinationLedgerName,
-        debitLine?.ledger?.group?.name,
-        mappedBankLedgerIds.has(destinationLedgerId)
+      const destTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+        (debitLines.length > 0 ? debitLines : [debitLine]).filter(Boolean).map((l: any) =>
+          this.classifyContraDisplayAccount(
+            l?.ledger?.name || '',
+            l?.ledger?.group?.name,
+            mappedBankLedgerIds.has(l?.ledgerId || '')
+          )
+        )
       );
+
+      let resolvedContraType: ContraTransferType = 'INTERNAL_TRANSFER';
+      if (sourceTypes.size === 1 && destTypes.size === 1) {
+        const onlySource = Array.from(sourceTypes)[0];
+        const onlyDest = Array.from(destTypes)[0];
+        resolvedContraType = this.resolveContraTransferType(onlySource, onlyDest);
+      }
+
+      const sumDebitLines = debitLines.reduce((acc: Decimal, l: any) => {
+        try {
+          return acc.plus(new Decimal(l.debit?.toString?.() ?? '0'));
+        } catch {
+          return acc;
+        }
+      }, new Decimal(0));
+      const formattedRecordTotalDebit = this.formatVoucherDecimal(record.totalDebit);
+      const effectiveAmount =
+        sumDebitLines.gt(0) && new Decimal(formattedRecordTotalDebit).lte(0)
+          ? sumDebitLines.toFixed(4)
+          : formattedRecordTotalDebit;
 
       const contraData: ContraEntryItem = {
         id: record.id,
@@ -4622,20 +4933,20 @@ export class DocumentExportService {
         idempotencyKey: record.idempotencyKey ?? null,
         entryDate: toDateStr(record.entryDate),
         fiscalPeriodId: record.fiscalPeriodId ?? null,
-        contraType: this.resolveContraTransferType(sourceType, destType),
+        contraType: resolvedContraType,
         sourceLedgerId,
         sourceLedgerName,
         sourceLedgerCode: creditLine?.ledger?.code ?? null,
         destinationLedgerId,
         destinationLedgerName,
         destinationLedgerCode: debitLine?.ledger?.code ?? null,
-        amount: debitLine
-          ? this.formatVoucherDecimal(debitLine.debit)
-          : this.formatVoucherDecimal(record.totalDebit),
+        sourceLineCount: creditLines.length,
+        destinationLineCount: debitLines.length,
+        amount: effectiveAmount,
         reference: record.reference ?? null,
         narration: record.narration || '',
         status: record.status as JournalStatus,
-        totalDebit: this.formatVoucherDecimal(record.totalDebit),
+        totalDebit: effectiveAmount,
         totalCredit: this.formatVoucherDecimal(record.totalCredit),
         postedAt: toIsoOrNull(record.postedAt),
         postedByUserName: record.postedByUser?.fullName ?? null,
@@ -5349,9 +5660,12 @@ export class DocumentExportService {
     if (docPayload.type === 'PAYMENT_VOUCHER') {
       const pv = docPayload.data;
       const categoryLabel = PAYMENT_VOUCHER_CATEGORY_LABELS[pv.category] || pv.category;
-      const paidToLabel = pv.paidToLedgerCode
+      const rawPaidToLabel = pv.paidToLedgerCode
         ? `${pv.paidToLedgerCode} — ${pv.paidToLedgerName}`
         : pv.paidToLedgerName;
+      const paidToLabel = pv.payeeName
+        ? `${pv.payeeName}${rawPaidToLabel ? ` (${rawPaidToLabel})` : ''}`
+        : rawPaidToLabel;
       const paidFromLabel = [
         pv.paymentFromLedgerCode
           ? `${pv.paymentFromLedgerCode} — ${pv.paymentFromLedgerName}`
@@ -5393,6 +5707,115 @@ export class DocumentExportService {
         });
       }
       drawMetaGrid(metaRows);
+
+      // Multi-Ledger Allocations Table (when > 1 line)
+      const pvLines = Array.isArray(pv.lines) ? pv.lines : [];
+      if (pvLines.length > 1) {
+        const headingText = formatLabelText('ledgerAllocations', layout.language).toUpperCase();
+        cursorY = ensureSpace(46);
+        cursorY = writeText(headingText, contentLeft, cursorY, {
+          width: contentWidth,
+          fontSize: 8.5,
+          bold: true,
+          color: '#475569',
+        });
+        cursorY += 4;
+
+        const pvCols = [
+          {
+            key: 'ledger' as const,
+            label: formatLabelText('ledgerAccount', layout.language),
+            align: 'left' as const,
+            widthPt: contentWidth * 0.34,
+          },
+          {
+            key: 'reference' as const,
+            label: formatLabelText('referenceNumber', layout.language),
+            align: 'left' as const,
+            widthPt: contentWidth * 0.18,
+          },
+          {
+            key: 'narration' as const,
+            label: formatLabelText('narration', layout.language),
+            align: 'left' as const,
+            widthPt: contentWidth * 0.28,
+          },
+          {
+            key: 'amount' as const,
+            label: formatLabelText('amount', layout.language),
+            align: 'right' as const,
+            widthPt: contentWidth * 0.2,
+          },
+        ];
+
+        const drawPvLinesHeader = () => {
+          const headerH = 20;
+          doc.rect(contentLeft, cursorY, contentWidth, headerH).fill('#0f172a');
+          let cx = contentLeft;
+          for (const col of pvCols) {
+            writeText(col.label, cx + 5, cursorY + 5, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: 8,
+              bold: true,
+              color: '#ffffff',
+            });
+            cx += col.widthPt;
+          }
+          cursorY += headerH;
+        };
+
+        drawPvLinesHeader();
+
+        pvLines.forEach((line, idx) => {
+          const rowVals = {
+            ledger: line.ledgerCode ? `[${line.ledgerCode}] ${line.ledgerName}` : line.ledgerName,
+            reference: line.referenceNumber || '—',
+            narration: line.description || '—',
+            amount: fmt(line.amount),
+          };
+          const padY = 5;
+          let rowH = 19;
+          for (const col of pvCols) {
+            const h =
+              measureTextH(
+                rowVals[col.key],
+                Math.max(10, col.widthPt - 10),
+                8.5,
+                col.key === 'ledger' || col.key === 'amount'
+              ) +
+              padY * 2;
+            if (h > rowH) rowH = h;
+          }
+          const prevY = cursorY;
+          cursorY = ensureSpace(rowH + 4);
+          if (cursorY < prevY) {
+            drawPvLinesHeader();
+          }
+          if (idx % 2 === 1) {
+            doc.rect(contentLeft, cursorY, contentWidth, rowH).fill('#f8fafc');
+          }
+          doc
+            .rect(contentLeft, cursorY, contentWidth, rowH)
+            .strokeColor('#e2e8f0')
+            .lineWidth(0.5)
+            .stroke();
+          let cx = contentLeft;
+          for (const col of pvCols) {
+            writeText(rowVals[col.key], cx + 5, cursorY + padY, {
+              width: Math.max(10, col.widthPt - 10),
+              align: col.align,
+              fontSize: 8.5,
+              bold: col.key === 'ledger' || col.key === 'amount',
+              color: col.key === 'reference' || col.key === 'narration' ? '#334155' : '#0f172a',
+            });
+            cx += col.widthPt;
+          }
+          cursorY += rowH;
+        });
+        cursorY += 8;
+        doc.y = cursorY;
+      }
 
       // Amount Banner
       const amtBoxH = 38;
@@ -5526,6 +5949,17 @@ export class DocumentExportService {
         });
       }
       if (docPayload.type === 'CONTRA') {
+        const sourceLineCount =
+          docPayload.data.sourceLineCount ??
+          (docPayload.data.lines || []).filter((l) => Number(l.credit) > 0).length;
+        const destinationLineCount =
+          docPayload.data.destinationLineCount ??
+          (docPayload.data.lines || []).filter((l) => Number(l.debit) > 0).length;
+        const extraSourcesSuffix =
+          sourceLineCount > 1 ? ` (+${sourceLineCount - 1} more)` : '';
+        const extraDestinationsSuffix =
+          destinationLineCount > 1 ? ` (+${destinationLineCount - 1} more)` : '';
+
         metaRows.push(
           {
             label: formatLabelText('transferDirection', layout.language),
@@ -5533,15 +5967,19 @@ export class DocumentExportService {
           },
           {
             label: formatLabelText('sourceLedger', layout.language),
-            value: docPayload.data.sourceLedgerCode
-              ? `${docPayload.data.sourceLedgerCode} — ${docPayload.data.sourceLedgerName}`
-              : docPayload.data.sourceLedgerName,
+            value: `${
+              docPayload.data.sourceLedgerCode
+                ? `${docPayload.data.sourceLedgerCode} — ${docPayload.data.sourceLedgerName}`
+                : docPayload.data.sourceLedgerName
+            }${extraSourcesSuffix}`,
           },
           {
             label: formatLabelText('destinationLedger', layout.language),
-            value: docPayload.data.destinationLedgerCode
-              ? `${docPayload.data.destinationLedgerCode} — ${docPayload.data.destinationLedgerName}`
-              : docPayload.data.destinationLedgerName,
+            value: `${
+              docPayload.data.destinationLedgerCode
+                ? `${docPayload.data.destinationLedgerCode} — ${docPayload.data.destinationLedgerName}`
+                : docPayload.data.destinationLedgerName
+            }${extraDestinationsSuffix}`,
           },
           {
             label: formatLabelText('amount', layout.language),

@@ -5,7 +5,10 @@ import {
   ContraEligibleLedgerItem,
   ContraEligibleLedgersResponse,
   ContraEntryItem,
+  ContraLineInput,
   CreateContraEntryRequest,
+  UpdateContraEntryRequest,
+  DeleteVoucherDraftResult,
   ContraTransferType,
   JournalStatus,
 } from '../../shared/types.js';
@@ -281,6 +284,41 @@ export class ContraService {
   }
 
   /**
+   * Determines Contra Transfer Type across multi-line source (credit) and destination (debit) sets.
+   * Uniform Cash/Bank combinations resolve to the exact directional transfer type; mixed transfers
+   * resolve to INTERNAL_TRANSFER.
+   */
+  static determineMultiLineContraType(
+    sourceTypes: Set<'CASH' | 'BANK' | 'OTHER_ASSET'>,
+    destTypes: Set<'CASH' | 'BANK' | 'OTHER_ASSET'>
+  ): ContraTransferType {
+    if (sourceTypes.size === 1 && destTypes.size === 1) {
+      const [src] = Array.from(sourceTypes);
+      const [dst] = Array.from(destTypes);
+      return this.determineContraType(src, dst);
+    }
+    return 'INTERNAL_TRANSFER';
+  }
+
+  private static buildDefaultContraNarration(
+    contraType: ContraTransferType,
+    firstSourceName: string,
+    firstDestName: string,
+    destCount: number,
+    sourceCount: number
+  ): string {
+    const label = contraType.replace(/_/g, ' ');
+    if (sourceCount <= 1 && destCount <= 1) {
+      return `Internal Contra Transfer (${label}): ${firstSourceName} to ${firstDestName}`;
+    }
+    const srcPart =
+      sourceCount > 1 ? `${firstSourceName} (+${sourceCount - 1} more)` : firstSourceName;
+    const dstPart =
+      destCount > 1 ? `${firstDestName} (+${destCount - 1} more)` : firstDestName;
+    return `Internal Contra Transfer (${label}): ${srcPart} to ${dstPart}`;
+  }
+
+  /**
    * Resolves linked original and reversal voucher numbers for Contra entries (tenant-scoped).
    */
   private static async hydrateContraLineageMaps(
@@ -346,10 +384,14 @@ export class ContraService {
     }
   ): ContraEntryItem {
     // In a contra voucher:
-    // Destination account is Debited (debit > 0)
-    // Source account is Credited (credit > 0)
-    const debitLine = j.lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.debit), 0));
-    const creditLine = j.lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.credit), 0));
+    // Destination account(s) are Debited (debit > 0)
+    // Source account(s) are Credited (credit > 0)
+    const rawLines = Array.isArray(j.lines) ? j.lines : [];
+    const debitLines = rawLines.filter((l: any) => AccountingMath.gt(AccountingMath.from(l.debit), 0));
+    const creditLines = rawLines.filter((l: any) => AccountingMath.gt(AccountingMath.from(l.credit), 0));
+
+    const debitLine = debitLines[0];
+    const creditLine = creditLines[0];
 
     const sourceLedgerId = creditLine ? creditLine.ledgerId : '';
     const sourceLedgerName = creditLine?.ledger?.name || 'Unknown Source';
@@ -359,21 +401,31 @@ export class ContraService {
     const destinationLedgerName = debitLine?.ledger?.name || 'Unknown Destination';
     const destinationLedgerCode = debitLine?.ledger?.code || null;
 
-    const sourceType = this.classifyAccountType(
-      sourceLedgerName,
-      creditLine?.ledger?.group?.name,
-      { isMappedActiveBank: mappedBankLedgerIds?.has(sourceLedgerId) }
+    const sourceTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+      creditLines.map((cl: any) =>
+        this.classifyAccountType(cl?.ledger?.name || '', cl?.ledger?.group?.name, {
+          isMappedActiveBank: mappedBankLedgerIds?.has(cl.ledgerId),
+        })
+      )
     );
-    const destType = this.classifyAccountType(
-      destinationLedgerName,
-      debitLine?.ledger?.group?.name,
-      { isMappedActiveBank: mappedBankLedgerIds?.has(destinationLedgerId) }
+    const destTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+      debitLines.map((dl: any) =>
+        this.classifyAccountType(dl?.ledger?.name || '', dl?.ledger?.group?.name, {
+          isMappedActiveBank: mappedBankLedgerIds?.has(dl.ledgerId),
+        })
+      )
     );
-    const contraType = this.determineContraType(sourceType, destType);
+    const contraType = this.determineMultiLineContraType(sourceTypes, destTypes);
 
-    const amount = debitLine
-      ? AccountingMath.format(debitLine.debit)
-      : AccountingMath.format(j.totalDebit);
+    // Total transfer amount equals totalDebit (handles both 2-line and multi-line Contra accurately)
+    const amount = AccountingMath.format(
+      j.totalDebit != null
+        ? j.totalDebit
+        : debitLines.reduce(
+            (acc: Decimal, dl: any) => acc.plus(AccountingMath.from(dl.debit || 0)),
+            new Decimal(0)
+          )
+    );
 
     return {
       id: j.id,
@@ -389,6 +441,8 @@ export class ContraService {
       destinationLedgerId,
       destinationLedgerName,
       destinationLedgerCode,
+      sourceLineCount: creditLines.length,
+      destinationLineCount: debitLines.length,
       amount,
       reference: j.reference,
       narration: j.narration,
@@ -404,7 +458,7 @@ export class ContraService {
       reversedByVoucherNumber: lineage?.reversedByVoucherNumber ?? null,
       createdByUserName: j.createdByUser?.fullName || null,
       createdAt: j.createdAt.toISOString(),
-      lines: (j.lines || []).map((l: any) => ({
+      lines: rawLines.map((l: any) => ({
         id: l.id,
         ledgerId: l.ledgerId,
         ledgerCode: l.ledger?.code || null,
@@ -412,7 +466,7 @@ export class ContraService {
         lineNumber: l.lineNumber,
         debit: AccountingMath.format(l.debit),
         credit: AccountingMath.format(l.credit),
-        description: l.description,
+        description: l.description ?? null,
       })),
     };
   }
@@ -557,8 +611,345 @@ export class ContraService {
   }
 
   /**
+   * Normalizes and validates Contra entry lines (supports both multi-line `lines` array
+   * and backward-compatible 2-line `sourceLedgerId`/`destinationLedgerId`/`amount` payloads).
+   * Enforces exact Decimal(18,4) equality, strictly positive single-sided lines, >= 2 lines,
+   * at least 1 debit (destination) and 1 credit (source) line, and prevents using the same
+   * ledger on both debit and credit sides in the same Contra voucher.
+   */
+  private static normalizeContraLinesInput(input: {
+    sourceLedgerId?: string;
+    destinationLedgerId?: string;
+    amount?: string;
+    sourceDescription?: string | null;
+    destinationDescription?: string | null;
+    lines?: ContraLineInput[];
+  }): {
+    normalizedLines: Array<{
+      ledgerId: string;
+      lineNumber: number;
+      debit: Decimal;
+      credit: Decimal;
+      debitStr: string;
+      creditStr: string;
+      description: string | null;
+      side: 'DEBIT' | 'CREDIT';
+    }>;
+    totalAmount: Decimal;
+    totalAmountStr: string;
+    isLegacyTwoLine: boolean;
+  } {
+    const hasMultiLineArray = Array.isArray(input.lines) && input.lines.length > 0;
+
+    if (!hasMultiLineArray) {
+      if (!input.sourceLedgerId || !input.destinationLedgerId) {
+        const err = new Error('Both source and destination accounts are required.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (input.sourceLedgerId === input.destinationLedgerId) {
+        const err = new Error(
+          'Source and destination accounts must be different for a contra transfer.'
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const transferAmount = AccountingMath.from(input.amount || '0');
+      if (!AccountingMath.gt(transferAmount, 0)) {
+        const err = new Error('Transfer amount must be strictly greater than zero.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const amountStr = AccountingMath.format(transferAmount);
+      return {
+        normalizedLines: [
+          {
+            ledgerId: input.destinationLedgerId,
+            lineNumber: 1,
+            debit: transferAmount,
+            credit: new Decimal(0),
+            debitStr: amountStr,
+            creditStr: '0.0000',
+            description: this.normalizeOptionalText(input.destinationDescription),
+            side: 'DEBIT',
+          },
+          {
+            ledgerId: input.sourceLedgerId,
+            lineNumber: 2,
+            debit: new Decimal(0),
+            credit: transferAmount,
+            debitStr: '0.0000',
+            creditStr: amountStr,
+            description: this.normalizeOptionalText(input.sourceDescription),
+            side: 'CREDIT',
+          },
+        ],
+        totalAmount: transferAmount,
+        totalAmountStr: amountStr,
+        isLegacyTwoLine: true,
+      };
+    }
+
+    const rawLines = input.lines!;
+    if (rawLines.length < 2) {
+      const err = new Error(
+        'A contra voucher requires at least two lines (at least one source credit and one destination debit).'
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    if (rawLines.length > 50) {
+      const err = new Error('A contra voucher cannot exceed 50 lines.');
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    let sumDebit = new Decimal(0);
+    let sumCredit = new Decimal(0);
+    const debitLedgerIds = new Set<string>();
+    const creditLedgerIds = new Set<string>();
+
+    const normalizedLines = rawLines.map((line, idx) => {
+      const lineNumber = idx + 1;
+      const ledgerId = typeof line?.ledgerId === 'string' ? line.ledgerId.trim() : '';
+      if (!ledgerId) {
+        const err = new Error(`Contra line ${lineNumber}: account ledger is required.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const debit = AccountingMath.from(line.debit || '0');
+      const credit = AccountingMath.from(line.credit || '0');
+
+      if (AccountingMath.lt(debit, 0) || AccountingMath.lt(credit, 0)) {
+        const err = new Error(`Contra line ${lineNumber}: amounts cannot be negative.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const hasDebit = AccountingMath.gt(debit, 0);
+      const hasCredit = AccountingMath.gt(credit, 0);
+
+      if (hasDebit && hasCredit) {
+        const err = new Error(
+          `Contra line ${lineNumber}: a line cannot have both Debit and Credit amounts.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!hasDebit && !hasCredit) {
+        const err = new Error(
+          `Contra line ${lineNumber}: enter a strictly positive Debit (Destination) or Credit (Source) amount.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      sumDebit = sumDebit.plus(debit);
+      sumCredit = sumCredit.plus(credit);
+      if (hasDebit) debitLedgerIds.add(ledgerId);
+      if (hasCredit) creditLedgerIds.add(ledgerId);
+
+      const desc = this.normalizeOptionalText(line.description);
+      if (desc && desc.length > 500) {
+        const err = new Error(`Contra line ${lineNumber}: line description cannot exceed 500 characters.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      return {
+        ledgerId,
+        lineNumber,
+        debit,
+        credit,
+        debitStr: AccountingMath.format(debit),
+        creditStr: AccountingMath.format(credit),
+        description: desc,
+        side: (hasDebit ? 'DEBIT' : 'CREDIT') as 'DEBIT' | 'CREDIT',
+      };
+    });
+
+    if (debitLedgerIds.size === 0 || creditLedgerIds.size === 0) {
+      const err = new Error(
+        'Contra voucher must include at least one Destination (Debit) line and one Source (Credit) line.'
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    for (const lid of debitLedgerIds) {
+      if (creditLedgerIds.has(lid)) {
+        const err = new Error(
+          'Source and destination accounts must be different: the same ledger cannot appear on both the Source (Credit) and Destination (Debit) sides.'
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+    }
+
+    if (!AccountingMath.gt(sumDebit, 0) || !AccountingMath.equals(sumDebit, sumCredit)) {
+      const err = new Error(
+        `Contra voucher is out of balance: Total Debit (${AccountingMath.format(sumDebit)}) must equal Total Credit (${AccountingMath.format(sumCredit)}).`
+      );
+      (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    return {
+      normalizedLines,
+      totalAmount: sumDebit,
+      totalAmountStr: AccountingMath.format(sumDebit),
+      isLegacyTwoLine: false,
+    };
+  }
+
+  /**
+   * Locks all referenced AccountLedger rows FOR SHARE in deterministic sorted UUID order,
+   * loads authoritative Contra eligibility context, and validates every line's ledger is
+   * same-company, active, ASSET, and strictly eligible Cash or mapped active Bank.
+   */
+  private static async validateAndLockContraLedgersTx(
+    tx: any,
+    companyId: string,
+    normalizedLines: Array<{
+      ledgerId: string;
+      lineNumber: number;
+      side: 'DEBIT' | 'CREDIT';
+    }>,
+    isLegacyTwoLine = false
+  ): Promise<{
+    lockedEligibilityCtx: Awaited<ReturnType<typeof ContraService.loadContraEligibilityContext>>;
+    ledgerById: Map<string, any>;
+    sourceTypes: Set<'CASH' | 'BANK' | 'OTHER_ASSET'>;
+    destTypes: Set<'CASH' | 'BANK' | 'OTHER_ASSET'>;
+    firstSourceLedger: any;
+    firstDestLedger: any;
+  }> {
+    const uniqueLedgerIds = Array.from(new Set(normalizedLines.map((l) => l.ledgerId))).sort();
+    for (const lid of uniqueLedgerIds) {
+      await lockAccountingRowForShare(tx, 'AccountLedger', companyId, lid);
+    }
+
+    const lockedEligibilityCtx = await this.loadContraEligibilityContext(companyId, tx);
+
+    let fetchedLedgers: any[] = [];
+    if (isLegacyTwoLine && uniqueLedgerIds.length <= 2 && typeof tx.accountLedger?.findUnique === 'function') {
+      const srcLine = normalizedLines.find((l) => l.side === 'CREDIT');
+      const dstLine = normalizedLines.find((l) => l.side === 'DEBIT');
+      const [srcL, dstL] = await Promise.all([
+        srcLine
+          ? tx.accountLedger.findUnique({ where: { id: srcLine.ledgerId }, include: { group: true } })
+          : null,
+        dstLine
+          ? tx.accountLedger.findUnique({ where: { id: dstLine.ledgerId }, include: { group: true } })
+          : null,
+      ]);
+      fetchedLedgers = [srcL, dstL].filter(Boolean);
+    } else if (typeof tx.accountLedger?.findMany === 'function') {
+      fetchedLedgers = await tx.accountLedger.findMany({
+        where: {
+          id: { in: uniqueLedgerIds },
+          companyId,
+        },
+        include: { group: true },
+      });
+    } else {
+      fetchedLedgers = (
+        await Promise.all(
+          uniqueLedgerIds.map((id) =>
+            tx.accountLedger.findUnique({ where: { id }, include: { group: true } })
+          )
+        )
+      ).filter(Boolean);
+    }
+
+    const ledgerById = new Map<string, any>();
+    for (const l of fetchedLedgers) {
+      if (l && l.companyId === companyId) {
+        ledgerById.set(l.id, l);
+      }
+    }
+
+    const sourceTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>();
+    const destTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>();
+    let firstSourceLedger: any = null;
+    let firstDestLedger: any = null;
+
+    // Validate credit (source) lines first to preserve exact legacy error semantics on 2-line calls
+    const orderedForValidation = [
+      ...normalizedLines.filter((l) => l.side === 'CREDIT'),
+      ...normalizedLines.filter((l) => l.side === 'DEBIT'),
+    ];
+
+    for (const line of orderedForValidation) {
+      const roleLabel = line.side === 'CREDIT' ? 'Source' : 'Destination';
+      const ledger = ledgerById.get(line.ledgerId);
+
+      if (!ledger || ledger.companyId !== companyId) {
+        const err = new Error(
+          `${roleLabel} account ledger not found in this company.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (!ledger.isActive) {
+        const err = new Error(
+          `${roleLabel} account "${ledger.name}" is inactive. Inactive accounts cannot accept contra postings.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (ledger.group?.rootType !== 'ASSET') {
+        const err = new Error(
+          `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${ledger.name}" is a ${ledger.group?.rootType || 'non-ASSET'} account.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      const acctType = this.classifyAccountType(ledger.name, ledger.group?.name, {
+        isMappedActiveBank: lockedEligibilityCtx.mappedBankLedgerIds.has(ledger.id),
+        paymentClassification: ledger.paymentClassification ?? null,
+        isCustomerReceivable: lockedEligibilityCtx.customerReceivableLedgerIds.has(ledger.id),
+      });
+
+      if (acctType === 'OTHER_ASSET') {
+        const err = new Error(
+          `${roleLabel} account "${ledger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      if (line.side === 'CREDIT') {
+        sourceTypes.add(acctType);
+        if (!firstSourceLedger) firstSourceLedger = ledger;
+      } else {
+        destTypes.add(acctType);
+        if (!firstDestLedger) firstDestLedger = ledger;
+      }
+    }
+
+    return {
+      lockedEligibilityCtx,
+      ledgerById,
+      sourceTypes,
+      destTypes,
+      firstSourceLedger,
+      firstDestLedger,
+    };
+  }
+
+  /**
    * Verifies that an existing journal returned for a Contra idempotency key is a Contra Voucher
-   * whose canonical accounting payload (entryDate, source/destination ledgers, amount, canonical
+   * whose canonical accounting payload (entryDate, normalized lines, amount, canonical
    * fiscalPeriodId, autoPost posting status, reference, and narration) matches the incoming request.
    * Throws HTTP 409 IDEMPOTENCY_KEY_CONFLICT on mismatch.
    */
@@ -566,8 +957,12 @@ export class ContraService {
     existing: any,
     expected: {
       entryDateStr: string;
-      sourceLedgerId: string;
-      destinationLedgerId: string;
+      lines: Array<{
+        ledgerId: string;
+        debitStr: string;
+        creditStr: string;
+        description: string | null;
+      }>;
       amount: Decimal;
       fiscalPeriodId?: string | null;
       ambiguousFiscalPeriod?: boolean;
@@ -591,14 +986,30 @@ export class ContraService {
       ? existing?.status !== 'DRAFT'
       : existing?.status === 'DRAFT';
 
-    const lines = Array.isArray(existing?.lines) ? existing.lines : [];
-    const debitLine = lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.debit || 0), 0));
-    const creditLine = lines.find((l: any) => AccountingMath.gt(AccountingMath.from(l.credit || 0), 0));
+    const existingLines = Array.isArray(existing?.lines) ? existing.lines : [];
+    const sameLines =
+      existingLines.length === expected.lines.length &&
+      existingLines.every((exLine: any, idx: number) => {
+        const expLine = expected.lines[idx];
+        const sameLedger = exLine?.ledgerId === expLine.ledgerId;
+        const sameDebit = AccountingMath.equals(
+          AccountingMath.from(exLine?.debit || 0),
+          AccountingMath.from(expLine.debitStr)
+        );
+        const sameCredit = AccountingMath.equals(
+          AccountingMath.from(exLine?.credit || 0),
+          AccountingMath.from(expLine.creditStr)
+        );
+        const exDesc = this.normalizeOptionalText(exLine?.description);
+        const expDesc = this.normalizeOptionalText(expLine.description);
+        const isLegacyAutoLineDesc =
+          expDesc === null &&
+          exDesc !== null &&
+          (exDesc.startsWith('Contra Transfer To: ') || exDesc.startsWith('Contra Transfer From: '));
+        const sameDesc = exDesc === expDesc || isLegacyAutoLineDesc;
+        return sameLedger && sameDebit && sameCredit && sameDesc;
+      });
 
-    const sameLedgers =
-      lines.length === 2 &&
-      debitLine?.ledgerId === expected.destinationLedgerId &&
-      creditLine?.ledgerId === expected.sourceLedgerId;
     const sameAmount =
       AccountingMath.equals(AccountingMath.from(existing?.totalDebit || 0), expected.amount) &&
       AccountingMath.equals(AccountingMath.from(existing?.totalCredit || 0), expected.amount);
@@ -615,19 +1026,34 @@ export class ContraService {
     } else if (existingNarration === null) {
       sameNarration = true;
     } else {
-      const sourceName = creditLine?.ledger?.name || '';
-      const sourceGroupName = creditLine?.ledger?.group?.name;
-      const destName = debitLine?.ledger?.name || '';
-      const destGroupName = debitLine?.ledger?.group?.name;
-      const contraType = this.determineContraType(
-        this.classifyAccountType(sourceName, sourceGroupName, {
-          isMappedActiveBank: mappedBankLedgerIds?.has(creditLine?.ledgerId),
-        }),
-        this.classifyAccountType(destName, destGroupName, {
-          isMappedActiveBank: mappedBankLedgerIds?.has(debitLine?.ledgerId),
-        })
+      const debitLines = existingLines.filter((l: any) =>
+        AccountingMath.gt(AccountingMath.from(l.debit || 0), 0)
       );
-      const canonicalDefaultNarration = `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceName} to ${destName}`;
+      const creditLines = existingLines.filter((l: any) =>
+        AccountingMath.gt(AccountingMath.from(l.credit || 0), 0)
+      );
+      const sourceTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+        creditLines.map((cl: any) =>
+          this.classifyAccountType(cl?.ledger?.name || '', cl?.ledger?.group?.name, {
+            isMappedActiveBank: mappedBankLedgerIds?.has(cl?.ledgerId),
+          })
+        )
+      );
+      const destTypes = new Set<'CASH' | 'BANK' | 'OTHER_ASSET'>(
+        debitLines.map((dl: any) =>
+          this.classifyAccountType(dl?.ledger?.name || '', dl?.ledger?.group?.name, {
+            isMappedActiveBank: mappedBankLedgerIds?.has(dl?.ledgerId),
+          })
+        )
+      );
+      const contraType = this.determineMultiLineContraType(sourceTypes, destTypes);
+      const canonicalDefaultNarration = this.buildDefaultContraNarration(
+        contraType,
+        creditLines[0]?.ledger?.name || '',
+        debitLines[0]?.ledger?.name || '',
+        debitLines.length,
+        creditLines.length
+      );
       sameNarration = existingNarration === canonicalDefaultNarration;
     }
 
@@ -636,7 +1062,7 @@ export class ContraService {
       !sameDate ||
       !samePeriod ||
       !samePostingIntent ||
-      !sameLedgers ||
+      !sameLines ||
       !sameAmount ||
       !sameReference ||
       !sameNarration
@@ -650,9 +1076,30 @@ export class ContraService {
     }
   }
 
+  private static getContraInclude() {
+    return {
+      createdByUser: { select: { fullName: true } },
+      postedByUser: { select: { fullName: true } },
+      reversedByUser: { select: { fullName: true } },
+      lines: {
+        include: {
+          ledger: {
+            select: {
+              code: true,
+              name: true,
+              group: { select: { name: true } },
+            },
+          },
+        },
+        orderBy: { lineNumber: 'asc' as const },
+      },
+    };
+  }
+
   /**
-   * Creates a new Contra Entry (Draft or Auto-Posted)
-   * Validates accounts, positive amount, different accounts, period status, and atomicity
+   * Creates a new Contra Entry (Draft or Auto-Posted), supporting both classic 2-line transfers
+   * and multi-line Cash/Bank transfers with per-line descriptions.
+   * Validates accounts, exact Decimal(18,4) balance, period status, four-eyes & date-window controls.
    */
   static async createContraEntry(
     actor: AuthUser,
@@ -682,70 +1129,40 @@ export class ContraService {
       }
     }
 
-    // 1. Validate accounts are different (pure input checks before DB transaction)
-    if (!input.sourceLedgerId || !input.destinationLedgerId) {
-      const err = new Error('Both source and destination accounts are required.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+    // 1. Normalize & validate lines (2-line legacy or multi-line allocations)
+    const { normalizedLines, totalAmount, totalAmountStr, isLegacyTwoLine } =
+      this.normalizeContraLinesInput(input);
 
-    if (input.sourceLedgerId === input.destinationLedgerId) {
-      const err = new Error('Source and destination accounts must be different for a contra transfer.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // 2. Validate positive decimal amount
-    const transferAmount = AccountingMath.from(input.amount || '0');
-    if (!AccountingMath.gt(transferAmount, 0)) {
-      const err = new Error('Transfer amount must be strictly greater than zero.');
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
-
-    // 3. Validate entry date
+    // 2. Validate entry date
     const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
     const entryDate = parsedEntryDate.startOfDayUtc;
     const entryDateStr = parsedEntryDate.dateStr;
 
     const actorUserId = actor.id || actor.userId;
     const now = new Date();
-    const amountStr = AccountingMath.format(transferAmount);
 
     const expectedIdempotentPayload = {
       entryDateStr,
-      sourceLedgerId: input.sourceLedgerId,
-      destinationLedgerId: input.destinationLedgerId,
-      amount: transferAmount,
+      lines: normalizedLines.map((l) => ({
+        ledgerId: l.ledgerId,
+        debitStr: l.debitStr,
+        creditStr: l.creditStr,
+        description: l.description,
+      })),
+      amount: totalAmount,
       fiscalPeriodId: input.fiscalPeriodId ?? null,
       autoPost: shouldAutoPost,
       reference: input.reference?.trim() || null,
       narration: input.narration?.trim() || null,
     };
 
-    const contraInclude = {
-      createdByUser: { select: { fullName: true } },
-      postedByUser: { select: { fullName: true } },
-      reversedByUser: { select: { fullName: true } },
-      lines: {
-        include: {
-          ledger: {
-            select: {
-              code: true,
-              name: true,
-              group: { select: { name: true } },
-            },
-          },
-        },
-        orderBy: { lineNumber: 'asc' as const },
-      },
-    };
+    const contraInclude = this.getContraInclude();
 
-    // 4. Atomic Double-Entry Transaction (idempotency check + ledger validation + sequence + insert)
+    // 3. Atomic Double-Entry Transaction (idempotency check + ledger validation + sequence + insert)
     const executeTx = async (tx: any) => {
       const eligibilityCtx = await this.loadContraEligibilityContext(actor.companyId, tx);
 
-      // 4a. Idempotency check INSIDE the transaction with strict payload verification
+      // 3a. Idempotency check INSIDE the transaction with strict payload verification
       if (idempotencyKey) {
         const existing = await tx.journalEntry.findUnique({
           where: {
@@ -758,10 +1175,6 @@ export class ContraService {
         });
 
         if (existing) {
-          // MEDIUM-B: Parity with JournalService.createJournal — when participating in a
-          // caller-owned financial transaction (`txClient`), NEVER silently reuse an
-          // already-committed Contra record from a concurrent transaction. Abort so the
-          // caller rolls back cleanly and handles idempotent recovery outside the aborted tx.
           if (txClient) {
             const err = new Error(
               `Contra voucher with idempotency key "${idempotencyKey}" already exists in this company.`
@@ -813,109 +1226,36 @@ export class ContraService {
         tx
       );
 
-      // 4b. Lock both AccountLedger rows FOR SHARE in deterministic sorted UUID order
-      //     before re-loading eligibility context and validating active/mapped status (eliminates TOCTOU)
-      const sortedContraLedgerIds = Array.from(
-        new Set([input.sourceLedgerId, input.destinationLedgerId])
-      ).sort();
-      for (const lid of sortedContraLedgerIds) {
-        await lockAccountingRowForShare(tx, 'AccountLedger', actor.companyId, lid);
-      }
+      // 3b. Lock all referenced AccountLedger rows FOR SHARE and validate active liquid Cash/Bank eligibility
+      const {
+        lockedEligibilityCtx,
+        sourceTypes,
+        destTypes,
+        firstSourceLedger,
+        firstDestLedger,
+      } = await this.validateAndLockContraLedgersTx(
+        tx,
+        actor.companyId,
+        normalizedLines,
+        isLegacyTwoLine
+      );
 
-      const lockedEligibilityCtx = await this.loadContraEligibilityContext(actor.companyId, tx);
+      const destCount = normalizedLines.filter((l) => l.side === 'DEBIT').length;
+      const sourceCount = normalizedLines.filter((l) => l.side === 'CREDIT').length;
 
-      // 4c. Query and validate both ledgers INSIDE the transaction under FOR SHARE locks
-      const [sourceLedger, destLedger] = await Promise.all([
-        tx.accountLedger.findUnique({
-          where: { id: input.sourceLedgerId },
-          include: { group: true },
-        }),
-        tx.accountLedger.findUnique({
-          where: { id: input.destinationLedgerId },
-          include: { group: true },
-        }),
-      ]);
-
-      if (!sourceLedger || sourceLedger.companyId !== actor.companyId) {
-        const err = new Error('Source account ledger not found in this company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (!destLedger || destLedger.companyId !== actor.companyId) {
-        const err = new Error('Destination account ledger not found in this company.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (!sourceLedger.isActive) {
-        const err = new Error(
-          `Source account "${sourceLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (!destLedger.isActive) {
-        const err = new Error(
-          `Destination account "${destLedger.name}" is inactive. Inactive accounts cannot accept contra postings.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // 4c. Enforce rootType ASSET (Cash and Bank accounts only)
-      if (sourceLedger.group.rootType !== 'ASSET') {
-        const err = new Error(
-          `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${sourceLedger.name}" is a ${sourceLedger.group.rootType} account.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (destLedger.group.rootType !== 'ASSET') {
-        const err = new Error(
-          `Contra entries are restricted to liquid Asset accounts (Cash and Bank). "${destLedger.name}" is a ${destLedger.group.rootType} account.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // 4d. Strict eligibility verification: Cash (allowlist + exclusions) or active mapped Bank only
-      const sourceType = this.classifyAccountType(sourceLedger.name, sourceLedger.group.name, {
-        isMappedActiveBank: lockedEligibilityCtx.mappedBankLedgerIds.has(sourceLedger.id),
-        paymentClassification: sourceLedger.paymentClassification ?? null,
-        isCustomerReceivable: lockedEligibilityCtx.customerReceivableLedgerIds.has(sourceLedger.id),
-      });
-      const destType = this.classifyAccountType(destLedger.name, destLedger.group.name, {
-        isMappedActiveBank: lockedEligibilityCtx.mappedBankLedgerIds.has(destLedger.id),
-        paymentClassification: destLedger.paymentClassification ?? null,
-        isCustomerReceivable: lockedEligibilityCtx.customerReceivableLedgerIds.has(destLedger.id),
-      });
-
-      if (sourceType === 'OTHER_ASSET') {
-        const err = new Error(
-          `Source account "${sourceLedger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      if (destType === 'OTHER_ASSET') {
-        const err = new Error(
-          `Destination account "${destLedger.name}" is not an eligible Cash or active mapped Bank account for Contra transfers.`
-        );
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-
-      // 4e. Compute default narration if not provided
-      const contraType = this.determineContraType(sourceType, destType);
+      // 3c. Compute default narration if not provided
+      const contraType = this.determineMultiLineContraType(sourceTypes, destTypes);
       const defaultNarration =
         input.narration?.trim() ||
-        `Internal Contra Transfer (${contraType.replace(/_/g, ' ')}): ${sourceLedger.name} to ${destLedger.name}`;
+        this.buildDefaultContraNarration(
+          contraType,
+          firstSourceLedger.name,
+          firstDestLedger.name,
+          destCount,
+          sourceCount
+        );
 
-      // 4f. Fiscal period validation (by explicit ID and by entryDate coverage/locks/overlaps)
+      // 3d. Fiscal period validation (by explicit ID and by entryDate coverage/locks/overlaps)
       const resolvedFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
         actor.companyId,
         entryDate,
@@ -925,8 +1265,7 @@ export class ContraService {
 
       const voucherNumber = await this.generateVoucherNumber(actor.companyId, entryDate, tx);
 
-      // Debit Destination Account (cash/bank receiving funds)
-      // Credit Source Account (cash/bank releasing funds)
+      // Preserve user-supplied per-line descriptions without overwriting with static boilerplate
       const journal = await tx.journalEntry.create({
         data: {
           companyId: actor.companyId,
@@ -937,30 +1276,20 @@ export class ContraService {
           narration: defaultNarration,
           reference: input.reference?.trim() || null,
           status: shouldAutoPost ? 'POSTED' : 'DRAFT',
-          totalDebit: amountStr,
-          totalCredit: amountStr,
+          totalDebit: totalAmountStr,
+          totalCredit: totalAmountStr,
           createdByUserId: actorUserId,
           postedAt: shouldAutoPost ? now : null,
           postedByUserId: shouldAutoPost ? actorUserId : null,
           lines: {
-            create: [
-              {
-                companyId: actor.companyId,
-                ledgerId: destLedger.id,
-                lineNumber: 1,
-                debit: amountStr,
-                credit: '0.0000',
-                description: `Contra Transfer To: ${destLedger.name}`,
-              },
-              {
-                companyId: actor.companyId,
-                ledgerId: sourceLedger.id,
-                lineNumber: 2,
-                debit: '0.0000',
-                credit: amountStr,
-                description: `Contra Transfer From: ${sourceLedger.name}`,
-              },
-            ],
+            create: normalizedLines.map((l) => ({
+              companyId: actor.companyId,
+              ledgerId: l.ledgerId,
+              lineNumber: l.lineNumber,
+              debit: l.debitStr,
+              credit: l.creditStr,
+              description: l.description,
+            })),
           },
         },
         include: contraInclude,
@@ -977,9 +1306,12 @@ export class ContraService {
           correlationId,
           metadata: {
             voucherNumber: journal.voucherNumber,
-            amount: amountStr,
-            sourceLedger: sourceLedger.name,
-            destinationLedger: destLedger.name,
+            amount: totalAmountStr,
+            sourceLedger: firstSourceLedger.name,
+            destinationLedger: firstDestLedger.name,
+            sourceLineCount: sourceCount,
+            destinationLineCount: destCount,
+            lineCount: normalizedLines.length,
             status: journal.status,
           },
         },
@@ -1010,7 +1342,7 @@ export class ContraService {
         );
       }
 
-      return { journal, mappedBankLedgerIds: eligibilityCtx.mappedBankLedgerIds };
+      return { journal, mappedBankLedgerIds: lockedEligibilityCtx.mappedBankLedgerIds };
     };
 
     if (txClient) {
@@ -1058,6 +1390,333 @@ export class ContraService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Updates an unposted DRAFT Contra voucher atomically under row lock.
+   * Strictly blocks POSTED or REVERSED vouchers and non-Contra journals.
+   * Re-validates all Cash/Bank ledgers, exact Decimal balance, fiscal period, and date window.
+   */
+  static async updateContraDraft(
+    actor: AuthUser,
+    id: string,
+    input: UpdateContraEntryRequest,
+    correlationId?: string
+  ): Promise<ContraEntryItem> {
+    const actorUserId = actor.id || actor.userId;
+
+    const canEdit = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'ACCOUNTING',
+      'EDIT'
+    );
+    if (!canEdit) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:EDIT permission is required to edit draft contra vouchers.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    const { normalizedLines, totalAmountStr, isLegacyTwoLine } =
+      this.normalizeContraLinesInput(input);
+
+    const parsedEntryDate = parseCalendarDate(input.entryDate, 'entryDate');
+    const entryDate = parsedEntryDate.startOfDayUtc;
+    const entryDateStr = parsedEntryDate.dateStr;
+
+    const contraInclude = this.getContraInclude();
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // 1. Lock journal row FOR UPDATE to prevent concurrent edit/post/delete race
+        await JournalService.lockJournalRowForUpdate(tx, actor.companyId, id);
+
+        const existing = await tx.journalEntry.findUnique({
+          where: { id },
+          include: {
+            lines: true,
+            invoices: { select: { id: true }, take: 1 },
+            receipts: { select: { id: true }, take: 1 },
+            payslips: { select: { id: true }, take: 1 },
+            expenseClaims: { select: { id: true }, take: 1 },
+            paymentVouchers: { select: { id: true }, take: 1 },
+          },
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          const err = new Error('Contra voucher not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (!existing.voucherNumber.startsWith('CV-')) {
+          const err = new Error('The specified voucher is not a contra entry.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        if (existing.status !== 'DRAFT') {
+          const err = new Error(
+            `Only DRAFT contra vouchers can be edited. Voucher ${existing.voucherNumber} is ${existing.status}. Use Reversal to correct posted vouchers.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'VOUCHER_NOT_DRAFT';
+          throw err;
+        }
+
+        const hasSubledgerLink =
+          (existing.invoices?.length || 0) > 0 ||
+          (existing.receipts?.length || 0) > 0 ||
+          (existing.payslips?.length || 0) > 0 ||
+          (existing.expenseClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0;
+        if (hasSubledgerLink) {
+          const err = new Error(
+            `Contra voucher ${existing.voucherNumber} is linked to a subledger record and cannot be edited directly.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_LINKED_VOUCHER';
+          throw err;
+        }
+
+        // 2. Enforce posting date window
+        const dateWindowOverride = await JournalService.enforcePostingDateWindow(
+          actor,
+          entryDateStr,
+          input.dateOverrideReason,
+          tx
+        );
+
+        // 3. Lock & validate all referenced Cash/Bank ledgers
+        const {
+          lockedEligibilityCtx,
+          sourceTypes,
+          destTypes,
+          firstSourceLedger,
+          firstDestLedger,
+        } = await this.validateAndLockContraLedgersTx(
+          tx,
+          actor.companyId,
+          normalizedLines,
+          isLegacyTwoLine
+        );
+
+        // 4. Validate fiscal period for the updated entry date
+        const resolvedFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+          actor.companyId,
+          entryDate,
+          input.fiscalPeriodId,
+          tx
+        );
+
+        const destCount = normalizedLines.filter((l) => l.side === 'DEBIT').length;
+        const sourceCount = normalizedLines.filter((l) => l.side === 'CREDIT').length;
+        const contraType = this.determineMultiLineContraType(sourceTypes, destTypes);
+        const resolvedNarration =
+          input.narration?.trim() ||
+          this.buildDefaultContraNarration(
+            contraType,
+            firstSourceLedger.name,
+            firstDestLedger.name,
+            destCount,
+            sourceCount
+          );
+
+        // 5. Replace lines & update header atomically inside the locked transaction
+        const updatedJournal = await tx.journalEntry.update({
+          where: { id },
+          data: {
+            entryDate,
+            fiscalPeriodId: resolvedFiscalPeriodId,
+            narration: resolvedNarration,
+            reference: input.reference?.trim() || null,
+            totalDebit: totalAmountStr,
+            totalCredit: totalAmountStr,
+            lines: {
+              deleteMany: {},
+              create: normalizedLines.map((l) => ({
+                companyId: actor.companyId,
+                ledgerId: l.ledgerId,
+                lineNumber: l.lineNumber,
+                debit: l.debitStr,
+                credit: l.creditStr,
+                description: l.description,
+              })),
+            },
+          },
+          include: contraInclude,
+        });
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'CONTRA_VOUCHER_DRAFT_UPDATED',
+            entity: 'JournalEntry',
+            entityId: id,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              voucherNumber: existing.voucherNumber,
+              previousAmount: AccountingMath.format(existing.totalDebit),
+              newAmount: totalAmountStr,
+              previousLineCount: existing.lines?.length ?? 0,
+              newLineCount: normalizedLines.length,
+              entryDate: entryDateStr,
+            },
+          },
+          tx
+        );
+
+        if (dateWindowOverride.overridden) {
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'DATE_WINDOW_OVERRIDE_USED',
+              entity: 'JournalEntry',
+              entityId: id,
+              severity: 'WARN',
+              correlationId,
+              metadata: {
+                voucherNumber: existing.voucherNumber,
+                entryDate: entryDateStr,
+                companyToday: dateWindowOverride.companyToday,
+                diffDays: dateWindowOverride.diffDays,
+                violationType: dateWindowOverride.violationType,
+                reason: dateWindowOverride.reason,
+                context: 'CONTRA_DRAFT_UPDATE',
+              },
+            },
+            tx
+          );
+        }
+
+        return this.mapToContraItem(updatedJournal, lockedEligibilityCtx.mappedBankLedgerIds);
+      })
+    );
+  }
+
+  /**
+   * Deletes an unposted DRAFT Contra voucher atomically under row lock.
+   * Strictly blocks POSTED or REVERSED vouchers and records an audit trail of the deletion.
+   */
+  static async deleteContraDraft(
+    actor: AuthUser,
+    id: string,
+    correlationId?: string
+  ): Promise<DeleteVoucherDraftResult> {
+    const actorUserId = actor.id || actor.userId;
+
+    const [canDelete, canEdit] = await Promise.all([
+      PermissionService.hasPermission(actor.companyId, actor.role, 'ACCOUNTING', 'DELETE'),
+      PermissionService.hasPermission(actor.companyId, actor.role, 'ACCOUNTING', 'EDIT'),
+    ]);
+    if (!canDelete && !canEdit) {
+      const err = new Error(
+        'Forbidden: ACCOUNTING:DELETE or ACCOUNTING:EDIT permission is required to delete draft contra vouchers.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    return runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        await JournalService.lockJournalRowForUpdate(tx, actor.companyId, id);
+
+        const existing = await tx.journalEntry.findUnique({
+          where: { id },
+          include: {
+            lines: { select: { id: true } },
+            invoices: { select: { id: true }, take: 1 },
+            receipts: { select: { id: true }, take: 1 },
+            payslips: { select: { id: true }, take: 1 },
+            expenseClaims: { select: { id: true }, take: 1 },
+            paymentVouchers: { select: { id: true }, take: 1 },
+          },
+        });
+
+        if (!existing || existing.companyId !== actor.companyId) {
+          const err = new Error('Contra voucher not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (!existing.voucherNumber.startsWith('CV-')) {
+          const err = new Error('The specified voucher is not a contra entry.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        if (existing.status !== 'DRAFT') {
+          const err = new Error(
+            `Only DRAFT contra vouchers can be deleted. Voucher ${existing.voucherNumber} is ${existing.status}. Use Reversal for posted vouchers.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'VOUCHER_NOT_DRAFT';
+          throw err;
+        }
+
+        const hasSubledgerLink =
+          (existing.invoices?.length || 0) > 0 ||
+          (existing.receipts?.length || 0) > 0 ||
+          (existing.payslips?.length || 0) > 0 ||
+          (existing.expenseClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0;
+        if (hasSubledgerLink) {
+          const err = new Error(
+            `Contra voucher ${existing.voucherNumber} is linked to a subledger record and cannot be deleted.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_LINKED_VOUCHER';
+          throw err;
+        }
+
+        // Conditional delete guarantees DRAFT status even under concurrency
+        const deleted = await tx.journalEntry.deleteMany({
+          where: {
+            id,
+            companyId: actor.companyId,
+            status: 'DRAFT',
+          },
+        });
+
+        if (deleted.count !== 1) {
+          const err = new Error('Contra voucher was already posted or deleted by another request.');
+          (err as { statusCode?: number }).statusCode = 409;
+          throw err;
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'CONTRA_VOUCHER_DRAFT_DELETED',
+            entity: 'JournalEntry',
+            entityId: id,
+            severity: 'WARN',
+            correlationId,
+            metadata: {
+              voucherNumber: existing.voucherNumber,
+              entryDate: existing.entryDate.toISOString().split('T')[0],
+              amount: AccountingMath.format(existing.totalDebit),
+              lineCount: existing.lines?.length ?? 0,
+            },
+          },
+          tx
+        );
+
+        return {
+          deleted: true,
+          id,
+          voucherNumber: existing.voucherNumber,
+        };
+      })
+    );
   }
 
   /**
@@ -1452,7 +2111,9 @@ export class ContraService {
         lineNumber: idx + 1,
         debit: line.credit.toString(),
         credit: line.debit.toString(),
-        description: `Reversal of ${original.voucherNumber} line ${line.lineNumber}: ${line.description || ''}`,
+        description: line.description
+          ? `Reversal of ${original.voucherNumber} line ${line.lineNumber}: ${line.description}`
+          : `Reversal of ${original.voucherNumber} line ${line.lineNumber}`,
       }));
 
       // 7. Create reversing journal entry with deterministic idempotency key

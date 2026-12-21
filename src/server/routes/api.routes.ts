@@ -114,6 +114,16 @@ apiRouter.patch('/accounting/ledgers/:id/status', requireAuth, requirePermission
 apiRouter.get('/accounting/journals', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.listJournals);
 apiRouter.post('/accounting/journals', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), AccountingController.createJournal);
 apiRouter.get('/accounting/journals/:id', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), AccountingController.getJournal);
+apiRouter.patch('/accounting/journals/:id', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), AccountingController.updateJournal);
+apiRouter.delete(
+  '/accounting/journals/:id',
+  requireAuth,
+  requireAnyPermission([
+    { module: 'ACCOUNTING', action: 'DELETE' },
+    { module: 'ACCOUNTING', action: 'EDIT' },
+  ]),
+  AccountingController.deleteJournal
+);
 apiRouter.post('/accounting/journals/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), AccountingController.postJournal);
 apiRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), AccountingController.reverseJournal);
 
@@ -126,6 +136,26 @@ apiRouter.get('/accounting/contra/:id', requireAuth, requirePermission('ACCOUNTI
 apiRouter.get('/contra/:id', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), ContraController.getById);
 apiRouter.post('/accounting/contra', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), ContraController.create);
 apiRouter.post('/contra', requireAuth, requirePermission('ACCOUNTING', 'CREATE'), ContraController.create);
+apiRouter.patch('/accounting/contra/:id', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), ContraController.update);
+apiRouter.patch('/contra/:id', requireAuth, requirePermission('ACCOUNTING', 'EDIT'), ContraController.update);
+apiRouter.delete(
+  '/accounting/contra/:id',
+  requireAuth,
+  requireAnyPermission([
+    { module: 'ACCOUNTING', action: 'DELETE' },
+    { module: 'ACCOUNTING', action: 'EDIT' },
+  ]),
+  ContraController.delete
+);
+apiRouter.delete(
+  '/contra/:id',
+  requireAuth,
+  requireAnyPermission([
+    { module: 'ACCOUNTING', action: 'DELETE' },
+    { module: 'ACCOUNTING', action: 'EDIT' },
+  ]),
+  ContraController.delete
+);
 apiRouter.post('/accounting/contra/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.post);
 apiRouter.post('/contra/:id/post', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.post);
 apiRouter.post('/accounting/contra/:id/reverse', requireAuth, requirePermission('ACCOUNTING', 'APPROVE'), ContraController.reverse);

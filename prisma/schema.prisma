@@ -156,7 +156,11 @@ model Company {
   notificationStates NotificationUserState[]
 
   // Phase 2: General Payment Vouchers Relations
-  paymentVouchers    PaymentVoucher[]
+  paymentVouchers     PaymentVoucher[]
+  paymentVoucherLines PaymentVoucherLine[]
+
+  // Phase 5B: Multi-Ledger Customer Receipt Lines Relation
+  receiptLines        CustomerReceiptLine[]
 
   @@index([code])
 }
@@ -345,9 +349,10 @@ model AccountLedger {
   journalLines       JournalLine[]
 
   // Phase 5 Billing & Receipts relations
-  customerReceivables Customer[]        @relation("CustomerReceivableLedger")
-  receiptsReceived    CustomerReceipt[] @relation("ReceiptReceivingLedger")
-  receiptsReceivable  CustomerReceipt[] @relation("ReceiptReceivableLedger")
+  customerReceivables Customer[]            @relation("CustomerReceivableLedger")
+  receiptsReceived    CustomerReceipt[]     @relation("ReceiptReceivingLedger")
+  receiptsReceivable  CustomerReceipt[]     @relation("ReceiptReceivableLedger")
+  receiptLines        CustomerReceiptLine[] @relation("ReceiptLineLedger")
   invoiceLines        InvoiceLine[]
 
   // Phase 6 Employee relation
@@ -364,10 +369,12 @@ model AccountLedger {
   // Phase 1 Accounting Integrity: Corporate bank accounts mapped to this GL ledger (many-to-one)
   companyBankAccounts  CompanyBankAccount[] @relation("CompanyBankAccountLedger")
 
-  // Phase 2: General Payment Vouchers relations
-  paymentVouchersPaidTo   PaymentVoucher[] @relation("PaymentVoucherPaidToLedger")
-  paymentVouchersAdvance  PaymentVoucher[] @relation("PaymentVoucherAdvanceLedger")
-  paymentVouchersPaidFrom PaymentVoucher[] @relation("PaymentVoucherPaymentFromLedger")
+  // Phase 2 & 5B: General Payment Vouchers relations
+  paymentVouchersPaidTo       PaymentVoucher[]     @relation("PaymentVoucherPaidToLedger")
+  paymentVouchersAdvance      PaymentVoucher[]     @relation("PaymentVoucherAdvanceLedger")
+  paymentVouchersPaidFrom     PaymentVoucher[]     @relation("PaymentVoucherPaymentFromLedger")
+  paymentVoucherLines         PaymentVoucherLine[] @relation("PaymentVoucherLineLedger")
+  paymentVoucherLineAdvances  PaymentVoucherLine[] @relation("PaymentVoucherLineAdvanceLedger")
 
   @@unique([companyId, name])
   @@unique([companyId, code])
@@ -634,6 +641,12 @@ enum ReceiptStatus {
   VOID
 }
 
+enum ReceiptLineType {
+  CUSTOMER_RECEIVABLE
+  DIRECT_REVENUE
+  OTHER_LEDGER
+}
+
 /// Company-scoped Customer entity
 model Customer {
   id                 String          @id @default(uuid()) @db.Uuid
@@ -820,8 +833,9 @@ model CustomerReceipt {
   referenceNumber    String?         @db.VarChar(128)
   receivingLedgerId  String          @db.Uuid
   receivingLedger    AccountLedger   @relation("ReceiptReceivingLedger", fields: [receivingLedgerId], references: [id], onDelete: Restrict)
-  receivableLedgerId String          @db.Uuid
-  receivableLedger   AccountLedger   @relation("ReceiptReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
+  receivableLedgerId String?         @db.Uuid
+  receivableLedger   AccountLedger?  @relation("ReceiptReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
+  receivableAmount   Decimal?        @db.Decimal(18, 4)
   journalEntryId     String?         @db.Uuid
   journalEntry       JournalEntry?   @relation("ReceiptJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
   status             ReceiptStatus   @default(POSTED)
@@ -836,12 +850,36 @@ model CustomerReceipt {
   updatedAt          DateTime        @updatedAt @db.Timestamptz(6)
 
   allocations        ReceiptAllocation[]
+  lines              CustomerReceiptLine[]
 
   @@unique([companyId, receiptNumber])
   @@index([companyId])
   @@index([customerId])
   @@index([receiptDate])
   @@index([status])
+}
+
+/// Independent Credit Ledger Allocation Line within a Customer Receipt Voucher (Phase 5B)
+model CustomerReceiptLine {
+  id              String          @id @default(uuid()) @db.Uuid
+  companyId       String          @db.Uuid
+  company         Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  receiptId       String          @db.Uuid
+  receipt         CustomerReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  lineNumber      Int
+  lineType        ReceiptLineType @default(CUSTOMER_RECEIVABLE)
+  ledgerId        String          @db.Uuid
+  ledger          AccountLedger   @relation("ReceiptLineLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  amount          Decimal         @db.Decimal(18, 4)
+  description     String?         @db.Text
+  referenceNumber String?         @db.VarChar(128)
+  createdAt       DateTime        @default(now()) @db.Timestamptz(6)
+
+  @@unique([receiptId, lineNumber])
+  @@index([receiptId])
+  @@index([companyId])
+  @@index([ledgerId])
+  @@index([companyId, lineType])
 }
 
 /// Allocation of Customer Receipt towards specific Invoice
@@ -1649,7 +1687,7 @@ enum PaymentVoucherStatus {
   CANCELLED
 }
 
-/// General-purpose Payment Voucher (strict 1-to-1 paidToLedgerId, four-eyes approval, atomic journal posting)
+/// General-purpose Payment Voucher (single-ledger backward compatible + Phase 5B multi-ledger lines, four-eyes approval, atomic journal posting)
 ///
 /// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261206050000_phase2_payment_voucher_schema`:
 /// Prisma schema syntax cannot represent PostgreSQL partial unique indexes or CHECK constraints directly.
@@ -1661,6 +1699,10 @@ enum PaymentVoucherStatus {
 ///   3. CHECK constraint `PaymentVoucher_amount_positive_chk` ("amount" > 0)
 ///   4. CHECK constraint `PaymentVoucher_settlement_nonneg_chk` ("settlementAmount" IS NULL OR "settlementAmount" >= 0)
 ///   5. CHECK constraint `PaymentVoucher_excess_nonneg_chk` ("excessAdvanceAmount" IS NULL OR "excessAdvanceAmount" >= 0)
+/// Plus Phase 5B SQL CHECK constraints in `20261221000000_phase5_receipt_payment_multi_ledger`:
+///   - `CustomerReceipt_receivableAmount_nonneg_chk`
+///   - `CustomerReceiptLine_amount_positive_chk`
+///   - `PaymentVoucherLine_amount_positive_chk`, `_settlement_nonneg_chk`, `_excess_nonneg_chk`, `_settlement_pair_chk`
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model PaymentVoucher {
   id                         String                 @id @default(uuid()) @db.Uuid
@@ -1669,8 +1711,9 @@ model PaymentVoucher {
   voucherNumber              String                 @db.VarChar(64)
   voucherDate                DateTime               @db.Date
   category                   PaymentVoucherCategory
-  paidToLedgerId             String                 @db.Uuid
-  paidToLedger               AccountLedger          @relation("PaymentVoucherPaidToLedger", fields: [paidToLedgerId], references: [id], onDelete: Restrict)
+  payeeName                  String?                @db.VarChar(128)
+  paidToLedgerId             String?                @db.Uuid
+  paidToLedger               AccountLedger?         @relation("PaymentVoucherPaidToLedger", fields: [paidToLedgerId], references: [id], onDelete: Restrict)
   advanceLedgerId            String?                @db.Uuid
   advanceLedger              AccountLedger?         @relation("PaymentVoucherAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
   bankAccountId              String                 @db.Uuid
@@ -1708,6 +1751,8 @@ model PaymentVoucher {
   createdAt                  DateTime               @default(now()) @db.Timestamptz(6)
   updatedAt                  DateTime               @updatedAt @db.Timestamptz(6)
 
+  lines                      PaymentVoucherLine[]
+
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
   @@index([companyId])
@@ -1718,5 +1763,33 @@ model PaymentVoucher {
   @@index([bankAccountId])
   @@index([paymentFromLedgerId])
   @@index([journalEntryId])
+}
+
+/// Independent Debit Ledger Allocation Line within a Payment Voucher (Phase 5B)
+model PaymentVoucherLine {
+  id                         String         @id @default(uuid()) @db.Uuid
+  companyId                  String         @db.Uuid
+  company                    Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  paymentVoucherId           String         @db.Uuid
+  paymentVoucher             PaymentVoucher @relation(fields: [paymentVoucherId], references: [id], onDelete: Cascade)
+  lineNumber                 Int
+  ledgerId                   String         @db.Uuid
+  ledger                     AccountLedger  @relation("PaymentVoucherLineLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  advanceLedgerId            String?        @db.Uuid
+  advanceLedger              AccountLedger? @relation("PaymentVoucherLineAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
+  amount                     Decimal        @db.Decimal(18, 4)
+  outstandingBalanceSnapshot Decimal?       @db.Decimal(18, 4)
+  settlementAmount           Decimal?       @db.Decimal(18, 4)
+  excessAdvanceAmount        Decimal?       @db.Decimal(18, 4)
+  description                String?        @db.Text
+  referenceNumber            String?        @db.VarChar(128)
+  createdAt                  DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime       @updatedAt @db.Timestamptz(6)
+
+  @@unique([paymentVoucherId, lineNumber])
+  @@index([paymentVoucherId])
+  @@index([companyId])
+  @@index([ledgerId])
+  @@index([advanceLedgerId])
 }
 

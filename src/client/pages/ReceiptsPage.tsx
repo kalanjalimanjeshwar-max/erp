@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   DollarSign,
   Plus,
@@ -14,12 +14,15 @@ import {
   BookOpen,
   ArrowRight,
   ShieldAlert,
+  Trash2,
   Wallet,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import { previewStore } from '../services/previewStore.ts';
 import {
   CustomerReceiptItem,
+  ReceiptCreditEligibleLedgerItem,
+  ReceiptLineType,
   ReceiptStatus,
   PaymentMethod,
   CustomerItem,
@@ -39,6 +42,10 @@ import {
   TallyVoucherEntryModal,
   TallyVoucherAccountingPreview,
 } from '../components/vouchers/TallyVoucherEntryModal.tsx';
+import {
+  VoucherComboboxOption,
+  VoucherLedgerCombobox,
+} from '../components/vouchers/VoucherLedgerCombobox.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -60,6 +67,35 @@ interface InvoiceAllocationRow {
   total: string;
   balanceDue: string;
   amountToAllocate: string;
+}
+
+interface ReceiptDraftLine {
+  id: string;
+  lineType: ReceiptLineType;
+  ledgerId: string;
+  amount: string;
+  description: string;
+  referenceNumber: string;
+}
+
+const RECEIPT_LINE_TYPE_LABELS: Record<ReceiptLineType, string> = {
+  CUSTOMER_RECEIVABLE: 'Customer Receivable (AR)',
+  DIRECT_REVENUE: 'Direct Revenue (Income)',
+  OTHER_LEDGER: 'Other Ledger',
+};
+
+function createEmptyReceiptLine(
+  lineType: ReceiptLineType = 'DIRECT_REVENUE',
+  ledgerId = ''
+): ReceiptDraftLine {
+  return {
+    id: `rline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    lineType,
+    ledgerId,
+    amount: '',
+    description: '',
+    referenceNumber: '',
+  };
 }
 
 const VALID_RECEIPT_PAYMENT_METHODS: ReadonlySet<string> = new Set<PaymentMethod>([
@@ -127,6 +163,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const [receipts, setReceipts] = useState<CustomerReceiptItem[]>([]);
   const [customers, setCustomers] = useState<CustomerItem[]>([]);
   const [eligibleReceivingLedgers, setEligibleReceivingLedgers] = useState<ContraEligibleLedgerItem[]>([]);
+  const [eligibleCreditLedgers, setEligibleCreditLedgers] = useState<ReceiptCreditEligibleLedgerItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -183,6 +220,38 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const [receivingLedgerId, setReceivingLedgerId] = useState('');
   const [receivableLedgerId, setReceivableLedgerId] = useState('');
   const [notes, setNotes] = useState('');
+  const [isMultiLedgerMode, setIsMultiLedgerMode] = useState(false);
+  const [receiptLines, setReceiptLines] = useState<ReceiptDraftLine[]>([
+    createEmptyReceiptLine('DIRECT_REVENUE'),
+  ]);
+
+  const receivingLedgerComboboxOptions = useMemo<VoucherComboboxOption[]>(
+    () =>
+      eligibleReceivingLedgers.map((l) => ({
+        id: l.id,
+        label: l.name,
+        code: l.code || null,
+        group: l.groupName || (l.category === 'BANK' ? 'Bank Accounts' : 'Cash-in-Hand'),
+        sublabel: l.bankName ? `Bank: ${l.bankName}` : null,
+        badge: l.category === 'BANK' ? l.bankName || 'BANK' : 'CASH',
+        badgeTone: l.category === 'CASH' ? 'positive' : 'info',
+        keywords: `${l.category} ${l.bankName || ''} ${l.groupName || ''} ${l.rootType}`,
+      })),
+    [eligibleReceivingLedgers]
+  );
+
+  const customerComboboxOptions = useMemo<VoucherComboboxOption[]>(
+    () =>
+      customers.map((c) => ({
+        id: c.id,
+        label: c.name,
+        code: c.code || null,
+        group: c.taxId ? `Tax ID: ${c.taxId}` : 'Customer',
+        sublabel: [c.email, c.phone].filter(Boolean).join(' · ') || null,
+        keywords: [c.name, c.code, c.taxId, c.email, c.phone].filter(Boolean).join(' '),
+      })),
+    [customers]
+  );
 
   // Stable per-submission client idempotency key (retained on transient retries, cleared on success/reset)
   const submissionIdempotencyKeyRef = useRef<string | null>(null);
@@ -203,6 +272,17 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       receiptDetailFetchSeqRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    if (!voidModalReceipt) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isVoiding) {
+        setVoidModalReceipt(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [voidModalReceipt, isVoiding]);
 
   const handleOpenReceiptPrint = useCallback(
     async (receiptId: string) => {
@@ -306,6 +386,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       setReceipts(rctList);
       setCustomers(custList);
       setEligibleReceivingLedgers(previewEligible);
+      setEligibleCreditLedgers(previewStore.getReceiptCreditLedgers());
       setIsLoading(false);
       return;
     }
@@ -330,6 +411,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       setReceipts(rctList);
       setCustomers(custList);
       setEligibleReceivingLedgers(eligibleRes.ledgers || []);
+      setEligibleCreditLedgers(eligibleRes.creditLedgers || []);
       setDefaultBankAccount(bankList.find((b) => b.isDefault) || bankList[0] || null);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -509,14 +591,125 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     );
   };
 
-  // Calculation of allocations total
+  const getCreditComboboxOptionsForLineType = useCallback(
+    (lineType: ReceiptLineType): VoucherComboboxOption[] =>
+      eligibleCreditLedgers
+        .filter((l) => l.allowedLineTypes.includes(lineType))
+        .map((l) => ({
+          id: l.id,
+          label: l.name,
+          code: l.code || null,
+          group: l.groupName || l.rootType,
+          sublabel: l.rootType,
+          badge:
+            lineType === 'CUSTOMER_RECEIVABLE'
+              ? 'AR'
+              : lineType === 'DIRECT_REVENUE'
+                ? 'INCOME'
+                : l.rootType,
+          badgeTone:
+            lineType === 'DIRECT_REVENUE'
+              ? 'positive'
+              : lineType === 'CUSTOMER_RECEIVABLE'
+                ? 'info'
+                : 'default',
+          keywords: `${l.name} ${l.code || ''} ${l.groupName || ''} ${l.rootType}`,
+        })),
+    [eligibleCreditLedgers]
+  );
+
+  const handleReceiptLineChange = (
+    idx: number,
+    patch: Partial<Omit<ReceiptDraftLine, 'id'>>
+  ) => {
+    setReceiptLines((prev) =>
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const next = { ...row, ...patch };
+        if (patch.lineType && patch.lineType !== row.lineType) {
+          // Clear ledger when switching line type if current ledger is ineligible for new type
+          const eligibleForNext = eligibleCreditLedgers.some(
+            (l) => l.id === next.ledgerId && l.allowedLineTypes.includes(patch.lineType!)
+          );
+          if (!eligibleForNext) {
+            next.ledgerId =
+              patch.lineType === 'CUSTOMER_RECEIVABLE' && receivableLedgerId
+                ? receivableLedgerId
+                : '';
+          }
+        }
+        return next;
+      })
+    );
+  };
+
+  const handleAddReceiptLine = () => {
+    setReceiptLines((prev) => [...prev, createEmptyReceiptLine('DIRECT_REVENUE')]);
+  };
+
+  const handleRemoveReceiptLine = (idx: number) => {
+    setReceiptLines((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+  };
+
+  const handleSwitchToMultiLedger = () => {
+    setModalFeedback(null);
+    if (!isMultiLedgerMode) {
+      const existingAmt = parseFloat(amount) || 0;
+      const defaultIncomeLedger = eligibleCreditLedgers.find((l) =>
+        l.allowedLineTypes.includes('DIRECT_REVENUE')
+      );
+      if (receivableLedgerId && existingAmt > 0) {
+        setReceiptLines([
+          {
+            ...createEmptyReceiptLine('CUSTOMER_RECEIVABLE', receivableLedgerId),
+            amount: existingAmt.toFixed(2),
+          },
+          createEmptyReceiptLine('DIRECT_REVENUE', defaultIncomeLedger?.id || ''),
+        ]);
+      } else {
+        setReceiptLines([
+          createEmptyReceiptLine('DIRECT_REVENUE', defaultIncomeLedger?.id || ''),
+          createEmptyReceiptLine('DIRECT_REVENUE', ''),
+        ]);
+      }
+      setIsMultiLedgerMode(true);
+    }
+  };
+
+  const handleSwitchToSingleLedger = () => {
+    setModalFeedback(null);
+    setIsMultiLedgerMode(false);
+  };
+
+  // Calculation of allocations & multi-line totals
   const totalAllocated = customerInvoices.reduce((sum, row) => {
     const val = parseFloat(row.amountToAllocate) || 0;
     return sum + val;
   }, 0);
 
-  const receiptAmountNum = parseFloat(amount) || 0;
-  const unallocatedAmount = Math.max(0, receiptAmountNum - totalAllocated);
+  const multiLineTotalAmount = useMemo(
+    () =>
+      receiptLines.reduce((sum, row) => {
+        const val = parseFloat(row.amount) || 0;
+        return sum + (val > 0 ? val : 0);
+      }, 0),
+    [receiptLines]
+  );
+
+  const multiLineArPortion = useMemo(
+    () =>
+      receiptLines.reduce((sum, row) => {
+        if (row.lineType !== 'CUSTOMER_RECEIVABLE') return sum;
+        const val = parseFloat(row.amount) || 0;
+        return sum + (val > 0 ? val : 0);
+      }, 0),
+    [receiptLines]
+  );
+
+  const receiptAmountNum = isMultiLedgerMode ? multiLineTotalAmount : parseFloat(amount) || 0;
+  const arPortionNum = isMultiLedgerMode ? multiLineArPortion : receiptAmountNum;
+  const directRevenueOrOtherNum = Math.max(0, receiptAmountNum - arPortionNum);
+  const unallocatedAmount = Math.max(0, arPortionNum - totalAllocated);
   const baseCurrency = companyProfile?.currency || 'INR';
   const roundingPrecision = companyProfile?.roundingPrecision ?? 2;
   const currencySymbol = getCurrencySymbol(baseCurrency);
@@ -526,23 +719,68 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     e.preventDefault();
 
     if (!selectedCustomerId) {
-      setErrorMessage('Please select a customer.');
-      return;
-    }
-
-    if (!amount || receiptAmountNum <= 0) {
-      setErrorMessage('Receipt amount must be greater than zero.');
+      setModalFeedback({ type: 'error', message: 'Please select a customer.' });
       return;
     }
 
     if (!receivingLedgerId) {
-      setErrorMessage('Please select a Receiving Account (Cash or Bank).');
+      setModalFeedback({
+        type: 'error',
+        message: 'Please select a Receiving Account (Cash or Bank).',
+      });
       return;
     }
 
-    if (totalAllocated > receiptAmountNum + 0.0001) {
-      setErrorMessage('Total allocated amount cannot exceed the receipt amount.');
-      return;
+    if (isMultiLedgerMode) {
+      if (receiptLines.length === 0) {
+        setModalFeedback({ type: 'error', message: 'Add at least one receipt allocation line.' });
+        return;
+      }
+      for (let i = 0; i < receiptLines.length; i++) {
+        const row = receiptLines[i];
+        const lineAmt = parseFloat(row.amount) || 0;
+        if (!row.ledgerId) {
+          setModalFeedback({
+            type: 'error',
+            message: `Line ${i + 1}: Please select an eligible credit ledger.`,
+          });
+          return;
+        }
+        if (lineAmt <= 0) {
+          setModalFeedback({
+            type: 'error',
+            message: `Line ${i + 1}: Line amount must be greater than zero.`,
+          });
+          return;
+        }
+        if (row.ledgerId === receivingLedgerId) {
+          setModalFeedback({
+            type: 'error',
+            message: `Line ${i + 1}: Credit ledger cannot be the same as the Receiving Cash/Bank ledger.`,
+          });
+          return;
+        }
+      }
+      if (totalAllocated > arPortionNum + 0.0001) {
+        setModalFeedback({
+          type: 'error',
+          message: `Total invoice allocations (${formatMoney(totalAllocated, baseCurrency, { decimals: roundingPrecision })}) cannot exceed the Customer Receivable line total (${formatMoney(arPortionNum, baseCurrency, { decimals: roundingPrecision })}).`,
+        });
+        return;
+      }
+    } else {
+      if (!amount || receiptAmountNum <= 0) {
+        setModalFeedback({ type: 'error', message: 'Receipt amount must be greater than zero.' });
+        return;
+      }
+
+      if (totalAllocated > receiptAmountNum + 0.0001) {
+        setModalFeedback({
+          type: 'error',
+          message: 'Total allocated amount cannot exceed the receipt amount.',
+        });
+        return;
+      }
     }
 
     // Check individual line over-allocations
@@ -550,15 +788,17 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       const alloc = parseFloat(inv.amountToAllocate) || 0;
       const bal = parseFloat(inv.balanceDue) || 0;
       if (alloc > bal + 0.0001) {
-        setErrorMessage(
-          `Allocation for Invoice ${inv.invoiceNumber} (${formatMoney(alloc, baseCurrency, { decimals: roundingPrecision })}) exceeds balance due (${formatMoney(bal, baseCurrency, { decimals: roundingPrecision })}).`
-        );
+        setModalFeedback({
+          type: 'error',
+          message: `Allocation for Invoice ${inv.invoiceNumber} (${formatMoney(alloc, baseCurrency, { decimals: roundingPrecision })}) exceeds balance due (${formatMoney(bal, baseCurrency, { decimals: roundingPrecision })}).`,
+        });
         return;
       }
     }
 
     setIsSubmitting(true);
     setErrorMessage(null);
+    setModalFeedback(null);
 
     try {
       const activeAllocations = customerInvoices
@@ -572,18 +812,37 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         submissionIdempotencyKeyRef.current = generateSubmissionIdempotencyKey();
       }
 
-      const payload: CreateCustomerReceiptRequest = {
-        receiptDate,
-        customerId: selectedCustomerId,
-        amount: receiptAmountNum.toFixed(4),
-        paymentMethod,
-        referenceNumber: referenceNumber.trim() || null,
-        receivingLedgerId,
-        receivableLedgerId: receivableLedgerId || undefined,
-        notes: notes.trim() || null,
-        idempotencyKey: submissionIdempotencyKeyRef.current,
-        allocations: activeAllocations,
-      };
+      const payload: CreateCustomerReceiptRequest = isMultiLedgerMode
+        ? {
+            receiptDate,
+            customerId: selectedCustomerId,
+            amount: receiptAmountNum.toFixed(4),
+            paymentMethod,
+            referenceNumber: referenceNumber.trim() || null,
+            receivingLedgerId,
+            notes: notes.trim() || null,
+            idempotencyKey: submissionIdempotencyKeyRef.current,
+            allocations: activeAllocations,
+            lines: receiptLines.map((row) => ({
+              lineType: row.lineType,
+              ledgerId: row.ledgerId,
+              amount: (parseFloat(row.amount) || 0).toFixed(4),
+              description: row.description.trim() || null,
+              referenceNumber: row.referenceNumber.trim() || null,
+            })),
+          }
+        : {
+            receiptDate,
+            customerId: selectedCustomerId,
+            amount: receiptAmountNum.toFixed(4),
+            paymentMethod,
+            referenceNumber: referenceNumber.trim() || null,
+            receivingLedgerId,
+            receivableLedgerId: receivableLedgerId || undefined,
+            notes: notes.trim() || null,
+            idempotencyKey: submissionIdempotencyKeyRef.current,
+            allocations: activeAllocations,
+          };
 
       if (currentUser?.isPreview) {
         const created = previewStore.createReceipt(payload, currentUser);
@@ -604,10 +863,10 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       resetCreateForm();
       loadData();
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.message);
+      if (err instanceof ApiError || err instanceof Error) {
+        setModalFeedback({ type: 'error', message: err.message });
       } else {
-        setErrorMessage('Failed to record receipt voucher.');
+        setModalFeedback({ type: 'error', message: 'Failed to record receipt voucher.' });
       }
     } finally {
       setIsSubmitting(false);
@@ -635,6 +894,8 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
     setReceivingLedgerId('');
     setReceivableLedgerId('');
     setNotes('');
+    setIsMultiLedgerMode(false);
+    setReceiptLines([createEmptyReceiptLine('DIRECT_REVENUE')]);
     setCustomerInvoices([]);
     setIsLoadingInvoices(false);
     setInvoicesError(null);
@@ -713,6 +974,49 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const formattedUnallocatedAmount = formatMoney(unallocatedAmount, baseCurrency, {
     decimals: roundingPrecision,
   });
+  const formattedArPortion = formatMoney(arPortionNum, baseCurrency, {
+    decimals: roundingPrecision,
+  });
+  const formattedDirectRevenueOrOther = formatMoney(directRevenueOrOtherNum, baseCurrency, {
+    decimals: roundingPrecision,
+  });
+
+  const receiptCreditPreviewLines = isMultiLedgerMode
+    ? receiptLines.map((row, idx) => {
+        const ledgerMatch = eligibleCreditLedgers.find((l) => l.id === row.ledgerId);
+        const lineAmt = parseFloat(row.amount) || 0;
+        return {
+          id: `receipt-credit-${row.id}`,
+          side: 'CR' as const,
+          accountLabel: ledgerMatch
+            ? `${ledgerMatch.code ? `[${ledgerMatch.code}] ` : ''}${ledgerMatch.name}`
+            : `Line ${idx + 1} (${RECEIPT_LINE_TYPE_LABELS[row.lineType]} — select ledger)`,
+          detail: row.description.trim() || RECEIPT_LINE_TYPE_LABELS[row.lineType],
+          formattedAmount: formatMoney(lineAmt, baseCurrency, { decimals: roundingPrecision }),
+          tone: 'credit' as const,
+        };
+      })
+    : [
+        {
+          id: 'receipt-credit',
+          side: 'CR' as const,
+          accountLabel: selectedCustomer?.receivableLedgerName
+            ? `${selectedCustomer.receivableLedgerName} (${selectedCustomer.name})`
+            : selectedCustomer
+              ? `Accounts Receivable (${selectedCustomer.name})`
+              : 'Customer Receivable Ledger (select customer)',
+          detail:
+            totalAllocated > 0 && unallocatedAmount > 0
+              ? `${formattedAllocatedTotal} invoice allocation + ${formattedUnallocatedAmount} on account`
+              : totalAllocated > 0
+                ? `${formattedAllocatedTotal} allocated against open invoices`
+                : receiptAmountNum > 0
+                  ? `${formattedUnallocatedAmount} recorded on account`
+                  : 'Customer accounts receivable credit',
+          formattedAmount: formattedReceiptAmount,
+          tone: 'credit' as const,
+        },
+      ];
 
   const receiptAccountingPreview: TallyVoucherAccountingPreview = {
     heading: 'Live Double-Entry Preview (Informational)',
@@ -731,40 +1035,45 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           : 'Inward payment debit account',
         formattedAmount: formattedReceiptAmount,
       },
-      {
-        id: 'receipt-credit',
-        side: 'CR',
-        accountLabel: selectedCustomer?.receivableLedgerName
-          ? `${selectedCustomer.receivableLedgerName} (${selectedCustomer.name})`
-          : selectedCustomer
-          ? `Accounts Receivable (${selectedCustomer.name})`
-          : 'Customer Receivable Ledger (select customer)',
-        detail:
-          totalAllocated > 0 && unallocatedAmount > 0
-            ? `${formattedAllocatedTotal} invoice allocation + ${formattedUnallocatedAmount} on account`
-            : totalAllocated > 0
-            ? `${formattedAllocatedTotal} allocated against open invoices`
-            : receiptAmountNum > 0
-            ? `${formattedUnallocatedAmount} recorded on account`
-            : 'Customer accounts receivable credit',
-        formattedAmount: formattedReceiptAmount,
-        tone: 'credit',
-      },
+      ...receiptCreditPreviewLines,
     ],
     totalDebitFormatted: formattedReceiptAmount,
     totalCreditFormatted: formattedReceiptAmount,
-    metrics: [
-      {
-        label: 'Allocated to Invoices',
-        value: formattedAllocatedTotal,
-        tone: totalAllocated > 0 ? 'positive' : 'default',
-      },
-      {
-        label: 'On Account (Unallocated)',
-        value: formattedUnallocatedAmount,
-        tone: unallocatedAmount > 0 ? 'warning' : 'default',
-      },
-    ],
+    metrics: isMultiLedgerMode
+      ? [
+          {
+            label: 'Customer AR Portion',
+            value: formattedArPortion,
+            tone: arPortionNum > 0 ? 'positive' : 'default',
+          },
+          {
+            label: 'Direct Revenue / Other',
+            value: formattedDirectRevenueOrOther,
+            tone: directRevenueOrOtherNum > 0 ? 'positive' : 'default',
+          },
+          {
+            label: 'Allocated to Invoices',
+            value: formattedAllocatedTotal,
+            tone: totalAllocated > 0 ? 'positive' : 'default',
+          },
+          {
+            label: 'AR On Account',
+            value: formattedUnallocatedAmount,
+            tone: unallocatedAmount > 0 ? 'warning' : 'default',
+          },
+        ]
+      : [
+          {
+            label: 'Allocated to Invoices',
+            value: formattedAllocatedTotal,
+            tone: totalAllocated > 0 ? 'positive' : 'default',
+          },
+          {
+            label: 'On Account (Unallocated)',
+            value: formattedUnallocatedAmount,
+            tone: unallocatedAmount > 0 ? 'warning' : 'default',
+          },
+        ],
     disclaimer:
       'Informational preview only. Saving this voucher atomically posts a balanced General Ledger entry and settles any allocated invoices.',
   };
@@ -946,7 +1255,14 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                         {rct.receiptNumber}
                       </td>
                       <td className="py-3 px-4 text-slate-400">{rct.receiptDate}</td>
-                      <td className="py-3 px-4 font-medium text-slate-200">{rct.customerName}</td>
+                      <td className="py-3 px-4 font-medium text-slate-200">
+                        <div>{rct.customerName}</div>
+                        {(rct.lineCount ?? rct.lines?.length ?? 0) > 1 && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/70 text-[10px] font-mono text-emerald-300">
+                            {rct.lineCount ?? rct.lines?.length} ledger lines
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3 px-4">
                         <div className="text-slate-300 capitalize">
                           {formatPaymentMethodLabel(rct.paymentMethod).toLowerCase()}
@@ -1089,21 +1405,17 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
               >
                 Deposited To (Cash/Bank Ledger) <span className="text-rose-400">*</span>
               </label>
-              <select
+              <VoucherLedgerCombobox
                 id="receipt-receiving-ledger"
                 required
                 value={receivingLedgerId}
-                onChange={(e) => setReceivingLedgerId(e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-              >
-                <option value="">-- Choose Cash / Mapped Bank Account --</option>
-                {eligibleReceivingLedgers.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.code ? `[${l.code}] ` : ''}
-                    {l.name} ({l.category === 'BANK' ? (l.bankName || 'Bank') : 'Cash'})
-                  </option>
-                ))}
-              </select>
+                options={receivingLedgerComboboxOptions}
+                onChange={(nextId) => setReceivingLedgerId(nextId)}
+                ariaLabel="Deposited To (Cash/Bank Ledger)"
+                placeholder="Search Cash/Bank ledger by name, code, or group..."
+                noResultsText="No matching Cash/Bank ledgers found."
+                accentColor="emerald"
+              />
             </div>
 
             <div>
@@ -1145,42 +1457,70 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
             </div>
           </div>
         }
-        particularsHeading="Particulars — Customer & Invoice Settlement"
+        particularsHeading="Particulars — Customer, Ledger Allocations & Invoice Settlement"
         particularsMeta={
-          <span className="font-mono tabular-nums text-slate-300">
-            Allocated:{' '}
-            <span className="text-emerald-400 font-bold">{formattedAllocatedTotal}</span> /{' '}
-            {formattedReceiptAmount}
-            {unallocatedAmount > 0 && (
-              <span className="text-slate-400 ml-2">
-                ({formattedUnallocatedAmount} on account)
-              </span>
-            )}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+              <button
+                type="button"
+                data-testid="receipt-mode-single-btn"
+                onClick={handleSwitchToSingleLedger}
+                className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                  !isMultiLedgerMode
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Standard AR
+              </button>
+              <button
+                type="button"
+                data-testid="receipt-mode-multi-btn"
+                onClick={handleSwitchToMultiLedger}
+                className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                  isMultiLedgerMode
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Multi-Ledger Lines
+              </button>
+            </div>
+            <span className="font-mono tabular-nums text-slate-300">
+              Total: <span className="text-emerald-400 font-bold">{formattedReceiptAmount}</span>
+              {totalAllocated > 0 && (
+                <span className="text-slate-400 ml-2">
+                  (Allocated {formattedAllocatedTotal})
+                </span>
+              )}
+            </span>
+          </div>
         }
         particularsBody={
           <>
             {/* Customer & Amount Received */}
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              <div className="md:col-span-8">
-                <label htmlFor="receipt-customer-select" className="block text-xs font-medium text-slate-300 mb-1">
+              <div className={isMultiLedgerMode ? 'md:col-span-8' : 'md:col-span-8'}>
+                <label
+                  htmlFor="receipt-customer-select"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
                   Customer <span className="text-rose-400">*</span>
                 </label>
                 <div className="flex flex-col sm:flex-row items-stretch gap-2">
-                  <select
+                  <VoucherLedgerCombobox
                     id="receipt-customer-select"
                     required
                     value={selectedCustomerId}
-                    onChange={(e) => handleCustomerChange(e.target.value)}
-                    className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                  >
-                    <option value="">-- Choose Customer --</option>
-                    {customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.code ? `(${c.code})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    options={customerComboboxOptions}
+                    onChange={(nextId) => handleCustomerChange(nextId)}
+                    ariaLabel="Customer"
+                    placeholder="Search customer by name, code, GSTIN, email..."
+                    noResultsText="No matching customers found."
+                    allowClear
+                    accentColor="emerald"
+                    className="flex-1 min-w-0"
+                  />
                   <button
                     type="button"
                     onClick={() => setIsNewCustomerModalOpen(true)}
@@ -1207,21 +1547,188 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
 
               <div className="md:col-span-4">
                 <label htmlFor="receipt-amount-input" className="block text-xs font-medium text-slate-300 mb-1">
-                  Amount Received ({currencySymbol}) <span className="text-rose-400">*</span>
+                  {isMultiLedgerMode
+                    ? `Total Receipt (${currencySymbol})`
+                    : `Amount Received (${currencySymbol})`}{' '}
+                  <span className="text-rose-400">*</span>
                 </label>
-                <input
-                  id="receipt-amount-input"
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  required
-                  placeholder="0.00"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono font-semibold focus:outline-none focus:border-emerald-500"
-                />
+                {isMultiLedgerMode ? (
+                  <div
+                    id="receipt-amount-input"
+                    data-testid="receipt-multiline-total"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-emerald-300 font-mono font-bold tabular-nums"
+                  >
+                    {formattedReceiptAmount}
+                  </div>
+                ) : (
+                  <input
+                    id="receipt-amount-input"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    placeholder="0.00"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono font-semibold focus:outline-none focus:border-emerald-500"
+                  />
+                )}
               </div>
             </div>
+
+            {/* Multi-Ledger Credit Allocation Rows */}
+            {isMultiLedgerMode && (
+              <div
+                data-testid="receipt-multiline-section"
+                className="space-y-3 pt-3 border-t border-slate-800"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h5 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                      Credit Ledger Allocations (Service / Revenue / Customer AR)
+                    </h5>
+                    <p className="text-[11px] text-slate-400">
+                      Split one customer receipt across multiple independent ledgers. Use Add Row to append lines.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="receipt-add-line-btn"
+                    onClick={handleAddReceiptLine}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-700/60 text-emerald-300 rounded-lg text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Row
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {receiptLines.map((row, idx) => (
+                    <div
+                      key={row.id}
+                      data-testid={`receipt-line-row-${idx}`}
+                      className="p-3 bg-slate-900/70 border border-slate-800 rounded-xl space-y-2.5"
+                    >
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                        <div className="md:col-span-3">
+                          <label
+                            htmlFor={`receipt-line-type-${idx}`}
+                            className="block text-[11px] font-medium text-slate-400 mb-1"
+                          >
+                            Line {idx + 1} Type
+                          </label>
+                          <select
+                            id={`receipt-line-type-${idx}`}
+                            data-testid={`receipt-line-type-${idx}`}
+                            value={row.lineType}
+                            onChange={(e) =>
+                              handleReceiptLineChange(idx, {
+                                lineType: e.target.value as ReceiptLineType,
+                              })
+                            }
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                          >
+                            <option value="DIRECT_REVENUE">Direct Revenue (Income)</option>
+                            <option value="CUSTOMER_RECEIVABLE">Customer Receivable (AR)</option>
+                            <option value="OTHER_LEDGER">Other Ledger</option>
+                          </select>
+                        </div>
+
+                        <div className="md:col-span-5">
+                          <label
+                            htmlFor={`receipt-line-ledger-${idx}`}
+                            className="block text-[11px] font-medium text-slate-400 mb-1"
+                          >
+                            Credit Ledger <span className="text-rose-400">*</span>
+                          </label>
+                          <VoucherLedgerCombobox
+                            id={`receipt-line-ledger-${idx}`}
+                            required
+                            value={row.ledgerId}
+                            options={getCreditComboboxOptionsForLineType(row.lineType)}
+                            onChange={(nextId) =>
+                              handleReceiptLineChange(idx, { ledgerId: nextId })
+                            }
+                            ariaLabel={`Line ${idx + 1} Credit Ledger`}
+                            placeholder="Search ledger by name, code, or group..."
+                            noResultsText="No eligible ledgers for this line type."
+                            accentColor="emerald"
+                          />
+                        </div>
+
+                        <div className="md:col-span-3">
+                          <label
+                            htmlFor={`receipt-line-amount-${idx}`}
+                            className="block text-[11px] font-medium text-slate-400 mb-1"
+                          >
+                            Amount ({currencySymbol}) <span className="text-rose-400">*</span>
+                          </label>
+                          <input
+                            id={`receipt-line-amount-${idx}`}
+                            data-testid={`receipt-line-amount-${idx}`}
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            placeholder="0.00"
+                            value={row.amount}
+                            onChange={(e) =>
+                              handleReceiptLineChange(idx, { amount: e.target.value })
+                            }
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 font-mono font-semibold text-right focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+
+                        <div className="md:col-span-1 flex justify-end">
+                          <button
+                            type="button"
+                            data-testid={`receipt-remove-line-${idx}`}
+                            onClick={() => handleRemoveReceiptLine(idx)}
+                            disabled={receiptLines.length <= 1}
+                            title="Remove allocation row"
+                            aria-label={`Remove line ${idx + 1}`}
+                            className="p-2 rounded-lg bg-slate-800 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+                        <div className="md:col-span-8">
+                          <input
+                            id={`receipt-line-desc-${idx}`}
+                            data-testid={`receipt-line-desc-${idx}`}
+                            type="text"
+                            maxLength={512}
+                            placeholder="Line narration / service details (optional)"
+                            value={row.description}
+                            onChange={(e) =>
+                              handleReceiptLineChange(idx, { description: e.target.value })
+                            }
+                            className="w-full bg-slate-800/80 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div className="md:col-span-4">
+                          <input
+                            id={`receipt-line-ref-${idx}`}
+                            data-testid={`receipt-line-ref-${idx}`}
+                            type="text"
+                            maxLength={128}
+                            placeholder="Line reference (optional)"
+                            value={row.referenceNumber}
+                            onChange={(e) =>
+                              handleReceiptLineChange(idx, { referenceNumber: e.target.value })
+                            }
+                            className="w-full bg-slate-800/80 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Invoice Allocations Section */}
             <div className="space-y-3 pt-3 border-t border-slate-800">
@@ -1290,6 +1797,8 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
                               step="0.01"
                               min="0"
                               max={parseFloat(inv.balanceDue)}
+                              data-grid-row={idx}
+                              data-grid-col={0}
                               value={inv.amountToAllocate}
                               onChange={(e) => handleAllocateAmountChange(idx, e.target.value)}
                               className="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 font-mono text-right focus:outline-none focus:border-emerald-500"
@@ -1332,6 +1841,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         submitLabel="Record Payment & Post"
         submittingLabel="Recording & Posting..."
         isSubmitting={isSubmitting}
+        canSubmit={canCreateReceipt}
       />
 
       {/* Reusable New Customer Modal (layered above New Receipt Voucher without form nesting) */}

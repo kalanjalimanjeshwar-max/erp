@@ -26,6 +26,8 @@ import {
   PaymentVoucherEligibleLedgerItem,
   PaymentVoucherEligibleLedgersResponse,
   PaymentVoucherItem,
+  PaymentVoucherLineInput,
+  PaymentVoucherLineItem,
   PaymentVoucherStatus,
   UpdatePaymentVoucherRequest,
 } from '../../shared/types.js';
@@ -130,7 +132,42 @@ const PAYMENT_VOUCHER_INCLUDE = {
   approvedByUser: { select: { fullName: true } },
   postedByUser: { select: { fullName: true } },
   reversedByUser: { select: { fullName: true } },
+  lines: {
+    orderBy: { lineNumber: 'asc' },
+    include: {
+      ledger: { include: LEDGER_ELIGIBILITY_INCLUDE },
+      advanceLedger: {
+        include: {
+          group: { select: { name: true, rootType: true } },
+        },
+      },
+    },
+  },
 } as const;
+
+interface NormalizedPaymentLineInput {
+  lineNumber: number;
+  ledgerId: string;
+  amount: Decimal;
+  description: string | null;
+  referenceNumber: string | null;
+  advanceLedgerId: string | null;
+  requestedSettlementAmount: Decimal | null;
+  requestedExcessAdvanceAmount: Decimal | null;
+}
+
+interface ComputedPaymentLineSplit {
+  lineNumber: number;
+  ledger: CandidateLedgerRecord;
+  amount: Decimal;
+  description: string | null;
+  referenceNumber: string | null;
+  supportsOutstanding: boolean;
+  outstandingBalanceSnapshot: Decimal | null;
+  settlementAmount: Decimal;
+  excessAdvanceAmount: Decimal;
+  validatedAdvanceLedgerId: string | null;
+}
 
 interface EligibilityContext {
   companyId: string;
@@ -193,10 +230,12 @@ export class PaymentVoucherService {
   }
 
   /**
-   * Validates that caller did not attempt to pass multiple Paid To Ledgers or line allocations.
-   * Enforces strict 1-to-1 Paid To Ledger per Payment Voucher.
+   * Validates Payment Voucher payload shape.
+   * Rejects deprecated/malformed multi-ledger fields (`paidToLedgerIds`, `allocations`,
+   * array `paidToLedgerId`), while supporting canonical Phase 5B `lines[]` (1..N debit lines)
+   * as well as backward-compatible single-ledger `paidToLedgerId` + `amount`.
    */
-  private static assertSinglePaidToLedgerPayload(rawInput: unknown): void {
+  private static validatePayloadShape(rawInput: unknown): void {
     if (!rawInput || typeof rawInput !== 'object') {
       throw createHttpError('Invalid payment voucher payload.', 400, 'VALIDATION_ERROR');
     }
@@ -204,15 +243,178 @@ export class PaymentVoucherService {
     if (
       body.paidToLedgerIds !== undefined ||
       body.allocations !== undefined ||
-      body.lines !== undefined ||
       Array.isArray(body.paidToLedgerId)
     ) {
       throw createHttpError(
-        'Each Payment Voucher must target exactly ONE Paid To Ledger. Multiple ledger allocations in a single voucher are not permitted.',
+        'Invalid multi-ledger field format. Use canonical `lines` array or a single `paidToLedgerId`.',
         400,
         'SINGLE_LEDGER_REQUIRED'
       );
     }
+  }
+
+  /**
+   * Validates optional explicit `settlementAmount` / `excessAdvanceAmount` pair on a line.
+   * Rejects half-null combinations and ensures `settlementAmount + excessAdvanceAmount === amount`.
+   */
+  private static validateOptionalLineSettlementPair(
+    rawLine: PaymentVoucherLineInput,
+    lineAmount: Decimal,
+    lineNumber: number
+  ): {
+    requestedSettlementAmount: Decimal | null;
+    requestedExcessAdvanceAmount: Decimal | null;
+  } {
+    const hasSettlement =
+      rawLine.settlementAmount !== undefined &&
+      rawLine.settlementAmount !== null &&
+      String(rawLine.settlementAmount).trim() !== '';
+    const hasExcess =
+      rawLine.excessAdvanceAmount !== undefined &&
+      rawLine.excessAdvanceAmount !== null &&
+      String(rawLine.excessAdvanceAmount).trim() !== '';
+
+    if (hasSettlement !== hasExcess) {
+      throw createHttpError(
+        `Line ${lineNumber}: Both settlementAmount and excessAdvanceAmount must be provided together, or both omitted.`,
+        400,
+        'INVALID_SETTLEMENT_SPLIT'
+      );
+    }
+
+    if (!hasSettlement && !hasExcess) {
+      return {
+        requestedSettlementAmount: null,
+        requestedExcessAdvanceAmount: null,
+      };
+    }
+
+    const settlement = AccountingMath.from(rawLine.settlementAmount as string | number).toDecimalPlaces(4);
+    const excess = AccountingMath.from(rawLine.excessAdvanceAmount as string | number).toDecimalPlaces(4);
+
+    if (AccountingMath.lt(settlement, 0) || AccountingMath.lt(excess, 0)) {
+      throw createHttpError(
+        `Line ${lineNumber}: settlementAmount and excessAdvanceAmount cannot be negative.`,
+        400,
+        'INVALID_SETTLEMENT_SPLIT'
+      );
+    }
+
+    if (!AccountingMath.equals(settlement.plus(excess).toDecimalPlaces(4), lineAmount)) {
+      throw createHttpError(
+        `Line ${lineNumber}: settlementAmount (${AccountingMath.format(settlement)}) + excessAdvanceAmount (${AccountingMath.format(excess)}) must equal line amount (${AccountingMath.format(lineAmount)}).`,
+        400,
+        'INVALID_SETTLEMENT_SPLIT'
+      );
+    }
+
+    return {
+      requestedSettlementAmount: settlement,
+      requestedExcessAdvanceAmount: excess,
+    };
+  }
+
+  /**
+   * Normalizes and validates an explicit `lines[]` array into canonical Decimal(18,4) line inputs.
+   */
+  private static normalizeExplicitLines(
+    rawLines: PaymentVoucherLineInput[],
+    declaredHeaderAmount?: string | number | null
+  ): { lines: NormalizedPaymentLineInput[]; totalAmount: Decimal } {
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      throw createHttpError(
+        'At least one payment allocation line is required when `lines` is provided.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const normalized: NormalizedPaymentLineInput[] = [];
+    let totalAmount = new Decimal(0);
+
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const rawLine = rawLines[idx];
+      const lineNumber = idx + 1;
+
+      if (!rawLine || typeof rawLine !== 'object') {
+        throw createHttpError(`Line ${lineNumber}: Invalid line object.`, 400, 'VALIDATION_ERROR');
+      }
+      if (!isCanonicalUuid(rawLine.ledgerId)) {
+        throw createHttpError(
+          `Line ${lineNumber}: Valid ledgerId (UUID) is required.`,
+          400,
+          'INVALID_LEDGER_ID'
+        );
+      }
+
+      const lineAmount = AccountingMath.from(rawLine.amount).toDecimalPlaces(4);
+      if (!AccountingMath.gt(lineAmount, 0)) {
+        throw createHttpError(
+          `Line ${lineNumber}: Payment line amount must be greater than zero.`,
+          400,
+          'INVALID_AMOUNT'
+        );
+      }
+
+      const description = this.normalizeOptionalText(rawLine.description);
+      if (description && description.length > 512) {
+        throw createHttpError(
+          `Line ${lineNumber}: Line narration/description cannot exceed 512 characters.`,
+          400,
+          'VALIDATION_ERROR'
+        );
+      }
+
+      const referenceNumber = this.normalizeOptionalText(rawLine.referenceNumber);
+      if (referenceNumber && referenceNumber.length > 128) {
+        throw createHttpError(
+          `Line ${lineNumber}: Line referenceNumber cannot exceed 128 characters.`,
+          400,
+          'VALIDATION_ERROR'
+        );
+      }
+
+      const advanceLedgerId = this.normalizeOptionalText(rawLine.advanceLedgerId);
+      if (advanceLedgerId && !isCanonicalUuid(advanceLedgerId)) {
+        throw createHttpError(
+          `Line ${lineNumber}: Valid advanceLedgerId (UUID) is required when provided.`,
+          400,
+          'INVALID_ADVANCE_LEDGER_ID'
+        );
+      }
+
+      const { requestedSettlementAmount, requestedExcessAdvanceAmount } =
+        this.validateOptionalLineSettlementPair(rawLine, lineAmount, lineNumber);
+
+      totalAmount = totalAmount.plus(lineAmount).toDecimalPlaces(4);
+      normalized.push({
+        lineNumber,
+        ledgerId: rawLine.ledgerId,
+        amount: lineAmount,
+        description,
+        referenceNumber,
+        advanceLedgerId,
+        requestedSettlementAmount,
+        requestedExcessAdvanceAmount,
+      });
+    }
+
+    if (
+      declaredHeaderAmount !== undefined &&
+      declaredHeaderAmount !== null &&
+      String(declaredHeaderAmount).trim() !== ''
+    ) {
+      const declared = AccountingMath.from(declaredHeaderAmount).toDecimalPlaces(4);
+      if (!AccountingMath.equals(declared, totalAmount)) {
+        throw createHttpError(
+          `Header amount (${AccountingMath.format(declared)}) does not match exact sum of payment lines (${AccountingMath.format(totalAmount)}).`,
+          400,
+          'AMOUNT_MISMATCH'
+        );
+      }
+    }
+
+    return { lines: normalized, totalAmount };
   }
 
   private static validateCategory(category: unknown): PaymentVoucherCategory {
@@ -1017,7 +1219,7 @@ export class PaymentVoucherService {
   private static async resolveValidatedBankAccount(
     companyId: string,
     bankAccountId: string,
-    paidToLedgerId: string,
+    paidToLedgerIds: string | string[],
     txClient: any
   ): Promise<{
     bankAccount: any;
@@ -1075,9 +1277,10 @@ export class PaymentVoucherService {
       );
     }
 
-    if (validatedLedgerId === paidToLedgerId) {
+    const targetIds = Array.isArray(paidToLedgerIds) ? paidToLedgerIds : [paidToLedgerIds];
+    if (targetIds.includes(validatedLedgerId)) {
       throw createHttpError(
-        'Payment From Bank/Cash GL ledger cannot be the same as the Paid To Ledger. Use Contra Voucher for internal Cash/Bank transfers.',
+        'Payment From Bank/Cash GL ledger cannot be the same as a Paid To Ledger. Use Contra Voucher for internal Cash/Bank transfers.',
         400,
         'SELF_PAYMENT_NOT_ALLOWED'
       );
@@ -1100,8 +1303,10 @@ export class PaymentVoucherService {
   private static async acquireCanonicalReferenceShareLocks(params: {
     tx: any;
     companyId: string;
-    paidToLedgerId: string;
+    paidToLedgerId?: string | null;
+    paidToLedgerIds?: Array<string | null | undefined>;
     advanceLedgerId?: string | null;
+    advanceLedgerIds?: Array<string | null | undefined>;
     bankAccountId: string;
     knownPaymentFromLedgerId?: string | null;
   }): Promise<{ lockedLedgerIds: string[] }> {
@@ -1109,7 +1314,9 @@ export class PaymentVoucherService {
       tx,
       companyId,
       paidToLedgerId,
+      paidToLedgerIds,
       advanceLedgerId,
+      advanceLedgerIds,
       bankAccountId,
       knownPaymentFromLedgerId,
     } = params;
@@ -1129,7 +1336,9 @@ export class PaymentVoucherService {
       new Set(
         [
           paidToLedgerId,
+          ...(paidToLedgerIds || []),
           advanceLedgerId,
+          ...(advanceLedgerIds || []),
           candidateBankLedgerId,
           knownPaymentFromLedgerId,
         ].filter((lid): lid is string => isCanonicalUuid(lid))
@@ -1411,13 +1620,489 @@ export class PaymentVoucherService {
   }
 
   /**
+   * Resolves all line ledgers (re-fetched under lock), validates every line's eligibility,
+   * and evaluates cumulative payable balance & excess-advance splits in lineNumber order.
+   *
+   * Guarantees:
+   * - Every line is validated with evaluateLedgerEligibility (blocks Payroll Salary Expense,
+   *   inactive ledgers, bank/cash accounts, customer AR, cross-employee conflicts).
+   * - Repeated appearances of the same payable ledger within one voucher share ONE cumulative
+   *   remaining-balance tracker so the same payable credit is never settled twice.
+   * - Open ACCOUNTS_APPROVED Expense Claim reservations are protected across cumulative lines.
+   * - Batch 5B SALARY_EMPLOYEE decoupling: individual Employee Main Ledgers allow continuous DEBIT;
+   *   pooled Payroll Payable blocks excess; EMPLOYEE_ADVANCE split ledger is strictly forbidden.
+   * - Optional explicit line settlementAmount/excessAdvanceAmount pairs must agree with
+   *   authoritative splits.
+   */
+  private static async computeMultiLinePaymentSplits(params: {
+    companyId: string;
+    category: PaymentVoucherCategory;
+    lines: NormalizedPaymentLineInput[];
+    paymentFromLedgerId: string;
+    ctx: EligibilityContext;
+    txClient: any;
+    isLegacySingleLine?: boolean;
+  }): Promise<{
+    lineSplits: ComputedPaymentLineSplit[];
+    totalAmount: Decimal;
+    totalSettlementAmount: Decimal;
+    totalExcessAdvanceAmount: Decimal;
+    headerSupportsOutstanding: boolean;
+    headerOutstandingSnapshot: Decimal | null;
+    headerPaidToLedgerId: string | null;
+    headerAdvanceLedgerId: string | null;
+  }> {
+    const {
+      companyId,
+      category,
+      lines,
+      paymentFromLedgerId,
+      ctx,
+      txClient,
+      isLegacySingleLine = false,
+    } = params;
+
+    // Fetch and cache every unique destination ledger under lock
+    const ledgerMap = new Map<string, CandidateLedgerRecord>();
+    for (const line of lines) {
+      if (ledgerMap.has(line.ledgerId)) continue;
+      const found = (await txClient.accountLedger.findFirst({
+        where: { id: line.ledgerId, companyId },
+        include: LEDGER_ELIGIBILITY_INCLUDE,
+      })) as CandidateLedgerRecord | null;
+      if (!found) {
+        throw createHttpError(
+          lines.length > 1
+            ? `Line ${line.lineNumber}: Selected Paid To Ledger was not found in this company.`
+            : 'Selected Paid To Ledger was not found in this company.',
+          404,
+          'LEDGER_NOT_FOUND'
+        );
+      }
+      const eligibility = this.evaluateLedgerEligibility(found, category, ctx);
+      if (!eligibility.eligible) {
+        throw createHttpError(
+          eligibility.reason ||
+            `Selected ledger "${found.name}" is not eligible for ${PAYMENT_VOUCHER_CATEGORY_LABELS[category]}.`,
+          400,
+          'INELIGIBLE_LEDGER'
+        );
+      }
+      ledgerMap.set(line.ledgerId, found);
+    }
+
+    // Preserve exact legacy single-ledger split execution path when single line & no explicit lines array
+    if (isLegacySingleLine && lines.length === 1) {
+      const single = lines[0];
+      const ledger = ledgerMap.get(single.ledgerId)!;
+      const split = await this.computePaymentSplit({
+        companyId,
+        category,
+        paidToLedger: ledger,
+        paymentFromLedgerId,
+        amount: single.amount,
+        advanceLedgerId: single.advanceLedgerId,
+        ctx,
+        txClient,
+      });
+      return {
+        lineSplits: [
+          {
+            lineNumber: 1,
+            ledger,
+            amount: single.amount,
+            description: single.description,
+            referenceNumber: single.referenceNumber,
+            supportsOutstanding: split.supportsOutstanding,
+            outstandingBalanceSnapshot: split.outstandingBalance,
+            settlementAmount: split.settlementAmount,
+            excessAdvanceAmount: split.excessAdvanceAmount,
+            validatedAdvanceLedgerId: split.validatedAdvanceLedgerId,
+          },
+        ],
+        totalAmount: single.amount,
+        totalSettlementAmount: split.settlementAmount,
+        totalExcessAdvanceAmount: split.excessAdvanceAmount,
+        headerSupportsOutstanding: split.supportsOutstanding,
+        headerOutstandingSnapshot: split.outstandingBalance,
+        headerPaidToLedgerId: ledger.id,
+        headerAdvanceLedgerId: split.validatedAdvanceLedgerId,
+      };
+    }
+
+    // Track per-ledger cumulative payable state across repeated lines in this voucher
+    const salaryLedgerState = new Map<
+      string,
+      { remainingSigned: Decimal; reservedAmount: Decimal; openClaimCount: number }
+    >();
+    const payableLedgerState = new Map<
+      string,
+      { remainingAvailable: Decimal; reservedAmount: Decimal; openClaimCount: number }
+    >();
+    const initialSnapshotByLedger = new Map<string, Decimal>();
+
+    const lineSplits: ComputedPaymentLineSplit[] = [];
+    let totalAmount = new Decimal(0);
+    let totalSettlementAmount = new Decimal(0);
+    let totalExcessAdvanceAmount = new Decimal(0);
+    let anySupportsOutstanding = false;
+
+    for (const line of lines) {
+      const ledger = ledgerMap.get(line.ledgerId)!;
+      const supportsOutstanding = this.supportsOutstandingBalance(
+        category,
+        ledger.group.rootType,
+        ledger.paymentClassification ?? null
+      );
+
+      let outstandingSnapshot: Decimal | null = null;
+      let settlementAmount = line.amount;
+      let excessAdvanceAmount = new Decimal(0);
+      let validatedAdvanceLedgerId: string | null = null;
+
+      if (!supportsOutstanding) {
+        if (line.advanceLedgerId) {
+          throw createHttpError(
+            `Line ${line.lineNumber}: Advance / On Account split ledger is only applicable to payable categories with an outstanding balance.`,
+            400,
+            'ADVANCE_LEDGER_NOT_APPLICABLE'
+          );
+        }
+      } else if (category === 'SALARY_EMPLOYEE') {
+        anySupportsOutstanding = true;
+        if (line.advanceLedgerId) {
+          throw createHttpError(
+            `Line ${line.lineNumber}: Salary / Employee payments post directly to the Employee Main Ledger and do not use an Employee Advance split ledger. Use standalone Employee Advance only for non-salary advances.`,
+            400,
+            'ADVANCE_LEDGER_NOT_APPLICABLE'
+          );
+        }
+
+        let state = salaryLedgerState.get(ledger.id);
+        if (!state) {
+          const [signedGlBalance, { reservedAmount, openClaimCount }] = await Promise.all([
+            this.getLedgerSignedPayableBalance(companyId, ledger.id, txClient),
+            this.getOpenExpenseClaimReservedAmount(companyId, ledger.id, txClient),
+          ]);
+          state = {
+            remainingSigned: signedGlBalance,
+            reservedAmount,
+            openClaimCount,
+          };
+          salaryLedgerState.set(ledger.id, state);
+          initialSnapshotByLedger.set(
+            ledger.id,
+            signedGlBalance.minus(reservedAmount).toDecimalPlaces(4)
+          );
+        }
+
+        const ownership = this.evaluateEmployeeMainLedgerOwnership(ledger, ctx);
+        const availableNonClaimCredit = AccountingMath.gt(
+          state.remainingSigned,
+          state.reservedAmount
+        )
+          ? state.remainingSigned.minus(state.reservedAmount).toDecimalPlaces(4)
+          : new Decimal(0);
+
+        if (ownership.isIndividualEmployeeMainLedger) {
+          if (
+            AccountingMath.gt(state.reservedAmount, 0) &&
+            AccountingMath.gt(line.amount, availableNonClaimCredit)
+          ) {
+            throw createHttpError(
+              `Line ${line.lineNumber}: Ledger "${ledger.name}" has ${AccountingMath.format(state.reservedAmount)} reserved across ${state.openClaimCount || 1} open legacy ACCOUNTS_APPROVED Expense Claim(s). Settle legacy Expense Claims through Expense Claims → Record Payment before paying above the available non-claim balance (${AccountingMath.format(availableNonClaimCredit)}).`,
+              409,
+              'EXPENSE_CLAIM_PAYABLE_RESERVED'
+            );
+          }
+          outstandingSnapshot = state.remainingSigned
+            .minus(state.reservedAmount)
+            .toDecimalPlaces(4);
+          state.remainingSigned = state.remainingSigned.minus(line.amount).toDecimalPlaces(4);
+        } else {
+          if (AccountingMath.gt(line.amount, availableNonClaimCredit)) {
+            if (AccountingMath.gt(state.reservedAmount, 0)) {
+              throw createHttpError(
+                `Line ${line.lineNumber}: Ledger "${ledger.name}" has ${AccountingMath.format(state.reservedAmount)} reserved across ${state.openClaimCount || 1} open legacy ACCOUNTS_APPROVED Expense Claim(s). Available non-claim payable balance: ${AccountingMath.format(availableNonClaimCredit)}.`,
+                409,
+                'EXPENSE_CLAIM_PAYABLE_RESERVED'
+              );
+            }
+            throw createHttpError(
+              `Line ${line.lineNumber}: Payment amount (${AccountingMath.format(line.amount)}) exceeds remaining available credit balance (${AccountingMath.format(availableNonClaimCredit)}) on pooled/shared Payroll Payable ledger "${ledger.name}". Continuous debit balances are permitted only on individual Employee Main Ledgers.`,
+              400,
+              'POOLED_PAYROLL_DEBIT_NOT_ALLOWED'
+            );
+          }
+          outstandingSnapshot = availableNonClaimCredit;
+          state.remainingSigned = state.remainingSigned.minus(line.amount).toDecimalPlaces(4);
+        }
+
+        settlementAmount = line.amount;
+        excessAdvanceAmount = new Decimal(0);
+        validatedAdvanceLedgerId = null;
+      } else {
+        anySupportsOutstanding = true;
+        let state = payableLedgerState.get(ledger.id);
+        if (!state) {
+          const [glOutstandingBalance, { reservedAmount, openClaimCount }] = await Promise.all([
+            this.getLedgerOutstandingBalance(companyId, ledger.id, txClient),
+            this.getOpenExpenseClaimReservedAmount(companyId, ledger.id, txClient),
+          ]);
+          const initialAvailable = AccountingMath.gt(glOutstandingBalance, reservedAmount)
+            ? glOutstandingBalance.minus(reservedAmount).toDecimalPlaces(4)
+            : new Decimal(0);
+          state = {
+            remainingAvailable: initialAvailable,
+            reservedAmount,
+            openClaimCount,
+          };
+          payableLedgerState.set(ledger.id, state);
+          initialSnapshotByLedger.set(ledger.id, initialAvailable);
+        }
+
+        outstandingSnapshot = state.remainingAvailable;
+        if (AccountingMath.gt(line.amount, state.remainingAvailable)) {
+          settlementAmount = state.remainingAvailable;
+          excessAdvanceAmount = line.amount.minus(state.remainingAvailable).toDecimalPlaces(4);
+        } else {
+          settlementAmount = line.amount;
+          excessAdvanceAmount = new Decimal(0);
+        }
+
+        state.remainingAvailable = state.remainingAvailable
+          .minus(settlementAmount)
+          .toDecimalPlaces(4);
+
+        const normalizedAdvanceId = line.advanceLedgerId;
+        if (AccountingMath.gt(excessAdvanceAmount, 0)) {
+          if (!normalizedAdvanceId) {
+            if (AccountingMath.gt(state.reservedAmount, 0)) {
+              throw createHttpError(
+                `Line ${line.lineNumber}: Ledger "${ledger.name}" has ${AccountingMath.format(state.reservedAmount)} reserved across ${state.openClaimCount || 1} open ACCOUNTS_APPROVED Expense Claim(s). Available non-claim payable balance: ${AccountingMath.format(outstandingSnapshot)}.`,
+                409,
+                'EXPENSE_CLAIM_PAYABLE_RESERVED'
+              );
+            }
+            throw createHttpError(
+              `Line ${line.lineNumber}: Payment amount (${AccountingMath.format(line.amount)}) exceeds remaining outstanding payable balance (${AccountingMath.format(outstandingSnapshot)}) by ${AccountingMath.format(excessAdvanceAmount)}. Select an active Advance / On Account Asset ledger to record the excess.`,
+              400,
+              'EXCESS_PAYMENT_ADVANCE_LEDGER_REQUIRED'
+            );
+          }
+          if (normalizedAdvanceId === ledger.id) {
+            throw createHttpError(
+              `Line ${line.lineNumber}: Advance / On Account ledger must be a separate Asset ledger and cannot be the same as the Paid To Payable ledger.`,
+              400,
+              'INVALID_ADVANCE_LEDGER'
+            );
+          }
+          const advanceLedger = (await txClient.accountLedger.findFirst({
+            where: { id: normalizedAdvanceId, companyId },
+            include: { group: { select: { name: true, rootType: true } } },
+          })) as CandidateLedgerRecord | null;
+          if (!advanceLedger) {
+            throw createHttpError(
+              `Line ${line.lineNumber}: Selected Advance / On Account ledger was not found in this company.`,
+              404,
+              'ADVANCE_LEDGER_NOT_FOUND'
+            );
+          }
+          const advCheck = this.evaluateAdvanceLedgerEligibility(
+            advanceLedger,
+            category,
+            ctx,
+            paymentFromLedgerId
+          );
+          if (!advCheck.eligible) {
+            throw createHttpError(
+              advCheck.reason || `Line ${line.lineNumber}: Selected Advance / On Account ledger is not eligible.`,
+              400,
+              'INELIGIBLE_ADVANCE_LEDGER'
+            );
+          }
+          validatedAdvanceLedgerId = advanceLedger.id;
+        } else if (normalizedAdvanceId) {
+          if (normalizedAdvanceId === ledger.id) {
+            throw createHttpError(
+              `Line ${line.lineNumber}: Advance / On Account ledger cannot be the same as the Paid To Payable ledger.`,
+              400,
+              'INVALID_ADVANCE_LEDGER'
+            );
+          }
+          const advanceLedger = (await txClient.accountLedger.findFirst({
+            where: { id: normalizedAdvanceId, companyId },
+            include: { group: { select: { name: true, rootType: true } } },
+          })) as CandidateLedgerRecord | null;
+          if (!advanceLedger) {
+            throw createHttpError(
+              `Line ${line.lineNumber}: Selected Advance / On Account ledger was not found in this company.`,
+              404,
+              'ADVANCE_LEDGER_NOT_FOUND'
+            );
+          }
+          const advCheck = this.evaluateAdvanceLedgerEligibility(
+            advanceLedger,
+            category,
+            ctx,
+            paymentFromLedgerId
+          );
+          if (!advCheck.eligible) {
+            throw createHttpError(
+              advCheck.reason || `Line ${line.lineNumber}: Selected Advance / On Account ledger is not eligible.`,
+              400,
+              'INELIGIBLE_ADVANCE_LEDGER'
+            );
+          }
+          validatedAdvanceLedgerId = advanceLedger.id;
+        }
+      }
+
+      if (
+        line.requestedSettlementAmount !== null &&
+        line.requestedExcessAdvanceAmount !== null
+      ) {
+        if (
+          !AccountingMath.equals(line.requestedSettlementAmount, settlementAmount) ||
+          !AccountingMath.equals(line.requestedExcessAdvanceAmount, excessAdvanceAmount)
+        ) {
+          throw createHttpError(
+            `Line ${line.lineNumber}: Provided settlement/excess split (${AccountingMath.format(line.requestedSettlementAmount)} / ${AccountingMath.format(line.requestedExcessAdvanceAmount)}) does not match authoritative payable split (${AccountingMath.format(settlementAmount)} / ${AccountingMath.format(excessAdvanceAmount)}).`,
+            400,
+            'SETTLEMENT_SPLIT_MISMATCH'
+          );
+        }
+      }
+
+      totalAmount = totalAmount.plus(line.amount).toDecimalPlaces(4);
+      totalSettlementAmount = totalSettlementAmount.plus(settlementAmount).toDecimalPlaces(4);
+      totalExcessAdvanceAmount = totalExcessAdvanceAmount.plus(excessAdvanceAmount).toDecimalPlaces(4);
+
+      lineSplits.push({
+        lineNumber: line.lineNumber,
+        ledger,
+        amount: line.amount,
+        description: line.description,
+        referenceNumber: line.referenceNumber,
+        supportsOutstanding,
+        outstandingBalanceSnapshot: outstandingSnapshot,
+        settlementAmount,
+        excessAdvanceAmount,
+        validatedAdvanceLedgerId,
+      });
+    }
+
+    let headerOutstandingSnapshot: Decimal | null = null;
+    if (anySupportsOutstanding) {
+      headerOutstandingSnapshot =
+        lineSplits.length === 1
+          ? lineSplits[0].outstandingBalanceSnapshot
+          : Array.from(initialSnapshotByLedger.values())
+              .reduce((acc, val) => acc.plus(val), new Decimal(0))
+              .toDecimalPlaces(4);
+    }
+
+    const headerPaidToLedgerId = lineSplits.length === 1 ? lineSplits[0].ledger.id : null;
+    const headerAdvanceLedgerId =
+      lineSplits.length === 1 ? lineSplits[0].validatedAdvanceLedgerId : null;
+
+    return {
+      lineSplits,
+      totalAmount,
+      totalSettlementAmount,
+      totalExcessAdvanceAmount,
+      headerSupportsOutstanding: anySupportsOutstanding,
+      headerOutstandingSnapshot,
+      headerPaidToLedgerId,
+      headerAdvanceLedgerId,
+    };
+  }
+
+  /**
    * Maps a Prisma PaymentVoucher record into the API DTO.
+   * For historical vouchers with zero child PaymentVoucherLine rows, synthesizes a single
+   * canonical line from the header fields so all consumers see a consistent structure.
    */
   private static mapVoucher(
     record: any,
     liveOutstandingBalance?: Decimal | null,
     liveSignedBalance?: Decimal | null
   ): PaymentVoucherItem {
+    const rawLines: any[] = Array.isArray(record.lines) ? record.lines : [];
+    const mappedLines: PaymentVoucherLineItem[] =
+      rawLines.length > 0
+        ? rawLines.map((line: any, idx: number) => {
+            const lineSnapshot =
+              line.outstandingBalanceSnapshot !== null &&
+              line.outstandingBalanceSnapshot !== undefined
+                ? AccountingMath.from(line.outstandingBalanceSnapshot).toDecimalPlaces(4)
+                : null;
+            return {
+              id: line.id,
+              paymentVoucherId: line.paymentVoucherId ?? record.id,
+              lineNumber: line.lineNumber ?? idx + 1,
+              ledgerId: line.ledgerId,
+              ledgerCode: line.ledger?.code ?? null,
+              ledgerName: line.ledger?.name || '',
+              ledgerRootType: line.ledger?.group?.rootType as AccountRootType | undefined,
+              ledgerClassification: (line.ledger?.paymentClassification ?? null) as
+                | PaymentLedgerClassification
+                | null,
+              amount: AccountingMath.format(line.amount),
+              description: line.description ?? null,
+              referenceNumber: line.referenceNumber ?? null,
+              advanceLedgerId: line.advanceLedgerId ?? null,
+              advanceLedgerCode: line.advanceLedger?.code ?? null,
+              advanceLedgerName: line.advanceLedger?.name ?? null,
+              outstandingBalanceSnapshot:
+                lineSnapshot !== null ? AccountingMath.format(lineSnapshot) : null,
+              settlementAmount:
+                line.settlementAmount !== null && line.settlementAmount !== undefined
+                  ? AccountingMath.format(line.settlementAmount)
+                  : null,
+              excessAdvanceAmount:
+                line.excessAdvanceAmount !== null && line.excessAdvanceAmount !== undefined
+                  ? AccountingMath.format(line.excessAdvanceAmount)
+                  : null,
+            };
+          })
+        : record.paidToLedgerId
+          ? [
+              {
+                id: `legacy-line-${record.id}`,
+                paymentVoucherId: record.id,
+                lineNumber: 1,
+                ledgerId: record.paidToLedgerId,
+                ledgerCode: record.paidToLedger?.code ?? null,
+                ledgerName: record.paidToLedger?.name || '',
+                ledgerRootType: record.paidToLedger?.group?.rootType as AccountRootType | undefined,
+                ledgerClassification: (record.paidToLedger?.paymentClassification ?? null) as
+                  | PaymentLedgerClassification
+                  | null,
+                amount: AccountingMath.format(record.amount),
+                description: record.narration ?? null,
+                referenceNumber: record.referenceNumber ?? null,
+                advanceLedgerId: record.advanceLedgerId ?? null,
+                advanceLedgerCode: record.advanceLedger?.code ?? null,
+                advanceLedgerName: record.advanceLedger?.name ?? null,
+                outstandingBalanceSnapshot:
+                  record.outstandingBalanceSnapshot !== null &&
+                  record.outstandingBalanceSnapshot !== undefined
+                    ? AccountingMath.format(record.outstandingBalanceSnapshot)
+                    : null,
+                settlementAmount:
+                  record.settlementAmount !== null && record.settlementAmount !== undefined
+                    ? AccountingMath.format(record.settlementAmount)
+                    : null,
+                excessAdvanceAmount:
+                  record.excessAdvanceAmount !== null && record.excessAdvanceAmount !== undefined
+                    ? AccountingMath.format(record.excessAdvanceAmount)
+                    : null,
+              },
+            ]
+          : [];
+
+    const isMultiLine = mappedLines.length > 1;
     const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
     const classification = (record.paidToLedger?.paymentClassification ?? null) as
       | PaymentLedgerClassification
@@ -1427,7 +2112,17 @@ export class PaymentVoucherService {
       ? record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
       : rootType
         ? this.supportsOutstandingBalance(record.category, rootType, classification)
-        : record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined;
+        : mappedLines.some((l) =>
+            l.ledgerRootType
+              ? this.supportsOutstandingBalance(
+                  record.category,
+                  l.ledgerRootType,
+                  l.ledgerClassification ?? null
+                )
+              : false
+          ) ||
+          (record.outstandingBalanceSnapshot !== null &&
+            record.outstandingBalanceSnapshot !== undefined);
 
     const linkedEmployee = record.paidToLedger?.employee ?? null;
     const ownerEmployeeId =
@@ -1445,6 +2140,15 @@ export class PaymentVoucherService {
         ? AccountingMath.from(record.outstandingBalanceSnapshot).toDecimalPlaces(4)
         : null;
 
+    const payeeName = this.normalizeOptionalText(record.payeeName);
+    const derivedPaidToLedgerName =
+      record.paidToLedger?.name ||
+      (isMultiLine
+        ? payeeName
+          ? `${payeeName} (${mappedLines.length} ledgers)`
+          : `${mappedLines[0]?.ledgerName || 'Multiple Ledgers'} (+${mappedLines.length - 1} more)`
+        : mappedLines[0]?.ledgerName || '');
+
     return {
       id: record.id,
       companyId: record.companyId,
@@ -1454,9 +2158,10 @@ export class PaymentVoucherService {
           ? record.voucherDate.toISOString().split('T')[0]
           : String(record.voucherDate).slice(0, 10),
       category: record.category,
-      paidToLedgerId: record.paidToLedgerId,
-      paidToLedgerCode: record.paidToLedger?.code ?? null,
-      paidToLedgerName: record.paidToLedger?.name || '',
+      payeeName,
+      paidToLedgerId: record.paidToLedgerId ?? null,
+      paidToLedgerCode: record.paidToLedger?.code ?? (mappedLines.length === 1 ? mappedLines[0].ledgerCode ?? null : null),
+      paidToLedgerName: derivedPaidToLedgerName,
       paidToLedgerRootType: rootType,
       paidToLedgerClassification: classification,
       paidToLedgerEmployeeId: ownerEmployeeId,
@@ -1499,6 +2204,8 @@ export class PaymentVoucherService {
       paymentMethod: record.paymentMethod,
       referenceNumber: record.referenceNumber ?? null,
       narration: record.narration,
+      lines: mappedLines,
+      lineCount: mappedLines.length,
       status: record.status,
       idempotencyKey: record.idempotencyKey ?? null,
       fiscalPeriodId: record.fiscalPeriodId ?? null,
@@ -1539,33 +2246,68 @@ export class PaymentVoucherService {
 
   /**
    * Verifies that an existing PaymentVoucher found for an idempotencyKey matches the
-   * canonical business payload of the incoming create request.
+   * canonical business payload of the incoming create request (single or multi-line).
    */
   public static assertIdempotentPayloadMatches(
     existing: PaymentVoucherItem,
     expected: {
       voucherDate: string;
       category: PaymentVoucherCategory;
-      paidToLedgerId: string;
+      payeeName?: string | null;
+      paidToLedgerId: string | null;
       advanceLedgerId: string | null;
       bankAccountId: string;
       amount: Decimal;
       paymentMethod: PaymentMethod;
       referenceNumber: string | null;
       narration: string;
+      lines?: Array<{
+        ledgerId: string;
+        amount: Decimal;
+        description: string | null;
+        referenceNumber: string | null;
+        advanceLedgerId: string | null;
+      }>;
     }
   ): void {
+    let linesMatch = true;
+    if (expected.lines && expected.lines.length > 0) {
+      const existingLines = existing.lines || [];
+      if (existingLines.length !== expected.lines.length) {
+        linesMatch = false;
+      } else {
+        for (let i = 0; i < expected.lines.length; i++) {
+          const el = existingLines[i];
+          const exp = expected.lines[i];
+          if (
+            el.ledgerId !== exp.ledgerId ||
+            !AccountingMath.equals(AccountingMath.from(el.amount), exp.amount) ||
+            (el.advanceLedgerId ?? null) !== exp.advanceLedgerId ||
+            this.normalizeOptionalText(el.referenceNumber) !== exp.referenceNumber ||
+            (expected.lines.length > 1 &&
+              this.normalizeOptionalText(el.description) !== exp.description)
+          ) {
+            linesMatch = false;
+            break;
+          }
+        }
+      }
+    }
+
     const matches =
       existing.voucherDate === expected.voucherDate &&
       existing.category === expected.category &&
-      existing.paidToLedgerId === expected.paidToLedgerId &&
+      this.normalizeOptionalText(existing.payeeName) ===
+        this.normalizeOptionalText(expected.payeeName) &&
+      (existing.paidToLedgerId ?? null) === expected.paidToLedgerId &&
       (existing.advanceLedgerId ?? null) === expected.advanceLedgerId &&
       existing.bankAccountId === expected.bankAccountId &&
       AccountingMath.equals(AccountingMath.from(existing.amount), expected.amount) &&
       existing.paymentMethod === expected.paymentMethod &&
       this.normalizeOptionalText(existing.referenceNumber) === expected.referenceNumber &&
       this.normalizeOptionalText(existing.narration) ===
-        this.normalizeOptionalText(expected.narration);
+        this.normalizeOptionalText(expected.narration) &&
+      linesMatch;
 
     if (!matches) {
       throw createHttpError(
@@ -1592,6 +2334,7 @@ export class PaymentVoucherService {
     }
   ): Promise<PaymentVoucherItem[]> {
     const where: any = { companyId };
+    const andClauses: any[] = [];
 
     if (filters?.status !== undefined && String(filters.status).trim() !== '') {
       where.status = this.validateStatus(String(filters.status).trim());
@@ -1604,7 +2347,9 @@ export class PaymentVoucherService {
       if (!isCanonicalUuid(ledgerId)) {
         throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
       }
-      where.paidToLedgerId = ledgerId;
+      andClauses.push({
+        OR: [{ paidToLedgerId: ledgerId }, { lines: { some: { ledgerId } } }],
+      });
     }
     if (filters?.bankAccountId !== undefined && String(filters.bankAccountId).trim() !== '') {
       const bankAccountId = String(filters.bankAccountId).trim();
@@ -1630,13 +2375,33 @@ export class PaymentVoucherService {
 
     if (filters?.search && filters.search.trim()) {
       const term = filters.search.trim();
-      where.OR = [
-        { voucherNumber: { contains: term, mode: 'insensitive' } },
-        { narration: { contains: term, mode: 'insensitive' } },
-        { referenceNumber: { contains: term, mode: 'insensitive' } },
-        { paidToLedger: { name: { contains: term, mode: 'insensitive' } } },
-        { bankAccount: { bankName: { contains: term, mode: 'insensitive' } } },
-      ];
+      andClauses.push({
+        OR: [
+          { voucherNumber: { contains: term, mode: 'insensitive' } },
+          { payeeName: { contains: term, mode: 'insensitive' } },
+          { narration: { contains: term, mode: 'insensitive' } },
+          { referenceNumber: { contains: term, mode: 'insensitive' } },
+          { paidToLedger: { name: { contains: term, mode: 'insensitive' } } },
+          { bankAccount: { bankName: { contains: term, mode: 'insensitive' } } },
+          {
+            lines: {
+              some: {
+                OR: [
+                  { description: { contains: term, mode: 'insensitive' } },
+                  { referenceNumber: { contains: term, mode: 'insensitive' } },
+                  { ledger: { name: { contains: term, mode: 'insensitive' } } },
+                ],
+              },
+            },
+          },
+        ],
+      });
+    }
+
+    if (andClauses.length === 1) {
+      where.OR = andClauses[0].OR;
+    } else if (andClauses.length > 1) {
+      where.AND = andClauses;
     }
 
     const records = await prisma.paymentVoucher.findMany({
@@ -1650,7 +2415,7 @@ export class PaymentVoucherService {
 
   /**
    * Retrieves a single tenant-scoped Payment Voucher by ID, including live outstanding balance
-   * when applicable.
+   * when applicable for single-ledger payable vouchers.
    */
   public static async getPaymentVoucherById(
     companyId: string,
@@ -1672,17 +2437,19 @@ export class PaymentVoucherService {
     let liveSigned: Decimal | null = null;
     const isHistorical = record.status === 'POSTED' || record.status === 'REVERSED';
     const rootType = record.paidToLedger?.group?.rootType as AccountRootType | undefined;
-    const shouldLoadLiveBalance = isHistorical
-      ? record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
-      : Boolean(
-          rootType &&
-            this.supportsOutstandingBalance(
-              record.category,
-              rootType,
-              record.paidToLedger?.paymentClassification ?? null
-            )
-        );
-    if (shouldLoadLiveBalance) {
+    const shouldLoadLiveBalance =
+      Boolean(record.paidToLedgerId) &&
+      (isHistorical
+        ? record.outstandingBalanceSnapshot !== null && record.outstandingBalanceSnapshot !== undefined
+        : Boolean(
+            rootType &&
+              this.supportsOutstandingBalance(
+                record.category,
+                rootType,
+                record.paidToLedger?.paymentClassification ?? null
+              )
+          ));
+    if (shouldLoadLiveBalance && record.paidToLedgerId) {
       const [signedGlBal, { reservedAmount }] = await Promise.all([
         this.getLedgerSignedPayableBalance(companyId, record.paidToLedgerId, txClient),
         this.getOpenExpenseClaimReservedAmount(companyId, record.paidToLedgerId, txClient),
@@ -1703,7 +2470,7 @@ export class PaymentVoucherService {
     input: CreatePaymentVoucherRequest,
     correlationId?: string
   ): Promise<PaymentVoucherItem> {
-    this.assertSinglePaidToLedgerPayload(input);
+    this.validatePayloadShape(input);
 
     const actorUserId = actor.userId || actor.id;
     const category = this.validateCategory(input.category);
@@ -1711,6 +2478,7 @@ export class PaymentVoucherService {
     const parsedDate = parseCalendarDate(input.voucherDate, 'voucherDate');
     const narration = (input.narration || '').trim();
     const referenceNumber = this.normalizeOptionalText(input.referenceNumber);
+    const payeeName = this.normalizeOptionalText(input.payeeName);
     const idempotencyKey = this.normalizeOptionalText(input.idempotencyKey);
 
     if (!narration) {
@@ -1722,30 +2490,64 @@ export class PaymentVoucherService {
     if (referenceNumber && referenceNumber.length > 128) {
       throw createHttpError('referenceNumber cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
     }
-    if (!isCanonicalUuid(input.paidToLedgerId)) {
-      throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+    if (payeeName && payeeName.length > 128) {
+      throw createHttpError('payeeName cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
     }
     if (!isCanonicalUuid(input.bankAccountId)) {
       throw createHttpError('Valid bankAccountId (UUID) is required.', 400, 'INVALID_BANK_ACCOUNT_ID');
     }
 
-    const amount = AccountingMath.from(input.amount).toDecimalPlaces(4);
-    if (!AccountingMath.gt(amount, 0)) {
-      throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
-    }
+    const hasExplicitLines = input.lines !== undefined;
+    let normalizedLines: NormalizedPaymentLineInput[];
+    let amount: Decimal;
 
-    const normalizedAdvanceId = this.normalizeOptionalText(input.advanceLedgerId);
+    if (hasExplicitLines) {
+      const parsedLines = this.normalizeExplicitLines(input.lines!, input.amount);
+      normalizedLines = parsedLines.lines;
+      amount = parsedLines.totalAmount;
+    } else {
+      if (!isCanonicalUuid(input.paidToLedgerId)) {
+        throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+      }
+      amount = AccountingMath.from(input.amount as string | number).toDecimalPlaces(4);
+      if (!AccountingMath.gt(amount, 0)) {
+        throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+      }
+      const normalizedAdvanceId = this.normalizeOptionalText(input.advanceLedgerId);
+      normalizedLines = [
+        {
+          lineNumber: 1,
+          ledgerId: input.paidToLedgerId,
+          amount,
+          description: null,
+          referenceNumber: null,
+          advanceLedgerId: normalizedAdvanceId,
+          requestedSettlementAmount: null,
+          requestedExcessAdvanceAmount: null,
+        },
+      ];
+    }
 
     const expectedIdempotentPayload = {
       voucherDate: parsedDate.dateStr,
       category,
-      paidToLedgerId: input.paidToLedgerId,
-      advanceLedgerId: normalizedAdvanceId,
+      payeeName,
+      paidToLedgerId: normalizedLines.length === 1 ? normalizedLines[0].ledgerId : null,
+      advanceLedgerId: normalizedLines.length === 1 ? normalizedLines[0].advanceLedgerId : null,
       bankAccountId: input.bankAccountId,
       amount,
       paymentMethod,
       referenceNumber,
       narration,
+      lines: hasExplicitLines
+        ? normalizedLines.map((l) => ({
+            ledgerId: l.ledgerId,
+            amount: l.amount,
+            description: l.description,
+            referenceNumber: l.referenceNumber,
+            advanceLedgerId: l.advanceLedgerId,
+          }))
+        : undefined,
     };
 
     try {
@@ -1773,45 +2575,48 @@ export class PaymentVoucherService {
           );
 
           // 3. Acquire canonical deadlock-free FOR SHARE locks (AUDIT-MED-3):
-          //    AccountLedger(s) [paidTo, advance?, bank GL in sorted UUID order] -> CompanyBankAccount
+          //    AccountLedger(s) [all line ledgers, line advances, bank GL in sorted UUID order] -> CompanyBankAccount
           const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
             tx,
             companyId: actor.companyId,
-            paidToLedgerId: input.paidToLedgerId,
-            advanceLedgerId: normalizedAdvanceId,
+            paidToLedgerIds: normalizedLines.map((l) => l.ledgerId),
+            advanceLedgerIds: normalizedLines.map((l) => l.advanceLedgerId),
             bankAccountId: input.bankAccountId,
           });
 
-          // 4. Load eligibility context and validate freshly locked Paid To Ledger
+          // 4. Load eligibility context and validate all freshly locked destination ledgers
           const ctx = await this.loadEligibilityContext(actor.companyId, tx);
-          const paidToLedger = (await tx.accountLedger.findFirst({
-            where: { id: input.paidToLedgerId, companyId: actor.companyId },
-            include: LEDGER_ELIGIBILITY_INCLUDE,
-          })) as CandidateLedgerRecord | null;
-
-          if (!paidToLedger) {
-            throw createHttpError(
-              'Selected Paid To Ledger was not found in this company.',
-              404,
-              'LEDGER_NOT_FOUND'
-            );
-          }
-
-          const eligibility = this.evaluateLedgerEligibility(paidToLedger, category, ctx);
-          if (!eligibility.eligible) {
-            throw createHttpError(
-              eligibility.reason ||
-                `Selected ledger "${paidToLedger.name}" is not eligible for ${PAYMENT_VOUCHER_CATEGORY_LABELS[category]}.`,
-              400,
-              'INELIGIBLE_LEDGER'
-            );
+          const uniqueLedgerIds = Array.from(new Set(normalizedLines.map((l) => l.ledgerId)));
+          const firstLedgerRecords: CandidateLedgerRecord[] = [];
+          for (const lid of uniqueLedgerIds) {
+            const ledgerRec = (await tx.accountLedger.findFirst({
+              where: { id: lid, companyId: actor.companyId },
+              include: LEDGER_ELIGIBILITY_INCLUDE,
+            })) as CandidateLedgerRecord | null;
+            if (!ledgerRec) {
+              throw createHttpError(
+                'Selected Paid To Ledger was not found in this company.',
+                404,
+                'LEDGER_NOT_FOUND'
+              );
+            }
+            const eligibility = this.evaluateLedgerEligibility(ledgerRec, category, ctx);
+            if (!eligibility.eligible) {
+              throw createHttpError(
+                eligibility.reason ||
+                  `Selected ledger "${ledgerRec.name}" is not eligible for ${PAYMENT_VOUCHER_CATEGORY_LABELS[category]}.`,
+                400,
+                'INELIGIBLE_LEDGER'
+              );
+            }
+            firstLedgerRecords.push(ledgerRec);
           }
 
           // 5. Validate freshly locked Payment From Bank/Cash Account & mandatory GL mapping
           const { bankAccount, paymentFromLedgerId } = await this.resolveValidatedBankAccount(
             actor.companyId,
             input.bankAccountId,
-            paidToLedger.id,
+            uniqueLedgerIds,
             tx
           );
 
@@ -1825,24 +2630,23 @@ export class PaymentVoucherService {
             throw retryErr;
           }
 
-          // 6. Compute authoritative outstanding balance & excess advance split under lock
-          const split = await this.computePaymentSplit({
+          // 6. Compute authoritative outstanding balance & excess advance split(s) under lock
+          const multiSplit = await this.computeMultiLinePaymentSplits({
             companyId: actor.companyId,
             category,
-            paidToLedger,
+            lines: normalizedLines,
             paymentFromLedgerId,
-            amount,
-            advanceLedgerId: normalizedAdvanceId,
             ctx,
             txClient: tx,
+            isLegacySingleLine: !hasExplicitLines,
           });
 
           const currency =
             bankAccount.currency ||
-            paidToLedger.currency ||
+            firstLedgerRecords[0]?.currency ||
             (await CompanyService.getBaseCurrency(actor.companyId, tx));
 
-          // 6. Allocate voucher number atomically via DocumentSequenceService (respects fiscalYearStartMonth)
+          // 7. Allocate voucher number atomically via DocumentSequenceService (respects fiscalYearStartMonth)
           const sequence = await DocumentSequenceService.allocateNextNumber(
             actor.companyId,
             'PAYMENT_VOUCHER',
@@ -1852,35 +2656,63 @@ export class PaymentVoucherService {
             }
           );
 
-          // 7. Create DRAFT Payment Voucher
+          // 8. Create DRAFT Payment Voucher (persist PaymentVoucherLine rows when explicit `lines` provided)
+          const createData: any = {
+            companyId: actor.companyId,
+            voucherNumber: sequence.formattedNumber,
+            voucherDate: parsedDate.startOfDayUtc,
+            category,
+            paidToLedgerId: multiSplit.headerPaidToLedgerId,
+            advanceLedgerId: multiSplit.headerAdvanceLedgerId,
+            bankAccountId: bankAccount.id,
+            paymentFromLedgerId,
+            currency,
+            amount: multiSplit.totalAmount.toString(),
+            outstandingBalanceSnapshot:
+              multiSplit.headerOutstandingSnapshot !== null
+                ? multiSplit.headerOutstandingSnapshot.toString()
+                : null,
+            settlementAmount: multiSplit.totalSettlementAmount.toString(),
+            excessAdvanceAmount: multiSplit.totalExcessAdvanceAmount.toString(),
+            paymentMethod,
+            referenceNumber,
+            narration,
+            status: 'DRAFT',
+            idempotencyKey,
+            fiscalPeriodId,
+            createdByUserId: actorUserId,
+          };
+
+          if (payeeName !== null) {
+            createData.payeeName = payeeName;
+          }
+
+          if (hasExplicitLines) {
+            createData.lines = {
+              create: multiSplit.lineSplits.map((ls) => ({
+                companyId: actor.companyId,
+                lineNumber: ls.lineNumber,
+                ledgerId: ls.ledger.id,
+                amount: ls.amount.toString(),
+                description: ls.description,
+                referenceNumber: ls.referenceNumber,
+                advanceLedgerId: ls.validatedAdvanceLedgerId,
+                outstandingBalanceSnapshot:
+                  ls.outstandingBalanceSnapshot !== null
+                    ? ls.outstandingBalanceSnapshot.toString()
+                    : null,
+                settlementAmount: ls.settlementAmount.toString(),
+                excessAdvanceAmount: ls.excessAdvanceAmount.toString(),
+              })),
+            };
+          }
+
           const created = await tx.paymentVoucher.create({
-            data: {
-              companyId: actor.companyId,
-              voucherNumber: sequence.formattedNumber,
-              voucherDate: parsedDate.startOfDayUtc,
-              category,
-              paidToLedgerId: paidToLedger.id,
-              advanceLedgerId: split.validatedAdvanceLedgerId,
-              bankAccountId: bankAccount.id,
-              paymentFromLedgerId,
-              currency,
-              amount: amount.toString(),
-              outstandingBalanceSnapshot:
-                split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
-              settlementAmount: split.settlementAmount.toString(),
-              excessAdvanceAmount: split.excessAdvanceAmount.toString(),
-              paymentMethod,
-              referenceNumber,
-              narration,
-              status: 'DRAFT',
-              idempotencyKey,
-              fiscalPeriodId,
-              createdByUserId: actorUserId,
-            },
+            data: createData,
             include: PAYMENT_VOUCHER_INCLUDE,
           });
 
-          // 8. Atomic audit log
+          // 9. Atomic audit log
           await AuditService.log(
             {
               companyId: actor.companyId,
@@ -1894,20 +2726,25 @@ export class PaymentVoucherService {
                 voucherNumber: created.voucherNumber,
                 voucherDate: parsedDate.dateStr,
                 category,
-                paidToLedgerId: paidToLedger.id,
-                paidToLedgerName: paidToLedger.name,
+                payeeName,
+                paidToLedgerId: multiSplit.headerPaidToLedgerId,
+                paidToLedgerName:
+                  multiSplit.lineSplits.length === 1
+                    ? multiSplit.lineSplits[0].ledger.name
+                    : `${multiSplit.lineSplits.length} ledgers`,
+                lineCount: multiSplit.lineSplits.length,
                 bankAccountId: bankAccount.id,
                 paymentFromLedgerId,
-                amount: AccountingMath.format(amount),
-                settlementAmount: AccountingMath.format(split.settlementAmount),
-                excessAdvanceAmount: AccountingMath.format(split.excessAdvanceAmount),
-                advanceLedgerId: split.validatedAdvanceLedgerId,
+                amount: AccountingMath.format(multiSplit.totalAmount),
+                settlementAmount: AccountingMath.format(multiSplit.totalSettlementAmount),
+                excessAdvanceAmount: AccountingMath.format(multiSplit.totalExcessAdvanceAmount),
+                advanceLedgerId: multiSplit.headerAdvanceLedgerId,
               },
             },
             tx
           );
 
-          return this.mapVoucher(created, split.outstandingBalance);
+          return this.mapVoucher(created, multiSplit.headerOutstandingSnapshot);
         })
       );
     } catch (err: any) {
@@ -1938,7 +2775,7 @@ export class PaymentVoucherService {
     correlationId?: string
   ): Promise<PaymentVoucherItem> {
     this.assertValidVoucherId(id);
-    this.assertSinglePaidToLedgerPayload(input);
+    this.validatePayloadShape(input);
     const actorUserId = actor.userId || actor.id;
 
     return runWithPgTransactionRetry(() =>
@@ -1970,14 +2807,16 @@ export class PaymentVoucherService {
           );
         }
 
+        const existingLines: any[] = Array.isArray(existing.lines) ? existing.lines : [];
+        const existingHasChildLines = existingLines.length > 0;
+        const hasExplicitLines = input.lines !== undefined;
+
         const nextCategory =
           input.category !== undefined ? this.validateCategory(input.category) : existing.category;
         const nextDate =
           input.voucherDate !== undefined
             ? parseCalendarDate(input.voucherDate, 'voucherDate')
             : parseCalendarDate(existing.voucherDate.toISOString().split('T')[0], 'voucherDate');
-        const nextPaidToLedgerId =
-          input.paidToLedgerId !== undefined ? input.paidToLedgerId : existing.paidToLedgerId;
         const nextBankAccountId =
           input.bankAccountId !== undefined ? input.bankAccountId : existing.bankAccountId;
         const nextPaymentMethod =
@@ -1990,10 +2829,10 @@ export class PaymentVoucherService {
           input.referenceNumber !== undefined
             ? this.normalizeOptionalText(input.referenceNumber)
             : existing.referenceNumber;
-        const nextAdvanceLedgerId =
-          input.advanceLedgerId !== undefined
-            ? this.normalizeOptionalText(input.advanceLedgerId)
-            : existing.advanceLedgerId;
+        const nextPayeeName =
+          input.payeeName !== undefined
+            ? this.normalizeOptionalText(input.payeeName)
+            : existing.payeeName ?? null;
 
         if (!nextNarration) {
           throw createHttpError('Narration cannot be empty.', 400, 'VALIDATION_ERROR');
@@ -2001,20 +2840,78 @@ export class PaymentVoucherService {
         if (nextReference && nextReference.length > 128) {
           throw createHttpError('referenceNumber cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
         }
-        if (!isCanonicalUuid(nextPaidToLedgerId)) {
-          throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+        if (nextPayeeName && nextPayeeName.length > 128) {
+          throw createHttpError('payeeName cannot exceed 128 characters.', 400, 'VALIDATION_ERROR');
         }
         if (!isCanonicalUuid(nextBankAccountId)) {
           throw createHttpError('Valid bankAccountId (UUID) is required.', 400, 'INVALID_BANK_ACCOUNT_ID');
         }
 
-        const nextAmount =
-          input.amount !== undefined
-            ? AccountingMath.from(input.amount).toDecimalPlaces(4)
-            : AccountingMath.from(existing.amount).toDecimalPlaces(4);
+        let normalizedLines: NormalizedPaymentLineInput[];
+        let isLegacySingleLine = false;
 
-        if (!AccountingMath.gt(nextAmount, 0)) {
-          throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+        if (hasExplicitLines) {
+          const parsedLines = this.normalizeExplicitLines(input.lines!, input.amount);
+          normalizedLines = parsedLines.lines;
+        } else if (existingLines.length > 1 && input.paidToLedgerId === undefined) {
+          normalizedLines = existingLines.map((el: any, idx: number) => ({
+            lineNumber: idx + 1,
+            ledgerId: el.ledgerId,
+            amount: AccountingMath.from(el.amount).toDecimalPlaces(4),
+            description: this.normalizeOptionalText(el.description),
+            referenceNumber: this.normalizeOptionalText(el.referenceNumber),
+            advanceLedgerId:
+              nextCategory === 'SALARY_EMPLOYEE'
+                ? null
+                : this.normalizeOptionalText(el.advanceLedgerId),
+            requestedSettlementAmount: null,
+            requestedExcessAdvanceAmount: null,
+          }));
+          if (input.amount !== undefined) {
+            const declared = AccountingMath.from(input.amount).toDecimalPlaces(4);
+            const sum = normalizedLines
+              .reduce((acc, l) => acc.plus(l.amount), new Decimal(0))
+              .toDecimalPlaces(4);
+            if (!AccountingMath.equals(declared, sum)) {
+              throw createHttpError(
+                `Header amount (${AccountingMath.format(declared)}) does not match sum of existing lines (${AccountingMath.format(sum)}). Supply updated \`lines\` when changing line amounts.`,
+                400,
+                'AMOUNT_MISMATCH'
+              );
+            }
+          }
+        } else {
+          isLegacySingleLine = !existingHasChildLines;
+          const nextPaidToLedgerId =
+            input.paidToLedgerId !== undefined
+              ? input.paidToLedgerId
+              : existing.paidToLedgerId || existingLines[0]?.ledgerId;
+          if (!isCanonicalUuid(nextPaidToLedgerId)) {
+            throw createHttpError('Valid paidToLedgerId (UUID) is required.', 400, 'INVALID_LEDGER_ID');
+          }
+          const nextAmount =
+            input.amount !== undefined
+              ? AccountingMath.from(input.amount).toDecimalPlaces(4)
+              : AccountingMath.from(existing.amount).toDecimalPlaces(4);
+          if (!AccountingMath.gt(nextAmount, 0)) {
+            throw createHttpError('Payment amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+          }
+          const nextAdvanceLedgerId =
+            input.advanceLedgerId !== undefined
+              ? this.normalizeOptionalText(input.advanceLedgerId)
+              : existing.advanceLedgerId ?? existingLines[0]?.advanceLedgerId ?? null;
+          normalizedLines = [
+            {
+              lineNumber: 1,
+              ledgerId: nextPaidToLedgerId,
+              amount: nextAmount,
+              description: existingLines[0]?.description ?? null,
+              referenceNumber: existingLines[0]?.referenceNumber ?? null,
+              advanceLedgerId: nextAdvanceLedgerId,
+              requestedSettlementAmount: null,
+              requestedExcessAdvanceAmount: null,
+            },
+          ];
         }
 
         const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
@@ -2029,39 +2926,42 @@ export class PaymentVoucherService {
         const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
           tx,
           companyId: actor.companyId,
-          paidToLedgerId: nextPaidToLedgerId,
-          advanceLedgerId: nextAdvanceLedgerId,
+          paidToLedgerIds: normalizedLines.map((l) => l.ledgerId),
+          advanceLedgerIds: normalizedLines.map((l) => l.advanceLedgerId),
           bankAccountId: nextBankAccountId,
           knownPaymentFromLedgerId: existing.paymentFromLedgerId,
         });
 
         const ctx = await this.loadEligibilityContext(actor.companyId, tx);
-        const paidToLedger = (await tx.accountLedger.findFirst({
-          where: { id: nextPaidToLedgerId, companyId: actor.companyId },
-          include: LEDGER_ELIGIBILITY_INCLUDE,
-        })) as CandidateLedgerRecord | null;
-
-        if (!paidToLedger) {
-          throw createHttpError(
-            'Selected Paid To Ledger was not found in this company.',
-            404,
-            'LEDGER_NOT_FOUND'
-          );
-        }
-
-        const eligibility = this.evaluateLedgerEligibility(paidToLedger, nextCategory, ctx);
-        if (!eligibility.eligible) {
-          throw createHttpError(
-            eligibility.reason || 'Selected ledger is not eligible for this payment category.',
-            400,
-            'INELIGIBLE_LEDGER'
-          );
+        const uniqueLedgerIds = Array.from(new Set(normalizedLines.map((l) => l.ledgerId)));
+        const fetchedLedgers = new Map<string, CandidateLedgerRecord>();
+        for (const lid of uniqueLedgerIds) {
+          const ledgerRec = (await tx.accountLedger.findFirst({
+            where: { id: lid, companyId: actor.companyId },
+            include: LEDGER_ELIGIBILITY_INCLUDE,
+          })) as CandidateLedgerRecord | null;
+          if (!ledgerRec) {
+            throw createHttpError(
+              'Selected Paid To Ledger was not found in this company.',
+              404,
+              'LEDGER_NOT_FOUND'
+            );
+          }
+          const eligibility = this.evaluateLedgerEligibility(ledgerRec, nextCategory, ctx);
+          if (!eligibility.eligible) {
+            throw createHttpError(
+              eligibility.reason || 'Selected ledger is not eligible for this payment category.',
+              400,
+              'INELIGIBLE_LEDGER'
+            );
+          }
+          fetchedLedgers.set(lid, ledgerRec);
         }
 
         const { bankAccount, paymentFromLedgerId } = await this.resolveValidatedBankAccount(
           actor.companyId,
           nextBankAccountId,
-          paidToLedger.id,
+          uniqueLedgerIds,
           tx
         );
 
@@ -2073,51 +2973,59 @@ export class PaymentVoucherService {
           throw retryErr;
         }
 
-        // MEDIUM-1 & Batch 5B: Auto-clear stale advanceLedgerId when a PATCH switches a draft to a
-        // non-payable category/ledger OR to SALARY_EMPLOYEE (which is decoupled from EMPLOYEE_ADVANCE)
-        // without explicitly resending advanceLedgerId.
-        const nextSupportsOutstanding = this.supportsOutstandingBalance(
-          nextCategory,
-          paidToLedger.group.rootType,
-          paidToLedger.paymentClassification ?? null
-        );
-        const effectiveAdvanceLedgerId =
-          input.advanceLedgerId === undefined &&
-          (!nextSupportsOutstanding || nextCategory === 'SALARY_EMPLOYEE')
-            ? null
-            : nextAdvanceLedgerId;
+        // MEDIUM-1 & Batch 5B: Auto-clear stale advanceLedgerId when a PATCH switches a single-line draft
+        // to a non-payable category/ledger OR to SALARY_EMPLOYEE without explicitly resending advanceLedgerId.
+        if (!hasExplicitLines && normalizedLines.length === 1 && input.advanceLedgerId === undefined) {
+          const targetLedger = fetchedLedgers.get(normalizedLines[0].ledgerId)!;
+          const nextSupportsOutstanding = this.supportsOutstandingBalance(
+            nextCategory,
+            targetLedger.group.rootType,
+            targetLedger.paymentClassification ?? null
+          );
+          if (!nextSupportsOutstanding || nextCategory === 'SALARY_EMPLOYEE') {
+            normalizedLines[0].advanceLedgerId = null;
+          }
+        }
 
-        const split = await this.computePaymentSplit({
+        const multiSplit = await this.computeMultiLinePaymentSplits({
           companyId: actor.companyId,
           category: nextCategory,
-          paidToLedger,
+          lines: normalizedLines,
           paymentFromLedgerId,
-          amount: nextAmount,
-          advanceLedgerId: effectiveAdvanceLedgerId,
           ctx,
           txClient: tx,
+          isLegacySingleLine,
         });
+
+        const firstLedger = fetchedLedgers.get(normalizedLines[0].ledgerId);
+        const updateData: any = {
+          voucherDate: nextDate.startOfDayUtc,
+          category: nextCategory,
+          paidToLedgerId: multiSplit.headerPaidToLedgerId,
+          advanceLedgerId: multiSplit.headerAdvanceLedgerId,
+          bankAccountId: bankAccount.id,
+          paymentFromLedgerId,
+          currency: bankAccount.currency || firstLedger?.currency || existing.currency,
+          amount: multiSplit.totalAmount.toString(),
+          outstandingBalanceSnapshot:
+            multiSplit.headerOutstandingSnapshot !== null
+              ? multiSplit.headerOutstandingSnapshot.toString()
+              : null,
+          settlementAmount: multiSplit.totalSettlementAmount.toString(),
+          excessAdvanceAmount: multiSplit.totalExcessAdvanceAmount.toString(),
+          paymentMethod: nextPaymentMethod,
+          referenceNumber: nextReference,
+          narration: nextNarration,
+          fiscalPeriodId,
+        };
+
+        if (input.payeeName !== undefined) {
+          updateData.payeeName = nextPayeeName;
+        }
 
         const updatedCount = await tx.paymentVoucher.updateMany({
           where: { id: existing.id, companyId: actor.companyId, status: 'DRAFT' },
-          data: {
-            voucherDate: nextDate.startOfDayUtc,
-            category: nextCategory,
-            paidToLedgerId: paidToLedger.id,
-            advanceLedgerId: split.validatedAdvanceLedgerId,
-            bankAccountId: bankAccount.id,
-            paymentFromLedgerId,
-            currency: bankAccount.currency || paidToLedger.currency || existing.currency,
-            amount: nextAmount.toString(),
-            outstandingBalanceSnapshot:
-              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
-            settlementAmount: split.settlementAmount.toString(),
-            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
-            paymentMethod: nextPaymentMethod,
-            referenceNumber: nextReference,
-            narration: nextNarration,
-            fiscalPeriodId,
-          },
+          data: updateData,
         });
 
         if (updatedCount.count !== 1) {
@@ -2126,6 +3034,38 @@ export class PaymentVoucherService {
             409,
             'CONCURRENT_MODIFICATION'
           );
+        }
+
+        // Sync child PaymentVoucherLine rows ONLY when explicit lines were submitted or voucher already had child lines
+        if (hasExplicitLines || existingHasChildLines) {
+          await tx.paymentVoucherLine.deleteMany({
+            where: { paymentVoucherId: existing.id, companyId: actor.companyId },
+          });
+          if (hasExplicitLines || multiSplit.lineSplits.length > 1) {
+            const lineRows = multiSplit.lineSplits.map((ls) => ({
+              companyId: actor.companyId,
+              paymentVoucherId: existing.id,
+              lineNumber: ls.lineNumber,
+              ledgerId: ls.ledger.id,
+              amount: ls.amount.toString(),
+              description: ls.description,
+              referenceNumber: ls.referenceNumber,
+              advanceLedgerId: ls.validatedAdvanceLedgerId,
+              outstandingBalanceSnapshot:
+                ls.outstandingBalanceSnapshot !== null
+                  ? ls.outstandingBalanceSnapshot.toString()
+                  : null,
+              settlementAmount: ls.settlementAmount.toString(),
+              excessAdvanceAmount: ls.excessAdvanceAmount.toString(),
+            }));
+            if (typeof tx.paymentVoucherLine?.createMany === 'function') {
+              await tx.paymentVoucherLine.createMany({ data: lineRows });
+            } else {
+              for (const row of lineRows) {
+                await tx.paymentVoucherLine.create({ data: row });
+              }
+            }
+          }
         }
 
         await AuditService.log(
@@ -2140,9 +3080,11 @@ export class PaymentVoucherService {
             metadata: {
               voucherNumber: existing.voucherNumber,
               category: nextCategory,
-              paidToLedgerId: paidToLedger.id,
+              payeeName: nextPayeeName,
+              paidToLedgerId: multiSplit.headerPaidToLedgerId,
+              lineCount: multiSplit.lineSplits.length,
               bankAccountId: bankAccount.id,
-              amount: AccountingMath.format(nextAmount),
+              amount: AccountingMath.format(multiSplit.totalAmount),
             },
           },
           tx
@@ -2196,30 +3138,42 @@ export class PaymentVoucherService {
           );
         }
 
+        const existingLines: any[] = Array.isArray(voucher.lines) ? voucher.lines : [];
+        const hasPersistedLines = existingLines.length > 0;
+        const effectiveLines: NormalizedPaymentLineInput[] = hasPersistedLines
+          ? existingLines.map((el: any, idx: number) => ({
+              lineNumber: el.lineNumber ?? idx + 1,
+              ledgerId: el.ledgerId,
+              amount: AccountingMath.from(el.amount).toDecimalPlaces(4),
+              description: this.normalizeOptionalText(el.description),
+              referenceNumber: this.normalizeOptionalText(el.referenceNumber),
+              advanceLedgerId: this.normalizeOptionalText(el.advanceLedgerId),
+              requestedSettlementAmount: null,
+              requestedExcessAdvanceAmount: null,
+            }))
+          : [
+              {
+                lineNumber: 1,
+                ledgerId: voucher.paidToLedgerId,
+                amount: AccountingMath.from(voucher.amount).toDecimalPlaces(4),
+                description: null,
+                referenceNumber: null,
+                advanceLedgerId: this.normalizeOptionalText(voucher.advanceLedgerId),
+                requestedSettlementAmount: null,
+                requestedExcessAdvanceAmount: null,
+              },
+            ];
+
         // Acquire canonical deadlock-free FOR SHARE locks AFTER PaymentVoucher FOR UPDATE (AUDIT-MED-3):
-        // PaymentVoucher -> AccountLedger(s) [paidTo, advance?, paymentFrom/bank GL in sorted UUID order] -> CompanyBankAccount
+        // PaymentVoucher -> AccountLedger(s) [all line ledgers, line advances, paymentFrom/bank GL in sorted UUID order] -> CompanyBankAccount
         const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
           tx,
           companyId: actor.companyId,
-          paidToLedgerId: voucher.paidToLedgerId,
-          advanceLedgerId: voucher.advanceLedgerId,
+          paidToLedgerIds: effectiveLines.map((l) => l.ledgerId),
+          advanceLedgerIds: effectiveLines.map((l) => l.advanceLedgerId),
           bankAccountId: voucher.bankAccountId,
           knownPaymentFromLedgerId: voucher.paymentFromLedgerId,
         });
-
-        // Re-fetch Paid To Ledger AFTER acquiring locks (never rely on stale pre-lock relation)
-        const freshPaidToLedger = (await tx.accountLedger.findFirst({
-          where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
-          include: LEDGER_ELIGIBILITY_INCLUDE,
-        })) as CandidateLedgerRecord | null;
-
-        if (!freshPaidToLedger) {
-          throw createHttpError(
-            'Paid To Ledger was not found in this company.',
-            404,
-            'LEDGER_NOT_FOUND'
-          );
-        }
 
         // Revalidate fiscal period, ledger eligibility, bank GL mapping, and excess advance requirement under lock
         const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
@@ -2230,23 +3184,33 @@ export class PaymentVoucherService {
         );
 
         const ctx = await this.loadEligibilityContext(actor.companyId, tx);
-        const eligibility = this.evaluateLedgerEligibility(
-          freshPaidToLedger,
-          voucher.category,
-          ctx
-        );
-        if (!eligibility.eligible) {
-          throw createHttpError(
-            eligibility.reason || 'Paid To Ledger is no longer eligible for this payment category.',
-            400,
-            'INELIGIBLE_LEDGER'
-          );
+        const uniqueLedgerIds = Array.from(new Set(effectiveLines.map((l) => l.ledgerId)));
+        for (const lid of uniqueLedgerIds) {
+          const freshLedger = (await tx.accountLedger.findFirst({
+            where: { id: lid, companyId: actor.companyId },
+            include: LEDGER_ELIGIBILITY_INCLUDE,
+          })) as CandidateLedgerRecord | null;
+          if (!freshLedger) {
+            throw createHttpError(
+              'Paid To Ledger was not found in this company.',
+              404,
+              'LEDGER_NOT_FOUND'
+            );
+          }
+          const eligibility = this.evaluateLedgerEligibility(freshLedger, voucher.category, ctx);
+          if (!eligibility.eligible) {
+            throw createHttpError(
+              eligibility.reason || 'Paid To Ledger is no longer eligible for this payment category.',
+              400,
+              'INELIGIBLE_LEDGER'
+            );
+          }
         }
 
         const { paymentFromLedgerId } = await this.resolveValidatedBankAccount(
           actor.companyId,
           voucher.bankAccountId,
-          freshPaidToLedger.id,
+          uniqueLedgerIds,
           tx
         );
 
@@ -2258,16 +3222,14 @@ export class PaymentVoucherService {
           throw retryErr;
         }
 
-        const amount = AccountingMath.from(voucher.amount).toDecimalPlaces(4);
-        const split = await this.computePaymentSplit({
+        const multiSplit = await this.computeMultiLinePaymentSplits({
           companyId: actor.companyId,
           category: voucher.category,
-          paidToLedger: freshPaidToLedger,
+          lines: effectiveLines,
           paymentFromLedgerId,
-          amount,
-          advanceLedgerId: voucher.advanceLedgerId,
           ctx,
           txClient: tx,
+          isLegacySingleLine: !hasPersistedLines,
         });
 
         const updated = await tx.paymentVoucher.updateMany({
@@ -2277,9 +3239,11 @@ export class PaymentVoucherService {
             paymentFromLedgerId,
             fiscalPeriodId,
             outstandingBalanceSnapshot:
-              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
-            settlementAmount: split.settlementAmount.toString(),
-            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+              multiSplit.headerOutstandingSnapshot !== null
+                ? multiSplit.headerOutstandingSnapshot.toString()
+                : null,
+            settlementAmount: multiSplit.totalSettlementAmount.toString(),
+            excessAdvanceAmount: multiSplit.totalExcessAdvanceAmount.toString(),
             approvedByUserId: actorUserId,
             approvedAt: now,
           },
@@ -2291,6 +3255,27 @@ export class PaymentVoucherService {
             409,
             'CONCURRENT_MODIFICATION'
           );
+        }
+
+        if (hasPersistedLines && typeof tx.paymentVoucherLine?.update === 'function') {
+          for (let i = 0; i < existingLines.length; i++) {
+            const existingLine = existingLines[i];
+            const splitLine = multiSplit.lineSplits[i];
+            if (existingLine?.id && splitLine) {
+              await tx.paymentVoucherLine.update({
+                where: { id: existingLine.id },
+                data: {
+                  advanceLedgerId: splitLine.validatedAdvanceLedgerId,
+                  outstandingBalanceSnapshot:
+                    splitLine.outstandingBalanceSnapshot !== null
+                      ? splitLine.outstandingBalanceSnapshot.toString()
+                      : null,
+                  settlementAmount: splitLine.settlementAmount.toString(),
+                  excessAdvanceAmount: splitLine.excessAdvanceAmount.toString(),
+                },
+              });
+            }
+          }
         }
 
         await AuditService.log(
@@ -2306,7 +3291,8 @@ export class PaymentVoucherService {
               voucherNumber: voucher.voucherNumber,
               createdByUserId: voucher.createdByUserId,
               approvedByUserId: actorUserId,
-              amount: AccountingMath.format(amount),
+              lineCount: multiSplit.lineSplits.length,
+              amount: AccountingMath.format(multiSplit.totalAmount),
             },
           },
           tx
@@ -2574,14 +3560,42 @@ export class PaymentVoucherService {
           );
         }
 
-        // 2. Acquire deterministic deadlock-free locks (HIGH-1C & Defect 3B):
-        //    PaymentVoucher -> AccountLedger(s) [paidTo, advance, paymentFrom in sorted canonical UUID order] -> CompanyBankAccount
+        const existingLines: any[] = Array.isArray(voucher.lines) ? voucher.lines : [];
+        const hasPersistedLines = existingLines.length > 0;
+        const effectiveLines: NormalizedPaymentLineInput[] = hasPersistedLines
+          ? existingLines.map((el: any, idx: number) => ({
+              lineNumber: el.lineNumber ?? idx + 1,
+              ledgerId: el.ledgerId,
+              amount: AccountingMath.from(el.amount).toDecimalPlaces(4),
+              description: this.normalizeOptionalText(el.description),
+              referenceNumber: this.normalizeOptionalText(el.referenceNumber),
+              advanceLedgerId: this.normalizeOptionalText(el.advanceLedgerId),
+              requestedSettlementAmount: null,
+              requestedExcessAdvanceAmount: null,
+            }))
+          : [
+              {
+                lineNumber: 1,
+                ledgerId: voucher.paidToLedgerId,
+                amount: AccountingMath.from(voucher.amount).toDecimalPlaces(4),
+                description: null,
+                referenceNumber: null,
+                advanceLedgerId: this.normalizeOptionalText(voucher.advanceLedgerId),
+                requestedSettlementAmount: null,
+                requestedExcessAdvanceAmount: null,
+              },
+            ];
+
+        // 2. Acquire deterministic deadlock-free locks (HIGH-1C & Defect 3B & Phase 5B):
+        //    PaymentVoucher -> AccountLedger(s) [all line ledgers, line advances, paymentFrom in sorted canonical UUID order] -> CompanyBankAccount
         const ledgerIdsToLock = Array.from(
           new Set(
             [
               voucher.paidToLedgerId,
               voucher.advanceLedgerId,
               voucher.paymentFromLedgerId,
+              ...effectiveLines.map((l) => l.ledgerId),
+              ...effectiveLines.map((l) => l.advanceLedgerId),
             ].filter(
               (lid): lid is string => typeof lid === 'string' && lid.trim().length > 0
             )
@@ -2605,19 +3619,22 @@ export class PaymentVoucherService {
           voucher.bankAccountId
         );
 
-        // 3. Re-fetch Paid To Ledger AFTER acquiring AccountLedger FOR UPDATE lock (Defect 3B).
-        //    Never rely on pre-lock voucher.paidToLedger relations loaded prior to locking.
-        const freshPaidToLedger = (await tx.accountLedger.findFirst({
-          where: { id: voucher.paidToLedgerId, companyId: actor.companyId },
-          include: LEDGER_ELIGIBILITY_INCLUDE,
-        })) as CandidateLedgerRecord | null;
-
-        if (!freshPaidToLedger) {
-          throw createHttpError(
-            'Paid To Ledger was not found in this company.',
-            404,
-            'LEDGER_NOT_FOUND'
-          );
+        // 3. Re-fetch all destination ledgers AFTER acquiring AccountLedger FOR UPDATE locks (Defect 3B).
+        const uniqueLedgerIds = Array.from(new Set(effectiveLines.map((l) => l.ledgerId)));
+        const freshLedgerMap = new Map<string, CandidateLedgerRecord>();
+        for (const lid of uniqueLedgerIds) {
+          const freshLedger = (await tx.accountLedger.findFirst({
+            where: { id: lid, companyId: actor.companyId },
+            include: LEDGER_ELIGIBILITY_INCLUDE,
+          })) as CandidateLedgerRecord | null;
+          if (!freshLedger) {
+            throw createHttpError(
+              'Paid To Ledger was not found in this company.',
+              404,
+              'LEDGER_NOT_FOUND'
+            );
+          }
+          freshLedgerMap.set(lid, freshLedger);
         }
 
         // 4. Revalidate fiscal period (rejects CLOSED / LOCKED / overlapping / missing periods)
@@ -2628,19 +3645,21 @@ export class PaymentVoucherService {
           tx
         );
 
-        // 5. Revalidate freshly locked Paid To Ledger eligibility under lock
+        // 5. Revalidate every freshly locked destination ledger's eligibility under lock
         const ctx = await this.loadEligibilityContext(actor.companyId, tx);
-        const eligibility = this.evaluateLedgerEligibility(
-          freshPaidToLedger,
-          voucher.category,
-          ctx
-        );
-        if (!eligibility.eligible) {
-          throw createHttpError(
-            eligibility.reason || 'Paid To Ledger is no longer active or eligible for posting.',
-            400,
-            'INELIGIBLE_LEDGER'
+        for (const freshLedger of freshLedgerMap.values()) {
+          const eligibility = this.evaluateLedgerEligibility(
+            freshLedger,
+            voucher.category,
+            ctx
           );
+          if (!eligibility.eligible) {
+            throw createHttpError(
+              eligibility.reason || 'Paid To Ledger is no longer active or eligible for posting.',
+              400,
+              'INELIGIBLE_LEDGER'
+            );
+          }
         }
 
         // 6. AUDIT-LOW-3 & HIGH-1C: Re-read fresh Bank/Cash account under CompanyBankAccount FOR UPDATE
@@ -2690,27 +3709,26 @@ export class PaymentVoucherService {
           await this.resolveValidatedBankAccount(
             actor.companyId,
             voucher.bankAccountId,
-            freshPaidToLedger.id,
+            uniqueLedgerIds,
             tx
           );
 
-        // 7. Recompute authoritative outstanding balance & excess advance split under lock
-        //    (advanceLedger, if present, is already locked above and re-fetched via tx.accountLedger.findFirst)
-        const amount = AccountingMath.from(voucher.amount).toDecimalPlaces(4);
-        const split = await this.computePaymentSplit({
+        // 7. Recompute authoritative outstanding balance & excess advance split(s) under lock
+        const multiSplit = await this.computeMultiLinePaymentSplits({
           companyId: actor.companyId,
           category: voucher.category,
-          paidToLedger: freshPaidToLedger,
+          lines: effectiveLines,
           paymentFromLedgerId,
-          amount,
-          advanceLedgerId: voucher.advanceLedgerId,
           ctx,
           txClient: tx,
+          isLegacySingleLine: !hasPersistedLines,
         });
 
         // 8. Build strictly balanced double-entry journal lines using freshly locked entities
         const voucherDateStr = voucher.voucherDate.toISOString().split('T')[0];
-        const categoryLabel = PAYMENT_VOUCHER_CATEGORY_LABELS[voucher.category as PaymentVoucherCategory] || voucher.category;
+        const categoryLabel =
+          PAYMENT_VOUCHER_CATEGORY_LABELS[voucher.category as PaymentVoucherCategory] ||
+          voucher.category;
         const journalLines: Array<{
           ledgerId: string;
           debit: string;
@@ -2718,40 +3736,83 @@ export class PaymentVoucherService {
           description: string;
         }> = [];
 
-        if (split.supportsOutstanding) {
-          if (AccountingMath.gt(split.settlementAmount, 0)) {
+        if (!hasPersistedLines && multiSplit.lineSplits.length === 1) {
+          const singleSplit = multiSplit.lineSplits[0];
+          if (singleSplit.supportsOutstanding) {
+            if (AccountingMath.gt(singleSplit.settlementAmount, 0)) {
+              journalLines.push({
+                ledgerId: singleSplit.ledger.id,
+                debit: AccountingMath.format(singleSplit.settlementAmount),
+                credit: '0.0000',
+                description: `${voucher.voucherNumber} — ${categoryLabel} settlement (${singleSplit.ledger.name})`,
+              });
+            }
+            if (
+              AccountingMath.gt(singleSplit.excessAdvanceAmount, 0) &&
+              singleSplit.validatedAdvanceLedgerId
+            ) {
+              journalLines.push({
+                ledgerId: singleSplit.validatedAdvanceLedgerId,
+                debit: AccountingMath.format(singleSplit.excessAdvanceAmount),
+                credit: '0.0000',
+                description: `${voucher.voucherNumber} — Excess payment recorded as Advance / On Account`,
+              });
+            }
+          } else {
             journalLines.push({
-              ledgerId: freshPaidToLedger.id,
-              debit: AccountingMath.format(split.settlementAmount),
+              ledgerId: singleSplit.ledger.id,
+              debit: AccountingMath.format(singleSplit.amount),
               credit: '0.0000',
-              description: `${voucher.voucherNumber} — ${categoryLabel} settlement (${freshPaidToLedger.name})`,
-            });
-          }
-          if (AccountingMath.gt(split.excessAdvanceAmount, 0) && split.validatedAdvanceLedgerId) {
-            journalLines.push({
-              ledgerId: split.validatedAdvanceLedgerId,
-              debit: AccountingMath.format(split.excessAdvanceAmount),
-              credit: '0.0000',
-              description: `${voucher.voucherNumber} — Excess payment recorded as Advance / On Account`,
+              description: `${voucher.voucherNumber} — ${categoryLabel} (${singleSplit.ledger.name})`,
             });
           }
         } else {
-          journalLines.push({
-            ledgerId: freshPaidToLedger.id,
-            debit: AccountingMath.format(amount),
-            credit: '0.0000',
-            description: `${voucher.voucherNumber} — ${categoryLabel} (${freshPaidToLedger.name})`,
-          });
+          for (const ls of multiSplit.lineSplits) {
+            const lineContext = [
+              ls.description,
+              ls.referenceNumber ? `Ref: ${ls.referenceNumber}` : null,
+            ]
+              .filter(Boolean)
+              .join(' | ');
+            const suffix = lineContext ? ` — ${lineContext}` : '';
+            const lineTag = multiSplit.lineSplits.length > 1 ? ` [Line ${ls.lineNumber}]` : '';
+
+            if (ls.supportsOutstanding) {
+              if (AccountingMath.gt(ls.settlementAmount, 0)) {
+                journalLines.push({
+                  ledgerId: ls.ledger.id,
+                  debit: AccountingMath.format(ls.settlementAmount),
+                  credit: '0.0000',
+                  description: `${voucher.voucherNumber}${lineTag} — ${categoryLabel} settlement (${ls.ledger.name})${suffix}`,
+                });
+              }
+              if (AccountingMath.gt(ls.excessAdvanceAmount, 0) && ls.validatedAdvanceLedgerId) {
+                journalLines.push({
+                  ledgerId: ls.validatedAdvanceLedgerId,
+                  debit: AccountingMath.format(ls.excessAdvanceAmount),
+                  credit: '0.0000',
+                  description: `${voucher.voucherNumber}${lineTag} — Excess payment recorded as Advance / On Account${suffix}`,
+                });
+              }
+            } else {
+              journalLines.push({
+                ledgerId: ls.ledger.id,
+                debit: AccountingMath.format(ls.amount),
+                credit: '0.0000',
+                description: `${voucher.voucherNumber}${lineTag} — ${categoryLabel} (${ls.ledger.name})${suffix}`,
+              });
+            }
+          }
         }
 
         journalLines.push({
           ledgerId: paymentFromLedgerId,
           debit: '0.0000',
-          credit: AccountingMath.format(amount),
+          credit: AccountingMath.format(multiSplit.totalAmount),
           description: `${voucher.voucherNumber} — Paid via ${freshBankAccount.bankName} (${voucher.paymentMethod})${voucher.referenceNumber ? ` Ref: ${voucher.referenceNumber}` : ''}`,
         });
 
-        // 8. Post balanced journal entry through CoreERP's single JournalService engine
+        // 9. Post balanced journal entry through CoreERP's single JournalService engine
         const postedJournal = await JournalService.createJournal(
           actor,
           {
@@ -2770,7 +3831,7 @@ export class PaymentVoucherService {
           createTrustedInternalJournalContext('PAYMENT_VOUCHER')
         );
 
-        // 9. Conditional atomic state transition APPROVED -> POSTED
+        // 10. Conditional atomic state transition APPROVED -> POSTED
         const updated = await tx.paymentVoucher.updateMany({
           where: {
             id: voucher.id,
@@ -2783,9 +3844,11 @@ export class PaymentVoucherService {
             fiscalPeriodId,
             journalEntryId: postedJournal.id,
             outstandingBalanceSnapshot:
-              split.outstandingBalance !== null ? split.outstandingBalance.toString() : null,
-            settlementAmount: split.settlementAmount.toString(),
-            excessAdvanceAmount: split.excessAdvanceAmount.toString(),
+              multiSplit.headerOutstandingSnapshot !== null
+                ? multiSplit.headerOutstandingSnapshot.toString()
+                : null,
+            settlementAmount: multiSplit.totalSettlementAmount.toString(),
+            excessAdvanceAmount: multiSplit.totalExcessAdvanceAmount.toString(),
             postedByUserId: actorUserId,
             postedAt: now,
           },
@@ -2799,7 +3862,28 @@ export class PaymentVoucherService {
           );
         }
 
-        // 10. Atomic audit log inside the same transaction
+        if (hasPersistedLines && typeof tx.paymentVoucherLine?.update === 'function') {
+          for (let i = 0; i < existingLines.length; i++) {
+            const existingLine = existingLines[i];
+            const splitLine = multiSplit.lineSplits[i];
+            if (existingLine?.id && splitLine) {
+              await tx.paymentVoucherLine.update({
+                where: { id: existingLine.id },
+                data: {
+                  advanceLedgerId: splitLine.validatedAdvanceLedgerId,
+                  outstandingBalanceSnapshot:
+                    splitLine.outstandingBalanceSnapshot !== null
+                      ? splitLine.outstandingBalanceSnapshot.toString()
+                      : null,
+                  settlementAmount: splitLine.settlementAmount.toString(),
+                  excessAdvanceAmount: splitLine.excessAdvanceAmount.toString(),
+                },
+              });
+            }
+          }
+        }
+
+        // 11. Atomic audit log inside the same transaction
         await AuditService.log(
           {
             companyId: actor.companyId,
@@ -2814,12 +3898,14 @@ export class PaymentVoucherService {
               journalEntryId: postedJournal.id,
               journalVoucherNumber: postedJournal.voucherNumber,
               category: voucher.category,
+              payeeName: voucher.payeeName ?? null,
               paidToLedgerId: voucher.paidToLedgerId,
+              lineCount: multiSplit.lineSplits.length,
               paymentFromLedgerId,
-              amount: AccountingMath.format(amount),
-              settlementAmount: AccountingMath.format(split.settlementAmount),
-              excessAdvanceAmount: AccountingMath.format(split.excessAdvanceAmount),
-              advanceLedgerId: split.validatedAdvanceLedgerId,
+              amount: AccountingMath.format(multiSplit.totalAmount),
+              settlementAmount: AccountingMath.format(multiSplit.totalSettlementAmount),
+              excessAdvanceAmount: AccountingMath.format(multiSplit.totalExcessAdvanceAmount),
+              advanceLedgerId: multiSplit.headerAdvanceLedgerId,
             },
           },
           tx

@@ -20,14 +20,20 @@ import {
   Lock,
   Undo2,
   Ban,
+  Trash2,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
+import { previewStore } from '../services/previewStore.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import {
   TallyVoucherEntryModal,
   TallyVoucherAccountingPreview,
   TallyVoucherPreviewLine,
 } from '../components/vouchers/TallyVoucherEntryModal.tsx';
+import {
+  VoucherComboboxOption,
+  VoucherLedgerCombobox,
+} from '../components/vouchers/VoucherLedgerCombobox.tsx';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -43,6 +49,7 @@ import {
   PaymentVoucherEligibleLedgerItem,
   PaymentVoucherEligibleLedgersResponse,
   PaymentVoucherItem,
+  PaymentVoucherLineInput,
   PaymentVoucherStatus,
 } from '../../shared/types.ts';
 import {
@@ -91,6 +98,26 @@ function generateIdempotencyKey(): string {
   return `pv-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+interface PaymentDraftLine {
+  id: string;
+  ledgerId: string;
+  amount: string;
+  description: string;
+  referenceNumber: string;
+  advanceLedgerId: string;
+}
+
+function createEmptyPaymentDraftLine(seed?: number): PaymentDraftLine {
+  return {
+    id: `pv-line-${Date.now()}-${seed ?? Math.random().toString(36).slice(2, 8)}`,
+    ledgerId: '',
+    amount: '',
+    description: '',
+    referenceNumber: '',
+    advanceLedgerId: '',
+  };
+}
+
 export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   currentUser,
   companyProfile,
@@ -103,25 +130,22 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const actorUserId = currentUser.userId || currentUser.id;
 
   const canCreate = useMemo(() => {
-    if (isPreview) return false;
     if (currentUser.role === 'SUPER_ADMIN') return true;
     const perm = currentUser.effectivePermissions?.PAYMENT_VOUCHER?.CREATE;
     return perm !== undefined ? Boolean(perm) : currentUser.role === 'ADMIN';
-  }, [currentUser, isPreview]);
+  }, [currentUser]);
 
   const canEdit = useMemo(() => {
-    if (isPreview) return false;
     if (currentUser.role === 'SUPER_ADMIN') return true;
     const perm = currentUser.effectivePermissions?.PAYMENT_VOUCHER?.EDIT;
     return perm !== undefined ? Boolean(perm) : currentUser.role === 'ADMIN';
-  }, [currentUser, isPreview]);
+  }, [currentUser]);
 
   const canApproveOrPost = useMemo(() => {
-    if (isPreview) return false;
     if (currentUser.role === 'SUPER_ADMIN') return true;
     const perm = currentUser.effectivePermissions?.PAYMENT_VOUCHER?.APPROVE;
     return perm !== undefined ? Boolean(perm) : currentUser.role === 'ADMIN';
-  }, [currentUser, isPreview]);
+  }, [currentUser]);
 
   // List & filter state
   const [vouchers, setVouchers] = useState<PaymentVoucherItem[]>([]);
@@ -141,6 +165,12 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const [editingVoucher, setEditingVoucher] = useState<PaymentVoucherItem | null>(null);
   const [voucherDate, setVoucherDate] = useState(getTodayDateString());
   const [category, setCategory] = useState<PaymentVoucherCategory>('SALARY_EMPLOYEE');
+  const [payeeName, setPayeeName] = useState('');
+  const [isMultiLineMode, setIsMultiLineMode] = useState(false);
+  const [paymentLines, setPaymentLines] = useState<PaymentDraftLine[]>(() => [
+    createEmptyPaymentDraftLine(1),
+    createEmptyPaymentDraftLine(2),
+  ]);
   const [paidToLedgerId, setPaidToLedgerId] = useState('');
   const [advanceLedgerId, setAdvanceLedgerId] = useState('');
   const [bankAccountId, setBankAccountId] = useState('');
@@ -154,6 +184,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formIdempotencyKey, setFormIdempotencyKey] = useState<string>('');
+  const eligibleFetchSeqRef = useRef(0);
 
   // Detail, Print, Reverse, Return-to-Draft & Cancel modal state
   const [selectedVoucher, setSelectedVoucher] = useState<PaymentVoucherItem | null>(null);
@@ -161,7 +192,10 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const [printingVoucher, setPrintingVoucher] = useState<PaymentVoucherItem | null>(null);
   const [loadingPrintVoucherId, setLoadingPrintVoucherId] = useState<string | null>(null);
   const printFetchSeqRef = useRef(0);
-  useEffect(() => () => { printFetchSeqRef.current += 1; }, []);
+  useEffect(() => () => {
+    printFetchSeqRef.current += 1;
+    eligibleFetchSeqRef.current += 1;
+  }, []);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [reverseTarget, setReverseTarget] = useState<PaymentVoucherItem | null>(null);
   const [reverseReason, setReverseReason] = useState('');
@@ -203,8 +237,16 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
 
   const fetchVouchersAndBanks = useCallback(async () => {
     if (isPreview) {
-      setVouchers([]);
-      setBankAccounts([]);
+      const voucherList = previewStore.getPaymentVouchers({
+        status: statusFilter || undefined,
+        category: categoryFilter || undefined,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+        search: search.trim() || undefined,
+      });
+      const bankList = previewStore.getCompanyBankAccounts(true);
+      setVouchers(voucherList);
+      setBankAccounts(bankList);
       setErrorMessage(null);
       setIsLoading(false);
       return;
@@ -237,35 +279,61 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     fetchVouchersAndBanks();
   }, [fetchVouchersAndBanks]);
 
+  // Escape-key dismissal for Detail, Reverse, and Lifecycle modals
+  useEffect(() => {
+    if (!selectedVoucher && !reverseTarget && !lifecycleAction) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || actionBusyId !== null) return;
+      if (lifecycleAction) {
+        setLifecycleAction(null);
+      } else if (reverseTarget) {
+        setReverseTarget(null);
+      } else if (selectedVoucher) {
+        setSelectedVoucher(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedVoucher, reverseTarget, lifecycleAction, actionBusyId]);
+
   const loadEligibleLedgers = useCallback(
     async (targetCategory: PaymentVoucherCategory) => {
+      const seq = ++eligibleFetchSeqRef.current;
       if (isPreview) {
-        setEligibleResponse({ category: targetCategory, ledgers: [], advanceLedgers: [] });
-        return null;
+        const previewData = previewStore.getPaymentVoucherEligibleLedgers(targetCategory);
+        if (eligibleFetchSeqRef.current === seq) {
+          setEligibleResponse(previewData);
+          setIsLoadingEligible(false);
+        }
+        return previewData;
       }
       setIsLoadingEligible(true);
       setFormError(null);
       try {
         const data = await api.getPaymentVoucherEligibleLedgers(targetCategory);
+        if (eligibleFetchSeqRef.current !== seq) return null;
         setEligibleResponse(data);
         return data;
       } catch (err: unknown) {
+        if (eligibleFetchSeqRef.current !== seq) return null;
         setEligibleResponse({ category: targetCategory, ledgers: [], advanceLedgers: [] });
         setFormError(
           err instanceof ApiError ? err.message : 'Failed to load eligible ledgers for category.'
         );
         return null;
       } finally {
-        setIsLoadingEligible(false);
+        if (eligibleFetchSeqRef.current === seq) {
+          setIsLoadingEligible(false);
+        }
       }
     },
     [isPreview]
   );
 
   useEffect(() => {
-    if (!isFormOpen || isPreview) return;
+    if (!isFormOpen) return;
     loadEligibleLedgers(category);
-  }, [isFormOpen, isPreview, category, loadEligibleLedgers]);
+  }, [isFormOpen, category, loadEligibleLedgers]);
 
   const selectedLedger: PaymentVoucherEligibleLedgerItem | null = useMemo(() => {
     if (!eligibleResponse || !paidToLedgerId) return null;
@@ -276,6 +344,72 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     if (!bankAccountId) return null;
     return bankAccounts.find((b) => b.id === bankAccountId) || null;
   }, [bankAccounts, bankAccountId]);
+
+  const paidToComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
+    return (eligibleResponse?.ledgers || []).map((l) => {
+      const balanceBadge = l.allowsContinuousDebit
+        ? formatSignedBalance(
+            l.netPayableBalance ?? l.outstandingBalance,
+            l.currentBalanceType,
+            l.currency
+          )
+        : l.supportsOutstandingBalance
+        ? formatMoney(l.outstandingBalance, l.currency)
+        : 'Direct / N/A';
+
+      return {
+        id: l.id,
+        label: l.name,
+        code: l.code || null,
+        group: l.groupName,
+        sublabel: l.rootType,
+        badge: balanceBadge,
+        badgeTone: l.supportsOutstandingBalance || l.allowsContinuousDebit ? 'positive' : 'default',
+        keywords: `${l.groupName} ${l.rootType} ${l.code || ''} ${balanceBadge}`,
+      };
+    });
+  }, [eligibleResponse, formatMoney, formatSignedBalance]);
+
+  const advanceComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
+    return (eligibleResponse?.advanceLedgers || []).map((al) => ({
+      id: al.id,
+      label: al.name,
+      code: al.code || null,
+      group: al.groupName,
+      sublabel: al.paymentClassification || 'Advance / On Account',
+      keywords: `${al.groupName} ${al.paymentClassification || ''} ${al.code || ''}`,
+    }));
+  }, [eligibleResponse]);
+
+  const bankAccountComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
+    const items: VoucherComboboxOption[] = [];
+    if (editingVoucher && !bankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId)) {
+      items.push({
+        id: editingVoucher.bankAccountId,
+        label: `${editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)`,
+        group: 'Inactive Bank Account',
+        badge: 'INACTIVE',
+        badgeTone: 'danger',
+        keywords: `inactive ${editingVoucher.bankAccountName}`,
+      });
+    }
+    for (const acc of bankAccounts) {
+      items.push({
+        id: acc.id,
+        label: `${acc.bankName} (${acc.accountNumber})`,
+        code: acc.ledgerCode || null,
+        group: acc.ledgerId
+          ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
+          : 'UNMAPPED GL (Blocked)',
+        badge: acc.ledgerId ? 'MAPPED' : 'UNMAPPED',
+        badgeTone: acc.ledgerId ? 'positive' : 'danger',
+        keywords: `${acc.bankName} ${acc.accountNumber} ${acc.ledgerName || ''} ${acc.ledgerCode || ''} ${
+          acc.ledgerId ? 'mapped' : 'unmapped'
+        }`,
+      });
+    }
+    return items;
+  }, [bankAccounts, editingVoucher]);
 
   const parsedAmount = useMemo(() => {
     const num = parseFloat(amount);
@@ -349,7 +483,194 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     return eligibleResponse.advanceLedgers.find((al) => al.id === advanceLedgerId) || null;
   }, [eligibleResponse, advanceLedgerId]);
 
+  const multiLineAnalysis = useMemo(() => {
+    const ledgerMap = new Map<string, PaymentVoucherEligibleLedgerItem>(
+      (eligibleResponse?.ledgers || []).map((l) => [l.id, l])
+    );
+    const advanceMap = new Map(
+      (eligibleResponse?.advanceLedgers || []).map((al) => [al.id, al])
+    );
+    const remainingPayableByLedger = new Map<string, number>();
+
+    let totalAmount = 0;
+    let totalSettlement = 0;
+    let totalExcess = 0;
+    let hasAnyPooledOverpay = false;
+    let hasAnyExcess = false;
+
+    const rows = paymentLines.map((row) => {
+      const num = parseFloat(row.amount);
+      const rowAmount = Number.isFinite(num) && num > 0 ? Number(num.toFixed(4)) : 0;
+      totalAmount = Number((totalAmount + rowAmount).toFixed(4));
+
+      const ledger = row.ledgerId ? ledgerMap.get(row.ledgerId) || null : null;
+      const advanceLedger = row.advanceLedgerId ? advanceMap.get(row.advanceLedgerId) || null : null;
+      const isContinuousEmployee = Boolean(ledger?.allowsContinuousDebit);
+      const isSalaryPooled = Boolean(
+        category === 'SALARY_EMPLOYEE' && ledger && !ledger.allowsContinuousDebit
+      );
+
+      let remainingBefore = 0;
+      let settlement = rowAmount;
+      let excess = 0;
+      let isExcess = false;
+      let pooledOverpay: { outstanding: number; excess: number } | null = null;
+
+      if (ledger && ledger.supportsOutstandingBalance && !isContinuousEmployee) {
+        if (!remainingPayableByLedger.has(ledger.id)) {
+          const initial = parseFloat(ledger.outstandingBalance || '0');
+          remainingPayableByLedger.set(
+            ledger.id,
+            Number.isFinite(initial) && initial > 0 ? Number(initial.toFixed(4)) : 0
+          );
+        }
+        remainingBefore = remainingPayableByLedger.get(ledger.id) ?? 0;
+
+        if (isSalaryPooled) {
+          if (rowAmount > remainingBefore) {
+            pooledOverpay = {
+              outstanding: remainingBefore,
+              excess: Number((rowAmount - remainingBefore).toFixed(4)),
+            };
+            hasAnyPooledOverpay = true;
+          }
+          remainingPayableByLedger.set(
+            ledger.id,
+            Number(Math.max(0, remainingBefore - rowAmount).toFixed(4))
+          );
+        } else if (category !== 'SALARY_EMPLOYEE') {
+          settlement = Number(Math.min(rowAmount, remainingBefore).toFixed(4));
+          excess = Number(Math.max(0, rowAmount - settlement).toFixed(4));
+          isExcess = excess > 0;
+          if (isExcess) hasAnyExcess = true;
+          remainingPayableByLedger.set(
+            ledger.id,
+            Number(Math.max(0, remainingBefore - settlement).toFixed(4))
+          );
+        }
+      }
+
+      totalSettlement = Number((totalSettlement + settlement).toFixed(4));
+      totalExcess = Number((totalExcess + excess).toFixed(4));
+
+      return {
+        row,
+        rowAmount,
+        ledger,
+        advanceLedger,
+        isContinuousEmployee,
+        isSalaryPooled,
+        remainingBefore,
+        settlement,
+        excess,
+        isExcess,
+        pooledOverpay,
+      };
+    });
+
+    return {
+      rows,
+      totalAmount,
+      totalSettlement,
+      totalExcess,
+      hasAnyPooledOverpay,
+      hasAnyExcess,
+    };
+  }, [paymentLines, eligibleResponse, category]);
+
   const paymentAccountingPreview: TallyVoucherAccountingPreview = useMemo(() => {
+    const bankCreditLabel = selectedBankAccount?.ledgerId
+      ? `${selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}${selectedBankAccount.ledgerName}`
+      : selectedBankAccount
+      ? `${selectedBankAccount.bankName} — Unmapped GL`
+      : 'Payment From Bank GL (select bank account)';
+
+    if (isMultiLineMode) {
+      const firstCurrency =
+        multiLineAnalysis.rows.find((r) => r.ledger?.currency)?.ledger?.currency || baseCurrency;
+      const formattedTotal = formatMoney(multiLineAnalysis.totalAmount, firstCurrency);
+      const lines: TallyVoucherPreviewLine[] = [];
+
+      multiLineAnalysis.rows.forEach((r, idx) => {
+        const ledgerLabel = r.ledger
+          ? `${r.ledger.code ? `[${r.ledger.code}] ` : ''}${r.ledger.name}`
+          : `Line ${idx + 1} Ledger (select below)`;
+        const lineNote = r.row.description.trim() || PAYMENT_VOUCHER_CATEGORY_LABELS[category];
+
+        if (r.isExcess) {
+          if (r.settlement > 0) {
+            lines.push({
+              id: `pv-multi-dr-settle-${idx}`,
+              side: 'DR',
+              accountLabel: ledgerLabel,
+              detail: `Line ${idx + 1} Payable Settlement`,
+              formattedAmount: formatMoney(r.settlement, r.ledger?.currency || firstCurrency),
+            });
+          }
+          const advLabel = r.advanceLedger
+            ? `${r.advanceLedger.code ? `[${r.advanceLedger.code}] ` : ''}${r.advanceLedger.name}`
+            : `Line ${idx + 1} Advance Ledger (select below)`;
+          lines.push({
+            id: `pv-multi-dr-adv-${idx}`,
+            side: 'DR',
+            accountLabel: advLabel,
+            detail: `Line ${idx + 1} Excess as Advance / On Account`,
+            formattedAmount: formatMoney(r.excess, r.ledger?.currency || firstCurrency),
+            tone: 'advance',
+          });
+        } else {
+          lines.push({
+            id: `pv-multi-dr-${idx}`,
+            side: 'DR',
+            accountLabel: ledgerLabel,
+            detail: r.isContinuousEmployee
+              ? `Line ${idx + 1} Direct Debit to Employee Main Ledger`
+              : `Line ${idx + 1}: ${lineNote}`,
+            formattedAmount: formatMoney(r.rowAmount, r.ledger?.currency || firstCurrency),
+          });
+        }
+      });
+
+      lines.push({
+        id: 'pv-multi-credit-bank',
+        side: 'CR',
+        accountLabel: bankCreditLabel,
+        detail: selectedBankAccount
+          ? `${selectedBankAccount.bankName} (${selectedBankAccount.accountNumber})`
+          : 'Mapped Bank / Cash Credit GL',
+        formattedAmount: formattedTotal,
+        tone: 'credit',
+      });
+
+      return {
+        heading: 'Live Double-Entry Preview (Informational)',
+        postingNote: 'Draft only — posts upon Four-Eyes Approval & Posting',
+        lines,
+        totalDebitFormatted: formattedTotal,
+        totalCreditFormatted: formattedTotal,
+        metrics: multiLineAnalysis.hasAnyExcess
+          ? [
+              {
+                label: 'Allocation Lines',
+                value: `${paymentLines.length} lines`,
+              },
+              {
+                label: 'Total Advance Split (Dr)',
+                value: formatMoney(multiLineAnalysis.totalExcess, firstCurrency),
+                tone: 'warning',
+              },
+            ]
+          : [
+              {
+                label: 'Allocation Lines',
+                value: `${paymentLines.length} lines`,
+              },
+            ],
+        disclaimer:
+          'Informational preview only. Saving creates or updates a Draft Multi-Ledger Payment Voucher; authoritative Journal Lines are posted by the backend upon Four-Eyes Approval & Posting.',
+      };
+    }
+
     const previewCurrency = selectedLedger?.currency || baseCurrency;
     const formattedTotal = formatMoney(parsedAmount, previewCurrency);
     const paidToLabel = selectedLedger
@@ -358,11 +679,6 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     const advanceLabel = selectedAdvanceLedger
       ? `${selectedAdvanceLedger.code ? `[${selectedAdvanceLedger.code}] ` : ''}${selectedAdvanceLedger.name}`
       : 'Advance / On Account Asset Ledger (select below)';
-    const bankCreditLabel = selectedBankAccount?.ledgerId
-      ? `${selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}${selectedBankAccount.ledgerName}`
-      : selectedBankAccount
-      ? `${selectedBankAccount.bankName} — Unmapped GL`
-      : 'Payment From Bank GL (select bank account)';
 
     const lines: TallyVoucherPreviewLine[] = [];
 
@@ -431,6 +747,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
         'Informational preview only. Saving creates or updates a Draft Payment Voucher; authoritative Journal Lines are posted by the backend upon Four-Eyes Approval & Posting.',
     };
   }, [
+    isMultiLineMode,
+    multiLineAnalysis,
+    paymentLines.length,
     selectedLedger,
     selectedAdvanceLedger,
     selectedBankAccount,
@@ -454,6 +773,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setEditingVoucher(null);
     setVoucherDate(getTodayDateString());
     setCategory('SALARY_EMPLOYEE');
+    setPayeeName('');
+    setIsMultiLineMode(false);
+    setPaymentLines([createEmptyPaymentDraftLine(1), createEmptyPaymentDraftLine(2)]);
     setPaidToLedgerId('');
     setAdvanceLedgerId('');
     const defaultMappedBank =
@@ -474,13 +796,33 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setEditingVoucher(voucher);
     setVoucherDate(voucher.voucherDate);
     setCategory(voucher.category);
-    setPaidToLedgerId(voucher.paidToLedgerId);
+    setPayeeName(voucher.payeeName || '');
+    setPaidToLedgerId(voucher.paidToLedgerId || '');
     setAdvanceLedgerId(voucher.advanceLedgerId || '');
     setBankAccountId(voucher.bankAccountId);
     setAmount(voucher.amount);
     setPaymentMethod(voucher.paymentMethod);
     setReferenceNumber(voucher.referenceNumber || '');
     setNarration(voucher.narration);
+
+    const voucherLines = voucher.lines || [];
+    if (voucherLines.length > 1) {
+      setIsMultiLineMode(true);
+      setPaymentLines(
+        voucherLines.map((line, idx) => ({
+          id: line.id || `pv-edit-${idx}`,
+          ledgerId: line.ledgerId,
+          amount: line.amount,
+          description: line.description || '',
+          referenceNumber: line.referenceNumber || '',
+          advanceLedgerId: line.advanceLedgerId || '',
+        }))
+      );
+    } else {
+      setIsMultiLineMode(false);
+      setPaymentLines([createEmptyPaymentDraftLine(1), createEmptyPaymentDraftLine(2)]);
+    }
+
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -489,17 +831,65 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setCategory(nextCategory);
     setPaidToLedgerId('');
     setAdvanceLedgerId('');
+    setPaymentLines((prev) =>
+      prev.map((line) => ({
+        ...line,
+        ledgerId: '',
+        advanceLedgerId: '',
+      }))
+    );
     setFormError(null);
+  };
+
+  const handleSwitchToMultiLine = () => {
+    if (isMultiLineMode) return;
+    setIsMultiLineMode(true);
+    setFormError(null);
+    setPaymentLines((prev) => {
+      const hasExistingLineData = prev.some((l) => l.ledgerId || l.amount);
+      if (hasExistingLineData) return prev;
+      return [
+        {
+          ...createEmptyPaymentDraftLine(1),
+          ledgerId: paidToLedgerId,
+          amount: amount,
+          advanceLedgerId: advanceLedgerId,
+        },
+        createEmptyPaymentDraftLine(2),
+      ];
+    });
+  };
+
+  const handleSwitchToSingleLine = () => {
+    if (!isMultiLineMode) return;
+    setIsMultiLineMode(false);
+    setFormError(null);
+    const first = paymentLines[0];
+    if (first?.ledgerId && !paidToLedgerId) {
+      setPaidToLedgerId(first.ledgerId);
+      if (first.amount) setAmount(first.amount);
+      if (first.advanceLedgerId) setAdvanceLedgerId(first.advanceLedgerId);
+    }
+  };
+
+  const handleAddPaymentLine = () => {
+    setPaymentLines((prev) => [...prev, createEmptyPaymentDraftLine(prev.length + 1)]);
+  };
+
+  const handleRemovePaymentLine = (lineId: string) => {
+    setPaymentLines((prev) => (prev.length <= 1 ? prev : prev.filter((l) => l.id !== lineId)));
+  };
+
+  const handleUpdatePaymentLine = (lineId: string, patch: Partial<PaymentDraftLine>) => {
+    setPaymentLines((prev) =>
+      prev.map((line) => (line.id === lineId ? { ...line, ...patch } : line))
+    );
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (!paidToLedgerId) {
-      setFormError('Please select one eligible Paid To Ledger.');
-      return;
-    }
     if (!bankAccountId) {
       setFormError('Please select a Payment From Bank/Cash account.');
       return;
@@ -516,12 +906,143 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       );
       return;
     }
-    if (parsedAmount <= 0) {
-      setFormError('Payment amount must be greater than zero.');
-      return;
-    }
     if (!narration.trim()) {
       setFormError('Narration is required.');
+      return;
+    }
+
+    if (isMultiLineMode) {
+      if (paymentLines.length === 0) {
+        setFormError('Add at least one payment allocation line.');
+        return;
+      }
+      for (let idx = 0; idx < multiLineAnalysis.rows.length; idx++) {
+        const item = multiLineAnalysis.rows[idx];
+        if (!item.row.ledgerId) {
+          setFormError(`Line ${idx + 1}: Please select an eligible Paid To Ledger.`);
+          return;
+        }
+        if (item.rowAmount <= 0) {
+          setFormError(`Line ${idx + 1}: Amount must be greater than zero.`);
+          return;
+        }
+        if (item.pooledOverpay) {
+          setFormError(
+            `Line ${idx + 1}: Payment amount exceeds the pooled Payroll Payable balance (${formatMoney(item.pooledOverpay.outstanding)}). Continuous DEBIT is only permitted on an individual Employee Main Ledger.`
+          );
+          return;
+        }
+        if (item.isExcess && !item.row.advanceLedgerId) {
+          setFormError(
+            `Line ${idx + 1}: Payment amount exceeds available payable balance by ${formatMoney(item.excess)}. Please select an Advance / On Account Asset ledger for this line.`
+          );
+          return;
+        }
+      }
+
+      const linesPayload: PaymentVoucherLineInput[] = paymentLines.map((row) => ({
+        ledgerId: row.ledgerId,
+        amount: row.amount,
+        description: row.description.trim() || null,
+        referenceNumber: row.referenceNumber.trim() || null,
+        advanceLedgerId: category === 'SALARY_EMPLOYEE' ? null : row.advanceLedgerId || null,
+      }));
+      const totalAmountStr = multiLineAnalysis.totalAmount.toFixed(4);
+      const trimmedPayee = payeeName.trim() || null;
+
+      setIsSubmitting(true);
+      try {
+        if (isPreview) {
+          if (editingVoucher) {
+            const updated = previewStore.updatePaymentVoucher(editingVoucher.id, {
+              voucherDate,
+              category,
+              payeeName: trimmedPayee,
+              bankAccountId,
+              amount: totalAmountStr,
+              paymentMethod,
+              referenceNumber: referenceNumber.trim() || null,
+              narration: narration.trim(),
+              lines: linesPayload,
+            });
+            setSuccessMessage(
+              `[Preview Demo] Payment Voucher ${updated.voucherNumber} updated in-memory.`
+            );
+          } else {
+            const created = previewStore.createPaymentVoucher(
+              {
+                voucherDate,
+                category,
+                payeeName: trimmedPayee,
+                bankAccountId,
+                amount: totalAmountStr,
+                paymentMethod,
+                referenceNumber: referenceNumber.trim() || null,
+                narration: narration.trim(),
+                lines: linesPayload,
+                idempotencyKey: formIdempotencyKey || generateIdempotencyKey(),
+              },
+              currentUser
+            );
+            setSuccessMessage(
+              `[Preview Demo] Payment Voucher ${created.voucherNumber} created in DRAFT status in-memory. An independent reviewer must approve it before posting.`
+            );
+          }
+          setIsFormOpen(false);
+          await fetchVouchersAndBanks();
+          return;
+        }
+
+        if (editingVoucher) {
+          const updated = await api.updatePaymentVoucher(editingVoucher.id, {
+            voucherDate,
+            category,
+            payeeName: trimmedPayee,
+            bankAccountId,
+            amount: totalAmountStr,
+            paymentMethod,
+            referenceNumber: referenceNumber.trim() || null,
+            narration: narration.trim(),
+            lines: linesPayload,
+          });
+          setSuccessMessage(`Payment Voucher ${updated.voucherNumber} updated.`);
+        } else {
+          const created = await api.createPaymentVoucher({
+            voucherDate,
+            category,
+            payeeName: trimmedPayee,
+            bankAccountId,
+            amount: totalAmountStr,
+            paymentMethod,
+            referenceNumber: referenceNumber.trim() || null,
+            narration: narration.trim(),
+            lines: linesPayload,
+            idempotencyKey: formIdempotencyKey || generateIdempotencyKey(),
+          });
+          setSuccessMessage(
+            `Payment Voucher ${created.voucherNumber} created in DRAFT status. An authorized reviewer must approve it before posting.`
+          );
+        }
+        setIsFormOpen(false);
+        await fetchVouchersAndBanks();
+      } catch (err: unknown) {
+        setFormError(
+          err instanceof ApiError || err instanceof Error
+            ? err.message
+            : 'Failed to save Payment Voucher.'
+        );
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
+    if (!paidToLedgerId) {
+      setFormError('Please select one eligible Paid To Ledger.');
+      return;
+    }
+    if (parsedAmount <= 0) {
+      setFormError('Payment amount must be greater than zero.');
       return;
     }
     if (pooledSalaryOverpay) {
@@ -539,15 +1060,62 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
 
     const effectiveAdvanceLedgerId =
       category === 'SALARY_EMPLOYEE' ? null : advanceLedgerId || null;
+    const trimmedPayee = payeeName.trim();
+    const payeeField =
+      trimmedPayee || editingVoucher?.payeeName ? { payeeName: trimmedPayee || null } : {};
 
     setIsSubmitting(true);
     try {
+      if (isPreview) {
+        if (editingVoucher) {
+          const updated = previewStore.updatePaymentVoucher(editingVoucher.id, {
+            voucherDate,
+            category,
+            paidToLedgerId,
+            advanceLedgerId: effectiveAdvanceLedgerId,
+            ...payeeField,
+            bankAccountId,
+            amount,
+            paymentMethod,
+            referenceNumber: referenceNumber.trim() || null,
+            narration: narration.trim(),
+          });
+          setSuccessMessage(
+            `[Preview Demo] Payment Voucher ${updated.voucherNumber} updated in-memory.`
+          );
+        } else {
+          const created = previewStore.createPaymentVoucher(
+            {
+              voucherDate,
+              category,
+              paidToLedgerId,
+              advanceLedgerId: effectiveAdvanceLedgerId,
+              ...payeeField,
+              bankAccountId,
+              amount,
+              paymentMethod,
+              referenceNumber: referenceNumber.trim() || null,
+              narration: narration.trim(),
+              idempotencyKey: formIdempotencyKey || generateIdempotencyKey(),
+            },
+            currentUser
+          );
+          setSuccessMessage(
+            `[Preview Demo] Payment Voucher ${created.voucherNumber} created in DRAFT status in-memory. An independent reviewer must approve it before posting.`
+          );
+        }
+        setIsFormOpen(false);
+        await fetchVouchersAndBanks();
+        return;
+      }
+
       if (editingVoucher) {
         const updated = await api.updatePaymentVoucher(editingVoucher.id, {
           voucherDate,
           category,
           paidToLedgerId,
           advanceLedgerId: effectiveAdvanceLedgerId,
+          ...payeeField,
           bankAccountId,
           amount,
           paymentMethod,
@@ -561,6 +1129,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
           category,
           paidToLedgerId,
           advanceLedgerId: effectiveAdvanceLedgerId,
+          ...payeeField,
           bankAccountId,
           amount,
           paymentMethod,
@@ -576,7 +1145,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       await fetchVouchersAndBanks();
     } catch (err: unknown) {
       setFormError(
-        err instanceof ApiError ? err.message : 'Failed to save Payment Voucher.'
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to save Payment Voucher.'
       );
     } finally {
       setIsSubmitting(false);
@@ -585,6 +1156,14 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
 
   const openDetailModal = async (voucher: PaymentVoucherItem) => {
     setSelectedVoucher(voucher);
+    if (isPreview) {
+      try {
+        setSelectedVoucher(previewStore.getPaymentVoucher(voucher.id));
+      } catch {
+        // Keep list snapshot
+      }
+      return;
+    }
     setIsDetailLoading(true);
     try {
       const fresh = await api.getPaymentVoucher(voucher.id);
@@ -627,9 +1206,11 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const approved = await api.approvePaymentVoucher(voucher.id);
+      const approved = isPreview
+        ? previewStore.approvePaymentVoucher(voucher.id, currentUser)
+        : await api.approvePaymentVoucher(voucher.id);
       setSuccessMessage(
-        `Payment Voucher ${approved.voucherNumber} approved. It is now ready to be posted to the General Ledger.`
+        `${isPreview ? '[Preview Demo] ' : ''}Payment Voucher ${approved.voucherNumber} approved. It is now ready to be posted to the General Ledger.`
       );
       if (selectedVoucher?.id === approved.id) {
         setSelectedVoucher(approved);
@@ -637,7 +1218,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       await fetchVouchersAndBanks();
     } catch (err: unknown) {
       setErrorMessage(
-        err instanceof ApiError ? err.message : 'Failed to approve Payment Voucher.'
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to approve Payment Voucher.'
       );
     } finally {
       setActionBusyId(null);
@@ -649,9 +1232,11 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const posted = await api.postPaymentVoucher(voucher.id);
+      const posted = isPreview
+        ? previewStore.postPaymentVoucher(voucher.id, currentUser)
+        : await api.postPaymentVoucher(voucher.id);
       setSuccessMessage(
-        `Payment Voucher ${posted.voucherNumber} posted to General Ledger (${posted.journalVoucherNumber || 'Journal Created'}).`
+        `${isPreview ? '[Preview Demo] ' : ''}Payment Voucher ${posted.voucherNumber} posted to General Ledger (${posted.journalVoucherNumber || 'Journal Created'}).`
       );
       if (selectedVoucher?.id === posted.id) {
         setSelectedVoucher(posted);
@@ -659,7 +1244,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       await fetchVouchersAndBanks();
     } catch (err: unknown) {
       setErrorMessage(
-        err instanceof ApiError ? err.message : 'Failed to post Payment Voucher.'
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to post Payment Voucher.'
       );
     } finally {
       setActionBusyId(null);
@@ -679,9 +1266,11 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const reversed = await api.reversePaymentVoucher(reverseTarget.id, reverseReason.trim());
+      const reversed = isPreview
+        ? previewStore.reversePaymentVoucher(reverseTarget.id, reverseReason.trim(), currentUser)
+        : await api.reversePaymentVoucher(reverseTarget.id, reverseReason.trim());
       setSuccessMessage(
-        `Payment Voucher ${reversed.voucherNumber} reversed (Reversal Journal: ${reversed.reversalJournalVoucherNumber || 'Created'}).`
+        `${isPreview ? '[Preview Demo] ' : ''}Payment Voucher ${reversed.voucherNumber} reversed (Reversal Journal: ${reversed.reversalJournalVoucherNumber || 'Created'}).`
       );
       if (selectedVoucher?.id === reversed.id) {
         setSelectedVoucher(reversed);
@@ -691,7 +1280,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       await fetchVouchersAndBanks();
     } catch (err: unknown) {
       setReverseError(
-        err instanceof ApiError ? err.message : 'Failed to reverse Payment Voucher.'
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to reverse Payment Voucher.'
       );
     } finally {
       setActionBusyId(null);
@@ -713,15 +1304,18 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const updated =
-        type === 'RETURN_TO_DRAFT'
-          ? await api.returnPaymentVoucherToDraft(voucher.id, trimmed)
-          : await api.cancelPaymentVoucher(voucher.id, trimmed);
+      const updated = isPreview
+        ? type === 'RETURN_TO_DRAFT'
+          ? previewStore.returnPaymentVoucherToDraft(voucher.id, trimmed)
+          : previewStore.cancelPaymentVoucher(voucher.id, trimmed)
+        : type === 'RETURN_TO_DRAFT'
+        ? await api.returnPaymentVoucherToDraft(voucher.id, trimmed)
+        : await api.cancelPaymentVoucher(voucher.id, trimmed);
 
       setSuccessMessage(
         type === 'RETURN_TO_DRAFT'
-          ? `Payment Voucher ${updated.voucherNumber} returned to DRAFT for edits and re-approval.`
-          : `Payment Voucher ${updated.voucherNumber} cancelled.`
+          ? `${isPreview ? '[Preview Demo] ' : ''}Payment Voucher ${updated.voucherNumber} returned to DRAFT for edits and re-approval.`
+          : `${isPreview ? '[Preview Demo] ' : ''}Payment Voucher ${updated.voucherNumber} cancelled.`
       );
       if (selectedVoucher?.id === updated.id) {
         setSelectedVoucher(updated);
@@ -731,7 +1325,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       await fetchVouchersAndBanks();
     } catch (err: unknown) {
       setLifecycleError(
-        err instanceof ApiError
+        err instanceof ApiError || err instanceof Error
           ? err.message
           : type === 'RETURN_TO_DRAFT'
           ? 'Failed to return Payment Voucher to DRAFT.'
@@ -777,7 +1371,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               General Payment Vouchers
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Controlled outgoing payments (Draft → Approved → Posted) with strict single-ledger allocation, bank GL verification, and four-eyes approval.
+              Controlled outgoing payments (Draft → Approved → Posted) supporting single or multi-ledger allocations, bank GL verification, and four-eyes approval.
             </p>
           </div>
         </div>
@@ -872,7 +1466,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
         >
           <Info className="w-4 h-4 text-amber-400 shrink-0" />
           <span>
-            Preview Mode is active. Live Payment Voucher queries and accounting postings are disabled until connected to an authenticated database session.
+            Preview Mode is active. Payment Vouchers run in an in-memory sandbox with RBAC permissions and four-eyes maker-checker controls preserved. Changes are not written to PostgreSQL.
           </span>
         </div>
       )}
@@ -1032,9 +1626,24 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5">
-                        <div className="font-medium text-slate-100">
-                          {v.paidToLedgerCode ? `[${v.paidToLedgerCode}] ` : ''}
-                          {v.paidToLedgerName}
+                        {v.payeeName && (
+                          <div className="text-[11px] font-semibold text-emerald-300">
+                            Payee: {v.payeeName}
+                          </div>
+                        )}
+                        <div className="font-medium text-slate-100 flex items-center gap-1.5 flex-wrap">
+                          <span>
+                            {v.paidToLedgerCode ? `[${v.paidToLedgerCode}] ` : ''}
+                            {v.paidToLedgerName}
+                          </span>
+                          {(v.lineCount ?? v.lines?.length ?? 0) > 1 && (
+                            <span
+                              data-testid={`pv-multiline-badge-${v.id}`}
+                              className="px-1.5 py-0.5 rounded bg-indigo-950/70 border border-indigo-700/60 text-[10px] font-mono text-indigo-300"
+                            >
+                              {v.lineCount ?? v.lines?.length} lines
+                            </span>
+                          )}
                         </div>
                         {hasExcess && v.advanceLedgerName && (
                           <div className="text-[10px] text-amber-300 mt-0.5">
@@ -1202,7 +1811,11 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             ? `Edit Draft Payment Voucher (${editingVoucher.voucherNumber})`
             : 'New General Payment Voucher'
         }
-        subtitle="Select payment category first to filter eligible existing active ledgers. Strictly one Paid To Ledger per voucher."
+        subtitle={
+          isMultiLineMode
+            ? 'Select payment category first to filter eligible active ledgers. Allocate across multiple debit ledgers with individual amounts and narrations.'
+            : 'Select payment category first to filter eligible existing active ledgers. Single 1:1 Paid To Ledger or switch to Multi-Ledger Lines below.'
+        }
         voucherTypeLabel="Payment Voucher"
         voucherNumberDisplay={editingVoucher ? editingVoucher.voucherNumber : 'Auto-generated'}
         statusBadge={editingVoucher ? 'Draft · Edit' : 'Draft · Maker-Checker'}
@@ -1242,45 +1855,685 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             </div>
           ) : undefined
         }
+        accountHeaderTitle="1. Payment Category & Instrument"
+        accountHeaderSubtitle="Choose the payment category first to filter eligible Paid To Ledgers, then set payment mode and instrument reference."
         accountHeader={
           <div className="space-y-3">
             <div>
+              <label
+                htmlFor="pv-category"
+                className="block text-xs font-medium text-slate-300 mb-1"
+              >
+                1. Payment Category <span className="text-red-400">*</span>
+              </label>
+              <select
+                id="pv-category"
+                required
+                value={category}
+                onChange={(e) =>
+                  handleCategoryChange(e.target.value as PaymentVoucherCategory)
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+              >
+                {PAYMENT_VOUCHER_CATEGORIES.map((c) => (
+                  <option key={c.value} value={c.value}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              {activeCategoryMeta && (
+                <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
+                  <Info className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span>{activeCategoryMeta.accountingHint}</span>
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label
+                  htmlFor="pv-payee-name"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Payee / Party Name (Optional)
+                </label>
+                <input
+                  id="pv-payee-name"
+                  data-testid="pv-payee-name"
+                  type="text"
+                  maxLength={128}
+                  value={payeeName}
+                  onChange={(e) => setPayeeName(e.target.value)}
+                  placeholder="e.g. Acme Vendor / Employee Name"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="pv-method"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Payment Mode <span className="text-red-400">*</span>
+                </label>
+                <select
+                  id="pv-method"
+                  required
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                >
+                  {PAYMENT_METHODS.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="pv-reference"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Transaction / Reference #
+                </label>
+                <input
+                  id="pv-reference"
+                  type="text"
+                  maxLength={128}
+                  value={referenceNumber}
+                  onChange={(e) => setReferenceNumber(e.target.value)}
+                  placeholder="UTR / Cheque / Ref #"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+          </div>
+        }
+        particularsHeading={
+          isMultiLineMode
+            ? 'Particulars — Multi-Ledger Allocations & Paying Account'
+            : 'Particulars — Paid To Ledger, Amount & Paying Account'
+        }
+        particularsMeta={
+          <div className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+            <button
+              type="button"
+              data-testid="pv-mode-single-btn"
+              onClick={handleSwitchToSingleLine}
+              className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                !isMultiLineMode
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Single Ledger (1:1)
+            </button>
+            <button
+              type="button"
+              data-testid="pv-mode-multi-btn"
+              onClick={handleSwitchToMultiLine}
+              className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                isMultiLineMode
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Multi-Ledger Lines
+            </button>
+          </div>
+        }
+        particularsBody={
+          <>
+            {!isMultiLineMode ? (
+              <>
+                {/* Step 2: Paid To Ledger (Filtered by Category) & Payment Amount */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="md:col-span-2">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="pv-paid-to-ledger"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        2. Paid To Ledger (Single 1:1 Account) <span className="text-red-400">*</span>
+                      </label>
+                      {isLoadingEligible && (
+                        <span className="text-[11px] text-emerald-400">Loading eligible ledgers...</span>
+                      )}
+                    </div>
+                    <VoucherLedgerCombobox
+                      id="pv-paid-to-ledger"
+                      required
+                      value={paidToLedgerId}
+                      options={paidToComboboxOptions}
+                      onChange={(nextId) => {
+                        setPaidToLedgerId(nextId);
+                        setAdvanceLedgerId('');
+                      }}
+                      disabled={isLoadingEligible}
+                      isLoading={isLoadingEligible}
+                      loadingText="Loading eligible ledgers..."
+                      ariaLabel="2. Paid To Ledger (Single 1:1 Account)"
+                      placeholder={
+                        eligibleResponse && eligibleResponse.ledgers.length === 0 && !isLoadingEligible
+                          ? 'No eligible active ledgers classified for this category'
+                          : 'Search Paid To ledger by name, code, or group...'
+                      }
+                      noResultsText={
+                        eligibleResponse && eligibleResponse.ledgers.length === 0 && !isLoadingEligible
+                          ? 'No eligible active ledgers classified for this category'
+                          : 'No matching eligible ledgers found.'
+                      }
+                      selectedFallbackLabel={
+                        editingVoucher &&
+                        editingVoucher.category === category &&
+                        paidToLedgerId === editingVoucher.paidToLedgerId
+                          ? editingVoucher.paidToLedgerName
+                          : undefined
+                      }
+                      selectedFallbackCode={
+                        editingVoucher &&
+                        editingVoucher.category === category &&
+                        paidToLedgerId === editingVoucher.paidToLedgerId
+                          ? editingVoucher.paidToLedgerCode ?? null
+                          : null
+                      }
+                      selectedFallbackGroup={
+                        editingVoucher &&
+                        editingVoucher.category === category &&
+                        paidToLedgerId === editingVoucher.paidToLedgerId
+                          ? isLoadingEligible
+                            ? 'Loading...'
+                            : 'Saved on Draft'
+                          : null
+                      }
+                      accentColor="emerald"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="pv-amount"
+                      className="block text-xs font-medium text-slate-300 mb-1"
+                    >
+                      Payment Amount <span className="text-red-400">*</span>
+                    </label>
+                    <input
+                      id="pv-amount"
+                      type="number"
+                      step="0.0001"
+                      min="0.0001"
+                      required
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                      placeholder="0.00"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono font-semibold focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                {!isLoadingEligible &&
+                  eligibleResponse &&
+                  eligibleResponse.ledgers.length === 0 && (
+                    <div className="p-2.5 bg-amber-950/40 border border-amber-800/50 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2">
+                      <span>
+                        No existing active ledgers are classified for{' '}
+                        <strong>{PAYMENT_VOUCHER_CATEGORY_LABELS[category]}</strong>. Classify an existing ledger in Chart of Accounts.
+                      </span>
+                      {onNavigateToCoa && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsFormOpen(false);
+                            onNavigateToCoa();
+                          }}
+                          className="px-2 py-1 bg-amber-900/60 hover:bg-amber-800/70 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
+                        >
+                          Open COA
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                {/* Outstanding / Continuous Employee Balance Readout */}
+                {selectedLedger && (
+                  <div
+                    data-testid="pv-outstanding-panel"
+                    className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-1.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        {isContinuousEmployeeLedger && continuousEmployeePreview ? (
+                          <>
+                            <span className="text-slate-400">Employee Main Ledger Balance: </span>
+                            <strong
+                              className={`font-mono ${
+                                continuousEmployeePreview.currentType === 'DEBIT'
+                                  ? 'text-amber-300'
+                                  : continuousEmployeePreview.currentType === 'CREDIT'
+                                  ? 'text-emerald-300'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {formatSignedBalance(
+                                continuousEmployeePreview.currentSigned,
+                                continuousEmployeePreview.currentType,
+                                selectedLedger.currency
+                              )}
+                            </strong>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-slate-400">Available Payable Balance: </span>
+                            {selectedLedger.supportsOutstandingBalance ? (
+                              <strong className="font-mono text-emerald-300">
+                                {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
+                              </strong>
+                            ) : (
+                              <strong className="text-slate-300">Not Applicable</strong>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Root Type: <span className="font-mono text-slate-200">{selectedLedger.rootType}</span>
+                      </div>
+                    </div>
+
+                    {isContinuousEmployeeLedger && (
+                      <div className="text-[11px] text-sky-300/90">
+                        Continuous Employee Main Ledger: full salary payment directly debits this ledger (mid-month or excess payments carry forward as a DEBIT balance to reduce next month&apos;s payable salary).
+                      </div>
+                    )}
+
+                    {selectedLedger.reservedExpenseClaimAmount &&
+                      Number(selectedLedger.reservedExpenseClaimAmount) > 0 && (
+                        <div
+                          data-testid="pv-reserved-claim-notice"
+                          className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/40 rounded px-2.5 py-1.5"
+                        >
+                          Reserved for Open Expense Claims:{' '}
+                          <strong className="font-mono">
+                            {formatMoney(
+                              selectedLedger.reservedExpenseClaimAmount,
+                              selectedLedger.currency
+                            )}
+                          </strong>{' '}
+                          {category === 'SALARY_EMPLOYEE'
+                            ? '(legacy Accounts Approved claims must be settled via Expense Claims → Record Payment).'
+                            : '(settle approved claims via Expense Claims → Record Payment; excess above available payable requires an Advance / On Account ledger).'}
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {/* Continuous Employee Main Ledger Settlement Preview (SALARY_EMPLOYEE individual ledger) */}
+                {isContinuousEmployeeLedger && continuousEmployeePreview && parsedAmount > 0 && (
+                  <div
+                    data-testid="pv-continuous-settlement-panel"
+                    className="p-3.5 bg-sky-950/35 border border-sky-700/50 rounded-xl space-y-2"
+                  >
+                    <div className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
+                      <Info className="w-4 h-4 text-sky-400 shrink-0" />
+                      Direct Settlement on Employee Main Ledger (Single Account)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                      <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
+                        <div className="text-slate-400">Direct Debit to Employee Ledger</div>
+                        <div className="text-emerald-300 font-semibold">
+                          {formatMoney(parsedAmount, selectedLedger?.currency)}
+                        </div>
+                      </div>
+                      <div className="bg-slate-950/70 rounded p-2 border border-sky-800/50">
+                        <div className="text-slate-400">Projected Post-Payment Balance</div>
+                        <div
+                          className={`font-semibold ${
+                            continuousEmployeePreview.projectedType === 'DEBIT'
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
+                          }`}
+                        >
+                          {formatSignedBalance(
+                            continuousEmployeePreview.projectedSigned,
+                            continuousEmployeePreview.projectedType,
+                            selectedLedger?.currency
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    {continuousEmployeePreview.createsOrIncreasesDebit && (
+                      <p className="text-[11px] text-amber-200/90">
+                        Payment exceeds current CR balance. The net DEBIT balance will carry forward on the Employee Main Ledger and reduce next month&apos;s payable salary — no separate Employee Advance ledger is required.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Pooled Payroll Payable Overpayment Block */}
+                {pooledSalaryOverpay && (
+                  <div
+                    data-testid="pv-pooled-salary-warning"
+                    role="alert"
+                    className="p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-200 flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>
+                      Continuous DEBIT is not permitted on the pooled company-level Payroll Payable control ledger (available:{' '}
+                      <strong className="font-mono">
+                        {formatMoney(pooledSalaryOverpay.outstanding, selectedLedger?.currency)}
+                      </strong>
+                      ). Select an individual Employee Main Ledger for mid-month or excess salary payments.
+                    </span>
+                  </div>
+                )}
+
+                {/* Excess Payment Split Notice & Advance Ledger Selector (Non-Salary Payable Ledgers) */}
+                {excessBreakdown.isExcess && (
+                  <div
+                    data-testid="pv-excess-panel"
+                    className="p-3.5 bg-amber-950/40 border border-amber-700/60 rounded-xl space-y-2.5"
+                  >
+                    <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                      Excess Payment Detected — Advance / On Account Split Required
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                      <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
+                        <div className="text-slate-400">Payable Settlement (Dr)</div>
+                        <div className="text-emerald-300 font-semibold">
+                          {formatMoney(excessBreakdown.settlement)}
+                        </div>
+                      </div>
+                      <div className="bg-slate-950/70 rounded p-2 border border-amber-800/50">
+                        <div className="text-slate-400">Excess as Advance / On Account (Dr)</div>
+                        <div className="text-amber-300 font-semibold">
+                          {formatMoney(excessBreakdown.excess)}
+                        </div>
+                      </div>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="pv-advance-ledger"
+                        className="block text-xs font-medium text-amber-200 mb-1"
+                      >
+                        Advance / On Account Asset Ledger <span className="text-red-400">*</span>
+                      </label>
+                      <VoucherLedgerCombobox
+                        id="pv-advance-ledger"
+                        required
+                        value={advanceLedgerId}
+                        options={advanceComboboxOptions}
+                        onChange={(nextId) => setAdvanceLedgerId(nextId)}
+                        ariaLabel="Advance / On Account Asset Ledger"
+                        placeholder="Search Advance / On Account Asset ledger..."
+                        noResultsText="No matching Advance / On Account ledgers found."
+                        selectedFallbackLabel={
+                          editingVoucher?.advanceLedgerId &&
+                          advanceLedgerId === editingVoucher.advanceLedgerId
+                            ? editingVoucher.advanceLedgerName || 'Saved Advance Ledger'
+                            : undefined
+                        }
+                        selectedFallbackCode={
+                          editingVoucher?.advanceLedgerId &&
+                          advanceLedgerId === editingVoucher.advanceLedgerId
+                            ? editingVoucher.advanceLedgerCode ?? null
+                            : null
+                        }
+                        accentColor="indigo"
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="space-y-3" data-testid="pv-multiline-section">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-200">
+                      2. Paid To Ledger Allocation Lines ({paymentLines.length}){' '}
+                      <span className="text-red-400">*</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Each row posts an independent debit line. Use Add Row to append another ledger.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <div
+                      data-testid="pv-multi-total"
+                      className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-300"
+                    >
+                      Total: {formatMoney(multiLineAnalysis.totalAmount)}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="pv-add-line-btn"
+                      onClick={handleAddPaymentLine}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-700/60 text-emerald-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Row
+                    </button>
+                  </div>
+                </div>
+
+                {!isLoadingEligible &&
+                  eligibleResponse &&
+                  eligibleResponse.ledgers.length === 0 && (
+                    <div className="p-2.5 bg-amber-950/40 border border-amber-800/50 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2">
+                      <span>
+                        No existing active ledgers are classified for{' '}
+                        <strong>{PAYMENT_VOUCHER_CATEGORY_LABELS[category]}</strong>. Classify an existing ledger in Chart of Accounts.
+                      </span>
+                      {onNavigateToCoa && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsFormOpen(false);
+                            onNavigateToCoa();
+                          }}
+                          className="px-2 py-1 bg-amber-900/60 hover:bg-amber-800/70 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
+                        >
+                          Open COA
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                <div className="space-y-2.5">
+                  {multiLineAnalysis.rows.map((item, idx) => (
+                    <div
+                      key={item.row.id}
+                      data-testid={`pv-line-row-${idx}`}
+                      className="p-3 bg-slate-950/80 border border-slate-800 rounded-xl space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono font-semibold text-emerald-400">
+                          Line #{idx + 1}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid={`pv-remove-line-${idx}`}
+                          disabled={paymentLines.length <= 1}
+                          onClick={() => handleRemovePaymentLine(item.row.id)}
+                          className="px-2 py-1 rounded text-[11px] text-slate-400 hover:text-red-300 hover:bg-red-950/40 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 cursor-pointer"
+                          title="Remove allocation row"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Remove
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        <div className="md:col-span-2">
+                          <label
+                            htmlFor={`pv-line-ledger-${idx}`}
+                            className="block text-[11px] font-medium text-slate-300 mb-1"
+                          >
+                            Paid To Ledger <span className="text-red-400">*</span>
+                          </label>
+                          <VoucherLedgerCombobox
+                            id={`pv-line-ledger-${idx}`}
+                            required
+                            value={item.row.ledgerId}
+                            options={paidToComboboxOptions}
+                            onChange={(nextId) =>
+                              handleUpdatePaymentLine(item.row.id, {
+                                ledgerId: nextId,
+                                advanceLedgerId: '',
+                              })
+                            }
+                            disabled={isLoadingEligible}
+                            isLoading={isLoadingEligible}
+                            loadingText="Loading eligible ledgers..."
+                            ariaLabel={`Line ${idx + 1} Paid To Ledger`}
+                            placeholder="Search eligible Paid To ledger by name, code, or group..."
+                            noResultsText="No matching eligible ledgers found."
+                            accentColor="emerald"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`pv-line-amount-${idx}`}
+                            className="block text-[11px] font-medium text-slate-300 mb-1"
+                          >
+                            Amount <span className="text-red-400">*</span>
+                          </label>
+                          <input
+                            id={`pv-line-amount-${idx}`}
+                            data-testid={`pv-line-amount-${idx}`}
+                            type="number"
+                            step="0.0001"
+                            min="0.0001"
+                            required
+                            value={item.row.amount}
+                            onChange={(e) =>
+                              handleUpdatePaymentLine(item.row.id, { amount: e.target.value })
+                            }
+                            placeholder="0.00"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-100 font-mono font-semibold focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <div>
+                          <label
+                            htmlFor={`pv-line-desc-${idx}`}
+                            className="block text-[11px] font-medium text-slate-400 mb-1"
+                          >
+                            Line Narration (Optional)
+                          </label>
+                          <input
+                            id={`pv-line-desc-${idx}`}
+                            data-testid={`pv-line-desc-${idx}`}
+                            type="text"
+                            maxLength={255}
+                            value={item.row.description}
+                            onChange={(e) =>
+                              handleUpdatePaymentLine(item.row.id, {
+                                description: e.target.value,
+                              })
+                            }
+                            placeholder="Specific expense or settlement description..."
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`pv-line-ref-${idx}`}
+                            className="block text-[11px] font-medium text-slate-400 mb-1"
+                          >
+                            Line Reference # (Optional)
+                          </label>
+                          <input
+                            id={`pv-line-ref-${idx}`}
+                            data-testid={`pv-line-ref-${idx}`}
+                            type="text"
+                            maxLength={128}
+                            value={item.row.referenceNumber}
+                            onChange={(e) =>
+                              handleUpdatePaymentLine(item.row.id, {
+                                referenceNumber: e.target.value,
+                              })
+                            }
+                            placeholder="Bill # / Claim # / Ref"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+
+                      {item.pooledOverpay && (
+                        <div
+                          data-testid={`pv-line-pooled-warning-${idx}`}
+                          role="alert"
+                          className="p-2 bg-red-950/50 border border-red-800/60 rounded-lg text-[11px] text-red-200 flex items-start gap-1.5"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                          <span>
+                            Exceeds remaining pooled Payroll Payable balance (
+                            <strong className="font-mono">
+                              {formatMoney(item.pooledOverpay.outstanding, item.ledger?.currency)}
+                            </strong>
+                            ). Select an individual Employee Main Ledger for continuous debit.
+                          </span>
+                        </div>
+                      )}
+
+                      {item.isExcess && (
+                        <div
+                          data-testid={`pv-line-excess-${idx}`}
+                          className="p-2.5 bg-amber-950/40 border border-amber-700/60 rounded-lg space-y-2"
+                        >
+                          <div className="text-[11px] text-amber-200 font-medium">
+                            Excess of{' '}
+                            <strong className="font-mono">
+                              {formatMoney(item.excess, item.ledger?.currency)}
+                            </strong>{' '}
+                            above remaining payable ({formatMoney(item.remainingBefore, item.ledger?.currency)}) — select Advance / On Account ledger:
+                          </div>
+                          <VoucherLedgerCombobox
+                            id={`pv-line-advance-${idx}`}
+                            required
+                            value={item.row.advanceLedgerId}
+                            options={advanceComboboxOptions}
+                            onChange={(nextId) =>
+                              handleUpdatePaymentLine(item.row.id, { advanceLedgerId: nextId })
+                            }
+                            ariaLabel={`Line ${idx + 1} Advance Ledger`}
+                            placeholder="Search Advance / On Account Asset ledger..."
+                            noResultsText="No matching Advance / On Account ledgers found."
+                            accentColor="indigo"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Step 3: Payment From Bank / Cash Account */}
+            <div className="pt-3 border-t border-slate-800/80">
               <label
                 htmlFor="pv-bank-account"
                 className="block text-xs font-medium text-slate-300 mb-1"
               >
                 3. Payment From Bank / Cash Account <span className="text-red-400">*</span>
               </label>
-              <select
+              <VoucherLedgerCombobox
                 id="pv-bank-account"
                 required
                 value={bankAccountId}
-                onChange={(e) => setBankAccountId(e.target.value)}
-                className={`w-full bg-slate-950 border rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none ${
-                  isSelectedBankUnmapped || isEditingInactiveBank
-                    ? 'border-red-500 focus:border-red-400'
-                    : 'border-slate-800 focus:border-emerald-500'
-                }`}
-              >
-                <option value="">Select company bank / cash account...</option>
-                {editingVoucher &&
-                  !bankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId) && (
-                    <option
-                      key={editingVoucher.bankAccountId}
-                      value={editingVoucher.bankAccountId}
-                    >
-                      {editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)
-                    </option>
-                  )}
-                {bankAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.bankName} ({acc.accountNumber}) —{' '}
-                    {acc.ledgerId
-                      ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
-                      : 'UNMAPPED GL (Blocked)'}
-                  </option>
-                ))}
-              </select>
+                options={bankAccountComboboxOptions}
+                onChange={(nextId) => setBankAccountId(nextId)}
+                ariaLabel="3. Payment From Bank / Cash Account"
+                placeholder="Search company bank or cash account by name, number, or GL..."
+                noResultsText="No matching company bank or cash accounts found."
+                accentColor={isSelectedBankUnmapped || isEditingInactiveBank ? 'rose' : 'emerald'}
+              />
 
               {selectedBankAccount && selectedBankAccount.ledgerId && (
                 <p className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
@@ -1327,362 +2580,6 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                 </div>
               )}
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="pv-method"
-                  className="block text-xs font-medium text-slate-300 mb-1"
-                >
-                  Payment Mode <span className="text-red-400">*</span>
-                </label>
-                <select
-                  id="pv-method"
-                  required
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                >
-                  {PAYMENT_METHODS.map((m) => (
-                    <option key={m.value} value={m.value}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="pv-reference"
-                  className="block text-xs font-medium text-slate-300 mb-1"
-                >
-                  Transaction / Reference #
-                </label>
-                <input
-                  id="pv-reference"
-                  type="text"
-                  maxLength={128}
-                  value={referenceNumber}
-                  onChange={(e) => setReferenceNumber(e.target.value)}
-                  placeholder="UTR / Cheque / Ref #"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-            </div>
-          </div>
-        }
-        particularsHeading="Particulars — Category, Paid To Ledger & Amount"
-        particularsMeta={
-          <span className="font-mono text-slate-300">
-            1:1 Paid To Account
-          </span>
-        }
-        particularsBody={
-          <>
-            {/* Row 1: Category & Payment Amount */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="md:col-span-2">
-                <label
-                  htmlFor="pv-category"
-                  className="block text-xs font-medium text-slate-300 mb-1"
-                >
-                  1. Payment Category <span className="text-red-400">*</span>
-                </label>
-                <select
-                  id="pv-category"
-                  required
-                  value={category}
-                  onChange={(e) =>
-                    handleCategoryChange(e.target.value as PaymentVoucherCategory)
-                  }
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                >
-                  {PAYMENT_VOUCHER_CATEGORIES.map((c) => (
-                    <option key={c.value} value={c.value}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-                {activeCategoryMeta && (
-                  <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
-                    <Info className="w-3 h-3 text-emerald-400 shrink-0" />
-                    <span>{activeCategoryMeta.accountingHint}</span>
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <label
-                  htmlFor="pv-amount"
-                  className="block text-xs font-medium text-slate-300 mb-1"
-                >
-                  Payment Amount <span className="text-red-400">*</span>
-                </label>
-                <input
-                  id="pv-amount"
-                  type="number"
-                  step="0.0001"
-                  min="0.0001"
-                  required
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  placeholder="0.00"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono font-semibold focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-            </div>
-
-            {/* Row 2: Paid To Ledger (Filtered by Category) */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label
-                  htmlFor="pv-paid-to-ledger"
-                  className="block text-xs font-medium text-slate-300"
-                >
-                  2. Paid To Ledger (Single 1:1 Account) <span className="text-red-400">*</span>
-                </label>
-                {isLoadingEligible && (
-                  <span className="text-[11px] text-emerald-400">Loading eligible ledgers...</span>
-                )}
-              </div>
-              <select
-                id="pv-paid-to-ledger"
-                required
-                value={paidToLedgerId}
-                onChange={(e) => {
-                  setPaidToLedgerId(e.target.value);
-                  setAdvanceLedgerId('');
-                }}
-                disabled={isLoadingEligible}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-              >
-                <option value="">
-                  {eligibleResponse && eligibleResponse.ledgers.length === 0
-                    ? 'No eligible active ledgers classified for this category'
-                    : 'Select an eligible active ledger...'}
-                </option>
-                {(eligibleResponse?.ledgers || []).map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.code ? `[${l.code}] ` : ''}
-                    {l.name} ({l.groupName})
-                    {l.allowsContinuousDebit
-                      ? ` — Balance: ${formatSignedBalance(
-                          l.netPayableBalance ?? l.outstandingBalance,
-                          l.currentBalanceType,
-                          l.currency
-                        )}`
-                      : l.supportsOutstandingBalance
-                      ? ` — Outstanding: ${formatMoney(l.outstandingBalance, l.currency)}`
-                      : ' — Direct / N/A'}
-                  </option>
-                ))}
-              </select>
-
-              {!isLoadingEligible &&
-                eligibleResponse &&
-                eligibleResponse.ledgers.length === 0 && (
-                  <div className="mt-2 p-2.5 bg-amber-950/40 border border-amber-800/50 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2">
-                    <span>
-                      No existing active ledgers are classified for{' '}
-                      <strong>{PAYMENT_VOUCHER_CATEGORY_LABELS[category]}</strong>. Classify an existing ledger in Chart of Accounts.
-                    </span>
-                    {onNavigateToCoa && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsFormOpen(false);
-                          onNavigateToCoa();
-                        }}
-                        className="px-2 py-1 bg-amber-900/60 hover:bg-amber-800/70 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
-                      >
-                        Open COA
-                      </button>
-                    )}
-                  </div>
-                )}
-
-              {/* Outstanding / Continuous Employee Balance Readout */}
-              {selectedLedger && (
-                <div
-                  data-testid="pv-outstanding-panel"
-                  className="mt-2 p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-1.5 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      {isContinuousEmployeeLedger && continuousEmployeePreview ? (
-                        <>
-                          <span className="text-slate-400">Employee Main Ledger Balance: </span>
-                          <strong
-                            className={`font-mono ${
-                              continuousEmployeePreview.currentType === 'DEBIT'
-                                ? 'text-amber-300'
-                                : continuousEmployeePreview.currentType === 'CREDIT'
-                                ? 'text-emerald-300'
-                                : 'text-slate-300'
-                            }`}
-                          >
-                            {formatSignedBalance(
-                              continuousEmployeePreview.currentSigned,
-                              continuousEmployeePreview.currentType,
-                              selectedLedger.currency
-                            )}
-                          </strong>
-                        </>
-                      ) : (
-                        <>
-                          <span className="text-slate-400">Available Payable Balance: </span>
-                          {selectedLedger.supportsOutstandingBalance ? (
-                            <strong className="font-mono text-emerald-300">
-                              {formatMoney(selectedLedger.outstandingBalance, selectedLedger.currency)}
-                            </strong>
-                          ) : (
-                            <strong className="text-slate-300">Not Applicable</strong>
-                          )}
-                        </>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      Root Type: <span className="font-mono text-slate-200">{selectedLedger.rootType}</span>
-                    </div>
-                  </div>
-
-                  {isContinuousEmployeeLedger && (
-                    <div className="text-[11px] text-sky-300/90">
-                      Continuous Employee Main Ledger: full salary payment directly debits this ledger (mid-month or excess payments carry forward as a DEBIT balance to reduce next month&apos;s payable salary).
-                    </div>
-                  )}
-
-                  {selectedLedger.reservedExpenseClaimAmount &&
-                    Number(selectedLedger.reservedExpenseClaimAmount) > 0 && (
-                      <div
-                        data-testid="pv-reserved-claim-notice"
-                        className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/40 rounded px-2.5 py-1.5"
-                      >
-                        Reserved for Open Expense Claims:{' '}
-                        <strong className="font-mono">
-                          {formatMoney(
-                            selectedLedger.reservedExpenseClaimAmount,
-                            selectedLedger.currency
-                          )}
-                        </strong>{' '}
-                        {category === 'SALARY_EMPLOYEE'
-                          ? '(legacy Accounts Approved claims must be settled via Expense Claims → Record Payment).'
-                          : '(settle approved claims via Expense Claims → Record Payment; excess above available payable requires an Advance / On Account ledger).'}
-                      </div>
-                    )}
-                </div>
-              )}
-            </div>
-
-            {/* Continuous Employee Main Ledger Settlement Preview (SALARY_EMPLOYEE individual ledger) */}
-            {isContinuousEmployeeLedger && continuousEmployeePreview && parsedAmount > 0 && (
-              <div
-                data-testid="pv-continuous-settlement-panel"
-                className="p-3.5 bg-sky-950/35 border border-sky-700/50 rounded-xl space-y-2"
-              >
-                <div className="text-xs font-semibold text-sky-200 flex items-center gap-1.5">
-                  <Info className="w-4 h-4 text-sky-400 shrink-0" />
-                  Direct Settlement on Employee Main Ledger (Single Account)
-                </div>
-                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                  <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
-                    <div className="text-slate-400">Direct Debit to Employee Ledger</div>
-                    <div className="text-emerald-300 font-semibold">
-                      {formatMoney(parsedAmount, selectedLedger?.currency)}
-                    </div>
-                  </div>
-                  <div className="bg-slate-950/70 rounded p-2 border border-sky-800/50">
-                    <div className="text-slate-400">Projected Post-Payment Balance</div>
-                    <div
-                      className={`font-semibold ${
-                        continuousEmployeePreview.projectedType === 'DEBIT'
-                          ? 'text-amber-300'
-                          : 'text-emerald-300'
-                      }`}
-                    >
-                      {formatSignedBalance(
-                        continuousEmployeePreview.projectedSigned,
-                        continuousEmployeePreview.projectedType,
-                        selectedLedger?.currency
-                      )}
-                    </div>
-                  </div>
-                </div>
-                {continuousEmployeePreview.createsOrIncreasesDebit && (
-                  <p className="text-[11px] text-amber-200/90">
-                    Payment exceeds current CR balance. The net DEBIT balance will carry forward on the Employee Main Ledger and reduce next month&apos;s payable salary — no separate Employee Advance ledger is required.
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* Pooled Payroll Payable Overpayment Block */}
-            {pooledSalaryOverpay && (
-              <div
-                data-testid="pv-pooled-salary-warning"
-                role="alert"
-                className="p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-200 flex items-start gap-2"
-              >
-                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                <span>
-                  Continuous DEBIT is not permitted on the pooled company-level Payroll Payable control ledger (available:{' '}
-                  <strong className="font-mono">
-                    {formatMoney(pooledSalaryOverpay.outstanding, selectedLedger?.currency)}
-                  </strong>
-                  ). Select an individual Employee Main Ledger for mid-month or excess salary payments.
-                </span>
-              </div>
-            )}
-
-            {/* Excess Payment Split Notice & Advance Ledger Selector (Non-Salary Payable Ledgers) */}
-            {excessBreakdown.isExcess && (
-              <div
-                data-testid="pv-excess-panel"
-                className="p-3.5 bg-amber-950/40 border border-amber-700/60 rounded-xl space-y-2.5"
-              >
-                <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-                  Excess Payment Detected — Advance / On Account Split Required
-                </div>
-                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                  <div className="bg-slate-950/70 rounded p-2 border border-slate-800">
-                    <div className="text-slate-400">Payable Settlement (Dr)</div>
-                    <div className="text-emerald-300 font-semibold">
-                      {formatMoney(excessBreakdown.settlement)}
-                    </div>
-                  </div>
-                  <div className="bg-slate-950/70 rounded p-2 border border-amber-800/50">
-                    <div className="text-slate-400">Excess as Advance / On Account (Dr)</div>
-                    <div className="text-amber-300 font-semibold">
-                      {formatMoney(excessBreakdown.excess)}
-                    </div>
-                  </div>
-                </div>
-                <div>
-                  <label
-                    htmlFor="pv-advance-ledger"
-                    className="block text-xs font-medium text-amber-200 mb-1"
-                  >
-                    Advance / On Account Asset Ledger <span className="text-red-400">*</span>
-                  </label>
-                  <select
-                    id="pv-advance-ledger"
-                    required
-                    value={advanceLedgerId}
-                    onChange={(e) => setAdvanceLedgerId(e.target.value)}
-                    className="w-full bg-slate-950 border border-amber-700/70 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="">Select Advance / On Account Asset ledger...</option>
-                    {(eligibleResponse?.advanceLedgers || []).map((al) => (
-                      <option key={al.id} value={al.id}>
-                        {al.code ? `[${al.code}] ` : ''}
-                        {al.name} ({al.groupName})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
           </>
         }
         accountingPreview={paymentAccountingPreview}
@@ -1694,21 +2591,22 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             >
               Narration <span className="text-red-400">*</span>
             </label>
-            <input
+            <textarea
               id="pv-narration"
-              type="text"
+              rows={3}
               required
               value={narration}
               onChange={(e) => setNarration(e.target.value)}
-              placeholder="e.g. Monthly salary settlement / Supplier invoice payment"
-              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+              placeholder="e.g. Monthly salary settlement / Supplier invoice payment details..."
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500 resize-y"
             />
           </div>
         }
         submitLabel={editingVoucher ? 'Save Draft Changes' : 'Create Draft Voucher'}
         submittingLabel="Saving..."
         isSubmitting={isSubmitting}
-        submitDisabled={isSelectedBankUnmapped || isEditingInactiveBank}
+        submitDisabled={isSelectedBankUnmapped || isEditingInactiveBank || isLoadingEligible}
+        canSubmit={editingVoucher ? canEdit : canCreate}
         submitIcon={<ArrowRight className="w-3.5 h-3.5" />}
       />
 
@@ -1751,43 +2649,52 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1">
                 <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Paid To Ledger (1:1)
+                  {(selectedVoucher.lines?.length ?? 0) > 1
+                    ? `Paid To Ledgers (${selectedVoucher.lines?.length} Lines)`
+                    : 'Paid To Ledger (1:1)'}
                 </div>
+                {selectedVoucher.payeeName && (
+                  <div className="text-[11px] font-semibold text-emerald-300">
+                    Payee: {selectedVoucher.payeeName}
+                  </div>
+                )}
                 <div className="text-slate-100 font-semibold">
                   {selectedVoucher.paidToLedgerCode ? `[${selectedVoucher.paidToLedgerCode}] ` : ''}
                   {selectedVoucher.paidToLedgerName}
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  {selectedVoucher.isContinuousEmployeeLedger ? (
-                    <>
-                      Employee Main Ledger Balance:{' '}
-                      <span className="font-mono text-sky-300">
-                        {formatSignedBalance(
-                          selectedVoucher.currentSignedBalance ??
-                            selectedVoucher.outstandingBalanceSnapshot,
-                          selectedVoucher.currentBalanceType ??
-                            selectedVoucher.outstandingBalanceSnapshotType,
-                          selectedVoucher.currency
-                        )}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      Outstanding Balance:{' '}
-                      {selectedVoucher.supportsOutstandingBalance ? (
-                        <span className="font-mono text-emerald-300">
-                          {formatMoney(
-                            selectedVoucher.currentOutstandingBalance ??
+                {(selectedVoucher.lines?.length ?? 0) <= 1 && (
+                  <div className="text-[11px] text-slate-400">
+                    {selectedVoucher.isContinuousEmployeeLedger ? (
+                      <>
+                        Employee Main Ledger Balance:{' '}
+                        <span className="font-mono text-sky-300">
+                          {formatSignedBalance(
+                            selectedVoucher.currentSignedBalance ??
                               selectedVoucher.outstandingBalanceSnapshot,
+                            selectedVoucher.currentBalanceType ??
+                              selectedVoucher.outstandingBalanceSnapshotType,
                             selectedVoucher.currency
                           )}
                         </span>
-                      ) : (
-                        <span>Not Applicable</span>
-                      )}
-                    </>
-                  )}
-                </div>
+                      </>
+                    ) : (
+                      <>
+                        Outstanding Balance:{' '}
+                        {selectedVoucher.supportsOutstandingBalance ? (
+                          <span className="font-mono text-emerald-300">
+                            {formatMoney(
+                              selectedVoucher.currentOutstandingBalance ??
+                                selectedVoucher.outstandingBalanceSnapshot,
+                              selectedVoucher.currency
+                            )}
+                          </span>
+                        ) : (
+                          <span>Not Applicable</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1">
@@ -1820,7 +2727,8 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                 ) : (
                   parseFloat(selectedVoucher.excessAdvanceAmount || '0') > 0 && (
                     <div className="text-[11px] text-amber-300 font-mono">
-                      Settlement: {formatMoney(selectedVoucher.settlementAmount, selectedVoucher.currency)} | Excess Advance ({selectedVoucher.advanceLedgerName}):{' '}
+                      Settlement: {formatMoney(selectedVoucher.settlementAmount, selectedVoucher.currency)} | Excess Advance
+                      {selectedVoucher.advanceLedgerName ? ` (${selectedVoucher.advanceLedgerName})` : ''}:{' '}
                       {formatMoney(selectedVoucher.excessAdvanceAmount, selectedVoucher.currency)}
                     </div>
                   )
@@ -1838,11 +2746,58 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               </div>
             </div>
 
+            {(selectedVoucher.lines?.length ?? 0) > 1 && (
+              <div
+                data-testid="pv-detail-lines-table"
+                className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden"
+              >
+                <div className="px-3.5 py-2 border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Itemized Ledger Allocations ({selectedVoucher.lines?.length})
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-900/70 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="px-3 py-2 font-semibold">Ledger</th>
+                        <th className="px-3 py-2 font-semibold">Reference</th>
+                        <th className="px-3 py-2 font-semibold">Narration</th>
+                        <th className="px-3 py-2 font-semibold text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {selectedVoucher.lines!.map((line) => (
+                        <tr key={line.id}>
+                          <td className="px-3 py-2 text-slate-200 font-medium">
+                            {line.ledgerCode ? `[${line.ledgerCode}] ` : ''}
+                            {line.ledgerName}
+                            {parseFloat(line.excessAdvanceAmount || '0') > 0 && line.advanceLedgerName && (
+                              <div className="text-[10px] text-amber-300 mt-0.5 font-mono">
+                                Excess {formatMoney(line.excessAdvanceAmount, selectedVoucher.currency)} → {line.advanceLedgerName}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-slate-400 font-mono">
+                            {line.referenceNumber || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-300">
+                            {line.description || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-semibold text-emerald-300">
+                            {formatMoney(line.amount, selectedVoucher.currency)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 text-xs">
               <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold mb-1">
                 Narration
               </div>
-              <p className="text-slate-200">{selectedVoucher.narration}</p>
+              <p className="text-slate-200 whitespace-pre-wrap">{selectedVoucher.narration}</p>
             </div>
 
             {/* Workflow Audit Trail */}

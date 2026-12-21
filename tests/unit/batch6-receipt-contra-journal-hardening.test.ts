@@ -242,7 +242,10 @@ describe('Batch 6 Backend Hardening — Receipt (H1/RBAC), Contra (Locks/Lineage
 
     expect(spy).toHaveBeenCalledWith(companyId);
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(res.json).toHaveBeenCalledWith(eligiblePayload);
+    expect(res.json).toHaveBeenCalledWith({
+      ...eligiblePayload,
+      creditLedgers: expect.any(Array),
+    });
   });
 
   it('H1: ReceiptService.createReceipt rejects unmapped bank-named ledger, non-cash asset, paymentClassification != null, and customer-linked AR ledger', async () => {

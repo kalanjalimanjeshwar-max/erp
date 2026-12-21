@@ -217,16 +217,22 @@ describe('ContraEntriesPage — Live Eligible Ledgers & ACCOUNTING:APPROVE UI Co
     expect(screen.getByRole('button', { name: /Save as Draft/i })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Post Immediately/i })).toBeNull();
 
-    // Dropdowns are populated strictly from api.getContraEligibleLedgers()
+    // Dropdowns are populated strictly from api.getContraEligibleLedgers() and filtered by modality (default CASH_TO_BANK)
     const selects = screen.getAllByRole('combobox');
     expect(selects.length).toBeGreaterThanOrEqual(2);
-    const sourceOptions = within(selects[0]).getAllByRole('option').map((o) => o.textContent);
-    expect(sourceOptions).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('Main Cash Box'),
-        expect.stringContaining('HDFC Operating Account'),
-      ])
-    );
+    const getOptions = (combo: HTMLElement) => {
+      fireEvent.click(combo);
+      const lb = document.getElementById(combo.getAttribute('aria-controls') || '')!;
+      const texts = within(lb).queryAllByRole('option').map((o) => o.textContent || '');
+      fireEvent.keyDown(combo, { key: 'Escape' });
+      return texts;
+    };
+    const sourceOptions = getOptions(selects[0]);
+    const destOptions = getOptions(selects[1]);
+    expect(sourceOptions.some((o) => o.includes('Main Cash Box'))).toBe(true);
+    expect(sourceOptions.some((o) => o.includes('HDFC Operating Account'))).toBe(false);
+    expect(destOptions.some((o) => o.includes('HDFC Operating Account'))).toBe(true);
+    expect(destOptions.some((o) => o.includes('Main Cash Box'))).toBe(false);
     expect(api.getAccountLedgers).not.toHaveBeenCalled();
   });
 

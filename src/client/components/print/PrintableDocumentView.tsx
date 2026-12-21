@@ -526,13 +526,13 @@ const PrintableAccountingVoucherView: React.FC<{
     const accountingEntry = document.type !== 'PAYMENT_VOUCHER' ? document.data : null;
     const totalDebit =
       document.type === 'CONTRA'
-        ? document.data.amount
+        ? document.data.totalDebit || document.data.amount
         : document.type === 'JOURNAL'
         ? document.data.totalDebit
         : '0';
     const totalCredit =
       document.type === 'CONTRA'
-        ? document.data.amount
+        ? document.data.totalCredit || document.data.amount
         : document.type === 'JOURNAL'
         ? document.data.totalCredit
         : '0';
@@ -693,6 +693,9 @@ const PrintableAccountingVoucherView: React.FC<{
                 <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
                   <BilingualText labelKey="paidTo" language={layout.language} inline />
                 </div>
+                {pv.payeeName && (
+                  <div className="font-bold text-slate-900 mt-0.5">{pv.payeeName}</div>
+                )}
                 <div className="font-semibold text-slate-900 mt-0.5">
                   {pv.paidToLedgerCode ? (
                     <span className="font-mono text-slate-600 mr-1.5">[{pv.paidToLedgerCode}]</span>
@@ -723,6 +726,69 @@ const PrintableAccountingVoucherView: React.FC<{
                 )}
               </div>
             </div>
+
+            {/* Multi-Ledger Payment Voucher Allocations Table */}
+            {Array.isArray(pv.lines) && pv.lines.length > 1 && (
+              <div
+                data-testid="printable-pv-ledger-lines"
+                className="print-table-wrapper border border-slate-300 rounded-lg mb-4"
+              >
+                <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 text-[10px] uppercase tracking-wider font-bold text-slate-600">
+                  <BilingualText labelKey="ledgerAllocations" language={layout.language} inline />
+                </div>
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-900 text-white text-[10px] uppercase tracking-wider font-bold">
+                    <tr>
+                      <th className="py-2 px-3">
+                        <BilingualText labelKey="ledgerAccount" language={layout.language} inline />
+                      </th>
+                      <th className="py-2 px-3">
+                        <BilingualText labelKey="referenceNumber" language={layout.language} inline />
+                      </th>
+                      <th className="py-2 px-3">
+                        <BilingualText labelKey="narration" language={layout.language} inline />
+                      </th>
+                      <th className="py-2 px-3 text-right">
+                        <BilingualText labelKey="amount" language={layout.language} inline /> (
+                        {currencyCode})
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {pv.lines.map((line) => (
+                      <tr key={line.id || line.lineNumber}>
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          {line.ledgerCode ? (
+                            <span className="font-mono text-slate-600 mr-1.5">
+                              [{line.ledgerCode}]
+                            </span>
+                          ) : null}
+                          {line.ledgerName}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-slate-600">
+                          {line.referenceNumber || '—'}
+                        </td>
+                        <td className="py-2 px-3 text-slate-700">{line.description || '—'}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {fmt(line.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 border-t-2 border-slate-400 font-mono font-bold text-xs tabular-nums">
+                    <tr>
+                      <td
+                        colSpan={3}
+                        className="py-2 px-3 text-right font-sans uppercase text-slate-700"
+                      >
+                        <BilingualText labelKey="total" language={layout.language} inline />
+                      </td>
+                      <td className="py-2 px-3 text-right text-slate-900">{fmt(pv.amount)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
 
             {/* Payment Amount Banner */}
             <div className="print-avoid-break mb-4 p-4 rounded-lg bg-slate-900 text-white flex items-center justify-between gap-4">
@@ -948,36 +1014,51 @@ const PrintableAccountingVoucherView: React.FC<{
             </div>
 
             {/* Contra Transfer Flow Summary */}
-            {isContra && (
-              <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
-                <div className="p-3 rounded-lg border border-slate-200 bg-white">
-                  <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                    <BilingualText labelKey="sourceLedger" language={layout.language} inline />
+            {isContra && (() => {
+              const cv = accountingEntry as ContraEntryItem;
+              const sourceCount =
+                cv.sourceLineCount ??
+                (cv.lines || []).filter((l) => parseFloat(l.credit) > 0).length;
+              const destCount =
+                cv.destinationLineCount ??
+                (cv.lines || []).filter((l) => parseFloat(l.debit) > 0).length;
+              return (
+                <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
+                  <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      <BilingualText labelKey="sourceLedger" language={layout.language} inline />
+                    </div>
+                    <div className="font-semibold text-slate-900 mt-0.5">
+                      {cv.sourceLedgerCode ? `[${cv.sourceLedgerCode}] ` : ''}
+                      {cv.sourceLedgerName}
+                      {sourceCount > 1 && (
+                        <span className="ml-1.5 text-[11px] font-medium text-indigo-700">
+                          (+{sourceCount - 1} more)
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
-                    {(accountingEntry as ContraEntryItem).sourceLedgerCode
-                      ? `[${(accountingEntry as ContraEntryItem).sourceLedgerCode}] `
-                      : ''}
-                    {(accountingEntry as ContraEntryItem).sourceLedgerName}
+                  <div className="p-3 rounded-lg border border-slate-200 bg-white">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                      <BilingualText
+                        labelKey="destinationLedger"
+                        language={layout.language}
+                        inline
+                      />
+                    </div>
+                    <div className="font-semibold text-slate-900 mt-0.5">
+                      {cv.destinationLedgerCode ? `[${cv.destinationLedgerCode}] ` : ''}
+                      {cv.destinationLedgerName}
+                      {destCount > 1 && (
+                        <span className="ml-1.5 text-[11px] font-medium text-indigo-700">
+                          (+{destCount - 1} more)
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div className="p-3 rounded-lg border border-slate-200 bg-white">
-                  <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                    <BilingualText
-                      labelKey="destinationLedger"
-                      language={layout.language}
-                      inline
-                    />
-                  </div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
-                    {(accountingEntry as ContraEntryItem).destinationLedgerCode
-                      ? `[${(accountingEntry as ContraEntryItem).destinationLedgerCode}] `
-                      : ''}
-                    {(accountingEntry as ContraEntryItem).destinationLedgerName}
-                  </div>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Reversal Lineage Summary */}
             {(accountingEntry.reversalOfVoucherNumber ||
@@ -2028,6 +2109,13 @@ const PrintableCommercialDocumentView: React.FC<
       document.data.receivingLedgerName.trim().length > 0
         ? 16
         : 12;
+    const receiptVisualLines =
+      document.type === 'RECEIPT' && Array.isArray(document.data.lines)
+        ? document.data.lines
+        : [];
+    const showVisualReceiptLedgerLines =
+      receiptVisualLines.length > 1 ||
+      receiptVisualLines.some((l) => l.lineType !== 'CUSTOMER_RECEIVABLE');
     const estTableHeightMm = !shouldRenderVisualTableOrReceipt
       ? 0
       : document.type === 'RECEIPT'
@@ -2035,6 +2123,9 @@ const PrintableCommercialDocumentView: React.FC<
           (voidBannerHeightMm > 0 ? voidBannerHeightMm + 3 : 0) +
             receiptAmountBoxHeightMm +
             3 +
+            (showVisualReceiptLedgerLines
+              ? 8 + 7 + receiptVisualLines.length * 7.5
+              : 0) +
             ((document.data.allocations?.length ?? 0) > 0
               ? 8 + 7 + (document.data.allocations?.length ?? 0) * 7.5
               : 0)
@@ -2854,6 +2945,55 @@ const PrintableCommercialDocumentView: React.FC<
                 {fmt(document.data.amount)}
               </div>
             </div>
+            {showVisualReceiptLedgerLines && (
+              <div data-testid="printable-receipt-ledger-lines">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                  <BilingualText labelKey="ledgerAllocations" language={layout.language} inline />
+                </div>
+                <table className="w-full border-collapse text-left text-xs">
+                  {(tableGeo.visible || renderVisualReceiptFallback) && (
+                    <thead>
+                      <tr
+                        className="bg-slate-900 text-white uppercase tracking-wider"
+                        style={elStyle('tableHeadings')}
+                      >
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="ledgerAccount" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="referenceNumber" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="narration" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5 text-right">
+                          <BilingualText labelKey="amount" language={layout.language} />
+                        </th>
+                      </tr>
+                    </thead>
+                  )}
+                  <tbody className="divide-y divide-slate-200">
+                    {receiptVisualLines.map((line) => (
+                      <tr key={line.id || line.lineNumber}>
+                        <td className="py-1.5 px-2.5 font-semibold text-slate-900">
+                          {line.ledgerCode ? `[${line.ledgerCode}] ` : ''}
+                          {line.ledgerName}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-mono text-slate-600">
+                          {line.referenceNumber || '—'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-slate-700">
+                          {line.description || '—'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {fmt(line.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
             {document.data.allocations && document.data.allocations.length > 0 && (
               <div>
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1">
@@ -4462,6 +4602,58 @@ const PrintableCommercialDocumentView: React.FC<
               {fmt(document.data.amount)}
             </div>
           </div>
+
+          {Array.isArray(document.data.lines) &&
+            (document.data.lines.length > 1 ||
+              document.data.lines.some((l) => l.lineType !== 'CUSTOMER_RECEIVABLE')) && (
+              <div data-testid="printable-receipt-ledger-lines">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                  <BilingualText labelKey="ledgerAllocations" language={layout.language} inline />
+                </div>
+                <table className="w-full border-collapse text-left text-xs">
+                  {(!useVisual || visualElements.tableHeadings.visible) && (
+                    <thead>
+                      <tr
+                        className="bg-slate-900 text-white uppercase tracking-wider"
+                        style={elStyle('tableHeadings')}
+                      >
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="ledgerAccount" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="referenceNumber" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5">
+                          <BilingualText labelKey="narration" language={layout.language} />
+                        </th>
+                        <th className="py-1.5 px-2.5 text-right">
+                          <BilingualText labelKey="amount" language={layout.language} />
+                        </th>
+                      </tr>
+                    </thead>
+                  )}
+                  <tbody className="divide-y divide-slate-200">
+                    {document.data.lines.map((line) => (
+                      <tr key={line.id || line.lineNumber}>
+                        <td className="py-1.5 px-2.5 font-semibold text-slate-900">
+                          {line.ledgerCode ? `[${line.ledgerCode}] ` : ''}
+                          {line.ledgerName}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-mono text-slate-600">
+                          {line.referenceNumber || '—'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-slate-700">
+                          {line.description || '—'}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {fmt(line.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
           {document.data.allocations && document.data.allocations.length > 0 && (
             <div>

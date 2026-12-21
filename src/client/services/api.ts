@@ -34,9 +34,12 @@ import {
   SuggestedLedgerCodeResponse,
   JournalEntryItem,
   CreateJournalEntryRequest,
+  UpdateJournalEntryRequest,
+  DeleteVoucherDraftResult,
   ContraEntryItem,
   ContraEligibleLedgersResponse,
   CreateContraEntryRequest,
+  UpdateContraEntryRequest,
   TrialBalanceReport,
   LedgerStatementReport,
   ProfitAndLossReport,
@@ -676,6 +679,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  updateJournal: (id: string, data: UpdateJournalEntryRequest) =>
+    request<JournalEntryItem>(`/api/accounting/journals/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteJournal: (id: string) =>
+    request<DeleteVoucherDraftResult>(`/api/accounting/journals/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   postJournal: (id: string, dateOverrideReason?: string) =>
     request<JournalEntryItem>(`/api/accounting/journals/${id}/post`, {
       method: 'POST',
@@ -712,6 +724,15 @@ export const api = {
     request<ContraEntryItem>('/api/accounting/contra', {
       method: 'POST',
       body: JSON.stringify(data),
+    }),
+  updateContraEntry: (id: string, data: UpdateContraEntryRequest) =>
+    request<ContraEntryItem>(`/api/accounting/contra/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteContraEntry: (id: string) =>
+    request<DeleteVoucherDraftResult>(`/api/accounting/contra/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
   postContraEntry: (id: string, dateOverrideReason?: string) =>
     request<ContraEntryItem>(`/api/accounting/contra/${id}/post`, {

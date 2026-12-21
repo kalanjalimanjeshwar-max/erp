@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, Building2, Check, UserPlus, X } from 'lucide-react';
 import {
   AuthUser,
@@ -92,6 +93,19 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
     isSubmittingRef.current = false;
     setIsSubmitting(false);
   }, [isOpen, initialSearchName, defaultCountry]);
+
+  // Dismiss inline customer modal cleanly on Escape without propagating to parent dialogs
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSubmitting) {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isSubmitting, onClose]);
 
   // Synchronous local duplicate check against loaded customers
   const localDuplicates = useMemo(() => {
@@ -258,7 +272,7 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
 
   if (!isOpen) return null;
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-[60] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
       role="dialog"
@@ -663,4 +677,9 @@ export const InlineCustomerModal: React.FC<InlineCustomerModalProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

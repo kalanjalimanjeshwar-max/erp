@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   FileText,
   Plus,
@@ -36,6 +36,7 @@ import { formatMoney, getCurrencySymbol } from '../../shared/currency.ts';
 import { CustomerSelectorWithCreate } from '../components/customers/CustomerSelectorWithCreate.tsx';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { TallyVoucherEntryModal } from '../components/vouchers/TallyVoucherEntryModal.tsx';
+import { focusVoucherGridCell } from '../components/vouchers/useVoucherKeyboardNavigation.ts';
 
 const PrintableDocumentView = lazy(() =>
   import('../components/print/PrintableDocumentView.tsx').then((m) => ({
@@ -49,12 +50,31 @@ interface QuotationsPageProps {
   onNavigateToInvoice?: (invoiceId: string) => void;
 }
 
+let quotationLineDraftSeq = 0;
+
+function createQuotationLineDraftId(): string {
+  quotationLineDraftSeq += 1;
+  return `qtn-line-${quotationLineDraftSeq}`;
+}
+
 interface QuotationLineDraft {
+  clientId: string;
   itemDescription: string;
   quantity: string;
   unitPrice: string;
   discountAmount: string;
   taxRate: string;
+}
+
+function createEmptyQuotationLineDraft(): QuotationLineDraft {
+  return {
+    clientId: createQuotationLineDraftId(),
+    itemDescription: '',
+    quantity: '1',
+    unitPrice: '',
+    discountAmount: '0',
+    taxRate: '0',
+  };
 }
 
 export const QuotationsPage: React.FC<QuotationsPageProps> = ({
@@ -81,10 +101,12 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
   const [draftPreviewQuotation, setDraftPreviewQuotation] = useState<QuotationItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<QuotationItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isInlineCustomerModalOpen, setIsInlineCustomerModalOpen] = useState(false);
   const [defaultBankAccount, setDefaultBankAccount] = useState<CompanyBankAccountItem | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [createIdempotencyKey, setCreateIdempotencyKey] = useState<string>('');
+  const quotationGridRef = useRef<HTMLDivElement | null>(null);
 
   // Effective RBAC permissions (matching backend PermissionService & RBAC-DEL Option A)
   const hasQuotationPermission = (action: 'VIEW' | 'CREATE' | 'EDIT' | 'DELETE'): boolean => {
@@ -140,8 +162,8 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
   const [documentTitle, setDocumentTitle] = useState('Quotation');
   const [notes, setNotes] = useState('Thank you for your business. Please contact us with any questions.');
   const [terms, setTerms] = useState('This quotation is valid for 30 days. Payment terms Net 30 upon invoice.');
-  const [draftLines, setDraftLines] = useState<QuotationLineDraft[]>([
-    { itemDescription: '', quantity: '1', unitPrice: '', discountAmount: '0', taxRate: '0' },
+  const [draftLines, setDraftLines] = useState<QuotationLineDraft[]>(() => [
+    createEmptyQuotationLineDraft(),
   ]);
 
   const fetchData = useCallback(async () => {
@@ -194,6 +216,17 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
     fetchData();
   }, [fetchData]);
 
+  useEffect(() => {
+    if (!deleteTarget || isDeleting) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDeleteTarget(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [deleteTarget, isDeleting]);
+
   const handleCustomerSelect = (c: CustomerItem | null) => {
     if (!c) {
       setSelectedCustomerId('');
@@ -230,9 +263,8 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
     setDocumentTitle('Quotation');
     setNotes('Thank you for your business. Please contact us with any questions.');
     setTerms('This quotation is valid for 30 days. Payment terms Net 30 upon invoice.');
-    setDraftLines([
-      { itemDescription: '', quantity: '1', unitPrice: '', discountAmount: '0', taxRate: '0' },
-    ]);
+    setDraftLines([createEmptyQuotationLineDraft()]);
+    setIsInlineCustomerModalOpen(false);
   };
 
   const openCreateModal = () => {
@@ -257,33 +289,41 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
     setDraftLines(
       q.lines.length > 0
         ? q.lines.map((l) => ({
+            clientId: l.id || createQuotationLineDraftId(),
             itemDescription: l.itemDescription,
             quantity: String(parseFloat(l.quantity) || 1),
             unitPrice: String(parseFloat(l.unitPrice) || 0),
             discountAmount: String(parseFloat(l.discountAmount) || 0),
             taxRate: String(parseFloat(l.taxRate) || 0),
           }))
-        : [{ itemDescription: '', quantity: '1', unitPrice: '', discountAmount: '0', taxRate: '0' }]
+        : [createEmptyQuotationLineDraft()]
     );
     setIsCreateModalOpen(true);
   };
 
   const handleAddLine = () => {
-    setDraftLines([
-      ...draftLines,
-      { itemDescription: '', quantity: '1', unitPrice: '', discountAmount: '0', taxRate: '0' },
-    ]);
+    const nextIdx = draftLines.length;
+    setDraftLines((prev) => [...prev, createEmptyQuotationLineDraft()]);
+    focusVoucherGridCell(quotationGridRef.current, nextIdx, 0);
   };
 
   const handleRemoveLine = (idx: number) => {
     if (draftLines.length <= 1) return;
-    setDraftLines(draftLines.filter((_, i) => i !== idx));
+    const targetRow = Math.min(idx, draftLines.length - 2);
+    setDraftLines((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+    focusVoucherGridCell(quotationGridRef.current, targetRow, 0);
   };
 
-  const handleLineChange = (idx: number, field: keyof QuotationLineDraft, val: string) => {
-    const updated = [...draftLines];
-    updated[idx] = { ...updated[idx], [field]: val };
-    setDraftLines(updated);
+  const handleLineChange = (
+    idx: number,
+    field: Exclude<keyof QuotationLineDraft, 'clientId'>,
+    val: string
+  ) => {
+    setDraftLines((prev) => {
+      const updated = [...prev];
+      updated[idx] = { ...updated[idx], [field]: val };
+      return updated;
+    });
   };
 
   // Live total calculations
@@ -931,13 +971,13 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
             ? 'Close Edit Draft Quotation Modal'
             : 'Close Create Sales Quotation Modal'
         }
-        disableEscapeClose={Boolean(draftPreviewQuotation)}
+        disableEscapeClose={Boolean(draftPreviewQuotation) || isInlineCustomerModalOpen}
         onClose={() => {
           setIsCreateModalOpen(false);
           resetForm();
         }}
         onSubmit={handleSaveQuotation}
-        maxWidthClass="max-w-4xl"
+        maxWidthClass="max-w-5xl"
         feedbackRegion={
           errorMessage ? (
             <div
@@ -980,6 +1020,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
                   selectedCustomerId={selectedCustomerId}
                   onSelectCustomer={handleCustomerSelect}
                   onCustomerCreated={handleCustomerCreated}
+                  onInlineModalOpenChange={setIsInlineCustomerModalOpen}
                   currentUser={currentUser}
                   companyProfile={companyProfile}
                   label="Customer"
@@ -1083,90 +1124,129 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
           </button>
         }
         particularsBody={
-          <div className="border border-slate-800 rounded-xl overflow-hidden">
+          <div ref={quotationGridRef} className="border border-slate-800 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-slate-800">
                   <tr>
                     <th className="py-2.5 px-3 w-8">#</th>
-                    <th className="py-2.5 px-3 w-1/3">Description</th>
+                    <th className="py-2.5 px-3 min-w-[220px]">Description &amp; Line Remarks</th>
                     <th className="py-2.5 px-3 w-20 text-right">Qty</th>
                     <th className="py-2.5 px-3 w-28 text-right">Unit Price ({currencySymbol})</th>
                     <th className="py-2.5 px-3 w-24 text-right">Discount ({currencySymbol})</th>
                     <th className="py-2.5 px-3 w-20 text-right">Tax (%)</th>
+                    <th className="py-2.5 px-3 w-28 text-right">Line Total</th>
                     <th className="py-2.5 px-3 w-10"></th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800 bg-slate-900/40">
-                  {draftLines.map((line, idx) => (
-                    <tr key={idx}>
-                      <td className="py-2 px-3 text-slate-400 font-mono text-center">{idx + 1}</td>
-                      <td className="py-2 px-3">
-                        <input
-                          type="text"
-                          required
-                          placeholder="Service or product description"
-                          value={line.itemDescription}
-                          onChange={(e) => handleLineChange(idx, 'itemDescription', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                        />
-                      </td>
-                      <td className="py-2 px-3">
-                        <input
-                          type="number"
-                          min="0.0001"
-                          step="any"
-                          required
-                          value={line.quantity}
-                          onChange={(e) => handleLineChange(idx, 'quantity', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                        />
-                      </td>
-                      <td className="py-2 px-3">
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          required
-                          placeholder="0.00"
-                          value={line.unitPrice}
-                          onChange={(e) => handleLineChange(idx, 'unitPrice', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                        />
-                      </td>
-                      <td className="py-2 px-3">
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          value={line.discountAmount}
-                          onChange={(e) => handleLineChange(idx, 'discountAmount', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                        />
-                      </td>
-                      <td className="py-2 px-3">
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          value={line.taxRate}
-                          onChange={(e) => handleLineChange(idx, 'taxRate', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
-                        />
-                      </td>
-                      <td className="py-2 px-3 text-center">
-                        {draftLines.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveLine(idx)}
-                            className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {draftLines.map((line, idx) => {
+                    const qtyNum = parseFloat(line.quantity) || 0;
+                    const priceNum = parseFloat(line.unitPrice) || 0;
+                    const discNum = parseFloat(line.discountAmount) || 0;
+                    const taxRateNum = parseFloat(line.taxRate) || 0;
+                    const grossSub = qtyNum * priceNum;
+                    const afterDisc = Math.max(0, grossSub - discNum);
+                    const lineTaxAmt = (afterDisc * taxRateNum) / 100;
+                    const lineNetTotal = afterDisc + lineTaxAmt;
+
+                    return (
+                      <tr key={line.clientId}>
+                        <td className="py-2 px-3 text-slate-400 font-mono text-center align-top pt-3">
+                          {idx + 1}
+                        </td>
+                        <td className="py-2 px-3 align-top">
+                          <textarea
+                            rows={2}
+                            required
+                            data-grid-row={idx}
+                            data-grid-col={0}
+                            placeholder="Service or product description"
+                            aria-label={`Line ${idx + 1} description and remarks`}
+                            value={line.itemDescription}
+                            onChange={(e) => handleLineChange(idx, 'itemDescription', e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-500 resize-y min-h-[42px]"
+                          />
+                        </td>
+                        <td className="py-2 px-3 align-top">
+                          <input
+                            type="number"
+                            min="0.0001"
+                            step="any"
+                            required
+                            data-grid-row={idx}
+                            data-grid-col={1}
+                            value={line.quantity}
+                            onChange={(e) => handleLineChange(idx, 'quantity', e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </td>
+                        <td className="py-2 px-3 align-top">
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            required
+                            data-grid-row={idx}
+                            data-grid-col={2}
+                            placeholder="0.00"
+                            value={line.unitPrice}
+                            onChange={(e) => handleLineChange(idx, 'unitPrice', e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </td>
+                        <td className="py-2 px-3 align-top">
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            data-grid-row={idx}
+                            data-grid-col={3}
+                            value={line.discountAmount}
+                            onChange={(e) => handleLineChange(idx, 'discountAmount', e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </td>
+                        <td className="py-2 px-3 align-top">
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            data-grid-row={idx}
+                            data-grid-col={4}
+                            value={line.taxRate}
+                            onChange={(e) => handleLineChange(idx, 'taxRate', e.target.value)}
+                            className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 text-right font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </td>
+                        <td
+                          data-testid={`quotation-line-total-${idx}`}
+                          className="py-2 px-3 text-right font-mono align-top pt-2.5 whitespace-nowrap tabular-nums"
+                        >
+                          <div className="text-xs font-semibold text-emerald-400">
+                            {formatMoney(lineNetTotal, baseCurrency, { decimals: roundingPrecision })}
+                          </div>
+                          {(discNum > 0 || taxRateNum > 0) && (
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              Sub: {formatMoney(afterDisc, baseCurrency, { decimals: roundingPrecision })}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center align-top pt-2.5">
+                          {draftLines.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label={`Remove line ${idx + 1}`}
+                              onClick={() => handleRemoveLine(idx)}
+                              className="text-slate-400 hover:text-red-400 cursor-pointer p-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1253,6 +1333,7 @@ export const QuotationsPage: React.FC<QuotationsPageProps> = ({
         submitLabel={editingQuotation ? 'Update Draft Quotation' : 'Save Draft Quotation'}
         submittingLabel="Saving..."
         isSubmitting={isSubmitting}
+        canSubmit={editingQuotation ? canEditQuotation : canCreateQuotation}
         submitButtonClassName="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-md whitespace-nowrap shrink-0 cursor-pointer"
       />
 

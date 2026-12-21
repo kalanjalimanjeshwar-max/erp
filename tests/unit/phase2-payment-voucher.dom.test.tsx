@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import { PaymentVouchersPage } from '../../src/client/pages/PaymentVouchersPage.tsx';
 import { ChartOfAccountsPage } from '../../src/client/pages/ChartOfAccountsPage.tsx';
 import { Sidebar } from '../../src/client/components/layout/Sidebar.tsx';
@@ -113,6 +113,33 @@ const draftVoucherByMaker: PaymentVoucherItem = {
   createdAt: '2026-12-06T00:00:00Z',
   updatedAt: '2026-12-06T00:00:00Z',
 };
+
+function getComboboxOptionTexts(combo: HTMLElement): string[] {
+  if (combo.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(combo);
+  }
+  const lb = document.getElementById(combo.getAttribute('aria-controls') || '');
+  const texts = lb ? within(lb).queryAllByRole('option').map((o) => o.textContent || '') : [];
+  fireEvent.keyDown(combo, { key: 'Escape' });
+  return texts;
+}
+
+function selectComboboxOption(combo: HTMLElement, textMatch: string | RegExp): void {
+  if (combo.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(combo);
+  }
+  const lb = document.getElementById(combo.getAttribute('aria-controls') || '');
+  if (!lb) throw new Error(`Listbox not open for combobox ${combo.id}`);
+  const opt = within(lb)
+    .getAllByRole('option')
+    .find((o) =>
+      typeof textMatch === 'string'
+        ? (o.textContent || '').includes(textMatch)
+        : textMatch.test(o.textContent || '')
+    );
+  if (!opt) throw new Error(`Combobox option matching ${String(textMatch)} not found`);
+  fireEvent.click(opt);
+}
 
 describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
   beforeEach(() => {
@@ -268,13 +295,12 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
 
     // 1. SALARY_EMPLOYEE on individual Employee Main Ledger (2,000 CR) with 2,500 payment:
     //    Shows continuous settlement preview with projected 500 DR carry-forward (NO pv-excess-panel / EMPLOYEE_ADVANCE prompt)
-    const ledgerSelect = screen.getByLabelText(/2\. Paid To Ledger/i);
+    const ledgerCombo = screen.getByLabelText(/2\. Paid To Ledger/i) as HTMLInputElement;
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Alice Employee Payable');
+      expect(ledgerCombo.disabled).toBe(false);
+      expect(getComboboxOptionTexts(ledgerCombo).some((t) => t.includes('Alice Employee Payable'))).toBe(true);
     });
-    fireEvent.change(ledgerSelect, {
-      target: { value: '44444444-4444-4444-8444-444444444410' },
-    });
+    selectComboboxOption(ledgerCombo, 'Alice Employee Payable');
 
     expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('2,000');
     expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('CR');
@@ -293,11 +319,10 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     const categorySelect = screen.getByLabelText(/1\. Payment Category/i);
     fireEvent.change(categorySelect, { target: { value: 'SUPPLIER_VENDOR' } });
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Acme Vendor Payable');
+      expect(ledgerCombo.disabled).toBe(false);
+      expect(getComboboxOptionTexts(ledgerCombo).some((t) => t.includes('Acme Vendor Payable'))).toBe(true);
     });
-    fireEvent.change(ledgerSelect, {
-      target: { value: '44444444-4444-4444-8444-444444444413' },
-    });
+    selectComboboxOption(ledgerCombo, 'Acme Vendor Payable');
     await waitFor(() => {
       expect(screen.getByTestId('pv-excess-panel')).toBeTruthy();
       expect(screen.getByLabelText(/Advance \/ On Account Asset Ledger/i)).toBeTruthy();
@@ -307,39 +332,56 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     fireEvent.change(categorySelect, { target: { value: 'EXPENSE_PAYMENT' } });
 
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Office Utilities');
+      expect(ledgerCombo.disabled).toBe(false);
+      expect(getComboboxOptionTexts(ledgerCombo).some((t) => t.includes('Office Utilities'))).toBe(true);
     });
-    fireEvent.change(ledgerSelect, {
-      target: { value: '44444444-4444-4444-8444-444444444417' },
-    });
+    selectComboboxOption(ledgerCombo, 'Office Utilities');
     expect(screen.getByTestId('pv-outstanding-panel').textContent).toContain('Not Applicable');
 
     // 4. Select unmapped bank account -> blocks submit button
-    const bankSelect = screen.getByLabelText(/3\. Payment From Bank \/ Cash Account/i);
-    fireEvent.change(bankSelect, { target: { value: sampleBanks[1].id } });
+    const bankCombo = screen.getByLabelText(/3\. Payment From Bank \/ Cash Account/i) as HTMLInputElement;
+    selectComboboxOption(bankCombo, 'Unmapped Legacy Bank');
 
     expect(screen.getByText(/not mapped to an active General Ledger account/i)).toBeTruthy();
     const submitBtn = screen.getByRole('button', { name: /Create Draft Voucher/i }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
   });
 
-  it('MEDIUM-4: skips live API calls in Preview Mode and dynamically aligns Sidebar visibility with PAYMENT_VOUCHER:VIEW', async () => {
+  it('MEDIUM-4: skips live API calls in Preview Mode while supporting in-memory preview parity with RBAC enforcement, and aligns Sidebar visibility with PAYMENT_VOUCHER:VIEW', async () => {
     const getVouchersSpy = vi.spyOn(api, 'getPaymentVouchers');
     const getBanksSpy = vi.spyOn(api, 'getCompanyBankAccounts');
 
-    const previewUser: AuthUser = {
+    const previewCreatorUser: AuthUser = {
       ...makerUser,
       isPreview: true,
     };
 
-    render(<PaymentVouchersPage currentUser={previewUser} />);
+    const { rerender: rerenderPreview } = render(
+      <PaymentVouchersPage currentUser={previewCreatorUser} />
+    );
 
     await waitFor(() => {
       expect(screen.getByText(/Preview Mode is active/i)).toBeTruthy();
+      expect(screen.getByText('PV-2026-00001')).toBeTruthy();
     });
     expect(getVouchersSpy).not.toHaveBeenCalled();
     expect(getBanksSpy).not.toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: /New Payment Voucher/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /New Payment Voucher/i })).toBeTruthy();
+
+    // Preview Mode MUST NOT bypass explicit RBAC restrictions
+    const previewReadOnlyUser: AuthUser = {
+      ...makerUser,
+      isPreview: true,
+      effectivePermissions: {
+        PAYMENT_VOUCHER: { VIEW: true, CREATE: false, EDIT: false, APPROVE: false },
+      },
+    };
+    rerenderPreview(<PaymentVouchersPage currentUser={previewReadOnlyUser} />);
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /New Payment Voucher/i })).toBeNull();
+    });
+    expect(getVouchersSpy).not.toHaveBeenCalled();
+    expect(getBanksSpy).not.toHaveBeenCalled();
 
     cleanup();
 
@@ -524,13 +566,12 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
 
     // Create Draft Voucher sends generated idempotencyKey
     fireEvent.click(screen.getByRole('button', { name: /New Payment Voucher/i }));
-    const ledgerSelect = await screen.findByLabelText(/2\. Paid To Ledger/i);
+    const ledgerCombo = (await screen.findByLabelText(/2\. Paid To Ledger/i)) as HTMLInputElement;
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Alice Employee Payable');
+      expect(ledgerCombo.disabled).toBe(false);
+      expect(getComboboxOptionTexts(ledgerCombo).some((t) => t.includes('Alice Employee Payable'))).toBe(true);
     });
-    fireEvent.change(ledgerSelect, {
-      target: { value: '44444444-4444-4444-8444-444444444410' },
-    });
+    selectComboboxOption(ledgerCombo, 'Alice Employee Payable');
     fireEvent.change(screen.getByLabelText(/Payment Amount/i), { target: { value: '500' } });
     fireEvent.change(screen.getByLabelText(/Narration/i), {
       target: { value: 'Idempotent UI submission test' },
@@ -604,13 +645,12 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Close/i }));
     fireEvent.click(screen.getByRole('button', { name: /New Payment Voucher/i }));
 
-    const ledgerSelect = await screen.findByLabelText(/2\. Paid To Ledger/i);
+    const ledgerCombo = (await screen.findByLabelText(/2\. Paid To Ledger/i)) as HTMLInputElement;
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Alice Employee Payable');
+      expect(ledgerCombo.disabled).toBe(false);
+      expect(getComboboxOptionTexts(ledgerCombo).some((t) => t.includes('Alice Employee Payable'))).toBe(true);
     });
-    fireEvent.change(ledgerSelect, {
-      target: { value: '44444444-4444-4444-8444-444444444410' },
-    });
+    selectComboboxOption(ledgerCombo, 'Alice Employee Payable');
 
     const reservedNotice = await screen.findByTestId('pv-reserved-claim-notice');
     expect(reservedNotice.textContent).toContain('Reserved for Open Expense Claims');
@@ -655,18 +695,22 @@ describe('Phase 2 Payment Voucher UI & Sidebar Placement (DOM)', () => {
 
     fireEvent.click(screen.getByTitle('Edit draft voucher'));
 
-    const ledgerSelect = await screen.findByLabelText(/2\. Paid To Ledger/i);
+    const ledgerCombo = (await screen.findByLabelText(/2\. Paid To Ledger/i)) as HTMLInputElement;
+    let ledgerOptionTexts: string[] = [];
     await waitFor(() => {
-      expect(ledgerSelect.textContent).toContain('Alice Employee Payable');
+      expect(ledgerCombo.disabled).toBe(false);
+      ledgerOptionTexts = getComboboxOptionTexts(ledgerCombo);
+      expect(ledgerOptionTexts.some((t) => t.includes('Alice Employee Payable'))).toBe(true);
     });
     // Formatted currency instead of raw '4000.0000'
-    expect(ledgerSelect.textContent).toContain('$4,000.00');
-    expect(ledgerSelect.textContent).not.toContain('4000.0000');
+    const joinedLedgerOptions = ledgerOptionTexts.join(' ');
+    expect(joinedLedgerOptions).toContain('$4,000.00');
+    expect(joinedLedgerOptions).not.toContain('4000.0000');
 
-    // Bank select preserves the saved inactive bankAccountId rather than silently replacing it
-    const bankSelect = screen.getByLabelText(/3\. Payment From Bank/i) as HTMLSelectElement;
-    expect(bankSelect.value).toBe(INACTIVE_BANK_ID);
-    expect(bankSelect.textContent).toContain('Closed Legacy Bank (INACTIVE');
+    // Bank combobox preserves the saved inactive bankAccountId rather than silently replacing it
+    const bankCombo = screen.getByLabelText(/3\. Payment From Bank/i) as HTMLInputElement;
+    expect(bankCombo.getAttribute('data-selected-value')).toBe(INACTIVE_BANK_ID);
+    expect(bankCombo.value).toContain('Closed Legacy Bank (INACTIVE');
 
     // Clear inline warning banner rendered and submit disabled until user picks an active bank
     const warning = screen.getByTestId('pv-inactive-bank-warning');

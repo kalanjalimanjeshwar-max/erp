@@ -8,6 +8,9 @@ import {
   JournalEntryItem,
   ContraEntryItem,
   CreateContraEntryRequest,
+  UpdateContraEntryRequest,
+  UpdateJournalEntryRequest,
+  DeleteVoucherDraftResult,
   InvoiceItem,
   CustomerItem,
   PayrollPeriodItem,
@@ -25,7 +28,10 @@ import {
   CashBankBookEligibleLedger,
   CashBankBookReport,
   CustomerReceiptItem,
+  CustomerReceiptLineItem,
   CreateCustomerReceiptRequest,
+  ReceiptCreditEligibleLedgerItem,
+  ReceiptLineType,
   ReceiptStatus,
   QuotationItem,
   CreateQuotationRequest,
@@ -47,6 +53,14 @@ import {
   CompanyBankAccountItem,
   CreateCompanyBankAccountRequest,
   UpdateCompanyBankAccountRequest,
+  PaymentVoucherCategory,
+  PaymentVoucherEligibleLedgerItem,
+  PaymentVoucherEligibleLedgersResponse,
+  PaymentVoucherItem,
+  PaymentVoucherLineItem,
+  PaymentVoucherStatus,
+  CreatePaymentVoucherRequest,
+  UpdatePaymentVoucherRequest,
 } from '../../shared/types.ts';
 import { getDefaultAccountNature } from '../../shared/account-nature.ts';
 import {
@@ -1274,6 +1288,39 @@ class PreviewUserStore {
   private quotations: QuotationItem[] = [...PREVIEW_QUOTATIONS];
   private accountGroups: AccountGroupItem[] = [...PREVIEW_ACCOUNT_GROUPS];
   private accountLedgers: AccountLedgerItem[] = [...PREVIEW_ACCOUNT_LEDGERS];
+  private paymentVouchers: PaymentVoucherItem[] = [
+    {
+      id: 'preview-pv-1',
+      companyId: 'preview-company-id',
+      voucherNumber: 'PV-2026-00001',
+      voucherDate: '2026-02-10',
+      category: 'SUPPLIER_VENDOR',
+      paidToLedgerId: 'preview-ldr-2010',
+      paidToLedgerCode: '2010',
+      paidToLedgerName: 'Accounts Payable (Trade Creditors)',
+      bankAccountId: 'preview-bank-1',
+      bankAccountName: 'Primary Operating Bank',
+      bankAccountMaskedNumber: '•••• •••• 4821',
+      paymentFromLedgerId: 'preview-ldr-1020',
+      paymentFromLedgerCode: '1020',
+      paymentFromLedgerName: 'Operating Bank Account (JPMorgan)',
+      currency: 'USD',
+      amount: '1500.0000',
+      supportsOutstandingBalance: true,
+      outstandingBalanceSnapshot: '26400.0000',
+      currentOutstandingBalance: '26400.0000',
+      settlementAmount: '1500.0000',
+      excessAdvanceAmount: '0.0000',
+      paymentMethod: 'BANK_TRANSFER',
+      referenceNumber: 'PREVIEW-UTR-001',
+      narration: 'Preview supplier payable settlement (draft created by demo maker for four-eyes verification)',
+      status: 'DRAFT',
+      createdByUserId: 'preview-demo-maker',
+      createdByUserName: 'Preview Maker Clerk',
+      createdAt: '2026-02-10T09:00:00.000Z',
+      updatedAt: '2026-02-10T09:00:00.000Z',
+    },
+  ];
 
   getContraEntries(filters?: {
     status?: string;
@@ -1301,15 +1348,103 @@ class PreviewUserStore {
     return this.contraEntries.find((c) => c.id === id);
   }
 
+  private buildPreviewContraLines(
+    input: Pick<
+      CreateContraEntryRequest,
+      | 'sourceLedgerId'
+      | 'destinationLedgerId'
+      | 'amount'
+      | 'sourceDescription'
+      | 'destinationDescription'
+      | 'lines'
+      | 'contraType'
+    >
+  ) {
+    const allLedgers = [...this.accountLedgers, ...PREVIEW_ACCOUNT_LEDGERS];
+    const findLedger = (id: string) => allLedgers.find((l) => l.id === id);
+
+    const hasLines = Array.isArray(input.lines) && input.lines.length > 0;
+    const rawLines = hasLines
+      ? input.lines!
+      : [
+          {
+            ledgerId: input.destinationLedgerId || '',
+            debit: input.amount || '0',
+            credit: '0',
+            description: input.destinationDescription ?? null,
+          },
+          {
+            ledgerId: input.sourceLedgerId || '',
+            debit: '0',
+            credit: input.amount || '0',
+            description: input.sourceDescription ?? null,
+          },
+        ];
+
+    let totalDebit = new Decimal(0);
+    let totalCredit = new Decimal(0);
+    const lines = rawLines.map((l, idx) => {
+      const d = new Decimal(l.debit || '0');
+      const c = new Decimal(l.credit || '0');
+      totalDebit = totalDebit.plus(d);
+      totalCredit = totalCredit.plus(c);
+      const ledger = findLedger(l.ledgerId);
+      const trimmedDesc =
+        typeof l.description === 'string' && l.description.trim().length > 0
+          ? l.description.trim()
+          : null;
+      return {
+        id: `line-${Date.now()}-${idx + 1}`,
+        ledgerId: l.ledgerId,
+        ledgerName: ledger?.name || 'Cash/Bank Account',
+        ledgerCode: ledger?.code || null,
+        lineNumber: idx + 1,
+        debit: d.toFixed(4),
+        credit: c.toFixed(4),
+        description: trimmedDesc,
+      };
+    });
+
+    if (!totalDebit.gt(0) || !totalDebit.equals(totalCredit)) {
+      throw new Error('Contra voucher is out of balance: Total Debit must equal Total Credit.');
+    }
+
+    const debitLines = lines.filter((l) => new Decimal(l.debit).gt(0));
+    const creditLines = lines.filter((l) => new Decimal(l.credit).gt(0));
+    const firstDebit = debitLines[0];
+    const firstCredit = creditLines[0];
+
+    const classifyPreview = (name: string) =>
+      /\b(cash|petty|vault|till|drawer)\b/i.test(name) ? 'CASH' : 'BANK';
+    const srcSet = new Set(creditLines.map((l) => classifyPreview(l.ledgerName)));
+    const dstSet = new Set(debitLines.map((l) => classifyPreview(l.ledgerName)));
+    let contraType: ContraEntryItem['contraType'] = input.contraType || 'INTERNAL_TRANSFER';
+    if (!input.contraType && srcSet.size === 1 && dstSet.size === 1) {
+      const [s] = Array.from(srcSet);
+      const [d] = Array.from(dstSet);
+      if (s === 'CASH' && d === 'BANK') contraType = 'CASH_TO_BANK';
+      else if (s === 'BANK' && d === 'CASH') contraType = 'BANK_TO_CASH';
+      else if (s === 'BANK' && d === 'BANK') contraType = 'BANK_TO_BANK';
+      else if (s === 'CASH' && d === 'CASH') contraType = 'CASH_TO_CASH';
+    }
+
+    return {
+      lines,
+      totalStr: totalDebit.toFixed(4),
+      firstDebit,
+      firstCredit,
+      sourceLineCount: creditLines.length,
+      destinationLineCount: debitLines.length,
+      contraType,
+    };
+  }
+
   createContraEntry(input: CreateContraEntryRequest, user?: AuthUser | null): ContraEntryItem {
     const seq = (this.contraEntries.length + 1).toString().padStart(4, '0');
     const year = new Date(input.entryDate).getFullYear() || 2026;
     const voucherNumber = `CV-${year}-${seq}`;
 
-    const sourceLedger = PREVIEW_ACCOUNT_LEDGERS.find((l) => l.id === input.sourceLedgerId);
-    const destLedger = PREVIEW_ACCOUNT_LEDGERS.find((l) => l.id === input.destinationLedgerId);
-
-    const amountNum = parseFloat(input.amount || '0').toFixed(4);
+    const built = this.buildPreviewContraLines(input);
     const now = new Date().toISOString();
     const shouldAutoPost = Boolean(input.autoPost);
 
@@ -1320,18 +1455,22 @@ class PreviewUserStore {
       idempotencyKey: input.idempotencyKey || null,
       entryDate: input.entryDate,
       fiscalPeriodId: input.fiscalPeriodId || null,
-      contraType: input.contraType || 'INTERNAL_TRANSFER',
-      sourceLedgerId: input.sourceLedgerId,
-      sourceLedgerName: sourceLedger?.name || 'Cash/Bank Source',
-      sourceLedgerCode: sourceLedger?.code || null,
-      destinationLedgerId: input.destinationLedgerId,
-      destinationLedgerName: destLedger?.name || 'Cash/Bank Destination',
-      destinationLedgerCode: destLedger?.code || null,
-      amount: amountNum,
-      reference: input.reference || null,
+      contraType: built.contraType,
+      sourceLedgerId: built.firstCredit?.ledgerId || '',
+      sourceLedgerName: built.firstCredit?.ledgerName || 'Cash/Bank Source',
+      sourceLedgerCode: built.firstCredit?.ledgerCode || null,
+      destinationLedgerId: built.firstDebit?.ledgerId || '',
+      destinationLedgerName: built.firstDebit?.ledgerName || 'Cash/Bank Destination',
+      destinationLedgerCode: built.firstDebit?.ledgerCode || null,
+      sourceLineCount: built.sourceLineCount,
+      destinationLineCount: built.destinationLineCount,
+      amount: built.totalStr,
+      totalDebit: built.totalStr,
+      totalCredit: built.totalStr,
+      reference: input.reference?.trim() || null,
       narration:
-        input.narration ||
-        `Internal transfer from ${sourceLedger?.name || 'source'} to ${destLedger?.name || 'destination'}`,
+        input.narration?.trim() ||
+        `Internal Contra Transfer (${built.contraType.replace(/_/g, ' ')}): ${built.firstCredit?.ledgerName || 'source'} to ${built.firstDebit?.ledgerName || 'destination'}`,
       status: shouldAutoPost ? 'POSTED' : 'DRAFT',
       postedAt: shouldAutoPost ? now : null,
       postedByUserName: shouldAutoPost ? (user?.fullName || 'Preview Admin') : null,
@@ -1340,32 +1479,64 @@ class PreviewUserStore {
       reversalOfId: null,
       createdByUserName: user?.fullName || 'Preview Admin',
       createdAt: now,
-      lines: [
-        {
-          id: `line-${Date.now()}-1`,
-          ledgerId: input.destinationLedgerId,
-          ledgerName: destLedger?.name || 'Destination',
-          ledgerCode: destLedger?.code || null,
-          lineNumber: 1,
-          debit: amountNum,
-          credit: '0.0000',
-          description: `Contra Transfer To: ${destLedger?.name || 'Destination'}`,
-        },
-        {
-          id: `line-${Date.now()}-2`,
-          ledgerId: input.sourceLedgerId,
-          ledgerName: sourceLedger?.name || 'Source',
-          ledgerCode: sourceLedger?.code || null,
-          lineNumber: 2,
-          debit: '0.0000',
-          credit: amountNum,
-          description: `Contra Transfer From: ${sourceLedger?.name || 'Source'}`,
-        },
-      ],
+      lines: built.lines,
     };
 
     this.contraEntries = [newEntry, ...this.contraEntries];
     return newEntry;
+  }
+
+  updateContraDraft(id: string, input: UpdateContraEntryRequest): ContraEntryItem {
+    const idx = this.contraEntries.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      throw new Error('Contra voucher not found.');
+    }
+    const existing = this.contraEntries[idx];
+    if (existing.status !== 'DRAFT') {
+      throw new Error(`Only DRAFT contra vouchers can be edited. Current status: ${existing.status}.`);
+    }
+    const built = this.buildPreviewContraLines(input);
+    const updated: ContraEntryItem = {
+      ...existing,
+      entryDate: input.entryDate,
+      fiscalPeriodId: input.fiscalPeriodId ?? existing.fiscalPeriodId ?? null,
+      contraType: built.contraType,
+      sourceLedgerId: built.firstCredit?.ledgerId || '',
+      sourceLedgerName: built.firstCredit?.ledgerName || 'Cash/Bank Source',
+      sourceLedgerCode: built.firstCredit?.ledgerCode || null,
+      destinationLedgerId: built.firstDebit?.ledgerId || '',
+      destinationLedgerName: built.firstDebit?.ledgerName || 'Cash/Bank Destination',
+      destinationLedgerCode: built.firstDebit?.ledgerCode || null,
+      sourceLineCount: built.sourceLineCount,
+      destinationLineCount: built.destinationLineCount,
+      amount: built.totalStr,
+      totalDebit: built.totalStr,
+      totalCredit: built.totalStr,
+      reference: input.reference?.trim() || null,
+      narration:
+        input.narration?.trim() ||
+        `Internal Contra Transfer (${built.contraType.replace(/_/g, ' ')}): ${built.firstCredit?.ledgerName || 'source'} to ${built.firstDebit?.ledgerName || 'destination'}`,
+      lines: built.lines,
+    };
+    this.contraEntries[idx] = updated;
+    return updated;
+  }
+
+  deleteContraDraft(id: string): DeleteVoucherDraftResult {
+    const idx = this.contraEntries.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      throw new Error('Contra voucher not found.');
+    }
+    const existing = this.contraEntries[idx];
+    if (existing.status !== 'DRAFT') {
+      throw new Error(`Only DRAFT contra vouchers can be deleted. Current status: ${existing.status}.`);
+    }
+    this.contraEntries = this.contraEntries.filter((c) => c.id !== id);
+    return {
+      deleted: true,
+      id: existing.id,
+      voucherNumber: existing.voucherNumber,
+    };
   }
 
   postContraEntry(id: string, user?: AuthUser | null): ContraEntryItem | null {
@@ -1395,6 +1566,19 @@ class PreviewUserStore {
     const seq = (this.contraEntries.length + 1).toString().padStart(4, '0');
     const reversalVoucherNumber = `CV-${year}-${seq}`;
 
+    const invertedLines = original.lines.map((line, i) => ({
+      id: `rev-line-${Date.now()}-${i + 1}`,
+      ledgerId: line.ledgerId,
+      ledgerName: line.ledgerName,
+      ledgerCode: line.ledgerCode ?? null,
+      lineNumber: i + 1,
+      debit: line.credit,
+      credit: line.debit,
+      description: line.description
+        ? `Reversal of ${original.voucherNumber} line ${line.lineNumber}: ${line.description}`
+        : `Reversal of ${original.voucherNumber} line ${line.lineNumber}`,
+    }));
+
     const reversal: ContraEntryItem = {
       id: `preview-contra-${Date.now()}`,
       companyId: 'preview-company-id',
@@ -1409,7 +1593,11 @@ class PreviewUserStore {
       destinationLedgerId: original.sourceLedgerId,
       destinationLedgerName: original.sourceLedgerName,
       destinationLedgerCode: original.sourceLedgerCode,
+      sourceLineCount: original.destinationLineCount ?? 1,
+      destinationLineCount: original.sourceLineCount ?? 1,
       amount: original.amount,
+      totalDebit: original.amount,
+      totalCredit: original.amount,
       reference: `REV-${original.voucherNumber}`,
       narration: `Reversal of Contra Voucher ${original.voucherNumber}. Reason: ${reason}`,
       status: 'POSTED',
@@ -1420,28 +1608,7 @@ class PreviewUserStore {
       reversalOfId: original.id,
       createdByUserName: user?.fullName || 'Preview Admin',
       createdAt: now,
-      lines: [
-        {
-          id: `rev-line-1`,
-          ledgerId: original.sourceLedgerId,
-          ledgerName: original.sourceLedgerName,
-          ledgerCode: original.sourceLedgerCode,
-          lineNumber: 1,
-          debit: original.amount,
-          credit: '0.0000',
-          description: `Reversal Debit: ${original.sourceLedgerName}`,
-        },
-        {
-          id: `rev-line-2`,
-          ledgerId: original.destinationLedgerId,
-          ledgerName: original.destinationLedgerName,
-          ledgerCode: original.destinationLedgerCode,
-          lineNumber: 2,
-          debit: '0.0000',
-          credit: original.amount,
-          description: `Reversal Credit: ${original.destinationLedgerName}`,
-        },
-      ],
+      lines: invertedLines,
     };
 
     const updatedOriginal = {
@@ -1707,6 +1874,91 @@ class PreviewUserStore {
 
     this.journals = [newJournal, ...this.journals];
     return newJournal;
+  }
+
+  getJournalById(id: string): JournalEntryItem | undefined {
+    return this.journals.find((j) => j.id === id);
+  }
+
+  updateJournalDraft(id: string, input: UpdateJournalEntryRequest): JournalEntryItem {
+    const idx = this.journals.findIndex((j) => j.id === id);
+    if (idx === -1) {
+      throw new Error(`Journal voucher with id "${id}" not found.`);
+    }
+    const existing = this.journals[idx];
+    if (existing.voucherNumber.startsWith('CV-')) {
+      throw new Error('Contra vouchers must be edited through the Contra Entries workflow.');
+    }
+    if (existing.status !== 'DRAFT') {
+      throw new Error(`Only DRAFT journal vouchers can be edited. Current status: ${existing.status}.`);
+    }
+    if (existing.sourceModule && existing.sourceModule !== 'MANUAL') {
+      throw new Error('Subledger-linked journals cannot be edited directly.');
+    }
+
+    let totDebit = new Decimal(0);
+    let totCredit = new Decimal(0);
+    const lines = input.lines.map((l, i) => {
+      const d = new Decimal(l.debit || '0');
+      const c = new Decimal(l.credit || '0');
+      totDebit = totDebit.plus(d);
+      totCredit = totCredit.plus(c);
+      const targetLedger = this.accountLedgers.find((al) => al.id === l.ledgerId);
+      const trimmedDesc =
+        typeof l.description === 'string' && l.description.trim().length > 0
+          ? l.description.trim()
+          : null;
+      return {
+        id: `line-${Date.now()}-${i + 1}`,
+        ledgerId: l.ledgerId,
+        ledgerCode: targetLedger?.code || null,
+        ledgerName: targetLedger?.name || 'Ledger',
+        lineNumber: i + 1,
+        debit: d.toFixed(4),
+        credit: c.toFixed(4),
+        description: trimmedDesc,
+      };
+    });
+
+    if (!totDebit.gt(0) || !totDebit.equals(totCredit)) {
+      throw new Error('Journal entry is out of balance.');
+    }
+
+    const updated: JournalEntryItem = {
+      ...existing,
+      entryDate: input.entryDate,
+      fiscalPeriodId: input.fiscalPeriodId ?? existing.fiscalPeriodId ?? null,
+      narration: input.narration.trim(),
+      reference: input.reference ? input.reference.trim() : null,
+      totalDebit: totDebit.toFixed(4),
+      totalCredit: totCredit.toFixed(4),
+      lines,
+    };
+    this.journals[idx] = updated;
+    return updated;
+  }
+
+  deleteJournalDraft(id: string): DeleteVoucherDraftResult {
+    const idx = this.journals.findIndex((j) => j.id === id);
+    if (idx === -1) {
+      throw new Error(`Journal voucher with id "${id}" not found.`);
+    }
+    const existing = this.journals[idx];
+    if (existing.voucherNumber.startsWith('CV-')) {
+      throw new Error('Contra vouchers must be deleted through the Contra Entries workflow.');
+    }
+    if (existing.status !== 'DRAFT') {
+      throw new Error(`Only DRAFT journal vouchers can be deleted. Current status: ${existing.status}.`);
+    }
+    if (existing.sourceModule && existing.sourceModule !== 'MANUAL') {
+      throw new Error('Subledger-linked journals cannot be deleted directly.');
+    }
+    this.journals = this.journals.filter((j) => j.id !== id);
+    return {
+      deleted: true,
+      id: existing.id,
+      voucherNumber: existing.voucherNumber,
+    };
   }
 
   postJournal(id: string, user?: AuthUser | null): JournalEntryItem {
@@ -2768,6 +3020,39 @@ class PreviewUserStore {
     return result;
   }
 
+  getReceiptCreditLedgers(): ReceiptCreditEligibleLedgerItem[] {
+    const bankLedgerIds = new Set(
+      this.companyBankAccounts.map((b) => b.ledgerId).filter((id): id is string => Boolean(id))
+    );
+    const activeLedgers = this.accountLedgers.filter(
+      (l) =>
+        l.isActive &&
+        !bankLedgerIds.has(l.id) &&
+        !(l.rootType === 'ASSET' && /\b(cash|bank|vault|till)\b/i.test(l.name)) &&
+        !(l.rootType === 'EXPENSE' && /\b(salary|salaries|payroll|wages)\b/i.test(l.name))
+    );
+
+    return activeLedgers.map((l) => {
+      const allowedLineTypes: ReceiptLineType[] = [];
+      if (l.rootType === 'ASSET' && /\b(receivable|debtor|customer|ar)\b/i.test(l.name)) {
+        allowedLineTypes.push('CUSTOMER_RECEIVABLE');
+      } else if (l.rootType === 'INCOME') {
+        allowedLineTypes.push('DIRECT_REVENUE');
+      } else {
+        allowedLineTypes.push('OTHER_LEDGER');
+      }
+      return {
+        id: l.id,
+        code: l.code ?? null,
+        name: l.name,
+        groupId: l.groupId,
+        groupName: l.groupName || l.rootType,
+        rootType: l.rootType,
+        allowedLineTypes,
+      };
+    });
+  }
+
   createReceipt(
     input: CreateCustomerReceiptRequest,
     user?: AuthUser | null
@@ -2775,10 +3060,11 @@ class PreviewUserStore {
     const seq = (this.receipts.length + 1).toString().padStart(4, '0');
     const receiptNumber = `CR-${new Date().getFullYear()}-${seq}`;
     const now = new Date().toISOString();
+    const receiptId = `preview-rct-${Date.now()}`;
 
     const customer = this.customers.find((c) => c.id === input.customerId);
     const recLedger = this.accountLedgers.find((l) => l.id === input.receivingLedgerId);
-    const arLedger =
+    const defaultArLedger =
       (input.receivableLedgerId
         ? this.accountLedgers.find((l) => l.id === input.receivableLedgerId)
         : customer?.receivableLedgerId
@@ -2789,23 +3075,112 @@ class PreviewUserStore {
       this.accountLedgers[0] ||
       PREVIEW_ACCOUNT_LEDGERS[4];
 
-    const amountNum = parseFloat(String(input.amount) || '0');
-    let totalAlloc = 0;
+    const hasExplicitLines = Array.isArray(input.lines) && input.lines.length > 0;
+    const mappedLines: CustomerReceiptLineItem[] = [];
+    let totalAmount = new Decimal(0);
+    let receivableAmount = new Decimal(0);
+    let firstArLedger: AccountLedgerItem | null = null;
+
+    if (hasExplicitLines) {
+      input.lines!.forEach((rawLine, idx) => {
+        const lineAmt = new Decimal(String(rawLine.amount || '0')).toDecimalPlaces(4);
+        if (lineAmt.lte(0)) {
+          throw new Error(`Line ${idx + 1}: Receipt line amount must be greater than zero.`);
+        }
+        if (rawLine.ledgerId === input.receivingLedgerId) {
+          throw new Error(`Line ${idx + 1}: Credit ledger cannot match Receiving Cash/Bank ledger.`);
+        }
+        const targetLedger = this.accountLedgers.find((l) => l.id === rawLine.ledgerId && l.isActive);
+        if (!targetLedger) {
+          throw new Error(`Line ${idx + 1}: Selected credit ledger is invalid or inactive.`);
+        }
+        if (
+          targetLedger.rootType === 'EXPENSE' &&
+          /\b(salary|salaries|payroll|wages)\b/i.test(targetLedger.name)
+        ) {
+          throw new Error(`Line ${idx + 1}: Payroll Salary Expense ledger cannot be credited in a Receipt.`);
+        }
+        const lineType: ReceiptLineType = rawLine.lineType || 'DIRECT_REVENUE';
+        if (lineType === 'DIRECT_REVENUE' && targetLedger.rootType !== 'INCOME') {
+          throw new Error(`Line ${idx + 1}: Direct Revenue line requires an active INCOME ledger.`);
+        }
+        if (lineType === 'CUSTOMER_RECEIVABLE') {
+          receivableAmount = receivableAmount.plus(lineAmt).toDecimalPlaces(4);
+          if (!firstArLedger) firstArLedger = targetLedger;
+        }
+        totalAmount = totalAmount.plus(lineAmt).toDecimalPlaces(4);
+        mappedLines.push({
+          id: `preview-rline-${Date.now()}-${idx + 1}`,
+          receiptId,
+          lineNumber: idx + 1,
+          lineType,
+          ledgerId: targetLedger.id,
+          ledgerCode: targetLedger.code ?? null,
+          ledgerName: targetLedger.name,
+          ledgerRootType: targetLedger.rootType,
+          amount: lineAmt.toFixed(4),
+          description: rawLine.description?.trim() || null,
+          referenceNumber: rawLine.referenceNumber?.trim() || null,
+        });
+      });
+
+      if (input.amount !== undefined && input.amount !== null && String(input.amount).trim() !== '') {
+        const declared = new Decimal(String(input.amount)).toDecimalPlaces(4);
+        if (!declared.equals(totalAmount)) {
+          throw new Error(
+            `Header amount (${declared.toFixed(4)}) does not match sum of receipt lines (${totalAmount.toFixed(4)}).`
+          );
+        }
+      }
+    } else {
+      const legacyAmt = new Decimal(String(input.amount || '0')).toDecimalPlaces(4);
+      if (legacyAmt.lte(0)) {
+        throw new Error('Receipt amount must be greater than zero.');
+      }
+      totalAmount = legacyAmt;
+      receivableAmount = legacyAmt;
+      firstArLedger = defaultArLedger;
+      mappedLines.push({
+        id: `preview-rline-legacy-${receiptId}`,
+        receiptId,
+        lineNumber: 1,
+        lineType: 'CUSTOMER_RECEIVABLE',
+        ledgerId: defaultArLedger.id,
+        ledgerCode: defaultArLedger.code ?? null,
+        ledgerName: defaultArLedger.name,
+        ledgerRootType: defaultArLedger.rootType,
+        amount: legacyAmt.toFixed(4),
+        description: input.notes?.trim() || null,
+        referenceNumber: input.referenceNumber?.trim() || null,
+      });
+    }
+
+    let totalAlloc = new Decimal(0);
+    for (const a of input.allocations || []) {
+      totalAlloc = totalAlloc.plus(new Decimal(String(a.amount || '0')).toDecimalPlaces(4));
+    }
+    if (totalAlloc.gt(receivableAmount)) {
+      throw new Error(
+        `Total invoice allocations (${totalAlloc.toFixed(4)}) cannot exceed Customer Receivable line amount (${receivableAmount.toFixed(4)}).`
+      );
+    }
 
     const allocations = (input.allocations || []).map((a, idx) => {
-      const allocAmt = parseFloat(String(a.amount) || '0');
-      totalAlloc += allocAmt;
+      const allocAmt = new Decimal(String(a.amount || '0')).toDecimalPlaces(4);
       const targetInv = this.invoices.find((i) => i.id === a.invoiceId);
       if (targetInv) {
-        const curPaid = parseFloat(targetInv.amountPaid || '0') + allocAmt;
-        const curBal = Math.max(0, parseFloat(targetInv.balanceDue || '0') - allocAmt);
+        const curPaid = new Decimal(targetInv.amountPaid || '0').plus(allocAmt).toDecimalPlaces(4);
+        const curBal = Decimal.max(
+          new Decimal(0),
+          new Decimal(targetInv.balanceDue || '0').minus(allocAmt).toDecimalPlaces(4)
+        );
         targetInv.amountPaid = curPaid.toFixed(4);
         targetInv.balanceDue = curBal.toFixed(4);
-        targetInv.status = curBal <= 0.0001 ? 'PAID' : 'PARTIALLY_PAID';
+        targetInv.status = curBal.lte(new Decimal('0.0001')) ? 'PAID' : 'PARTIALLY_PAID';
       }
       return {
         id: `alloc-${Date.now()}-${idx + 1}`,
-        receiptId: '',
+        receiptId,
         invoiceId: a.invoiceId,
         invoiceNumber: targetInv?.invoiceNumber || '',
         invoiceTotal: targetInv?.total || '0.0000',
@@ -2813,49 +3188,64 @@ class PreviewUserStore {
       };
     });
 
-    const unallocAmt = Math.max(0, amountNum - totalAlloc);
+    const unallocAmt = Decimal.max(
+      new Decimal(0),
+      receivableAmount.minus(totalAlloc).toDecimalPlaces(4)
+    );
 
-    // Auto-create and post journal voucher for receipt
+    // Auto-create and post balanced multi-line journal voucher for receipt
+    const journalLines = [
+      {
+        ledgerId: recLedger?.id || this.accountLedgers[0].id,
+        debit: totalAmount.toFixed(4),
+        credit: '0.0000',
+        description: `Payment received in ${recLedger?.name || 'Bank/Cash'}`,
+      },
+      ...mappedLines.map((line) => ({
+        ledgerId: line.ledgerId,
+        debit: '0.0000',
+        credit: line.amount,
+        description:
+          line.description ||
+          (line.lineType === 'CUSTOMER_RECEIVABLE'
+            ? `Accounts receivable settlement for ${customer?.name || 'Customer'}`
+            : `Receipt allocation — ${line.ledgerName}`),
+      })),
+    ];
+
     const jVoucher = this.createJournal(
       {
         entryDate: input.receiptDate,
         narration: `Customer payment received from ${customer?.name || 'Customer'}. Ref: ${input.referenceNumber || receiptNumber}`,
         reference: input.referenceNumber || receiptNumber,
-        lines: [
-          {
-            ledgerId: recLedger?.id || this.accountLedgers[0].id,
-            debit: amountNum.toFixed(4),
-            credit: '0.0000',
-            description: `Payment received in ${recLedger?.name || 'Bank/Cash'}`,
-          },
-          {
-            ledgerId: arLedger.id,
-            debit: '0.0000',
-            credit: amountNum.toFixed(4),
-            description: `Accounts receivable settlement for ${customer?.name || 'Customer'}`,
-          },
-        ],
+        lines: journalLines,
         autoPost: true,
       },
       user
     );
 
+    const resolvedArLedger = receivableAmount.gt(0) ? firstArLedger || defaultArLedger : null;
     const newReceipt: CustomerReceiptItem = {
-      id: `preview-rct-${Date.now()}`,
+      id: receiptId,
       companyId: 'preview-company-id',
       receiptNumber,
       receiptDate: input.receiptDate,
       customerId: input.customerId,
       customerName: customer?.name || 'Customer',
-      amount: amountNum.toFixed(4),
+      amount: totalAmount.toFixed(4),
+      receivableAmount: receivableAmount.toFixed(4),
       allocatedTotal: totalAlloc.toFixed(4),
       unallocatedAmount: unallocAmt.toFixed(4),
       paymentMethod: input.paymentMethod,
       referenceNumber: input.referenceNumber || null,
       receivingLedgerId: input.receivingLedgerId,
       receivingLedgerName: recLedger?.name || 'Cash/Bank',
-      receivableLedgerId: arLedger.id,
-      receivableLedgerName: arLedger.name,
+      receivableLedgerId: resolvedArLedger?.id ?? null,
+      receivableLedgerName:
+        resolvedArLedger?.name ||
+        (mappedLines.length > 1
+          ? `${mappedLines[0].ledgerName} (+${mappedLines.length - 1} more)`
+          : mappedLines[0]?.ledgerName || ''),
       journalEntryId: jVoucher.id,
       journalVoucherNumber: jVoucher.voucherNumber,
       status: 'POSTED',
@@ -2865,10 +3255,9 @@ class PreviewUserStore {
       voidReason: null,
       createdByUserName: user?.fullName || 'Preview Admin',
       createdAt: now,
-      allocations: allocations.map((a) => ({
-        ...a,
-        receiptId: `preview-rct-${Date.now()}`,
-      })),
+      allocations,
+      lines: mappedLines,
+      lineCount: mappedLines.length,
     };
 
     this.receipts = [newReceipt, ...this.receipts];
@@ -3665,6 +4054,634 @@ class PreviewUserStore {
     this.quotations = [...PREVIEW_QUOTATIONS];
     this.accountGroups = [...PREVIEW_ACCOUNT_GROUPS];
     this.accountLedgers = [...PREVIEW_ACCOUNT_LEDGERS];
+    this.paymentVouchers = [
+      {
+        id: 'preview-pv-1',
+        companyId: 'preview-company-id',
+        voucherNumber: 'PV-2026-00001',
+        voucherDate: '2026-02-10',
+        category: 'SUPPLIER_VENDOR',
+        paidToLedgerId: 'preview-ldr-2010',
+        paidToLedgerCode: '2010',
+        paidToLedgerName: 'Accounts Payable (Trade Creditors)',
+        bankAccountId: 'preview-bank-1',
+        bankAccountName: 'Primary Operating Bank',
+        bankAccountMaskedNumber: '•••• •••• 4821',
+        paymentFromLedgerId: 'preview-ldr-1020',
+        paymentFromLedgerCode: '1020',
+        paymentFromLedgerName: 'Operating Bank Account (JPMorgan)',
+        currency: 'USD',
+        amount: '1500.0000',
+        supportsOutstandingBalance: true,
+        outstandingBalanceSnapshot: '26400.0000',
+        currentOutstandingBalance: '26400.0000',
+        settlementAmount: '1500.0000',
+        excessAdvanceAmount: '0.0000',
+        paymentMethod: 'BANK_TRANSFER',
+        referenceNumber: 'PREVIEW-UTR-001',
+        narration: 'Preview supplier payable settlement (draft created by demo maker for four-eyes verification)',
+        status: 'DRAFT',
+        createdByUserId: 'preview-demo-maker',
+        createdByUserName: 'Preview Maker Clerk',
+        createdAt: '2026-02-10T09:00:00.000Z',
+        updatedAt: '2026-02-10T09:00:00.000Z',
+      },
+    ];
+  }
+
+  getPaymentVouchers(filters?: {
+    status?: PaymentVoucherStatus;
+    category?: PaymentVoucherCategory;
+    fromDate?: string;
+    toDate?: string;
+    search?: string;
+  }): PaymentVoucherItem[] {
+    let list = [...this.paymentVouchers];
+    if (filters?.status) {
+      list = list.filter((v) => v.status === filters.status);
+    }
+    if (filters?.category) {
+      list = list.filter((v) => v.category === filters.category);
+    }
+    if (filters?.fromDate) {
+      list = list.filter((v) => v.voucherDate >= filters.fromDate!);
+    }
+    if (filters?.toDate) {
+      list = list.filter((v) => v.voucherDate <= filters.toDate!);
+    }
+    if (filters?.search) {
+      const q = filters.search.trim().toLowerCase();
+      list = list.filter(
+        (v) =>
+          v.voucherNumber.toLowerCase().includes(q) ||
+          v.paidToLedgerName.toLowerCase().includes(q) ||
+          v.bankAccountName.toLowerCase().includes(q) ||
+          v.narration.toLowerCase().includes(q) ||
+          (v.referenceNumber && v.referenceNumber.toLowerCase().includes(q))
+      );
+    }
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  getPaymentVoucher(id: string): PaymentVoucherItem {
+    const found = this.paymentVouchers.find((v) => v.id === id);
+    if (!found) {
+      throw new Error('Payment Voucher not found in preview session.');
+    }
+    return { ...found };
+  }
+
+  getPaymentVoucherEligibleLedgers(
+    category: PaymentVoucherCategory
+  ): PaymentVoucherEligibleLedgersResponse {
+    const activeLedgers = this.accountLedgers.filter((l) => l.isActive);
+    const toEligibleItem = (
+      l: AccountLedgerItem,
+      supportsOutstanding: boolean
+    ): PaymentVoucherEligibleLedgerItem => ({
+      id: l.id,
+      code: l.code ?? null,
+      name: l.name,
+      groupId: l.groupId,
+      groupName: l.groupName || 'General',
+      rootType: l.rootType,
+      currency: l.currency || 'USD',
+      paymentClassification: l.paymentClassification ?? null,
+      supportsOutstandingBalance: supportsOutstanding,
+      outstandingBalance: supportsOutstanding ? l.currentBalance || l.openingBalance || '0.0000' : null,
+      outstandingBalanceLabel: supportsOutstanding
+        ? l.currentBalance || l.openingBalance || '0.0000'
+        : 'Not Applicable',
+    });
+
+    let ledgers: PaymentVoucherEligibleLedgerItem[] = [];
+    if (category === 'SALARY_EMPLOYEE') {
+      ledgers = activeLedgers
+        .filter(
+          (l) =>
+            l.rootType === 'LIABILITY' &&
+            /\b(payroll|salary|salaries|employee)\b/i.test(l.name)
+        )
+        .map((l) => toEligibleItem(l, true));
+    } else if (category === 'SUPPLIER_VENDOR') {
+      ledgers = activeLedgers
+        .filter(
+          (l) =>
+            l.rootType === 'LIABILITY' &&
+            /\b(payable|creditor|vendor|supplier)\b/i.test(l.name)
+        )
+        .map((l) => toEligibleItem(l, true));
+    } else if (category === 'EXPENSE_PAYMENT' || category === 'PURCHASE_ITEM') {
+      ledgers = activeLedgers
+        .filter((l) => l.rootType === 'EXPENSE')
+        .map((l) => toEligibleItem(l, false));
+    } else if (category === 'EMPLOYEE_ADVANCE') {
+      ledgers = activeLedgers
+        .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till)\b/i.test(l.name))
+        .map((l) => toEligibleItem(l, false));
+    } else {
+      ledgers = activeLedgers
+        .filter((l) => l.rootType === 'LIABILITY' || l.rootType === 'EXPENSE')
+        .map((l) => toEligibleItem(l, l.rootType === 'LIABILITY'));
+    }
+
+    const advanceLedgers = activeLedgers
+      .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till)\b/i.test(l.name))
+      .map((l) => ({
+        id: l.id,
+        code: l.code ?? null,
+        name: l.name,
+        groupName: l.groupName || 'Assets',
+        paymentClassification: l.paymentClassification ?? null,
+      }));
+
+    return { category, ledgers, advanceLedgers };
+  }
+
+  private buildPreviewPaymentLines(
+    paymentVoucherId: string,
+    category: PaymentVoucherCategory,
+    bankLedgerId: string,
+    rawLines: Array<{
+      ledgerId: string;
+      amount: string | number;
+      description?: string | null;
+      referenceNumber?: string | null;
+      advanceLedgerId?: string | null;
+    }>
+  ): {
+    lines: PaymentVoucherLineItem[];
+    totalAmount: Decimal;
+    totalSettlement: Decimal;
+    totalExcess: Decimal;
+    anySupportsOutstanding: boolean;
+    headerOutstanding: Decimal | null;
+  } {
+    if (!rawLines.length) {
+      throw new Error('At least one payment allocation line is required.');
+    }
+    const eligible = this.getPaymentVoucherEligibleLedgers(category);
+    const remainingByLedger = new Map<string, Decimal>();
+    const lines: PaymentVoucherLineItem[] = [];
+    let totalAmount = new Decimal(0);
+    let totalSettlement = new Decimal(0);
+    let totalExcess = new Decimal(0);
+    let anySupportsOutstanding = false;
+    let firstOutstanding: Decimal | null = null;
+
+    rawLines.forEach((raw, idx) => {
+      const lineNum = idx + 1;
+      const targetLedger = this.accountLedgers.find((l) => l.id === raw.ledgerId && l.isActive);
+      if (!targetLedger) {
+        throw new Error(`Line ${lineNum}: Selected Paid To Ledger is invalid or inactive.`);
+      }
+      if (targetLedger.id === bankLedgerId) {
+        throw new Error(`Line ${lineNum}: Payment From Bank/Cash GL ledger cannot match Paid To Ledger.`);
+      }
+      if (
+        targetLedger.rootType === 'EXPENSE' &&
+        /\b(salary|salaries|payroll|wages)\b/i.test(targetLedger.name)
+      ) {
+        throw new Error(`Line ${lineNum}: Payroll Salary Expense ledger cannot be debited directly in a Payment Voucher.`);
+      }
+      const amt = new Decimal(String(raw.amount || '0')).toDecimalPlaces(4);
+      if (amt.lte(0)) {
+        throw new Error(`Line ${lineNum}: Payment line amount must be greater than zero.`);
+      }
+
+      const eligibleMatch = eligible.ledgers.find((l) => l.id === targetLedger.id);
+      const supportsOutstanding = Boolean(eligibleMatch?.supportsOutstandingBalance);
+      let snapshot: Decimal | null = null;
+      let settlement = amt;
+      let excess = new Decimal(0);
+      let advanceLedger: AccountLedgerItem | null = null;
+
+      if (supportsOutstanding) {
+        anySupportsOutstanding = true;
+        if (category === 'SALARY_EMPLOYEE') {
+          if (raw.advanceLedgerId) {
+            throw new Error(
+              `Line ${lineNum}: Salary / Employee payments post directly to the Employee Main Ledger without an Employee Advance split ledger.`
+            );
+          }
+          const avail = remainingByLedger.has(targetLedger.id)
+            ? remainingByLedger.get(targetLedger.id)!
+            : new Decimal(eligibleMatch?.outstandingBalance || '0').toDecimalPlaces(4);
+          snapshot = avail;
+          if (firstOutstanding === null) firstOutstanding = avail;
+          remainingByLedger.set(targetLedger.id, avail.minus(amt).toDecimalPlaces(4));
+        } else {
+          const avail = remainingByLedger.has(targetLedger.id)
+            ? remainingByLedger.get(targetLedger.id)!
+            : new Decimal(eligibleMatch?.outstandingBalance || '0').toDecimalPlaces(4);
+          snapshot = avail;
+          if (firstOutstanding === null) firstOutstanding = avail;
+          if (amt.gt(avail)) {
+            settlement = avail;
+            excess = amt.minus(avail).toDecimalPlaces(4);
+          }
+          remainingByLedger.set(targetLedger.id, avail.minus(settlement).toDecimalPlaces(4));
+          if (raw.advanceLedgerId) {
+            advanceLedger = this.accountLedgers.find((l) => l.id === raw.advanceLedgerId && l.isActive) || null;
+          }
+          if (excess.gt(0) && !advanceLedger) {
+            throw new Error(
+              `Line ${lineNum}: Payment amount (${amt.toFixed(4)}) exceeds remaining outstanding balance (${avail.toFixed(4)}). Select an Advance / On Account Asset ledger.`
+            );
+          }
+        }
+      }
+
+      totalAmount = totalAmount.plus(amt).toDecimalPlaces(4);
+      totalSettlement = totalSettlement.plus(settlement).toDecimalPlaces(4);
+      totalExcess = totalExcess.plus(excess).toDecimalPlaces(4);
+
+      lines.push({
+        id: `preview-pvline-${Date.now()}-${lineNum}`,
+        paymentVoucherId,
+        lineNumber: lineNum,
+        ledgerId: targetLedger.id,
+        ledgerCode: targetLedger.code ?? null,
+        ledgerName: targetLedger.name,
+        ledgerRootType: targetLedger.rootType,
+        ledgerClassification: targetLedger.paymentClassification ?? null,
+        amount: amt.toFixed(4),
+        description: raw.description?.trim() || null,
+        referenceNumber: raw.referenceNumber?.trim() || null,
+        advanceLedgerId: advanceLedger?.id ?? null,
+        advanceLedgerCode: advanceLedger?.code ?? null,
+        advanceLedgerName: advanceLedger?.name ?? null,
+        outstandingBalanceSnapshot: snapshot !== null ? snapshot.toFixed(4) : null,
+        settlementAmount: settlement.toFixed(4),
+        excessAdvanceAmount: excess.toFixed(4),
+      });
+    });
+
+    return {
+      lines,
+      totalAmount,
+      totalSettlement,
+      totalExcess,
+      anySupportsOutstanding,
+      headerOutstanding: anySupportsOutstanding ? firstOutstanding : null,
+    };
+  }
+
+  createPaymentVoucher(
+    payload: CreatePaymentVoucherRequest,
+    actor: AuthUser
+  ): PaymentVoucherItem {
+    const bank = this.companyBankAccounts.find((b) => b.id === payload.bankAccountId && b.isActive);
+    if (!bank || !bank.ledgerId) {
+      throw new Error('Selected bank account is not active or not mapped to a General Ledger account.');
+    }
+
+    const rawLines =
+      Array.isArray(payload.lines) && payload.lines.length > 0
+        ? payload.lines
+        : payload.paidToLedgerId
+          ? [
+              {
+                ledgerId: payload.paidToLedgerId,
+                amount: payload.amount || '0',
+                description: payload.narration,
+                referenceNumber: payload.referenceNumber ?? null,
+                advanceLedgerId: payload.advanceLedgerId ?? null,
+              },
+            ]
+          : [];
+
+    const seq = this.paymentVouchers.length + 1;
+    const voucherId = `preview-pv-${Date.now()}-${seq}`;
+    const built = this.buildPreviewPaymentLines(voucherId, payload.category, bank.ledgerId, rawLines);
+    const singleLine = built.lines.length === 1 ? built.lines[0] : null;
+    const payeeName = payload.payeeName?.trim() || null;
+
+    const year = (payload.voucherDate || new Date().toISOString().split('T')[0]).slice(0, 4);
+    const now = new Date().toISOString();
+    const created: PaymentVoucherItem = {
+      id: voucherId,
+      companyId: 'preview-company-id',
+      voucherNumber: `PV-${year}-${String(seq).padStart(5, '0')}`,
+      voucherDate: payload.voucherDate,
+      category: payload.category,
+      payeeName,
+      paidToLedgerId: singleLine ? singleLine.ledgerId : null,
+      paidToLedgerCode: singleLine ? singleLine.ledgerCode ?? null : null,
+      paidToLedgerName: singleLine
+        ? singleLine.ledgerName
+        : payeeName
+          ? `${payeeName} (${built.lines.length} ledgers)`
+          : `${built.lines[0].ledgerName} (+${built.lines.length - 1} more)`,
+      advanceLedgerId: singleLine ? singleLine.advanceLedgerId ?? null : null,
+      advanceLedgerCode: singleLine ? singleLine.advanceLedgerCode ?? null : null,
+      advanceLedgerName: singleLine ? singleLine.advanceLedgerName ?? null : null,
+      bankAccountId: bank.id,
+      bankAccountName: bank.bankName,
+      bankAccountMaskedNumber: bank.accountNumber,
+      paymentFromLedgerId: bank.ledgerId,
+      paymentFromLedgerCode: bank.ledgerCode ?? null,
+      paymentFromLedgerName: bank.ledgerName || bank.bankName,
+      currency: bank.currency || 'USD',
+      amount: built.totalAmount.toFixed(4),
+      supportsOutstandingBalance: built.anySupportsOutstanding,
+      outstandingBalanceSnapshot:
+        built.headerOutstanding !== null ? built.headerOutstanding.toFixed(4) : null,
+      currentOutstandingBalance:
+        built.headerOutstanding !== null ? built.headerOutstanding.toFixed(4) : null,
+      settlementAmount: built.totalSettlement.toFixed(4),
+      excessAdvanceAmount: built.totalExcess.toFixed(4),
+      paymentMethod: payload.paymentMethod,
+      referenceNumber: payload.referenceNumber ?? null,
+      narration: payload.narration.trim(),
+      lines: built.lines,
+      lineCount: built.lines.length,
+      status: 'DRAFT',
+      createdByUserId: actor.userId || actor.id,
+      createdByUserName: actor.fullName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.paymentVouchers.unshift(created);
+    return { ...created };
+  }
+
+  updatePaymentVoucher(id: string, payload: UpdatePaymentVoucherRequest): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'DRAFT') {
+      throw new Error('Only DRAFT Payment Vouchers can be edited.');
+    }
+    const bank = this.companyBankAccounts.find(
+      (b) => b.id === (payload.bankAccountId || existing.bankAccountId) && b.isActive
+    );
+    if (!bank || !bank.ledgerId) {
+      throw new Error('Selected bank account is not active or mapped to a GL ledger.');
+    }
+    const nextCategory = payload.category || existing.category;
+    const nextPayeeName =
+      payload.payeeName !== undefined ? payload.payeeName?.trim() || null : existing.payeeName ?? null;
+    const rawLines =
+      Array.isArray(payload.lines) && payload.lines.length > 0
+        ? payload.lines
+        : payload.paidToLedgerId
+          ? [
+              {
+                ledgerId: payload.paidToLedgerId,
+                amount: payload.amount || existing.amount,
+                description: payload.narration || existing.narration,
+                referenceNumber:
+                  payload.referenceNumber !== undefined
+                    ? payload.referenceNumber
+                    : existing.referenceNumber,
+                advanceLedgerId:
+                  payload.advanceLedgerId !== undefined
+                    ? payload.advanceLedgerId
+                    : existing.advanceLedgerId,
+              },
+            ]
+          : existing.lines && existing.lines.length > 0
+            ? existing.lines.map((l) => ({
+                ledgerId: l.ledgerId,
+                amount: existing.lines!.length === 1 && payload.amount ? payload.amount : l.amount,
+                description: l.description,
+                referenceNumber: l.referenceNumber,
+                advanceLedgerId: l.advanceLedgerId,
+              }))
+            : existing.paidToLedgerId
+              ? [
+                  {
+                    ledgerId: existing.paidToLedgerId,
+                    amount: payload.amount || existing.amount,
+                    description: payload.narration || existing.narration,
+                    referenceNumber: existing.referenceNumber,
+                    advanceLedgerId: existing.advanceLedgerId,
+                  },
+                ]
+              : [];
+
+    const built = this.buildPreviewPaymentLines(existing.id, nextCategory, bank.ledgerId, rawLines);
+    const singleLine = built.lines.length === 1 ? built.lines[0] : null;
+
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      voucherDate: payload.voucherDate || existing.voucherDate,
+      category: nextCategory,
+      payeeName: nextPayeeName,
+      paidToLedgerId: singleLine ? singleLine.ledgerId : null,
+      paidToLedgerCode: singleLine ? singleLine.ledgerCode ?? null : null,
+      paidToLedgerName: singleLine
+        ? singleLine.ledgerName
+        : nextPayeeName
+          ? `${nextPayeeName} (${built.lines.length} ledgers)`
+          : `${built.lines[0].ledgerName} (+${built.lines.length - 1} more)`,
+      advanceLedgerId: singleLine ? singleLine.advanceLedgerId ?? null : null,
+      advanceLedgerCode: singleLine ? singleLine.advanceLedgerCode ?? null : null,
+      advanceLedgerName: singleLine ? singleLine.advanceLedgerName ?? null : null,
+      bankAccountId: bank.id,
+      bankAccountName: bank.bankName,
+      paymentFromLedgerId: bank.ledgerId,
+      paymentFromLedgerCode: bank.ledgerCode ?? null,
+      paymentFromLedgerName: bank.ledgerName || bank.bankName,
+      amount: built.totalAmount.toFixed(4),
+      supportsOutstandingBalance: built.anySupportsOutstanding,
+      outstandingBalanceSnapshot:
+        built.headerOutstanding !== null ? built.headerOutstanding.toFixed(4) : null,
+      settlementAmount: built.totalSettlement.toFixed(4),
+      excessAdvanceAmount: built.totalExcess.toFixed(4),
+      paymentMethod: payload.paymentMethod || existing.paymentMethod,
+      referenceNumber:
+        payload.referenceNumber !== undefined ? payload.referenceNumber : existing.referenceNumber,
+      narration: payload.narration ? payload.narration.trim() : existing.narration,
+      lines: built.lines,
+      lineCount: built.lines.length,
+      updatedAt: new Date().toISOString(),
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
+  }
+
+  approvePaymentVoucher(id: string, actor: AuthUser): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'DRAFT') {
+      throw new Error('Only DRAFT Payment Vouchers can be approved.');
+    }
+    const actorId = actor.userId || actor.id;
+    if (existing.createdByUserId === actorId) {
+      throw new Error(
+        'Four-eyes control violation: the creator of a Payment Voucher cannot approve their own voucher.'
+      );
+    }
+    const now = new Date().toISOString();
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      status: 'APPROVED',
+      approvedByUserId: actorId,
+      approvedByUserName: actor.fullName,
+      approvedAt: now,
+      updatedAt: now,
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
+  }
+
+  returnPaymentVoucherToDraft(id: string, reason: string): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'APPROVED') {
+      throw new Error('Only APPROVED Payment Vouchers can be returned to DRAFT.');
+    }
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      status: 'DRAFT',
+      approvedByUserId: null,
+      approvedByUserName: null,
+      approvedAt: null,
+      reversalReason: reason.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
+  }
+
+  cancelPaymentVoucher(id: string, reason: string): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'DRAFT' && existing.status !== 'APPROVED') {
+      throw new Error('Only DRAFT or APPROVED Payment Vouchers can be cancelled.');
+    }
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      status: 'CANCELLED',
+      reversalReason: reason.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
+  }
+
+  postPaymentVoucher(id: string, actor: AuthUser): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'APPROVED') {
+      throw new Error('Payment Voucher must be APPROVED before posting.');
+    }
+    if (!existing.approvedByUserId || existing.approvedByUserId === existing.createdByUserId) {
+      throw new Error('Payment Voucher lacks valid independent four-eyes approval.');
+    }
+
+    const effectiveLines: PaymentVoucherLineItem[] =
+      existing.lines && existing.lines.length > 0
+        ? existing.lines
+        : existing.paidToLedgerId
+          ? [
+              {
+                id: `preview-pvline-legacy-${existing.id}`,
+                paymentVoucherId: existing.id,
+                lineNumber: 1,
+                ledgerId: existing.paidToLedgerId,
+                ledgerName: existing.paidToLedgerName,
+                amount: existing.amount,
+                description: existing.narration,
+                referenceNumber: existing.referenceNumber,
+                advanceLedgerId: existing.advanceLedgerId,
+                settlementAmount: existing.settlementAmount || existing.amount,
+                excessAdvanceAmount: existing.excessAdvanceAmount || '0.0000',
+              },
+            ]
+          : [];
+
+    const journalLines: Array<{
+      ledgerId: string;
+      debit: string;
+      credit: string;
+      description: string;
+    }> = [];
+
+    for (const line of effectiveLines) {
+      const settlement = new Decimal(line.settlementAmount ?? line.amount);
+      const excess = new Decimal(line.excessAdvanceAmount ?? '0');
+      if (settlement.gt(0)) {
+        journalLines.push({
+          ledgerId: line.ledgerId,
+          debit: settlement.toFixed(4),
+          credit: '0.0000',
+          description: line.description || `Payment to ${line.ledgerName}`,
+        });
+      }
+      if (excess.gt(0) && line.advanceLedgerId) {
+        journalLines.push({
+          ledgerId: line.advanceLedgerId,
+          debit: excess.toFixed(4),
+          credit: '0.0000',
+          description: `Excess advance — ${line.ledgerName}`,
+        });
+      }
+    }
+
+    journalLines.push({
+      ledgerId: existing.paymentFromLedgerId,
+      debit: '0.0000',
+      credit: existing.amount,
+      description: `Payment from ${existing.bankAccountName}`,
+    });
+
+    const journal = this.createJournal(
+      {
+        entryDate: existing.voucherDate,
+        narration: `Payment Voucher ${existing.voucherNumber}: ${existing.narration}`,
+        reference: existing.referenceNumber || existing.voucherNumber,
+        autoPost: true,
+        lines: journalLines,
+      },
+      actor
+    );
+    const postedJournal = this.postJournal(journal.id, actor);
+    const now = new Date().toISOString();
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      status: 'POSTED',
+      postedByUserId: actor.userId || actor.id,
+      postedByUserName: actor.fullName,
+      postedAt: now,
+      journalEntryId: postedJournal.id,
+      journalVoucherNumber: postedJournal.voucherNumber,
+      updatedAt: now,
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
+  }
+
+  reversePaymentVoucher(id: string, reason: string, actor: AuthUser): PaymentVoucherItem {
+    const idx = this.paymentVouchers.findIndex((v) => v.id === id);
+    if (idx === -1) throw new Error('Payment Voucher not found.');
+    const existing = this.paymentVouchers[idx];
+    if (existing.status !== 'POSTED') {
+      throw new Error('Only POSTED Payment Vouchers can be reversed.');
+    }
+    const revJournal = existing.journalEntryId
+      ? this.reverseJournal(existing.journalEntryId, reason.trim(), actor)
+      : null;
+    const now = new Date().toISOString();
+    const updated: PaymentVoucherItem = {
+      ...existing,
+      status: 'REVERSED',
+      reversedByUserId: actor.userId || actor.id,
+      reversedByUserName: actor.fullName,
+      reversedAt: now,
+      reversalReason: reason.trim(),
+      reversalJournalEntryId: revJournal?.reversal.id ?? null,
+      reversalJournalVoucherNumber: revJournal?.reversal.voucherNumber ?? null,
+      updatedAt: now,
+    };
+    this.paymentVouchers[idx] = updated;
+    return { ...updated };
   }
 }
 

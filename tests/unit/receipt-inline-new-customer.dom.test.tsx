@@ -250,6 +250,33 @@ async function openRecordReceiptModal() {
   expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
 }
 
+function getComboboxOptionTexts(combo: HTMLElement): string[] {
+  if (combo.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(combo);
+  }
+  const lb = document.getElementById(combo.getAttribute('aria-controls') || '');
+  const texts = lb ? within(lb).queryAllByRole('option').map((o) => o.textContent || '') : [];
+  fireEvent.keyDown(combo, { key: 'Escape' });
+  return texts;
+}
+
+function selectComboboxOption(combo: HTMLElement, textMatch: string | RegExp): void {
+  if (combo.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(combo);
+  }
+  const lb = document.getElementById(combo.getAttribute('aria-controls') || '');
+  if (!lb) throw new Error(`Listbox not open for combobox ${combo.id}`);
+  const opt = within(lb)
+    .getAllByRole('option')
+    .find((o) =>
+      typeof textMatch === 'string'
+        ? (o.textContent || '').includes(textMatch)
+        : textMatch.test(o.textContent || '')
+    );
+  if (!opt) throw new Error(`Combobox option matching ${String(textMatch)} not found`);
+  fireEvent.click(opt);
+}
+
 describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -334,15 +361,15 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('shows the + New Customer button beside the Customer dropdown and preserves existing dropdown selection', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
     const newCustomerBtn = screen.getByRole('button', { name: /New Customer/i });
 
     expect(customerSelect).toBeTruthy();
     expect(newCustomerBtn).toBeTruthy();
-    expect(customerSelect.value).toBe('');
+    expect(customerSelect.getAttribute('data-selected-value')).toBe('');
 
-    // Selecting an existing customer via the dropdown keeps existing invoice-loading behavior intact
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    // Selecting an existing customer via the combobox keeps existing invoice-loading behavior intact
+    selectComboboxOption(customerSelect, existingCustomer.name);
 
     await waitFor(() => {
       expect(apiMocks.getInvoices).toHaveBeenCalledWith({ customerId: existingCustomer.id });
@@ -385,8 +412,8 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     await openRecordReceiptModal();
 
     // Pre-select existing customer so we can verify Outstanding Invoices refreshes away from existingCustomer's invoice
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
+    selectComboboxOption(customerSelect, existingCustomer.name);
     await waitFor(() => {
       expect(screen.getByText('INV-2026-0101')).toBeTruthy();
     });
@@ -438,11 +465,13 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     // 3. Customer dropdown list refreshed & newly created customer automatically selected
     await waitFor(() => {
       expect(apiMocks.getCustomers).toHaveBeenCalledTimes(2);
-      expect(customerSelect.value).toBe(newlyCreatedCustomer.id);
+      expect(customerSelect.getAttribute('data-selected-value')).toBe(newlyCreatedCustomer.id);
     });
     expect(
-      within(customerSelect).getByRole('option', { name: /Kaveri Digital Films LLP \(CUST-0002\)/i })
-    ).toBeTruthy();
+      getComboboxOptionTexts(customerSelect).some(
+        (t) => t.includes('Kaveri Digital Films LLP') && t.includes('CUST-0002')
+      )
+    ).toBe(true);
 
     // Selected customer details updated inside Receipt modal + clear success feedback
     expect(screen.getByText(/Customer "Kaveri Digital Films LLP" \(CUST-0002\) created and selected\./i)).toBeTruthy();
@@ -490,7 +519,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     await openRecordReceiptModal();
 
     // Populate all receipt modal fields including payment method and receiving ledger
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
     const dateInput = screen.getByLabelText(/Receipt Date/i) as HTMLInputElement;
     const amountInput = screen.getByLabelText(/Amount Received/i) as HTMLInputElement;
     const refInput = screen.getByPlaceholderText(/e\.g\. Wire Ref/i) as HTMLInputElement;
@@ -498,17 +527,17 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       /Optional internal remarks or receipt narration/i
     ) as HTMLTextAreaElement;
     const paymentMethodSelect = screen.getByLabelText(/Payment Method/i) as HTMLSelectElement;
-    const receivingLedgerSelect = screen.getByLabelText(/Deposited To/i) as HTMLSelectElement;
+    const receivingLedgerSelect = screen.getByLabelText(/Deposited To/i) as HTMLInputElement;
 
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    selectComboboxOption(customerSelect, existingCustomer.name);
     fireEvent.change(dateInput, { target: { value: '2026-04-18' } });
     fireEvent.change(amountInput, { target: { value: '7500.50' } });
     fireEvent.change(paymentMethodSelect, { target: { value: 'CHEQUE' } });
     fireEvent.change(refInput, { target: { value: 'NEFT-5544' } });
-    fireEvent.change(receivingLedgerSelect, { target: { value: cashLedger.id } });
+    selectComboboxOption(receivingLedgerSelect, cashLedger.name);
     fireEvent.change(notesInput, { target: { value: 'Retainer installment' } });
 
-    const optionTextsBefore = Array.from(customerSelect.options).map((o) => o.textContent);
+    const optionTextsBefore = getComboboxOptionTexts(customerSelect);
 
     // Defer failure so we can verify in-flight state and submit button recovery
     const deferredCreate = createDeferred<CustomerItem>();
@@ -553,14 +582,14 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
 
     // New Receipt Voucher modal remains open with all entered values and customer options intact
     expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
-    expect(customerSelect.value).toBe(existingCustomer.id);
+    expect(customerSelect.getAttribute('data-selected-value')).toBe(existingCustomer.id);
     expect(dateInput.value).toBe('2026-04-18');
     expect(amountInput.value).toBe('7500.50');
     expect(paymentMethodSelect.value).toBe('CHEQUE');
     expect(refInput.value).toBe('NEFT-5544');
-    expect(receivingLedgerSelect.value).toBe(cashLedger.id);
+    expect(receivingLedgerSelect.getAttribute('data-selected-value')).toBe(cashLedger.id);
     expect(notesInput.value).toBe('Retainer installment');
-    expect(Array.from(customerSelect.options).map((o) => o.textContent)).toEqual(optionTextsBefore);
+    expect(getComboboxOptionTexts(customerSelect)).toEqual(optionTextsBefore);
     expect(apiMocks.createReceipt).not.toHaveBeenCalled();
   });
 
@@ -606,17 +635,17 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('C-1: immediately clears Customer A invoices when switching to Customer B, shows an in-modal error on Customer B failure without leaking Customer A invoices, and recovers on retry', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
 
     // 1. Select Customer A -> Customer A invoices appear
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    selectComboboxOption(customerSelect, existingCustomer.name);
     expect(await screen.findByText('INV-2026-0101')).toBeTruthy();
 
     // 2. Switch to Customer B with a pending fetch -> Customer A invoices disappear immediately
     const custBFirstFetch = createDeferred<InvoiceItem[]>();
     apiMocks.getInvoices.mockImplementationOnce(() => custBFirstFetch.promise);
 
-    fireEvent.change(customerSelect, { target: { value: secondExistingCustomer.id } });
+    selectComboboxOption(customerSelect, secondExistingCustomer.name);
     expect(screen.queryByText('INV-2026-0101')).toBeNull();
     expect(screen.getByText('Loading customer invoices...')).toBeTruthy();
 
@@ -643,7 +672,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('C-1: ignores stale late Customer A success response and keeps loading state tied only to the current Customer B request', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
     const custADeferred = createDeferred<InvoiceItem[]>();
     const custBDeferred = createDeferred<InvoiceItem[]>();
 
@@ -652,10 +681,10 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       .mockImplementationOnce(() => custBDeferred.promise);
 
     // Start slow fetch for Customer A, then switch to Customer B before A settles
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    selectComboboxOption(customerSelect, existingCustomer.name);
     expect(screen.getByText('Loading customer invoices...')).toBeTruthy();
 
-    fireEvent.change(customerSelect, { target: { value: secondExistingCustomer.id } });
+    selectComboboxOption(customerSelect, secondExistingCustomer.name);
     expect(screen.getByText('Loading customer invoices...')).toBeTruthy();
 
     // Stale Customer A resolves FIRST while Customer B is still loading:
@@ -683,7 +712,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('C-1: ignores stale Customer A failure settling after Customer B has already succeeded', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
     const custADeferred = createDeferred<InvoiceItem[]>();
     const custBDeferred = createDeferred<InvoiceItem[]>();
 
@@ -691,8 +720,8 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       .mockImplementationOnce(() => custADeferred.promise)
       .mockImplementationOnce(() => custBDeferred.promise);
 
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
-    fireEvent.change(customerSelect, { target: { value: secondExistingCustomer.id } });
+    selectComboboxOption(customerSelect, existingCustomer.name);
+    selectComboboxOption(customerSelect, secondExistingCustomer.name);
 
     // Customer B succeeds first
     await act(async () => {
@@ -797,9 +826,9 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       expect(apiMocks.createCustomer).toHaveBeenCalledTimes(2);
       expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
     });
-    expect((screen.getByLabelText(/^Customer/i) as HTMLSelectElement).value).toBe(
-      newlyCreatedCustomer.id
-    );
+    expect(
+      (screen.getByLabelText(/^Customer/i) as HTMLInputElement).getAttribute('data-selected-value')
+    ).toBe(newlyCreatedCustomer.id);
     expect(apiMocks.createReceipt).not.toHaveBeenCalled();
   });
 
@@ -810,7 +839,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('C-2: clears stale customer-creation success feedback when manually switching customers while keeping ledger, invoices, and unrelated receipt fields accurate', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
     const amountInput = screen.getByLabelText(/Amount Received/i) as HTMLInputElement;
     const refInput = screen.getByPlaceholderText(/e\.g\. Wire Ref/i) as HTMLInputElement;
 
@@ -838,7 +867,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     ).toBeTruthy();
 
     // Manually select Customer B -> stale success banner clears, invoices & ledger synchronize, receipt fields intact
-    fireEvent.change(customerSelect, { target: { value: secondExistingCustomer.id } });
+    selectComboboxOption(customerSelect, secondExistingCustomer.name);
 
     expect(
       screen.queryByText(/Customer "Kaveri Digital Films LLP" \(CUST-0002\) created and selected\./i)
@@ -866,10 +895,10 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
   it('clears previously selected customer receivableLedgerId when a newly created customer has receivableLedgerId: null', async () => {
     await openRecordReceiptModal();
 
-    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLSelectElement;
+    const customerSelect = screen.getByLabelText(/^Customer/i) as HTMLInputElement;
 
     // First select existingCustomer which has receivableLedgerId: 'ldr-ar-custom-1'
-    fireEvent.change(customerSelect, { target: { value: existingCustomer.id } });
+    selectComboboxOption(customerSelect, existingCustomer.name);
     expect(await screen.findByText('INV-2026-0101')).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText(/Amount Received/i), { target: { value: '5000.00' } });
@@ -891,7 +920,9 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
-      expect(customerSelect.value).toBe(newlyCreatedCustomerNullLedger.id);
+      expect(customerSelect.getAttribute('data-selected-value')).toBe(
+        newlyCreatedCustomerNullLedger.id
+      );
     });
     expect(screen.queryByText('INV-2026-0101')).toBeNull();
     expect(apiMocks.createReceipt).not.toHaveBeenCalled();
@@ -946,9 +977,9 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
       expect(screen.queryByRole('dialog', { name: /New Customer/i })).toBeNull();
     });
     expect(screen.getByText('New Receipt Voucher')).toBeTruthy();
-    expect((screen.getByLabelText(/^Customer/i) as HTMLSelectElement).value).toBe(
-      existingCustomer.id
-    );
+    expect(
+      (screen.getByLabelText(/^Customer/i) as HTMLInputElement).getAttribute('data-selected-value')
+    ).toBe(existingCustomer.id);
     expect(
       screen.getByText(/Selected existing customer "Existing Media Partner" \(CUST-0001\)\./i)
     ).toBeTruthy();
