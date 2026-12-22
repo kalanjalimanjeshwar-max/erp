@@ -482,22 +482,46 @@ describe('Phase 6 — Default Cash Ledger & Cash/Bank Payment Source Implementat
       ).toBe('CASH');
     });
 
-    it('guards executeInPgSavepoint against issuing SAVEPOINT on top-level PrismaClient outside a transaction block', async () => {
-      const executeRawUnsafe = vi.fn(async () => {
+    it('recovers cleanly from PostgreSQL 25P01 in executeInPgSavepoint while still executing SAVEPOINT on Proxy(prisma) transaction doubles', async () => {
+      const executeRawUnsafe25p01 = vi.fn(async () => {
         const err: any = new Error('SAVEPOINT can only be used in transaction blocks');
         err.code = 'P2010';
         err.meta = { code: '25P01' };
         throw err;
       });
-      const fakeTopLevelClient = {
+      const fakeAutocommitClient = {
         $transaction: vi.fn(),
-        $executeRawUnsafe: executeRawUnsafe,
+        $executeRawUnsafe: executeRawUnsafe25p01,
       };
 
-      const outcome = await executeInPgSavepoint(fakeTopLevelClient, 'sp_top_level_guard', async () => 'ok');
-      expect(outcome.ok).toBe(true);
-      expect(outcome.value).toBe('ok');
-      expect(executeRawUnsafe).not.toHaveBeenCalled();
+      const fallbackOutcome = await executeInPgSavepoint(
+        fakeAutocommitClient,
+        'sp_top_level_guard',
+        async () => 'ok'
+      );
+      expect(fallbackOutcome.ok).toBe(true);
+      expect(fallbackOutcome.value).toBe('ok');
+      expect(executeRawUnsafe25p01).toHaveBeenCalledTimes(1);
+
+      const proxySql: string[] = [];
+      const proxyTxDouble = {
+        $transaction: vi.fn(),
+        $executeRawUnsafe: vi.fn(async (sql: string) => {
+          proxySql.push(sql);
+          return 0;
+        }),
+      };
+      const proxyOutcome = await executeInPgSavepoint(
+        proxyTxDouble,
+        'sp_proxy_tx_guard',
+        async () => 'proxy-ok'
+      );
+      expect(proxyOutcome.ok).toBe(true);
+      expect(proxyOutcome.value).toBe('proxy-ok');
+      expect(proxySql).toEqual([
+        'SAVEPOINT sp_proxy_tx_guard',
+        'RELEASE SAVEPOINT sp_proxy_tx_guard',
+      ]);
     });
   });
 

@@ -406,24 +406,6 @@ export async function executeInPgSavepoint<T>(
     throw new Error(`Invalid PostgreSQL savepoint identifier: "${savepointName}"`);
   }
 
-  const isTopLevelClient = Boolean(
-    tx &&
-      (typeof tx.$transaction === 'function' ||
-        typeof tx.$connect === 'function' ||
-        typeof tx.$disconnect === 'function')
-  );
-
-  if (isTopLevelClient) {
-    // Top-level PrismaClient runs in PostgreSQL autocommit mode outside a transaction block,
-    // where issuing SAVEPOINT unconditionally fails with SQLSTATE 25P01.
-    try {
-      const value = await work();
-      return { ok: true, value, rolledBack: false };
-    } catch (error) {
-      return { ok: false, error, rolledBack: !isRetryablePgTransactionError(error) };
-    }
-  }
-
   const canUseSavepoint = Boolean(tx && typeof tx.$executeRawUnsafe === 'function');
   if (!canUseSavepoint) {
     try {
@@ -434,7 +416,21 @@ export async function executeInPgSavepoint<T>(
     }
   }
 
-  await tx.$executeRawUnsafe(`SAVEPOINT ${savepointName}`);
+  try {
+    await tx.$executeRawUnsafe(`SAVEPOINT ${savepointName}`);
+  } catch (savepointErr) {
+    if (extractDbErrorCode(savepointErr) === '25P01') {
+      // Called on a non-transactional autocommit client outside a PostgreSQL transaction block:
+      // execute work directly without a savepoint instead of failing with SQLSTATE 25P01.
+      try {
+        const value = await work();
+        return { ok: true, value, rolledBack: false };
+      } catch (error) {
+        return { ok: false, error, rolledBack: !isRetryablePgTransactionError(error) };
+      }
+    }
+    throw savepointErr;
+  }
   let value: T;
   try {
     value = await work();

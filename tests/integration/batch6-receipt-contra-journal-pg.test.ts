@@ -383,10 +383,45 @@ describe('PostgreSQL 16 Integration Test: Batch 6 Receipt, Contra & Journal Hard
 
     const tenant = await seedBatch6Tenant(testPrisma, 'ReceiptH1');
 
-    // 1. Eligible receiving ledgers returns ONLY cashLedgerId and mappedBankLedgerId
+    // 1. Eligible receiving ledgers provisions the company Default Cash Ledger ("Cash")
+    //    and returns ONLY [defaultCashLedgerId, cashLedgerId, mappedBankLedgerId]
+    //    while strictly excluding unmapped/inactive banks, equipment, classified cash, AR, and expenses.
     const eligible = await ReceiptService.getEligibleReceivingLedgers(tenant.companyId);
+    expect(eligible.defaultCashLedgerId).toBeTruthy();
+    const defaultCash = eligible.cashLedgers.find((l) => l.id === eligible.defaultCashLedgerId);
+    expect(defaultCash).toMatchObject({
+      name: 'Cash',
+      category: 'CASH',
+      rootType: 'ASSET',
+      isDefaultCash: true,
+    });
+    expect(eligible.cashLedgers[0]?.id).toBe(eligible.defaultCashLedgerId);
+
     const eligibleIds = eligible.ledgers.map((l) => l.id).sort();
-    expect(eligibleIds).toEqual([tenant.cashLedgerId, tenant.mappedBankLedgerId].sort());
+    expect(eligibleIds).toEqual(
+      [eligible.defaultCashLedgerId!, tenant.cashLedgerId, tenant.mappedBankLedgerId].sort()
+    );
+
+    for (const excludedId of [
+      tenant.unmappedBankLedgerId,
+      tenant.inactiveBankLedgerId,
+      tenant.equipmentLedgerId,
+      tenant.classifiedCashLedgerId,
+      tenant.arLedgerId,
+      tenant.expenseLedgerId,
+    ]) {
+      expect(eligibleIds).not.toContain(excludedId);
+    }
+
+    const defaultCashSetting = await testPrisma.companySetting.findUnique({
+      where: {
+        companyId_key: {
+          companyId: tenant.companyId,
+          key: 'DEFAULT_CASH_LEDGER_ID',
+        },
+      },
+    });
+    expect(defaultCashSetting?.value).toBe(eligible.defaultCashLedgerId);
 
     // 2. Rejects unmapped bank, inactive bank, equipment, and payment-classified cash ledgers
     for (const badLedgerId of [

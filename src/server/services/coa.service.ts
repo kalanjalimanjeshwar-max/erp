@@ -77,15 +77,6 @@ function deriveDefaultCashLedgerLockKeys(companyId: string): [number, number] {
   return [digest.readInt32BE(0), digest.readInt32BE(4)];
 }
 
-function isTopLevelPrismaClient(client: any): boolean {
-  return Boolean(
-    client &&
-      (typeof client.$transaction === 'function' ||
-        typeof client.$connect === 'function' ||
-        typeof client.$disconnect === 'function')
-  );
-}
-
 const RESTRICTED_CASH_GROUP_NAME_REGEX =
   /\b(receivables?|debtors?|customer|ar\b|inventories|inventory|stocks?|goods|prepaids?|advances?|security\s*deposits?|deposits?|fixed\s*assets?|fixed|equipment|machinery|furniture|vehicles?|buildings?|land|property|computer|software|intangibles?|goodwill|depreciation|tax(?:es)?|vat|gst|tds|input\s+tax|loans?|investments?|security|clearing|suspense)\b/i;
 
@@ -421,7 +412,8 @@ export class CoaService {
     }
 
     const executeCreation = async (
-      activeTx: any
+      activeTx: any,
+      isInActiveTransaction: boolean
     ): Promise<{
       id: string;
       code: string | null;
@@ -433,7 +425,7 @@ export class CoaService {
     } | null> => {
       // Acquire deterministic PostgreSQL transaction-scoped advisory lock per company so
       // concurrent multi-process / multi-request provisioning can never create duplicate Cash ledgers.
-      if (!isTopLevelPrismaClient(activeTx) && typeof activeTx?.$executeRaw === 'function') {
+      if (isInActiveTransaction && typeof activeTx?.$executeRaw === 'function') {
         const [lockKey1, lockKey2] = deriveDefaultCashLedgerLockKeys(companyId);
         await activeTx.$executeRaw`
           SELECT pg_advisory_xact_lock(${lockKey1}::integer, ${lockKey2}::integer)
@@ -556,16 +548,16 @@ export class CoaService {
     };
 
     if (txClient) {
-      return executeCreation(txClient);
+      return executeCreation(txClient, true);
     }
 
     return withCompanyLedgerLock(companyId, async () => {
       if (typeof (prisma as any).$transaction === 'function') {
         return runWithPgTransactionRetry(() =>
-          prisma.$transaction(async (tx: any) => executeCreation(tx))
+          prisma.$transaction(async (tx: any) => executeCreation(tx, true))
         );
       }
-      return executeCreation(prisma);
+      return executeCreation(prisma, false);
     });
   }
 
