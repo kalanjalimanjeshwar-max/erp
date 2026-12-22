@@ -176,8 +176,9 @@ export class SetupService {
         );
       }
 
-      // 3c. Initialize standard Chart of Accounts root groups & 2100 Employees & Payroll group
+      // 3c. Initialize standard Chart of Accounts root groups, 2100 Employees & Payroll group, and Default Cash Ledger
       await CoaService.ensureDefaultGroupsTx(tx, company.id);
+      await CoaService.ensureDefaultCashLedger(company.id, tx);
 
       // 4. Record Audit Log for system bootstrap
       await tx.auditLog.create({

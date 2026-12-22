@@ -11,6 +11,7 @@ import { DocumentSequenceService } from '../../src/server/services/document-sequ
 import { AuditService } from '../../src/server/services/audit.service.js';
 import { DocumentExportService } from '../../src/server/services/document-export.service.js';
 import { prisma } from '../../src/server/db/client.js';
+import { executeInPgSavepoint } from '../../src/server/db/tx-safety.js';
 import { previewStore, PREVIEW_DEFAULT_CASH_LEDGER_ID } from '../../src/client/services/previewStore.js';
 import { generateVoucherDocxBuffer } from '../../src/shared/export/docx-builder.js';
 import {
@@ -279,6 +280,224 @@ describe('Phase 6 — Default Cash Ledger & Cash/Bank Payment Source Implementat
         statusCode: 400,
         code: 'DEFAULT_CASH_LEDGER_CLASSIFICATION_FORBIDDEN',
       });
+    });
+
+    it('runs non-tx ensureDefaultCashLedger inside prisma.$transaction with pg_advisory_xact_lock (never issuing SAVEPOINT outside PG transaction blocks / 25P01) and surfaces Cash in COA & Payment Voucher', async () => {
+      const savepointCallsInTx: string[] = [];
+      const advisoryLockCalls: unknown[] = [];
+
+      const createStrictPgTx = () => {
+        const tx = buildTxMock();
+        tx.$executeRaw = vi.fn(async (...args: unknown[]) => {
+          advisoryLockCalls.push(args);
+          return 1;
+        });
+        tx.$executeRawUnsafe = vi.fn(async (sql: string) => {
+          savepointCallsInTx.push(sql);
+          return 0;
+        });
+        tx.accountGroup.count = vi.fn(async ({ where }: any) =>
+          groups.filter((g) => g.companyId === where.companyId).length
+        );
+        tx.companyBankAccount = {
+          findFirst: vi.fn(async () => null),
+          findMany: vi.fn(async () => []),
+        };
+        tx.customer = {
+          findFirst: vi.fn(async () => null),
+          findMany: vi.fn(async () => []),
+        };
+        return tx;
+      };
+
+      // Simulate real PostgreSQL 16: issuing SAVEPOINT on top-level prisma (outside $transaction)
+      // ALWAYS fails with SQLSTATE 25P01 ("SAVEPOINT can only be used in transaction blocks").
+      const topLevelMock = buildTxMock();
+      const pg25p01Error = () => {
+        const err: any = new Error('SAVEPOINT can only be used in transaction blocks');
+        err.code = 'P2010';
+        err.meta = { code: '25P01', message: 'SAVEPOINT can only be used in transaction blocks' };
+        return err;
+      };
+
+      const originalProps = {
+        $transaction: (prisma as any).$transaction,
+        $connect: (prisma as any).$connect,
+        $executeRawUnsafe: (prisma as any).$executeRawUnsafe,
+        $executeRaw: (prisma as any).$executeRaw,
+        company: (prisma as any).company,
+        companySetting: (prisma as any).companySetting,
+        accountGroup: (prisma as any).accountGroup,
+        accountLedger: (prisma as any).accountLedger,
+        companyBankAccount: (prisma as any).companyBankAccount,
+        customer: (prisma as any).customer,
+        fiscalPeriod: (prisma as any).fiscalPeriod,
+        journalLine: (prisma as any).journalLine,
+      };
+
+      let transactionCount = 0;
+      try {
+        (prisma as any).$transaction = vi.fn(async (cb: any) => {
+          transactionCount += 1;
+          return cb(createStrictPgTx());
+        });
+        (prisma as any).$connect = vi.fn(async () => undefined);
+        (prisma as any).$executeRawUnsafe = vi.fn(async (sql: string) => {
+          if (/^\s*(SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT|RELEASE\s+SAVEPOINT)/i.test(sql)) {
+            throw pg25p01Error();
+          }
+          return 0;
+        });
+        (prisma as any).company = topLevelMock.company;
+        (prisma as any).companySetting = topLevelMock.companySetting;
+        (prisma as any).accountGroup = {
+          ...topLevelMock.accountGroup,
+          count: vi.fn(async ({ where }: any) =>
+            groups.filter((g) => g.companyId === where.companyId).length
+          ),
+        };
+        (prisma as any).accountLedger = {
+          ...topLevelMock.accountLedger,
+          findMany: vi.fn(async ({ where }: any) =>
+            ledgers
+              .filter((l) => {
+                if (where?.companyId && l.companyId !== where.companyId) return false;
+                if (where?.isActive !== undefined && l.isActive !== where.isActive) return false;
+                if (where?.group?.rootType && l.group?.rootType !== where.group.rootType) return false;
+                return true;
+              })
+              .map((l) => ({
+                ...l,
+                createdAt: l.createdAt instanceof Date ? l.createdAt : new Date('2026-12-22T00:00:00Z'),
+              }))
+          ),
+        };
+        (prisma as any).companyBankAccount = {
+          findFirst: vi.fn(async () => null),
+          findMany: vi.fn(async () => []),
+        };
+        (prisma as any).customer = {
+          findFirst: vi.fn(async () => null),
+          findMany: vi.fn(async () => []),
+        };
+        (prisma as any).fiscalPeriod = { count: vi.fn(async () => 0) };
+        (prisma as any).journalLine = { groupBy: vi.fn(async () => []) };
+
+        // 1. Chart of Accounts listLedgers (calls ensureDefaultCashLedger WITHOUT txClient)
+        const coaLedgers = await CoaService.listLedgers(COMPANY_A);
+        const createdCash = coaLedgers.find((l) => l.name === 'Cash');
+        expect(createdCash).toBeDefined();
+        expect(createdCash!.rootType).toBe('ASSET');
+        expect(createdCash!.isActive).toBe(true);
+        expect(createdCash!.openingBalance).toBe('0.0000');
+        expect(createdCash!.paymentClassification).toBeNull();
+        expect(settings.get(settingKey(COMPANY_A, CoaService.DEFAULT_CASH_LEDGER_SETTING_KEY))).toBe(
+          createdCash!.id
+        );
+        expect(transactionCount).toBeGreaterThanOrEqual(1);
+        expect(advisoryLockCalls.length).toBeGreaterThanOrEqual(1);
+        expect(savepointCallsInTx.some((sql) => sql.startsWith('SAVEPOINT sp_coa_default_cash_'))).toBe(
+          true
+        );
+
+        // 2. ContraService / Payment Voucher Cash dropdown includes Default Cash first
+        const contraEligible = await ContraService.getEligibleLedgers(COMPANY_A);
+        expect(contraEligible.defaultCashLedgerId).toBe(createdCash!.id);
+        expect(contraEligible.cashLedgers.length).toBe(2); // Cash + preserved Cash in Hand
+        expect(contraEligible.cashLedgers[0].id).toBe(createdCash!.id);
+        expect(contraEligible.cashLedgers[0].isDefaultCash).toBe(true);
+        expect(contraEligible.cashLedgers.some((c) => c.id === CASH_IN_HAND_ID)).toBe(true);
+      } finally {
+        Object.assign(prisma as any, originalProps);
+      }
+    });
+
+    it('is concurrency-safe across parallel non-tx ensureDefaultCashLedger calls and never creates duplicate Cash ledgers', async () => {
+      const topLevelMock = buildTxMock();
+      const originalProps = {
+        $transaction: (prisma as any).$transaction,
+        company: (prisma as any).company,
+        companySetting: (prisma as any).companySetting,
+        accountGroup: (prisma as any).accountGroup,
+        accountLedger: (prisma as any).accountLedger,
+        companyBankAccount: (prisma as any).companyBankAccount,
+        customer: (prisma as any).customer,
+      };
+
+      try {
+        (prisma as any).$transaction = vi.fn(async (cb: any) => {
+          const tx = buildTxMock();
+          tx.accountGroup.count = vi.fn(async ({ where }: any) =>
+            groups.filter((g) => g.companyId === where.companyId).length
+          );
+          return cb(tx);
+        });
+        (prisma as any).company = topLevelMock.company;
+        (prisma as any).companySetting = topLevelMock.companySetting;
+        (prisma as any).accountGroup = {
+          ...topLevelMock.accountGroup,
+          count: vi.fn(async ({ where }: any) =>
+            groups.filter((g) => g.companyId === where.companyId).length
+          ),
+        };
+        (prisma as any).accountLedger = topLevelMock.accountLedger;
+        (prisma as any).companyBankAccount = { findFirst: vi.fn(async () => null) };
+        (prisma as any).customer = { findFirst: vi.fn(async () => null) };
+
+        const results = await Promise.all([
+          CoaService.ensureDefaultCashLedger(COMPANY_A),
+          CoaService.ensureDefaultCashLedger(COMPANY_A),
+          CoaService.ensureDefaultCashLedger(COMPANY_A),
+          CoaService.ensureDefaultCashLedger(COMPANY_A),
+          CoaService.ensureDefaultCashLedger(COMPANY_A),
+        ]);
+
+        const ids = new Set(results.map((r) => r?.id));
+        expect(ids.size).toBe(1);
+        const createdCount = results.filter((r) => r?.created === true).length;
+        expect(createdCount).toBe(1);
+        expect(ledgers.filter((l) => l.companyId === COMPANY_A && l.name === 'Cash')).toHaveLength(1);
+      } finally {
+        Object.assign(prisma as any, originalProps);
+      }
+    });
+
+    it('skips restricted ASSET group names like "Cash & Deposits" so provisioned Cash ledger is never filtered out as OTHER_ASSET', async () => {
+      groups = [
+        { id: 'grp-cash-deposits', companyId: COMPANY_A, code: '1010', name: 'Cash & Deposits', rootType: 'ASSET' },
+        { id: 'grp-root-assets', companyId: COMPANY_A, code: '1000', name: 'Assets', rootType: 'ASSET' },
+      ];
+      const tx = buildTxMock();
+
+      const created = await CoaService.ensureDefaultCashLedger(COMPANY_A, tx);
+      expect(created).not.toBeNull();
+      expect(created!.groupId).toBe('grp-root-assets');
+      expect(created!.groupName).toBe('Assets');
+      expect(
+        ContraService.classifyAccountType(created!.name, created!.groupName, {
+          isMappedActiveBank: false,
+          paymentClassification: null,
+          isCustomerReceivable: false,
+        })
+      ).toBe('CASH');
+    });
+
+    it('guards executeInPgSavepoint against issuing SAVEPOINT on top-level PrismaClient outside a transaction block', async () => {
+      const executeRawUnsafe = vi.fn(async () => {
+        const err: any = new Error('SAVEPOINT can only be used in transaction blocks');
+        err.code = 'P2010';
+        err.meta = { code: '25P01' };
+        throw err;
+      });
+      const fakeTopLevelClient = {
+        $transaction: vi.fn(),
+        $executeRawUnsafe: executeRawUnsafe,
+      };
+
+      const outcome = await executeInPgSavepoint(fakeTopLevelClient, 'sp_top_level_guard', async () => 'ok');
+      expect(outcome.ok).toBe(true);
+      expect(outcome.value).toBe('ok');
+      expect(executeRawUnsafe).not.toHaveBeenCalled();
     });
   });
 

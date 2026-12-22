@@ -1255,7 +1255,10 @@ export class PaymentVoucherService {
           cashLedgers[0]?.id ??
           null;
       }
-    } catch {
+    } catch (err) {
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('[PAYMENT_VOUCHER] Failed to load eligible Cash ledgers:', err);
+      }
       // Minimal test mocks without full ContraService delegates fall back cleanly below
     }
 
@@ -3055,7 +3058,12 @@ export class PaymentVoucherService {
           let effectivePaymentFromLedgerId = rawPaymentFromLedgerId;
           if (paymentMethod === 'CASH' && !effectivePaymentFromLedgerId) {
             const defaultCash = await CoaService.ensureDefaultCashLedger(actor.companyId, tx).catch(
-              () => null
+              (err) => {
+                if (process.env.NODE_ENV !== 'test') {
+                  console.warn('[PAYMENT_VOUCHER] Failed to ensure default Cash ledger on create:', err);
+                }
+                return null;
+              }
             );
             effectivePaymentFromLedgerId =
               defaultCash?.id ??
@@ -3466,7 +3474,12 @@ export class PaymentVoucherService {
         // If updating to CASH with no Cash ledger yet, resolve company Default Cash Ledger
         if (nextPaymentMethod === 'CASH' && !nextPaymentFromLedgerId) {
           const defaultCash = await CoaService.ensureDefaultCashLedger(actor.companyId, tx).catch(
-            () => null
+            (err) => {
+              if (process.env.NODE_ENV !== 'test') {
+                console.warn('[PAYMENT_VOUCHER] Failed to ensure default Cash ledger on update:', err);
+              }
+              return null;
+            }
           );
           nextPaymentFromLedgerId =
             defaultCash?.id ??

@@ -193,9 +193,12 @@ export class ContraService {
    * - Eligible active Cash ledgers (via approved Cash allowlist + strict asset exclusions)
    */
   static async getEligibleLedgers(companyId: string): Promise<ContraEligibleLedgersResponse> {
-    const ensuredDefaultCash = await CoaService.ensureDefaultCashLedger(companyId).catch(
-      () => null
-    );
+    const ensuredDefaultCash = await CoaService.ensureDefaultCashLedger(companyId).catch((err) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('[CONTRA] Failed to ensure default Cash ledger:', err);
+      }
+      return null;
+    });
     const configuredDefaultCashId =
       ensuredDefaultCash?.id ??
       (await CoaService.getDefaultCashLedgerId(companyId).catch(() => null));

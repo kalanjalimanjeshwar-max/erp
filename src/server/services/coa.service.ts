@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { prisma } from '../db/client.js';
 import {
   AccountRootType,
@@ -67,6 +68,26 @@ function getUniqueConstraintTarget(err: { meta?: { target?: unknown } }): string
   if (typeof target === 'string') return [target.toLowerCase()];
   return [];
 }
+
+function deriveDefaultCashLedgerLockKeys(companyId: string): [number, number] {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`coa:default-cash-ledger:${companyId}`)
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+function isTopLevelPrismaClient(client: any): boolean {
+  return Boolean(
+    client &&
+      (typeof client.$transaction === 'function' ||
+        typeof client.$connect === 'function' ||
+        typeof client.$disconnect === 'function')
+  );
+}
+
+const RESTRICTED_CASH_GROUP_NAME_REGEX =
+  /\b(receivables?|debtors?|customer|ar\b|inventories|inventory|stocks?|goods|prepaids?|advances?|security\s*deposits?|deposits?|fixed\s*assets?|fixed|equipment|machinery|furniture|vehicles?|buildings?|land|property|computer|software|intangibles?|goodwill|depreciation|tax(?:es)?|vat|gst|tds|input\s+tax|loans?|investments?|security|clearing|suspense)\b/i;
 
 export class CoaService {
   /**
@@ -399,7 +420,9 @@ export class CoaService {
       return null;
     }
 
-    const executeCreation = async (): Promise<{
+    const executeCreation = async (
+      activeTx: any
+    ): Promise<{
       id: string;
       code: string | null;
       name: string;
@@ -408,13 +431,22 @@ export class CoaService {
       currency: string;
       created: boolean;
     } | null> => {
-      // Double-check inside lock for strict idempotency
-      const rechecked = await resolveExistingConfiguredOrNamed(db);
+      // Acquire deterministic PostgreSQL transaction-scoped advisory lock per company so
+      // concurrent multi-process / multi-request provisioning can never create duplicate Cash ledgers.
+      if (!isTopLevelPrismaClient(activeTx) && typeof activeTx?.$executeRaw === 'function') {
+        const [lockKey1, lockKey2] = deriveDefaultCashLedgerLockKeys(companyId);
+        await activeTx.$executeRaw`
+          SELECT pg_advisory_xact_lock(${lockKey1}::integer, ${lockKey2}::integer)
+        `;
+      }
+
+      // Double-check inside lock & active transaction for strict idempotency
+      const rechecked = await resolveExistingConfiguredOrNamed(activeTx);
       if (rechecked) return rechecked;
 
-      await this.ensureDefaultGroupsTx(db, companyId);
+      await this.ensureDefaultGroupsTx(activeTx, companyId);
 
-      const allGroupsRaw = await db.accountGroup.findMany({
+      const allGroupsRaw = await activeTx.accountGroup.findMany({
         where: { companyId },
         select: { id: true, code: true, name: true, rootType: true, parentGroupId: true },
         orderBy: [{ code: 'asc' }, { name: 'asc' }],
@@ -423,15 +455,25 @@ export class CoaService {
       const assetGroups = allGroups.filter((g) => g.rootType === 'ASSET');
       if (assetGroups.length === 0) return null;
 
-      // Prefer a Cash-specific ASSET group if the company created one, otherwise root "Assets" (1000)
+      // Exclude ASSET groups whose names match restricted non-cash asset patterns (e.g. Deposits,
+      // Advances, Receivables) so the provisioned "Cash" ledger is always eligible as a Cash source.
+      const cleanAssetGroups = assetGroups.filter(
+        (g) => !RESTRICTED_CASH_GROUP_NAME_REGEX.test(g.name || '')
+      );
+      const candidateGroups = cleanAssetGroups.length > 0 ? cleanAssetGroups : assetGroups;
+
+      // Prefer a clean Cash-specific ASSET group, then root "Assets" (1000), then "Current Assets", then first clean ASSET group
       const targetGroup =
-        assetGroups.find((g) => /\bcash\b/i.test(g.name)) ||
-        assetGroups.find((g) => g.code === '1000' || /^assets$/i.test(g.name)) ||
-        assetGroups[0];
+        candidateGroups.find((g) => /\bcash\b/i.test(g.name || '')) ||
+        candidateGroups.find(
+          (g) => g.code === '1000' || /^assets$/i.test((g.name || '').trim())
+        ) ||
+        candidateGroups.find((g) => /\bcurrent\s+assets?\b/i.test(g.name || '')) ||
+        candidateGroups[0];
 
       const existingCodeRows =
-        typeof db.accountLedger.findMany === 'function'
-          ? await db.accountLedger.findMany({
+        typeof activeTx.accountLedger.findMany === 'function'
+          ? await activeTx.accountLedger.findMany({
               where: { companyId, code: { not: null } },
               select: { code: true },
             })
@@ -442,7 +484,7 @@ export class CoaService {
             .filter((c): c is string => Boolean(c && c.trim()))
         : [];
 
-      const currency = await CompanyService.getBaseCurrency(companyId, db).catch(() => 'USD');
+      const currency = await CompanyService.getBaseCurrency(companyId, activeTx).catch(() => 'USD');
 
       // Retry code allocation up to 5 times in case of concurrent code collision
       let attemptCodes = [...existingCodes];
@@ -455,10 +497,10 @@ export class CoaService {
         const candidateCode = suggestedCode || null;
 
         const createOutcome = await executeInPgSavepoint<any>(
-          db,
+          activeTx,
           `sp_coa_default_cash_${attempt}`,
           async () =>
-            db.accountLedger.create({
+            activeTx.accountLedger.create({
               data: {
                 companyId,
                 groupId: targetGroup.id,
@@ -476,7 +518,7 @@ export class CoaService {
 
         if (createOutcome.ok) {
           const created = createOutcome.value;
-          await this.upsertDefaultCashSetting(companyId, created.id, db);
+          await this.upsertDefaultCashSetting(companyId, created.id, activeTx);
           return {
             id: created.id,
             code: created.code ?? null,
@@ -491,8 +533,15 @@ export class CoaService {
         const err = createOutcome.error;
         if (isPrismaUniqueConstraintError(err) || isPgUniqueViolation(err)) {
           // Check if a concurrent request just created the "Cash" ledger
-          const raced = await resolveExistingConfiguredOrNamed(db);
+          const raced = await resolveExistingConfiguredOrNamed(activeTx);
           if (raced) return raced;
+
+          // If unique conflict is on ledger name (e.g. an inactive/ineligible "Cash" already exists),
+          // stop retrying rather than looping through codes.
+          const targets = getUniqueConstraintTarget(err as { meta?: { target?: unknown } });
+          if (targets.some((t) => t.includes('name'))) {
+            return null;
+          }
 
           // Otherwise a ledger code collision occurred; advance candidate code and retry
           if (candidateCode) {
@@ -503,13 +552,21 @@ export class CoaService {
         throw err;
       }
 
-      return resolveExistingConfiguredOrNamed(db);
+      return resolveExistingConfiguredOrNamed(activeTx);
     };
 
     if (txClient) {
-      return executeCreation();
+      return executeCreation(txClient);
     }
-    return withCompanyLedgerLock(companyId, executeCreation);
+
+    return withCompanyLedgerLock(companyId, async () => {
+      if (typeof (prisma as any).$transaction === 'function') {
+        return runWithPgTransactionRetry(() =>
+          prisma.$transaction(async (tx: any) => executeCreation(tx))
+        );
+      }
+      return executeCreation(prisma);
+    });
   }
 
   /**
@@ -633,7 +690,12 @@ export class CoaService {
     filters?: { groupId?: string; rootType?: AccountRootType; isActive?: boolean; search?: string }
   ): Promise<AccountLedgerItem[]> {
     await this.ensureDefaultGroups(companyId);
-    await this.ensureDefaultCashLedger(companyId).catch(() => null);
+    await this.ensureDefaultCashLedger(companyId).catch((err) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('[COA] Failed to ensure default Cash ledger:', err);
+      }
+      return null;
+    });
 
     const where: {
       companyId: string;

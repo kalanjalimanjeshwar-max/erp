@@ -2848,6 +2848,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               <VoucherLedgerCombobox
                 id="pv-bank-account"
                 required
+                isLoading={isLoadingEligible}
                 value={bankAccountId || paymentFromLedgerId}
                 options={paymentSourceComboboxOptions}
                 onChange={handlePaymentSourceSelect}

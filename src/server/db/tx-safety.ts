@@ -406,6 +406,24 @@ export async function executeInPgSavepoint<T>(
     throw new Error(`Invalid PostgreSQL savepoint identifier: "${savepointName}"`);
   }
 
+  const isTopLevelClient = Boolean(
+    tx &&
+      (typeof tx.$transaction === 'function' ||
+        typeof tx.$connect === 'function' ||
+        typeof tx.$disconnect === 'function')
+  );
+
+  if (isTopLevelClient) {
+    // Top-level PrismaClient runs in PostgreSQL autocommit mode outside a transaction block,
+    // where issuing SAVEPOINT unconditionally fails with SQLSTATE 25P01.
+    try {
+      const value = await work();
+      return { ok: true, value, rolledBack: false };
+    } catch (error) {
+      return { ok: false, error, rolledBack: !isRetryablePgTransactionError(error) };
+    }
+  }
+
   const canUseSavepoint = Boolean(tx && typeof tx.$executeRawUnsafe === 'function');
   if (!canUseSavepoint) {
     try {
