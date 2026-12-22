@@ -16,6 +16,7 @@ import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { parseCalendarDate } from '../accounting/calendar-date.js';
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
+import { CoaService } from './coa.service.js';
 import { JournalService } from './journal.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import { PermissionService } from './permission.service.js';
@@ -192,6 +193,13 @@ export class ContraService {
    * - Eligible active Cash ledgers (via approved Cash allowlist + strict asset exclusions)
    */
   static async getEligibleLedgers(companyId: string): Promise<ContraEligibleLedgersResponse> {
+    const ensuredDefaultCash = await CoaService.ensureDefaultCashLedger(companyId).catch(
+      () => null
+    );
+    const configuredDefaultCashId =
+      ensuredDefaultCash?.id ??
+      (await CoaService.getDefaultCashLedgerId(companyId).catch(() => null));
+
     const [eligibilityCtx, activeAssetLedgers] = await Promise.all([
       this.loadContraEligibilityContext(companyId, prisma),
       prisma.accountLedger.findMany({
@@ -218,9 +226,15 @@ export class ContraService {
     const ledgers: ContraEligibleLedgerItem[] = [];
     const cashLedgers: ContraEligibleLedgerItem[] = [];
     const bankLedgers: ContraEligibleLedgerItem[] = [];
+    const seenIds = new Set<string>();
 
     for (const ledger of activeAssetLedgers) {
-      if (!ledger.isActive || ledger.companyId !== companyId || ledger.group?.rootType !== 'ASSET') {
+      if (
+        !ledger.isActive ||
+        ledger.companyId !== companyId ||
+        ledger.group?.rootType !== 'ASSET' ||
+        seenIds.has(ledger.id)
+      ) {
         continue;
       }
 
@@ -236,9 +250,20 @@ export class ContraService {
         continue;
       }
 
+      seenIds.add(ledger.id);
+
       const bankMeta = isMappedActiveBank
         ? eligibilityCtx.bankAccountByLedgerId.get(ledger.id)
         : undefined;
+
+      const isDefaultCash =
+        category === 'CASH' &&
+        Boolean(
+          (configuredDefaultCashId && ledger.id === configuredDefaultCashId) ||
+            (!configuredDefaultCashId &&
+              ledger.name.trim().toLowerCase() ===
+                CoaService.DEFAULT_CASH_LEDGER_NAME.toLowerCase())
+        );
 
       const item: ContraEligibleLedgerItem = {
         id: ledger.id,
@@ -252,6 +277,7 @@ export class ContraService {
         bankName: bankMeta?.bankName ?? null,
         accountHolderName: bankMeta?.accountHolderName ?? null,
         accountType: bankMeta?.accountType ?? null,
+        ...(isDefaultCash ? { isDefaultCash: true } : {}),
       };
 
       ledgers.push(item);
@@ -262,10 +288,26 @@ export class ContraService {
       }
     }
 
+    // Place the company Default Cash Ledger first among Cash ledgers for deterministic auto-selection
+    cashLedgers.sort((a, b) => {
+      if (a.isDefaultCash && !b.isDefaultCash) return -1;
+      if (!a.isDefaultCash && b.isDefaultCash) return 1;
+      return 0;
+    });
+    ledgers.sort((a, b) => {
+      if (a.isDefaultCash && !b.isDefaultCash) return -1;
+      if (!a.isDefaultCash && b.isDefaultCash) return 1;
+      return 0;
+    });
+
+    const resolvedDefaultCashLedgerId =
+      cashLedgers.find((l) => l.isDefaultCash)?.id ?? null;
+
     return {
       ledgers,
       cashLedgers,
       bankLedgers,
+      defaultCashLedgerId: resolvedDefaultCashLedgerId,
     };
   }
 

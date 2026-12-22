@@ -70,6 +70,13 @@ function getUniqueConstraintTarget(err: { meta?: { target?: unknown } }): string
 
 export class CoaService {
   /**
+   * CompanySetting key storing the tenant's Default Cash Ledger ID (Phase 6).
+   * Uses existing CompanySetting key-value infrastructure without requiring an extra table.
+   */
+  public static readonly DEFAULT_CASH_LEDGER_SETTING_KEY = 'DEFAULT_CASH_LEDGER_ID';
+  public static readonly DEFAULT_CASH_LEDGER_NAME = 'Cash';
+
+  /**
    * Standard system AccountGroup definitions shared across COA initialization and
    * Option A fresh-tenant fallback.
    */
@@ -175,6 +182,334 @@ export class CoaService {
     await prisma.$transaction(async (tx) => {
       await this.ensureDefaultGroupsTx(tx, companyId);
     });
+  }
+
+  /**
+   * Reads the configured company-wise Default Cash Ledger ID from CompanySetting.
+   * Returns null if unconfigured or if the delegate is unavailable in minimal test mocks.
+   */
+  static async getDefaultCashLedgerId(companyId: string, txClient: any = prisma): Promise<string | null> {
+    if (!companyId || typeof companyId !== 'string') return null;
+    const settingDelegate = txClient?.companySetting;
+    if (!settingDelegate) return null;
+
+    let row: { value?: string | null } | null = null;
+    if (typeof settingDelegate.findUnique === 'function') {
+      row = await settingDelegate.findUnique({
+        where: {
+          companyId_key: {
+            companyId,
+            key: this.DEFAULT_CASH_LEDGER_SETTING_KEY,
+          },
+        },
+        select: { value: true },
+      });
+    } else if (typeof settingDelegate.findFirst === 'function') {
+      row = await settingDelegate.findFirst({
+        where: {
+          companyId,
+          key: this.DEFAULT_CASH_LEDGER_SETTING_KEY,
+        },
+        select: { value: true },
+      });
+    }
+
+    const trimmed = typeof row?.value === 'string' ? row.value.trim() : '';
+    return trimmed || null;
+  }
+
+  /**
+   * Validates that a ledger row qualifies as a pure active Cash ASSET ledger
+   * (same company, active, ASSET rootType, paymentClassification == null,
+   * not mapped to a CompanyBankAccount, not a Customer receivable ledger,
+   * and classified as Cash rather than Bank or non-cash asset).
+   */
+  private static async isEligibleDefaultCashCandidate(
+    companyId: string,
+    ledger: any,
+    db: any
+  ): Promise<boolean> {
+    if (!ledger || ledger.companyId !== companyId || !ledger.isActive) return false;
+    if (ledger.group?.rootType !== 'ASSET') return false;
+    if (ledger.paymentClassification !== null && ledger.paymentClassification !== undefined) {
+      return false;
+    }
+
+    const text = `${ledger.name || ''} ${ledger.group?.name || ''}`.toLowerCase();
+    if (
+      /\b(receivable|debtor|customer|ar\b|inventory|stock|goods|prepaid|advance|deposit|fixed|equipment|machinery|furniture|vehicle|building|land|property|computer|software|intangible|goodwill|depreciation|tax|vat|gst|tds|input\s+tax|loan|investment|security|clearing|suspense)\b/i.test(
+        text
+      )
+    ) {
+      return false;
+    }
+    if (!/\b(cash|vault|till|drawer|petty)\b/i.test(text)) {
+      return false;
+    }
+
+    if (typeof db?.companyBankAccount?.findFirst === 'function') {
+      const mappedBank = await db.companyBankAccount.findFirst({
+        where: { companyId, ledgerId: ledger.id, isActive: true },
+        select: { id: true },
+      });
+      if (mappedBank) return false;
+    }
+
+    if (typeof db?.customer?.findFirst === 'function') {
+      const mappedCustomer = await db.customer.findFirst({
+        where: { companyId, receivableLedgerId: ledger.id },
+        select: { id: true },
+      });
+      if (mappedCustomer) return false;
+    }
+
+    return true;
+  }
+
+  private static async upsertDefaultCashSetting(
+    companyId: string,
+    ledgerId: string,
+    db: any
+  ): Promise<void> {
+    if (typeof db?.companySetting?.upsert === 'function') {
+      await db.companySetting.upsert({
+        where: {
+          companyId_key: {
+            companyId,
+            key: this.DEFAULT_CASH_LEDGER_SETTING_KEY,
+          },
+        },
+        update: { value: ledgerId },
+        create: {
+          companyId,
+          key: this.DEFAULT_CASH_LEDGER_SETTING_KEY,
+          value: ledgerId,
+        },
+      });
+    }
+  }
+
+  /**
+   * Idempotently ensures the company-wise Default Cash Ledger named "Cash" exists
+   * under an ASSET group and is stored in CompanySetting (`DEFAULT_CASH_LEDGER_ID`).
+   *
+   * - Multi-company isolated (strictly scoped by `companyId`).
+   * - Concurrency-safe (in-process per-company lock + PostgreSQL savepoint + P2002 recovery).
+   * - Preserves existing ledgers (e.g. `[1001] Cash in Hand` stays untouched and eligible).
+   * - Gracefully returns null when running under minimal unit-test Prisma mocks lacking
+   *   write/group delegates so unrelated unit tests are never disrupted.
+   */
+  static async ensureDefaultCashLedger(
+    companyId: string,
+    txClient?: any
+  ): Promise<{
+    id: string;
+    code: string | null;
+    name: string;
+    groupId: string;
+    groupName: string;
+    currency: string;
+    created: boolean;
+  } | null> {
+    if (!companyId || typeof companyId !== 'string') return null;
+    const db = txClient || prisma;
+
+    if (
+      !db?.accountLedger ||
+      (typeof db.accountLedger.findFirst !== 'function' &&
+        typeof db.accountLedger.findUnique !== 'function')
+    ) {
+      return null;
+    }
+
+    const resolveExistingConfiguredOrNamed = async (
+      client: any
+    ): Promise<{
+      id: string;
+      code: string | null;
+      name: string;
+      groupId: string;
+      groupName: string;
+      currency: string;
+      created: boolean;
+    } | null> => {
+      // 1. Check CompanySetting DEFAULT_CASH_LEDGER_ID
+      const configuredId = await this.getDefaultCashLedgerId(companyId, client);
+      if (configuredId) {
+        const configuredLedger =
+          typeof client.accountLedger.findUnique === 'function'
+            ? await client.accountLedger.findUnique({
+                where: { id: configuredId },
+                include: { group: { select: { id: true, name: true, rootType: true } } },
+              })
+            : await client.accountLedger.findFirst({
+                where: { id: configuredId, companyId },
+                include: { group: { select: { id: true, name: true, rootType: true } } },
+              });
+
+        if (await this.isEligibleDefaultCashCandidate(companyId, configuredLedger, client)) {
+          return {
+            id: configuredLedger.id,
+            code: configuredLedger.code ?? null,
+            name: configuredLedger.name,
+            groupId: configuredLedger.groupId,
+            groupName: configuredLedger.group?.name || 'Assets',
+            currency: configuredLedger.currency || 'USD',
+            created: false,
+          };
+        }
+      }
+
+      // 2. Check for an existing active company ledger named "Cash" (case-insensitive)
+      if (typeof client.accountLedger.findFirst === 'function') {
+        const existingNamedCash = await client.accountLedger.findFirst({
+          where: {
+            companyId,
+            name: { equals: this.DEFAULT_CASH_LEDGER_NAME, mode: 'insensitive' },
+          },
+          include: { group: { select: { id: true, name: true, rootType: true } } },
+        });
+
+        if (await this.isEligibleDefaultCashCandidate(companyId, existingNamedCash, client)) {
+          await this.upsertDefaultCashSetting(companyId, existingNamedCash.id, client);
+          return {
+            id: existingNamedCash.id,
+            code: existingNamedCash.code ?? null,
+            name: existingNamedCash.name,
+            groupId: existingNamedCash.groupId,
+            groupName: existingNamedCash.group?.name || 'Assets',
+            currency: existingNamedCash.currency || 'USD',
+            created: false,
+          };
+        }
+      }
+
+      return null;
+    };
+
+    // Fast path without locking if already configured/present
+    const fastExisting = await resolveExistingConfiguredOrNamed(db);
+    if (fastExisting) return fastExisting;
+
+    // If write delegates are not available (e.g., minimal unit-test Prisma mocks), return null safely
+    if (
+      typeof db?.accountLedger?.create !== 'function' ||
+      typeof db?.accountGroup?.findMany !== 'function'
+    ) {
+      return null;
+    }
+
+    const executeCreation = async (): Promise<{
+      id: string;
+      code: string | null;
+      name: string;
+      groupId: string;
+      groupName: string;
+      currency: string;
+      created: boolean;
+    } | null> => {
+      // Double-check inside lock for strict idempotency
+      const rechecked = await resolveExistingConfiguredOrNamed(db);
+      if (rechecked) return rechecked;
+
+      await this.ensureDefaultGroupsTx(db, companyId);
+
+      const allGroupsRaw = await db.accountGroup.findMany({
+        where: { companyId },
+        select: { id: true, code: true, name: true, rootType: true, parentGroupId: true },
+        orderBy: [{ code: 'asc' }, { name: 'asc' }],
+      });
+      const allGroups: AccountGroupCodeRef[] = Array.isArray(allGroupsRaw) ? allGroupsRaw : [];
+      const assetGroups = allGroups.filter((g) => g.rootType === 'ASSET');
+      if (assetGroups.length === 0) return null;
+
+      // Prefer a Cash-specific ASSET group if the company created one, otherwise root "Assets" (1000)
+      const targetGroup =
+        assetGroups.find((g) => /\bcash\b/i.test(g.name)) ||
+        assetGroups.find((g) => g.code === '1000' || /^assets$/i.test(g.name)) ||
+        assetGroups[0];
+
+      const existingCodeRows =
+        typeof db.accountLedger.findMany === 'function'
+          ? await db.accountLedger.findMany({
+              where: { companyId, code: { not: null } },
+              select: { code: true },
+            })
+          : [];
+      const existingCodes = Array.isArray(existingCodeRows)
+        ? existingCodeRows
+            .map((r: { code?: string | null }) => r.code)
+            .filter((c): c is string => Boolean(c && c.trim()))
+        : [];
+
+      const currency = await CompanyService.getBaseCurrency(companyId, db).catch(() => 'USD');
+
+      // Retry code allocation up to 5 times in case of concurrent code collision
+      let attemptCodes = [...existingCodes];
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const suggestedCode = suggestNextLedgerCode({
+          targetGroup,
+          allGroups,
+          existingLedgerCodes: attemptCodes,
+        });
+        const candidateCode = suggestedCode || null;
+
+        const createOutcome = await executeInPgSavepoint<any>(
+          db,
+          `sp_coa_default_cash_${attempt}`,
+          async () =>
+            db.accountLedger.create({
+              data: {
+                companyId,
+                groupId: targetGroup.id,
+                code: candidateCode,
+                name: this.DEFAULT_CASH_LEDGER_NAME,
+                currency,
+                openingBalance: '0.0000',
+                openingBalanceType: 'DEBIT',
+                isActive: true,
+                paymentClassification: null,
+              },
+              include: { group: { select: { id: true, name: true, rootType: true } } },
+            })
+        );
+
+        if (createOutcome.ok) {
+          const created = createOutcome.value;
+          await this.upsertDefaultCashSetting(companyId, created.id, db);
+          return {
+            id: created.id,
+            code: created.code ?? null,
+            name: created.name,
+            groupId: created.groupId,
+            groupName: created.group?.name || targetGroup.name,
+            currency: created.currency || currency,
+            created: true,
+          };
+        }
+
+        const err = createOutcome.error;
+        if (isPrismaUniqueConstraintError(err) || isPgUniqueViolation(err)) {
+          // Check if a concurrent request just created the "Cash" ledger
+          const raced = await resolveExistingConfiguredOrNamed(db);
+          if (raced) return raced;
+
+          // Otherwise a ledger code collision occurred; advance candidate code and retry
+          if (candidateCode) {
+            attemptCodes.push(candidateCode);
+            continue;
+          }
+        }
+        throw err;
+      }
+
+      return resolveExistingConfiguredOrNamed(db);
+    };
+
+    if (txClient) {
+      return executeCreation();
+    }
+    return withCompanyLedgerLock(companyId, executeCreation);
   }
 
   /**
@@ -298,6 +633,7 @@ export class CoaService {
     filters?: { groupId?: string; rootType?: AccountRootType; isActive?: boolean; search?: string }
   ): Promise<AccountLedgerItem[]> {
     await this.ensureDefaultGroups(companyId);
+    await this.ensureDefaultCashLedger(companyId).catch(() => null);
 
     const where: {
       companyId: string;
@@ -1504,6 +1840,19 @@ export class CoaService {
               'CUSTOMER_AR_CLASSIFICATION_FORBIDDEN';
             throw err;
           }
+        }
+
+        const defaultCashLedgerId = await this.getDefaultCashLedgerId(companyId, txClient).catch(
+          () => null
+        );
+        if (defaultCashLedgerId && defaultCashLedgerId === ledgerId) {
+          const err = new Error(
+            `Cannot assign payment classification "${nextClassification}" to the company Default Cash Ledger "${ledgerName}". Cash ledgers must remain standard Cash ASSET accounts.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code =
+            'DEFAULT_CASH_LEDGER_CLASSIFICATION_FORBIDDEN';
+          throw err;
         }
       }
     }

@@ -2262,6 +2262,7 @@ export class EmployeeService {
       'DEFAULT_RECEIVABLES_LEDGER_ID',
       'DEFAULT_REVENUE_LEDGER_ID',
       'PAYROLL_EXPENSE_LEDGER_ID',
+      'DEFAULT_CASH_LEDGER_ID',
     ];
     if (typeof tx?.companySetting?.findMany === 'function') {
       const settingRows = await tx.companySetting.findMany({

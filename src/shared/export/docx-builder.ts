@@ -3788,17 +3788,23 @@ function createVoucherWordDocument(context: VoucherDocxExportContext): Document 
     const paidToLabel = pv.payeeName
       ? `${pv.payeeName}${rawPaidToLabel ? ` (${rawPaidToLabel})` : ''}`
       : rawPaidToLabel;
-    const paymentFromParts = [
-      pv.bankAccountName,
-      pv.bankAccountMaskedNumber ? `(${pv.bankAccountMaskedNumber})` : null,
-      pv.paymentFromLedgerName
-        ? `Ledger: ${
-            pv.paymentFromLedgerCode
-              ? `${pv.paymentFromLedgerCode} — ${pv.paymentFromLedgerName}`
-              : pv.paymentFromLedgerName
-          }`
-        : null,
-    ].filter(Boolean);
+    const paymentFromParts = pv.bankAccountName
+      ? [
+          pv.bankAccountName,
+          pv.bankAccountMaskedNumber ? `(${pv.bankAccountMaskedNumber})` : null,
+          pv.paymentFromLedgerName
+            ? `Ledger: ${
+                pv.paymentFromLedgerCode
+                  ? `${pv.paymentFromLedgerCode} — ${pv.paymentFromLedgerName}`
+                  : pv.paymentFromLedgerName
+              }`
+            : null,
+        ].filter(Boolean)
+      : [
+          pv.paymentFromLedgerCode
+            ? `${pv.paymentFromLedgerCode} — ${pv.paymentFromLedgerName}`
+            : pv.paymentFromLedgerName,
+        ].filter(Boolean);
 
     const pvRows: TableRow[] = [
       addDetailRow(formatLabelText('paidTo', layout.language), paidToLabel, true),

@@ -44,6 +44,7 @@ import {
   AuthUser,
   CompanyBankAccountItem,
   CompanyProfile,
+  ContraEligibleLedgerItem,
   PaymentMethod,
   PaymentVoucherCategory,
   PaymentVoucherEligibleLedgerItem,
@@ -174,6 +175,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const [paidToLedgerId, setPaidToLedgerId] = useState('');
   const [advanceLedgerId, setAdvanceLedgerId] = useState('');
   const [bankAccountId, setBankAccountId] = useState('');
+  const [paymentFromLedgerId, setPaymentFromLedgerId] = useState('');
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('BANK_TRANSFER');
   const [referenceNumber, setReferenceNumber] = useState('');
@@ -340,10 +342,124 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     return eligibleResponse.ledgers.find((l) => l.id === paidToLedgerId) || null;
   }, [eligibleResponse, paidToLedgerId]);
 
+  const isCashPaymentMethod = paymentMethod === 'CASH';
+  const isBankOnlyPaymentMethod =
+    paymentMethod === 'BANK_TRANSFER' ||
+    paymentMethod === 'CHEQUE' ||
+    paymentMethod === 'CREDIT_CARD';
+
+  // Merge active company bank accounts from Payment Voucher eligible-ledgers response (PAYMENT_VOUCHER:VIEW)
+  // and Company Bank Accounts endpoint (fallback/legacy mocks), deduplicated by ID.
+  const mergedBankAccounts = useMemo<CompanyBankAccountItem[]>(() => {
+    const byId = new Map<string, CompanyBankAccountItem>();
+    for (const acc of eligibleResponse?.bankAccounts || []) {
+      if (acc?.id && acc.isActive && !byId.has(acc.id)) {
+        byId.set(acc.id, acc);
+      }
+    }
+    for (const acc of bankAccounts) {
+      if (acc?.id && acc.isActive && !byId.has(acc.id)) {
+        byId.set(acc.id, acc);
+      }
+    }
+    return Array.from(byId.values());
+  }, [eligibleResponse?.bankAccounts, bankAccounts]);
+
+  // Deduplicated eligible active Cash ledgers (Default Cash Ledger "Cash" sorted first)
+  const eligibleCashLedgers = useMemo<ContraEligibleLedgerItem[]>(() => {
+    const byId = new Map<string, ContraEligibleLedgerItem>();
+    for (const ledger of eligibleResponse?.cashLedgers || []) {
+      if (ledger?.id && !byId.has(ledger.id)) {
+        byId.set(ledger.id, ledger);
+      }
+    }
+    if (byId.size === 0 && Array.isArray(eligibleResponse?.paymentSources)) {
+      for (const src of eligibleResponse.paymentSources) {
+        if (src.sourceType === 'CASH' && src.ledgerId && !byId.has(src.ledgerId)) {
+          byId.set(src.ledgerId, {
+            id: src.ledgerId,
+            code: src.ledgerCode ?? null,
+            name: src.ledgerName,
+            groupId: '',
+            groupName: src.groupName || 'Assets',
+            rootType: 'ASSET',
+            category: 'CASH',
+            isDefaultCash: Boolean(src.isDefaultCash),
+          });
+        }
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      a.isDefaultCash && !b.isDefaultCash ? -1 : !a.isDefaultCash && b.isDefaultCash ? 1 : 0
+    );
+  }, [eligibleResponse?.cashLedgers, eligibleResponse?.paymentSources]);
+
+  const defaultCashLedgerId = useMemo<string>(() => {
+    if (
+      eligibleResponse?.defaultCashLedgerId &&
+      eligibleCashLedgers.some((c) => c.id === eligibleResponse.defaultCashLedgerId)
+    ) {
+      return eligibleResponse.defaultCashLedgerId;
+    }
+    return (
+      eligibleCashLedgers.find((c) => c.isDefaultCash)?.id ||
+      eligibleCashLedgers[0]?.id ||
+      ''
+    );
+  }, [eligibleResponse?.defaultCashLedgerId, eligibleCashLedgers]);
+
   const selectedBankAccount: CompanyBankAccountItem | null = useMemo(() => {
     if (!bankAccountId) return null;
-    return bankAccounts.find((b) => b.id === bankAccountId) || null;
-  }, [bankAccounts, bankAccountId]);
+    return mergedBankAccounts.find((b) => b.id === bankAccountId) || null;
+  }, [mergedBankAccounts, bankAccountId]);
+
+  const selectedCashLedger: ContraEligibleLedgerItem | null = useMemo(() => {
+    if (bankAccountId || !paymentFromLedgerId) return null;
+    return eligibleCashLedgers.find((c) => c.id === paymentFromLedgerId) || null;
+  }, [bankAccountId, paymentFromLedgerId, eligibleCashLedgers]);
+
+  // Auto-select company Default Cash Ledger ("Cash") whenever Cash mode is active and no valid Cash ledger is selected yet
+  useEffect(() => {
+    if (!isFormOpen) return;
+    if (isCashPaymentMethod) {
+      if (bankAccountId) {
+        setBankAccountId('');
+      }
+      const hasValidCashSelection =
+        Boolean(paymentFromLedgerId) &&
+        eligibleCashLedgers.some((c) => c.id === paymentFromLedgerId);
+      const isPreservingEditingCash =
+        Boolean(editingVoucher) &&
+        !editingVoucher?.bankAccountId &&
+        Boolean(paymentFromLedgerId) &&
+        paymentFromLedgerId === editingVoucher?.paymentFromLedgerId;
+      if (!hasValidCashSelection && !isPreservingEditingCash && defaultCashLedgerId) {
+        setPaymentFromLedgerId(defaultCashLedgerId);
+      }
+    } else if (isBankOnlyPaymentMethod) {
+      if (paymentFromLedgerId && !bankAccountId) {
+        setPaymentFromLedgerId('');
+      }
+      if (!bankAccountId && !editingVoucher && mergedBankAccounts.length > 0) {
+        const defaultMapped =
+          mergedBankAccounts.find((b) => b.isDefault && b.ledgerId) ||
+          mergedBankAccounts.find((b) => Boolean(b.ledgerId));
+        if (defaultMapped) {
+          setBankAccountId(defaultMapped.id);
+        }
+      }
+    }
+  }, [
+    isFormOpen,
+    isCashPaymentMethod,
+    isBankOnlyPaymentMethod,
+    bankAccountId,
+    paymentFromLedgerId,
+    eligibleCashLedgers,
+    defaultCashLedgerId,
+    mergedBankAccounts,
+    editingVoucher,
+  ]);
 
   const paidToComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
     return (eligibleResponse?.ledgers || []).map((l) => {
@@ -381,35 +497,101 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     }));
   }, [eligibleResponse]);
 
-  const bankAccountComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
+  const paymentSourceComboboxOptions = useMemo<VoucherComboboxOption[]>(() => {
     const items: VoucherComboboxOption[] = [];
-    if (editingVoucher && !bankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId)) {
-      items.push({
-        id: editingVoucher.bankAccountId,
-        label: `${editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)`,
-        group: 'Inactive Bank Account',
-        badge: 'INACTIVE',
-        badgeTone: 'danger',
-        keywords: `inactive ${editingVoucher.bankAccountName}`,
-      });
+    const seenIds = new Set<string>();
+
+    const pushCashOptions = () => {
+      if (
+        editingVoucher &&
+        !editingVoucher.bankAccountId &&
+        editingVoucher.paymentFromLedgerId &&
+        !eligibleCashLedgers.some((c) => c.id === editingVoucher.paymentFromLedgerId) &&
+        !seenIds.has(editingVoucher.paymentFromLedgerId)
+      ) {
+        seenIds.add(editingVoucher.paymentFromLedgerId);
+        items.push({
+          id: editingVoucher.paymentFromLedgerId,
+          label: `${editingVoucher.paymentFromLedgerName} (INACTIVE — Select an active Cash ledger)`,
+          code: editingVoucher.paymentFromLedgerCode || null,
+          group: 'Inactive Cash Ledger',
+          badge: 'INACTIVE',
+          badgeTone: 'danger',
+          keywords: `inactive cash ${editingVoucher.paymentFromLedgerName}`,
+        });
+      }
+      for (const cash of eligibleCashLedgers) {
+        if (seenIds.has(cash.id)) continue;
+        seenIds.add(cash.id);
+        items.push({
+          id: cash.id,
+          label: cash.name,
+          code: cash.code || null,
+          group: cash.groupName || 'Cash in Hand',
+          sublabel: cash.isDefaultCash ? 'Default Company Cash Ledger' : 'Cash Asset Ledger',
+          badge: cash.isDefaultCash ? 'DEFAULT CASH' : 'CASH',
+          badgeTone: 'positive',
+          keywords: `cash ${cash.name} ${cash.code || ''} ${cash.groupName || ''} ${
+            cash.isDefaultCash ? 'default' : ''
+          }`,
+        });
+      }
+    };
+
+    const pushBankOptions = () => {
+      if (
+        editingVoucher &&
+        editingVoucher.bankAccountId &&
+        !mergedBankAccounts.some((acc) => acc.id === editingVoucher.bankAccountId) &&
+        !seenIds.has(editingVoucher.bankAccountId)
+      ) {
+        seenIds.add(editingVoucher.bankAccountId);
+        items.push({
+          id: editingVoucher.bankAccountId,
+          label: `${editingVoucher.bankAccountName} (INACTIVE — Select an active bank account)`,
+          group: 'Inactive Bank Account',
+          badge: 'INACTIVE',
+          badgeTone: 'danger',
+          keywords: `inactive ${editingVoucher.bankAccountName}`,
+        });
+      }
+      for (const acc of mergedBankAccounts) {
+        if (seenIds.has(acc.id)) continue;
+        seenIds.add(acc.id);
+        items.push({
+          id: acc.id,
+          label: `${acc.bankName} (${acc.accountNumber})`,
+          code: acc.ledgerCode || null,
+          group: acc.ledgerId
+            ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
+            : 'UNMAPPED GL (Blocked)',
+          badge: acc.ledgerId ? 'MAPPED' : 'UNMAPPED',
+          badgeTone: acc.ledgerId ? 'positive' : 'danger',
+          keywords: `bank ${acc.bankName} ${acc.accountNumber} ${acc.ledgerName || ''} ${
+            acc.ledgerCode || ''
+          } ${acc.ledgerId ? 'mapped' : 'unmapped'}`,
+        });
+      }
+    };
+
+    if (isCashPaymentMethod) {
+      pushCashOptions();
+    } else if (isBankOnlyPaymentMethod) {
+      pushBankOptions();
+    } else {
+      // OTHER: allow both eligible Cash ledgers and active company Bank accounts
+      pushCashOptions();
+      pushBankOptions();
     }
-    for (const acc of bankAccounts) {
-      items.push({
-        id: acc.id,
-        label: `${acc.bankName} (${acc.accountNumber})`,
-        code: acc.ledgerCode || null,
-        group: acc.ledgerId
-          ? `GL: ${acc.ledgerCode ? `[${acc.ledgerCode}] ` : ''}${acc.ledgerName}`
-          : 'UNMAPPED GL (Blocked)',
-        badge: acc.ledgerId ? 'MAPPED' : 'UNMAPPED',
-        badgeTone: acc.ledgerId ? 'positive' : 'danger',
-        keywords: `${acc.bankName} ${acc.accountNumber} ${acc.ledgerName || ''} ${acc.ledgerCode || ''} ${
-          acc.ledgerId ? 'mapped' : 'unmapped'
-        }`,
-      });
-    }
+
     return items;
-  }, [bankAccounts, editingVoucher]);
+  }, [
+    isCashPaymentMethod,
+    isBankOnlyPaymentMethod,
+    eligibleCashLedgers,
+    mergedBankAccounts,
+    editingVoucher,
+  ]);
 
   const parsedAmount = useMemo(() => {
     const num = parseFloat(amount);
@@ -579,11 +761,24 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   }, [paymentLines, eligibleResponse, category]);
 
   const paymentAccountingPreview: TallyVoucherAccountingPreview = useMemo(() => {
-    const bankCreditLabel = selectedBankAccount?.ledgerId
+    const bankCreditLabel = selectedCashLedger
+      ? `${selectedCashLedger.code ? `[${selectedCashLedger.code}] ` : ''}${selectedCashLedger.name}`
+      : selectedBankAccount?.ledgerId
       ? `${selectedBankAccount.ledgerCode ? `[${selectedBankAccount.ledgerCode}] ` : ''}${selectedBankAccount.ledgerName}`
       : selectedBankAccount
       ? `${selectedBankAccount.bankName} — Unmapped GL`
+      : isCashPaymentMethod
+      ? 'Payment From Cash Ledger (select cash ledger)'
       : 'Payment From Bank GL (select bank account)';
+    const bankCreditDetail = selectedCashLedger
+      ? selectedCashLedger.isDefaultCash
+        ? 'Default Cash Ledger'
+        : `${selectedCashLedger.groupName || 'Cash in Hand'} (Cash Ledger)`
+      : selectedBankAccount
+      ? `${selectedBankAccount.bankName} (${selectedBankAccount.accountNumber})`
+      : isCashPaymentMethod
+      ? 'Active Cash Asset Ledger'
+      : 'Mapped Bank / Cash Credit GL';
 
     if (isMultiLineMode) {
       const firstCurrency =
@@ -635,9 +830,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
         id: 'pv-multi-credit-bank',
         side: 'CR',
         accountLabel: bankCreditLabel,
-        detail: selectedBankAccount
-          ? `${selectedBankAccount.bankName} (${selectedBankAccount.accountNumber})`
-          : 'Mapped Bank / Cash Credit GL',
+        detail: bankCreditDetail,
         formattedAmount: formattedTotal,
         tone: 'credit',
       });
@@ -716,9 +909,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       id: 'pv-credit-bank',
       side: 'CR',
       accountLabel: bankCreditLabel,
-      detail: selectedBankAccount
-        ? `${selectedBankAccount.bankName} (${selectedBankAccount.accountNumber})`
-        : 'Mapped Bank / Cash Credit GL',
+      detail: bankCreditDetail,
       formattedAmount: formattedTotal,
       tone: 'credit',
     });
@@ -753,6 +944,8 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     selectedLedger,
     selectedAdvanceLedger,
     selectedBankAccount,
+    selectedCashLedger,
+    isCashPaymentMethod,
     baseCurrency,
     formatMoney,
     parsedAmount,
@@ -764,10 +957,87 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
   const isSelectedBankUnmapped = Boolean(selectedBankAccount && !selectedBankAccount.ledgerId);
   const isEditingInactiveBank = Boolean(
     editingVoucher &&
+      editingVoucher.bankAccountId &&
       bankAccountId &&
       bankAccountId === editingVoucher.bankAccountId &&
       !selectedBankAccount
   );
+  const isEditingInactiveCash = Boolean(
+    editingVoucher &&
+      !editingVoucher.bankAccountId &&
+      !bankAccountId &&
+      paymentFromLedgerId &&
+      paymentFromLedgerId === editingVoucher.paymentFromLedgerId &&
+      eligibleResponse !== null &&
+      !selectedCashLedger
+  );
+
+  const handlePaymentMethodChange = (nextMethod: PaymentMethod) => {
+    setPaymentMethod(nextMethod);
+    setFormError(null);
+    if (nextMethod === 'CASH') {
+      setBankAccountId('');
+      const hasValidCash =
+        Boolean(paymentFromLedgerId) &&
+        eligibleCashLedgers.some((c) => c.id === paymentFromLedgerId);
+      setPaymentFromLedgerId(hasValidCash ? paymentFromLedgerId : defaultCashLedgerId);
+    } else if (
+      nextMethod === 'BANK_TRANSFER' ||
+      nextMethod === 'CHEQUE' ||
+      nextMethod === 'CREDIT_CARD'
+    ) {
+      setPaymentFromLedgerId('');
+      const hasValidBank =
+        Boolean(bankAccountId) && mergedBankAccounts.some((b) => b.id === bankAccountId);
+      if (!hasValidBank) {
+        const defaultMappedBank =
+          mergedBankAccounts.find((b) => b.isDefault && b.ledgerId) ||
+          mergedBankAccounts.find((b) => Boolean(b.ledgerId)) ||
+          mergedBankAccounts[0];
+        setBankAccountId(defaultMappedBank?.id || '');
+      }
+    } else {
+      // OTHER: keep valid Cash or Bank selection; default if empty
+      const hasValidBank =
+        Boolean(bankAccountId) && mergedBankAccounts.some((b) => b.id === bankAccountId);
+      const hasValidCash =
+        Boolean(paymentFromLedgerId) &&
+        eligibleCashLedgers.some((c) => c.id === paymentFromLedgerId);
+      if (!hasValidBank && !hasValidCash) {
+        const defaultMappedBank =
+          mergedBankAccounts.find((b) => b.isDefault && b.ledgerId) ||
+          mergedBankAccounts.find((b) => Boolean(b.ledgerId));
+        if (defaultMappedBank) {
+          setBankAccountId(defaultMappedBank.id);
+          setPaymentFromLedgerId('');
+        } else if (defaultCashLedgerId) {
+          setBankAccountId('');
+          setPaymentFromLedgerId(defaultCashLedgerId);
+        }
+      }
+    }
+  };
+
+  const handlePaymentSourceSelect = (nextId: string) => {
+    setFormError(null);
+    if (!nextId) {
+      setBankAccountId('');
+      setPaymentFromLedgerId('');
+      return;
+    }
+    const isCashOption =
+      eligibleCashLedgers.some((c) => c.id === nextId) ||
+      (editingVoucher &&
+        !editingVoucher.bankAccountId &&
+        editingVoucher.paymentFromLedgerId === nextId);
+    if (isCashOption) {
+      setBankAccountId('');
+      setPaymentFromLedgerId(nextId);
+    } else {
+      setBankAccountId(nextId);
+      setPaymentFromLedgerId('');
+    }
+  };
 
   const openCreateModal = () => {
     setEditingVoucher(null);
@@ -779,10 +1049,11 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setPaidToLedgerId('');
     setAdvanceLedgerId('');
     const defaultMappedBank =
-      bankAccounts.find((b) => b.isDefault && b.ledgerId) ||
-      bankAccounts.find((b) => Boolean(b.ledgerId)) ||
-      bankAccounts[0];
+      mergedBankAccounts.find((b) => b.isDefault && b.ledgerId) ||
+      mergedBankAccounts.find((b) => Boolean(b.ledgerId)) ||
+      mergedBankAccounts[0];
     setBankAccountId(defaultMappedBank?.id || '');
+    setPaymentFromLedgerId('');
     setAmount('');
     setPaymentMethod('BANK_TRANSFER');
     setReferenceNumber('');
@@ -799,7 +1070,13 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     setPayeeName(voucher.payeeName || '');
     setPaidToLedgerId(voucher.paidToLedgerId || '');
     setAdvanceLedgerId(voucher.advanceLedgerId || '');
-    setBankAccountId(voucher.bankAccountId);
+    if (voucher.bankAccountId) {
+      setBankAccountId(voucher.bankAccountId);
+      setPaymentFromLedgerId('');
+    } else {
+      setBankAccountId('');
+      setPaymentFromLedgerId(voucher.paymentFromLedgerId || '');
+    }
     setAmount(voucher.amount);
     setPaymentMethod(voucher.paymentMethod);
     setReferenceNumber(voucher.referenceNumber || '');
@@ -890,22 +1167,65 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
     e.preventDefault();
     setFormError(null);
 
-    if (!bankAccountId) {
-      setFormError('Please select a Payment From Bank/Cash account.');
-      return;
+    if (isCashPaymentMethod) {
+      if (!paymentFromLedgerId) {
+        setFormError('Please select an active Cash ledger for Cash payments.');
+        return;
+      }
+      if (isEditingInactiveCash) {
+        setFormError(
+          `The Cash ledger saved on this draft ("${editingVoucher?.paymentFromLedgerName || 'Unknown'}") is currently inactive. Select an active Cash ledger before saving.`
+        );
+        return;
+      }
+    } else if (isBankOnlyPaymentMethod) {
+      if (!bankAccountId) {
+        setFormError(
+          'Please select an active mapped Company Bank Account for Bank Transfer / Cheque / Card payments.'
+        );
+        return;
+      }
+      if (isEditingInactiveBank) {
+        setFormError(
+          `The bank account saved on this draft ("${editingVoucher?.bankAccountName || 'Unknown'}") is currently inactive. Select an active mapped bank account before saving.`
+        );
+        return;
+      }
+      if (isSelectedBankUnmapped) {
+        setFormError(
+          'Selected bank account is not mapped to an active General Ledger account. Map it in Company Settings before creating a Payment Voucher.'
+        );
+        return;
+      }
+    } else {
+      if (!bankAccountId && !paymentFromLedgerId) {
+        setFormError('Please select a Payment From Bank/Cash account.');
+        return;
+      }
+      if (isEditingInactiveBank) {
+        setFormError(
+          `The bank account saved on this draft ("${editingVoucher?.bankAccountName || 'Unknown'}") is currently inactive. Select an active mapped bank/cash account before saving.`
+        );
+        return;
+      }
+      if (isEditingInactiveCash) {
+        setFormError(
+          `The Cash ledger saved on this draft ("${editingVoucher?.paymentFromLedgerName || 'Unknown'}") is currently inactive. Select an active Cash ledger before saving.`
+        );
+        return;
+      }
+      if (isSelectedBankUnmapped) {
+        setFormError(
+          'Selected bank/cash account is not mapped to an active General Ledger account. Map it in Company Settings before creating a Payment Voucher.'
+        );
+        return;
+      }
     }
-    if (isEditingInactiveBank) {
-      setFormError(
-        `The bank account saved on this draft ("${editingVoucher?.bankAccountName || 'Unknown'}") is currently inactive. Select an active mapped bank/cash account before saving.`
-      );
-      return;
-    }
-    if (isSelectedBankUnmapped) {
-      setFormError(
-        'Selected bank/cash account is not mapped to an active General Ledger account. Map it in Company Settings before creating a Payment Voucher.'
-      );
-      return;
-    }
+
+    const paymentSourcePayload = bankAccountId
+      ? { bankAccountId }
+      : { bankAccountId: null as null, paymentFromLedgerId };
+
     if (!narration.trim()) {
       setFormError('Narration is required.');
       return;
@@ -958,7 +1278,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               voucherDate,
               category,
               payeeName: trimmedPayee,
-              bankAccountId,
+              ...paymentSourcePayload,
               amount: totalAmountStr,
               paymentMethod,
               referenceNumber: referenceNumber.trim() || null,
@@ -974,7 +1294,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                 voucherDate,
                 category,
                 payeeName: trimmedPayee,
-                bankAccountId,
+                ...paymentSourcePayload,
                 amount: totalAmountStr,
                 paymentMethod,
                 referenceNumber: referenceNumber.trim() || null,
@@ -998,7 +1318,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             voucherDate,
             category,
             payeeName: trimmedPayee,
-            bankAccountId,
+            ...paymentSourcePayload,
             amount: totalAmountStr,
             paymentMethod,
             referenceNumber: referenceNumber.trim() || null,
@@ -1011,7 +1331,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             voucherDate,
             category,
             payeeName: trimmedPayee,
-            bankAccountId,
+            ...paymentSourcePayload,
             amount: totalAmountStr,
             paymentMethod,
             referenceNumber: referenceNumber.trim() || null,
@@ -1074,7 +1394,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
             paidToLedgerId,
             advanceLedgerId: effectiveAdvanceLedgerId,
             ...payeeField,
-            bankAccountId,
+            ...paymentSourcePayload,
             amount,
             paymentMethod,
             referenceNumber: referenceNumber.trim() || null,
@@ -1091,7 +1411,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               paidToLedgerId,
               advanceLedgerId: effectiveAdvanceLedgerId,
               ...payeeField,
-              bankAccountId,
+              ...paymentSourcePayload,
               amount,
               paymentMethod,
               referenceNumber: referenceNumber.trim() || null,
@@ -1116,7 +1436,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
           paidToLedgerId,
           advanceLedgerId: effectiveAdvanceLedgerId,
           ...payeeField,
-          bankAccountId,
+          ...paymentSourcePayload,
           amount,
           paymentMethod,
           referenceNumber: referenceNumber.trim() || null,
@@ -1130,7 +1450,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
           paidToLedgerId,
           advanceLedgerId: effectiveAdvanceLedgerId,
           ...payeeField,
-          bankAccountId,
+          ...paymentSourcePayload,
           amount,
           paymentMethod,
           referenceNumber: referenceNumber.trim() || null,
@@ -1656,7 +1976,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5">
-                        <div className="text-slate-200 font-medium">{v.bankAccountName}</div>
+                        <div className="text-slate-200 font-medium">
+                          {v.bankAccountName || v.paymentFromLedgerName || 'Cash'}
+                        </div>
                         <div className="text-[11px] text-slate-400 font-mono">
                           GL: {v.paymentFromLedgerCode ? `[${v.paymentFromLedgerCode}] ` : ''}
                           {v.paymentFromLedgerName}
@@ -1920,7 +2242,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   id="pv-method"
                   required
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                  onChange={(e) => handlePaymentMethodChange(e.target.value as PaymentMethod)}
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                 >
                   {PAYMENT_METHODS.map((m) => (
@@ -2526,14 +2848,43 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
               <VoucherLedgerCombobox
                 id="pv-bank-account"
                 required
-                value={bankAccountId}
-                options={bankAccountComboboxOptions}
-                onChange={(nextId) => setBankAccountId(nextId)}
+                value={bankAccountId || paymentFromLedgerId}
+                options={paymentSourceComboboxOptions}
+                onChange={handlePaymentSourceSelect}
                 ariaLabel="3. Payment From Bank / Cash Account"
-                placeholder="Search company bank or cash account by name, number, or GL..."
-                noResultsText="No matching company bank or cash accounts found."
-                accentColor={isSelectedBankUnmapped || isEditingInactiveBank ? 'rose' : 'emerald'}
+                placeholder={
+                  isCashPaymentMethod
+                    ? 'Search active Cash ledger by name or code...'
+                    : isBankOnlyPaymentMethod
+                    ? 'Search active company bank account by name, number, or GL...'
+                    : 'Search company bank or cash account by name, number, or GL...'
+                }
+                noResultsText={
+                  isCashPaymentMethod
+                    ? 'No eligible active Cash ledgers found.'
+                    : isBankOnlyPaymentMethod
+                    ? 'No active mapped Company Bank Accounts found. Link a Bank Account in Company Settings or switch Payment Mode to Cash.'
+                    : 'No matching company bank or cash accounts found.'
+                }
+                accentColor={
+                  isSelectedBankUnmapped || isEditingInactiveBank || isEditingInactiveCash
+                    ? 'rose'
+                    : 'emerald'
+                }
               />
+
+              {selectedCashLedger && (
+                <p
+                  data-testid="pv-selected-cash-gl"
+                  className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1 font-mono"
+                >
+                  <Landmark className="w-3.5 h-3.5 shrink-0" />
+                  Credit Cash GL:{' '}
+                  {selectedCashLedger.code ? `[${selectedCashLedger.code}] ` : ''}
+                  {selectedCashLedger.name}
+                  {selectedCashLedger.isDefaultCash ? ' (Default Cash)' : ''}
+                </p>
+              )}
 
               {selectedBankAccount && selectedBankAccount.ledgerId && (
                 <p className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
@@ -2543,6 +2894,33 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   {selectedBankAccount.ledgerName}
                 </p>
               )}
+
+              {isBankOnlyPaymentMethod &&
+                mergedBankAccounts.length === 0 &&
+                !isLoadingEligible &&
+                !isEditingInactiveBank && (
+                  <div
+                    data-testid="pv-no-bank-accounts-notice"
+                    className="mt-2 p-2.5 bg-amber-950/50 border border-amber-800/60 rounded-lg text-[11px] text-amber-200 flex items-center justify-between gap-2"
+                  >
+                    <span>
+                      No active Company Bank Account is linked yet for Bank payments. Link a Bank
+                      Account in Company Settings or select <strong>Cash</strong> as Payment Mode.
+                    </span>
+                    {onNavigateToCompanySettings && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFormOpen(false);
+                          onNavigateToCompanySettings();
+                        }}
+                        className="px-2 py-1 bg-amber-900/70 hover:bg-amber-800 rounded text-amber-100 font-semibold shrink-0 cursor-pointer"
+                      >
+                        Company Settings
+                      </button>
+                    )}
+                  </div>
+                )}
 
               {isEditingInactiveBank && (
                 <div
@@ -2556,6 +2934,21 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                     <strong>{editingVoucher?.bankAccountName}</strong>) is inactive and no longer
                     available for payments. Select an active mapped bank/cash account above before
                     saving.
+                  </span>
+                </div>
+              )}
+
+              {isEditingInactiveCash && (
+                <div
+                  data-testid="pv-inactive-cash-warning"
+                  role="alert"
+                  className="mt-2 p-2.5 bg-red-950/60 border border-red-800/70 rounded-lg text-[11px] text-red-200 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>
+                    The Cash ledger saved on this draft (
+                    <strong>{editingVoucher?.paymentFromLedgerName}</strong>) is inactive and no
+                    longer available for payments. Select an active Cash ledger above before saving.
                   </span>
                 </div>
               )}
@@ -2702,7 +3095,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   Payment From Bank / Cash
                 </div>
                 <div className="text-slate-100 font-semibold">
-                  {selectedVoucher.bankAccountName}
+                  {selectedVoucher.bankAccountName || selectedVoucher.paymentFromLedgerName || 'Cash'}
                   {selectedVoucher.bankAccountMaskedNumber
                     ? ` (${selectedVoucher.bankAccountMaskedNumber})`
                     : ''}

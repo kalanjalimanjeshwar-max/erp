@@ -1663,7 +1663,7 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                       Record legacy reimbursement payout for a pre-Batch 5B Accounts Approved claim. This debits the claim&apos;s recorded payable ledger and credits the selected company Cash/Bank asset account.
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {bankAccounts.length > 0 && (
+                      {payoutMethod !== 'CASH' && bankAccounts.length > 0 && (
                         <div>
                           <label className="block text-slate-400 mb-1 text-[11px]">Company Bank Account</label>
                           <select
@@ -1683,15 +1683,34 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
 
                       {ledgers.length > 0 && (
                         <div>
-                          <label className="block text-slate-400 mb-1 text-[11px]">Bank / Cash Asset Ledger</label>
+                          <label className="block text-slate-400 mb-1 text-[11px]">
+                            {payoutMethod === 'CASH' ? 'Cash Asset Ledger' : 'Bank / Cash Asset Ledger'}
+                          </label>
                           <select
                             value={selectedBankLedgerId}
                             onChange={(e) => setSelectedBankLedgerId(e.target.value)}
                             className="w-full bg-slate-900 border border-slate-800 text-slate-200 rounded-lg p-2 focus:border-emerald-500 focus:outline-none"
                           >
-                            <option value="">Default Cash / Operating Bank Ledger</option>
+                            <option value="">
+                              {payoutMethod === 'CASH'
+                                ? 'Default Cash Ledger (Cash)'
+                                : 'Default Cash / Operating Bank Ledger'}
+                            </option>
                             {ledgers
-                              .filter((l) => l.rootType === 'ASSET')
+                              .filter((l) => {
+                                if (!l.isActive || l.rootType !== 'ASSET') return false;
+                                if (payoutMethod === 'CASH') {
+                                  return /\b(cash|vault|till|drawer|petty)\b/i.test(
+                                    `${l.name} ${l.groupName || ''}`
+                                  );
+                                }
+                                return true;
+                              })
+                              .sort((a, b) => {
+                                const aCash = a.name.trim().toLowerCase() === 'cash' ? 0 : 1;
+                                const bCash = b.name.trim().toLowerCase() === 'cash' ? 0 : 1;
+                                return aCash - bCash;
+                              })
                               .map((l) => (
                                 <option key={l.id} value={l.id}>
                                   {l.code ? `${l.code} - ` : ''}{l.name}
@@ -1705,7 +1724,22 @@ export const ExpenseModuleView: React.FC<ExpenseModuleViewProps> = ({
                         <label className="block text-slate-400 mb-1 text-[11px]">Payment Method</label>
                         <select
                           value={payoutMethod}
-                          onChange={(e) => setPayoutMethod(e.target.value as ExpensePaymentMethod)}
+                          onChange={(e) => {
+                            const nextMethod = e.target.value as ExpensePaymentMethod;
+                            setPayoutMethod(nextMethod);
+                            if (nextMethod === 'CASH') {
+                              setSelectedBankAccountId('');
+                              const defaultCash = ledgers.find(
+                                (l) =>
+                                  l.isActive &&
+                                  l.rootType === 'ASSET' &&
+                                  l.name.trim().toLowerCase() === 'cash'
+                              );
+                              if (defaultCash) {
+                                setSelectedBankLedgerId(defaultCash.id);
+                              }
+                            }
+                          }}
                           className="w-full bg-slate-900 border border-slate-800 text-slate-200 rounded-lg p-2 focus:border-emerald-500 focus:outline-none"
                         >
                           <option value="BANK_TRANSFER">Direct Bank Transfer (ACH / Wire / UPI)</option>

@@ -22,6 +22,7 @@ import {
 } from './journal.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
+import { CoaService } from './coa.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
 import {
   executeInPgSavepoint,
@@ -2834,19 +2835,44 @@ export class ExpenseClaimService {
         } else if (input.bankLedgerId) {
           candidateBankLedgerId = input.bankLedgerId;
         } else {
-          const peekedDefaultAsset = await ledgerClient.accountLedger.findFirst({
-            where: {
-              companyId: actor.companyId,
-              isActive: true,
-              group: { rootType: 'ASSET' },
-              OR: [
-                { name: { contains: 'Bank', mode: 'insensitive' } },
-                { name: { contains: 'Cash', mode: 'insensitive' } },
-              ],
-            },
-            include: { group: true },
-          });
-          candidateBankLedgerId = peekedDefaultAsset?.id || null;
+          if (input.paymentMethod === 'CASH') {
+            const configuredCashId = await CoaService.getDefaultCashLedgerId(
+              actor.companyId,
+              ledgerClient
+            ).catch(() => null);
+            if (configuredCashId) {
+              const defaultCashRow = await ledgerClient.accountLedger.findFirst({
+                where: {
+                  id: configuredCashId,
+                  companyId: actor.companyId,
+                  isActive: true,
+                  group: { rootType: 'ASSET' },
+                },
+                select: { id: true },
+              });
+              if (defaultCashRow?.id) {
+                candidateBankLedgerId = defaultCashRow.id;
+              }
+            }
+          }
+          if (!candidateBankLedgerId) {
+            const peekedDefaultAsset = await ledgerClient.accountLedger.findFirst({
+              where: {
+                companyId: actor.companyId,
+                isActive: true,
+                group: { rootType: 'ASSET' },
+                OR:
+                  input.paymentMethod === 'CASH'
+                    ? [{ name: { contains: 'Cash', mode: 'insensitive' } }]
+                    : [
+                        { name: { contains: 'Bank', mode: 'insensitive' } },
+                        { name: { contains: 'Cash', mode: 'insensitive' } },
+                      ],
+              },
+              include: { group: true },
+            });
+            candidateBankLedgerId = peekedDefaultAsset?.id || null;
+          }
         }
 
         // Step 2: Canonical lock hierarchy:

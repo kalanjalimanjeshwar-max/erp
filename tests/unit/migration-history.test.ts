@@ -269,6 +269,7 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261215000000_batch5b_expense_claim_credited_to_ledger',
       '20261217000000_batch7_quotation_hardening',
       '20261221000000_phase5_receipt_payment_multi_ledger',
+      '20261222000000_phase6_payment_voucher_cash_source',
     ]);
   });
 
@@ -571,6 +572,32 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(content).toContain('ON DELETE RESTRICT');
     expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
     expect(content).not.toMatch(/^\s*(UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
+
+  it('should include additive Phase 6 Payment Voucher Cash source migration (20261222000000_phase6_payment_voucher_cash_source)', () => {
+    const dir = path.join(migrationsDir, '20261222000000_phase6_payment_voucher_cash_source');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('ALTER TABLE "PaymentVoucher"');
+    expect(content).toContain('ALTER COLUMN "bankAccountId" DROP NOT NULL;');
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    // Confirm all 5 PaymentVoucher SQL-only constraints remain documented in schema.prisma
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('bankAccountId');
+    expect(schemaContent).toContain('PaymentVoucher_journalEntryId_unique_not_null');
+    expect(schemaContent).toContain('PaymentVoucher_reversalJournalEntryId_unique_not_null');
+    expect(schemaContent).toContain('PaymentVoucher_amount_positive_chk');
+    expect(schemaContent).toContain('PaymentVoucher_settlement_nonneg_chk');
+    expect(schemaContent).toContain('PaymentVoucher_excess_nonneg_chk');
   });
 });
 

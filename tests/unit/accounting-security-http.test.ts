@@ -4,6 +4,7 @@ import { createApp } from '../../src/server/app.js';
 import { prisma } from '../../src/server/db/client.js';
 import { AuthService } from '../../src/server/services/auth.service.js';
 import { AuditService } from '../../src/server/services/audit.service.js';
+import { CoaService } from '../../src/server/services/coa.service.js';
 import { DocumentSequenceService } from '../../src/server/services/document-sequence.service.js';
 import { EmployeeStatementService } from '../../src/server/services/employee-statement.service.js';
 import { WorkPolicyService } from '../../src/server/services/work-policy.service.js';
@@ -155,6 +156,7 @@ describe('Batch 1 — Express HTTP Middleware, Auth, RBAC & Error Serialization 
     vi.spyOn(prisma.fiscalPeriod, 'findUnique').mockResolvedValue(null as any);
     vi.spyOn(prisma.fiscalPeriod, 'count').mockResolvedValue(0);
     vi.spyOn(prisma.companySetting, 'findUnique').mockResolvedValue(null as any);
+    vi.spyOn(CoaService, 'ensureDefaultCashLedger').mockResolvedValue(null);
     vi.spyOn(prisma.payslip, 'findMany').mockResolvedValue([] as any);
     vi.spyOn(prisma.journalLine, 'findFirst').mockResolvedValue(null as any);
     vi.spyOn(prisma.customer, 'findMany').mockResolvedValue([] as any);

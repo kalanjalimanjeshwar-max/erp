@@ -787,7 +787,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       paidToLedgerId: OPERATING_EXPENSE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '350',
-      paymentMethod: 'CASH',
+      paymentMethod: 'BANK_TRANSFER',
       narration: 'Electricity bill direct payment',
     });
     expect(expDraft.supportsOutstandingBalance).toBe(false);
@@ -888,7 +888,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       paidToLedgerId: OPERATING_EXPENSE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '250',
-      paymentMethod: 'CASH',
+      paymentMethod: 'BANK_TRANSFER',
       narration: 'Courier charges',
       idempotencyKey: 'idem-pv-001',
     });
@@ -899,7 +899,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       paidToLedgerId: OPERATING_EXPENSE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '250.0000',
-      paymentMethod: 'CASH',
+      paymentMethod: 'BANK_TRANSFER',
       narration: 'Courier charges',
       idempotencyKey: 'idem-pv-001',
     });
@@ -912,7 +912,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
         paidToLedgerId: OPERATING_EXPENSE_ID,
         bankAccountId: BANK_ACC_MAPPED_ID,
         amount: '999', // Modified payload!
-        paymentMethod: 'CASH',
+        paymentMethod: 'BANK_TRANSFER',
         narration: 'Courier charges',
         idempotencyKey: 'idem-pv-001',
       })
@@ -939,7 +939,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       paidToLedgerId: OPERATING_EXPENSE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '100',
-      paymentMethod: 'CASH',
+      paymentMethod: 'BANK_TRANSFER',
       narration: 'Tenant A payment',
     });
 
@@ -1034,7 +1034,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
         paidToLedgerId: UNCLASSIFIED_NORMAL_EXP_ID,
         bankAccountId: BANK_ACC_MAPPED_ID,
         amount: '250',
-        paymentMethod: 'CASH',
+        paymentMethod: 'BANK_TRANSFER',
         narration: 'Unclassified expense blocked until classified OPERATING_EXPENSE',
       })
     ).rejects.toMatchObject({ statusCode: 400, code: 'INELIGIBLE_LEDGER' });
@@ -1161,7 +1161,7 @@ describe('CoreERP Phase 2: General Payment Voucher Service & Hardening', () => {
       paidToLedgerId: OPERATING_EXPENSE_ID,
       bankAccountId: BANK_ACC_MAPPED_ID,
       amount: '400',
-      paymentMethod: 'CASH',
+      paymentMethod: 'BANK_TRANSFER',
       narration: 'Approved voucher to cancel',
     });
     await PaymentVoucherService.approvePaymentVoucher(approverUser, draft2.id);

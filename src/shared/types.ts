@@ -820,12 +820,14 @@ export interface ContraEligibleLedgerItem {
   bankName?: string | null;
   accountHolderName?: string | null;
   accountType?: string | null;
+  isDefaultCash?: boolean;
 }
 
 export interface ContraEligibleLedgersResponse {
   ledgers: ContraEligibleLedgerItem[];
   cashLedgers: ContraEligibleLedgerItem[];
   bankLedgers: ContraEligibleLedgerItem[];
+  defaultCashLedgerId?: string | null;
 }
 
 export type ReceiptLineType = 'CUSTOMER_RECEIVABLE' | 'DIRECT_REVENUE' | 'OTHER_LEDGER';
@@ -3052,6 +3054,24 @@ export interface PaymentVoucherEligibleLedgerItem {
   reservedExpenseClaimAmount?: string | null;
 }
 
+export interface PaymentVoucherSourceAccountItem {
+  id: string;
+  sourceType: 'CASH' | 'BANK';
+  bankAccountId: string | null;
+  ledgerId: string | null;
+  ledgerCode?: string | null;
+  ledgerName: string;
+  groupName?: string | null;
+  bankName?: string | null;
+  accountHolderName?: string | null;
+  accountNumber?: string | null;
+  accountType?: string | null;
+  currency?: string | null;
+  isDefault?: boolean;
+  isDefaultCash?: boolean;
+  isMapped: boolean;
+}
+
 export interface PaymentVoucherEligibleLedgersResponse {
   category: PaymentVoucherCategory;
   ledgers: PaymentVoucherEligibleLedgerItem[];
@@ -3062,6 +3082,10 @@ export interface PaymentVoucherEligibleLedgersResponse {
     groupName: string;
     paymentClassification?: PaymentLedgerClassification | null;
   }>;
+  paymentSources?: PaymentVoucherSourceAccountItem[];
+  cashLedgers?: ContraEligibleLedgerItem[];
+  bankAccounts?: CompanyBankAccountItem[];
+  defaultCashLedgerId?: string | null;
 }
 
 export interface PaymentVoucherLineItem {
@@ -3114,7 +3138,7 @@ export interface PaymentVoucherItem {
   advanceLedgerId?: string | null;
   advanceLedgerCode?: string | null;
   advanceLedgerName?: string | null;
-  bankAccountId: string;
+  bankAccountId: string | null;
   bankAccountName: string;
   bankAccountMaskedNumber?: string | null;
   paymentFromLedgerId: string;
@@ -3164,7 +3188,8 @@ export interface CreatePaymentVoucherRequest {
   payeeName?: string | null;
   paidToLedgerId?: string;
   advanceLedgerId?: string | null;
-  bankAccountId: string;
+  bankAccountId?: string | null;
+  paymentFromLedgerId?: string | null;
   amount?: string | number;
   paymentMethod: PaymentMethod;
   referenceNumber?: string | null;
@@ -3179,7 +3204,8 @@ export interface UpdatePaymentVoucherRequest {
   payeeName?: string | null;
   paidToLedgerId?: string;
   advanceLedgerId?: string | null;
-  bankAccountId?: string;
+  bankAccountId?: string | null;
+  paymentFromLedgerId?: string | null;
   amount?: string | number;
   paymentMethod?: PaymentMethod;
   referenceNumber?: string | null;

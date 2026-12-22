@@ -59,6 +59,7 @@ import {
   PaymentVoucherItem,
   PaymentVoucherLineItem,
   PaymentVoucherStatus,
+  PaymentMethod,
   CreatePaymentVoucherRequest,
   UpdatePaymentVoucherRequest,
 } from '../../shared/types.ts';
@@ -144,6 +145,8 @@ export const PREVIEW_ACCOUNT_GROUPS: AccountGroupItem[] = [
   },
 ];
 
+export const PREVIEW_DEFAULT_CASH_LEDGER_ID = 'preview-ldr-1005';
+
 export const PREVIEW_ACCOUNT_LEDGERS: AccountLedgerItem[] = [
   {
     id: 'preview-ldr-1010',
@@ -159,6 +162,23 @@ export const PREVIEW_ACCOUNT_LEDGERS: AccountLedgerItem[] = [
     openingBalance: '15000.0000',
     openingBalanceType: 'DEBIT',
     currentBalance: '15000.0000',
+    currentBalanceType: 'DEBIT',
+    createdAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: PREVIEW_DEFAULT_CASH_LEDGER_ID,
+    companyId: 'preview-company-id',
+    groupId: 'preview-grp-1000',
+    groupName: 'Assets',
+    rootType: 'ASSET',
+    code: '1005',
+    name: 'Cash',
+    description: 'Company default Cash ledger',
+    currency: 'USD',
+    isActive: true,
+    openingBalance: '0.0000',
+    openingBalanceType: 'DEBIT',
+    currentBalance: '0.0000',
     currentBalanceType: 'DEBIT',
     createdAt: '2026-01-01T00:00:00.000Z',
   },
@@ -4115,7 +4135,8 @@ class PreviewUserStore {
         (v) =>
           v.voucherNumber.toLowerCase().includes(q) ||
           v.paidToLedgerName.toLowerCase().includes(q) ||
-          v.bankAccountName.toLowerCase().includes(q) ||
+          (v.bankAccountName || '').toLowerCase().includes(q) ||
+          (v.paymentFromLedgerName || '').toLowerCase().includes(q) ||
           v.narration.toLowerCase().includes(q) ||
           (v.referenceNumber && v.referenceNumber.toLowerCase().includes(q))
       );
@@ -4129,6 +4150,86 @@ class PreviewUserStore {
       throw new Error('Payment Voucher not found in preview session.');
     }
     return { ...found };
+  }
+
+  getDefaultCashLedgerId(): string | null {
+    const activeDefault = this.accountLedgers.find(
+      (l) => l.id === PREVIEW_DEFAULT_CASH_LEDGER_ID && l.isActive
+    );
+    if (activeDefault) return activeDefault.id;
+    const namedCash = this.accountLedgers.find(
+      (l) => l.isActive && l.rootType === 'ASSET' && l.name.trim().toLowerCase() === 'cash'
+    );
+    return namedCash?.id ?? null;
+  }
+
+  getEligibleCashBankLedgers(): {
+    ledgers: import('../../shared/types').ContraEligibleLedgerItem[];
+    cashLedgers: import('../../shared/types').ContraEligibleLedgerItem[];
+    bankLedgers: import('../../shared/types').ContraEligibleLedgerItem[];
+    defaultCashLedgerId: string | null;
+  } {
+    const defaultCashId = this.getDefaultCashLedgerId();
+    const activeBankByLedger = new Map(
+      this.companyBankAccounts
+        .filter((b) => b.isActive && b.ledgerId)
+        .map((b) => [b.ledgerId as string, b])
+    );
+    const seenIds = new Set<string>();
+    const ledgers: import('../../shared/types').ContraEligibleLedgerItem[] = [];
+    const cashLedgers: import('../../shared/types').ContraEligibleLedgerItem[] = [];
+    const bankLedgers: import('../../shared/types').ContraEligibleLedgerItem[] = [];
+
+    for (const l of this.accountLedgers) {
+      if (!l.isActive || l.rootType !== 'ASSET' || l.paymentClassification != null || seenIds.has(l.id)) {
+        continue;
+      }
+      const bankMeta = activeBankByLedger.get(l.id);
+      const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
+      if (
+        !bankMeta &&
+        /\b(receivables?|debtors?|inventories|inventory|stocks?|prepaids?|advances?|security\s*deposits?|deposits?|equipment|machinery|buildings?|furniture|vehicles?|asset\s*clearing|fixed\s*assets?|clearing|suspense|intangibles?|investments?|loans?|tax(?:es)?|tds|gst|vat)\b/i.test(
+          text
+        )
+      ) {
+        continue;
+      }
+      const isCash = !bankMeta && /\b(cash|vault|till|drawer|petty)\b/i.test(text);
+      if (!bankMeta && !isCash) continue;
+
+      seenIds.add(l.id);
+      const isDefaultCash = isCash && defaultCashId === l.id;
+      const item: import('../../shared/types').ContraEligibleLedgerItem = {
+        id: l.id,
+        code: l.code ?? null,
+        name: l.name,
+        groupId: l.groupId,
+        groupName: l.groupName || 'Assets',
+        rootType: l.rootType,
+        category: bankMeta ? 'BANK' : 'CASH',
+        bankAccountId: bankMeta?.id ?? null,
+        bankName: bankMeta?.bankName ?? null,
+        accountHolderName: bankMeta?.accountHolderName ?? null,
+        accountType: bankMeta?.accountType ?? null,
+        ...(isDefaultCash ? { isDefaultCash: true } : {}),
+      };
+      ledgers.push(item);
+      if (item.category === 'CASH') {
+        cashLedgers.push(item);
+      } else {
+        bankLedgers.push(item);
+      }
+    }
+
+    cashLedgers.sort((a, b) => (a.isDefaultCash ? -1 : b.isDefaultCash ? 1 : 0));
+    ledgers.sort((a, b) => (a.isDefaultCash ? -1 : b.isDefaultCash ? 1 : 0));
+
+    return {
+      ledgers,
+      cashLedgers,
+      bankLedgers,
+      defaultCashLedgerId: cashLedgers.find((c) => c.isDefaultCash)?.id ?? cashLedgers[0]?.id ?? null,
+    };
   }
 
   getPaymentVoucherEligibleLedgers(
@@ -4173,20 +4274,28 @@ class PreviewUserStore {
         .map((l) => toEligibleItem(l, true));
     } else if (category === 'EXPENSE_PAYMENT' || category === 'PURCHASE_ITEM') {
       ledgers = activeLedgers
-        .filter((l) => l.rootType === 'EXPENSE')
+        .filter(
+          (l) =>
+            l.rootType === 'EXPENSE' &&
+            !/\b(salary|salaries|payroll|wages)\b/i.test(l.name)
+        )
         .map((l) => toEligibleItem(l, false));
     } else if (category === 'EMPLOYEE_ADVANCE') {
       ledgers = activeLedgers
-        .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till)\b/i.test(l.name))
+        .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till|petty)\b/i.test(l.name))
         .map((l) => toEligibleItem(l, false));
     } else {
       ledgers = activeLedgers
-        .filter((l) => l.rootType === 'LIABILITY' || l.rootType === 'EXPENSE')
+        .filter(
+          (l) =>
+            l.rootType === 'LIABILITY' ||
+            (l.rootType === 'EXPENSE' && !/\b(salary|salaries|payroll|wages)\b/i.test(l.name))
+        )
         .map((l) => toEligibleItem(l, l.rootType === 'LIABILITY'));
     }
 
     const advanceLedgers = activeLedgers
-      .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till)\b/i.test(l.name))
+      .filter((l) => l.rootType === 'ASSET' && !/\b(cash|bank|vault|till|petty)\b/i.test(l.name))
       .map((l) => ({
         id: l.id,
         code: l.code ?? null,
@@ -4195,7 +4304,54 @@ class PreviewUserStore {
         paymentClassification: l.paymentClassification ?? null,
       }));
 
-    return { category, ledgers, advanceLedgers };
+    const cashBank = this.getEligibleCashBankLedgers();
+    const activeBanks = this.companyBankAccounts.filter((b) => b.isActive);
+    const paymentSources: import('../../shared/types').PaymentVoucherSourceAccountItem[] = [
+      ...cashBank.cashLedgers.map((c) => ({
+        id: c.id,
+        sourceType: 'CASH' as const,
+        bankAccountId: null,
+        ledgerId: c.id,
+        ledgerCode: c.code ?? null,
+        ledgerName: c.name,
+        groupName: c.groupName,
+        bankName: null,
+        accountHolderName: null,
+        accountNumber: null,
+        accountType: 'CASH',
+        currency: 'USD',
+        isDefault: Boolean(c.isDefaultCash),
+        isDefaultCash: Boolean(c.isDefaultCash),
+        isMapped: true,
+      })),
+      ...activeBanks.map((b) => ({
+        id: b.id,
+        sourceType: 'BANK' as const,
+        bankAccountId: b.id,
+        ledgerId: b.ledgerId ?? null,
+        ledgerCode: b.ledgerCode ?? null,
+        ledgerName: b.ledgerName || b.bankName,
+        groupName: null,
+        bankName: b.bankName,
+        accountHolderName: b.accountHolderName,
+        accountNumber: b.accountNumber,
+        accountType: b.accountType ?? null,
+        currency: b.currency ?? null,
+        isDefault: Boolean(b.isDefault),
+        isDefaultCash: false,
+        isMapped: Boolean(b.ledgerId),
+      })),
+    ];
+
+    return {
+      category,
+      ledgers,
+      advanceLedgers,
+      paymentSources,
+      cashLedgers: cashBank.cashLedgers,
+      bankAccounts: activeBanks,
+      defaultCashLedgerId: cashBank.defaultCashLedgerId,
+    };
   }
 
   private buildPreviewPaymentLines(
@@ -4327,14 +4483,117 @@ class PreviewUserStore {
     };
   }
 
+  private resolvePreviewPaymentSource(
+    paymentMethod: PaymentMethod,
+    bankAccountId: string | null | undefined,
+    paymentFromLedgerId: string | null | undefined
+  ): {
+    bankAccountId: string | null;
+    bankAccountName: string;
+    bankAccountMaskedNumber: string | null;
+    paymentFromLedgerId: string;
+    paymentFromLedgerCode: string | null;
+    paymentFromLedgerName: string;
+    currency: string;
+  } {
+    const isBankOnly =
+      paymentMethod === 'BANK_TRANSFER' ||
+      paymentMethod === 'CHEQUE' ||
+      paymentMethod === 'CREDIT_CARD';
+    const cashBank = this.getEligibleCashBankLedgers();
+
+    if (paymentMethod === 'CASH') {
+      if (bankAccountId) {
+        throw new Error(
+          'Bank accounts cannot be used for Cash payments. Select an eligible active Cash ledger (such as Cash).'
+        );
+      }
+      const targetCashId = paymentFromLedgerId || cashBank.defaultCashLedgerId;
+      const cashLedger = cashBank.cashLedgers.find((c) => c.id === targetCashId);
+      if (!cashLedger) {
+        throw new Error('Selected Payment From Cash Ledger is not active or eligible.');
+      }
+      const fullLedger = this.accountLedgers.find((l) => l.id === cashLedger.id);
+      return {
+        bankAccountId: null,
+        bankAccountName: '',
+        bankAccountMaskedNumber: null,
+        paymentFromLedgerId: cashLedger.id,
+        paymentFromLedgerCode: cashLedger.code ?? null,
+        paymentFromLedgerName: cashLedger.name,
+        currency: fullLedger?.currency || 'USD',
+      };
+    }
+
+    if (isBankOnly) {
+      if (!bankAccountId) {
+        throw new Error(
+          `A mapped active Company Bank Account is required for ${paymentMethod} payments.`
+        );
+      }
+      const bank = this.companyBankAccounts.find((b) => b.id === bankAccountId && b.isActive);
+      if (!bank || !bank.ledgerId) {
+        throw new Error(
+          'Selected bank account is not active or not mapped to a General Ledger account.'
+        );
+      }
+      return {
+        bankAccountId: bank.id,
+        bankAccountName: bank.bankName,
+        bankAccountMaskedNumber: bank.accountNumber,
+        paymentFromLedgerId: bank.ledgerId,
+        paymentFromLedgerCode: bank.ledgerCode ?? null,
+        paymentFromLedgerName: bank.ledgerName || bank.bankName,
+        currency: bank.currency || 'USD',
+      };
+    }
+
+    // OTHER: Bank Account or Cash Ledger
+    if (bankAccountId) {
+      const bank = this.companyBankAccounts.find((b) => b.id === bankAccountId && b.isActive);
+      if (!bank || !bank.ledgerId) {
+        throw new Error(
+          'Selected bank account is not active or not mapped to a General Ledger account.'
+        );
+      }
+      return {
+        bankAccountId: bank.id,
+        bankAccountName: bank.bankName,
+        bankAccountMaskedNumber: bank.accountNumber,
+        paymentFromLedgerId: bank.ledgerId,
+        paymentFromLedgerCode: bank.ledgerCode ?? null,
+        paymentFromLedgerName: bank.ledgerName || bank.bankName,
+        currency: bank.currency || 'USD',
+      };
+    }
+    if (paymentFromLedgerId) {
+      const cashLedger = cashBank.cashLedgers.find((c) => c.id === paymentFromLedgerId);
+      if (!cashLedger) {
+        throw new Error('Selected Payment From Cash Ledger is not active or eligible.');
+      }
+      const fullLedger = this.accountLedgers.find((l) => l.id === cashLedger.id);
+      return {
+        bankAccountId: null,
+        bankAccountName: '',
+        bankAccountMaskedNumber: null,
+        paymentFromLedgerId: cashLedger.id,
+        paymentFromLedgerCode: cashLedger.code ?? null,
+        paymentFromLedgerName: cashLedger.name,
+        currency: fullLedger?.currency || 'USD',
+      };
+    }
+    throw new Error('Select an active Bank Account or an active eligible Cash Ledger.');
+  }
+
   createPaymentVoucher(
     payload: CreatePaymentVoucherRequest,
     actor: AuthUser
   ): PaymentVoucherItem {
-    const bank = this.companyBankAccounts.find((b) => b.id === payload.bankAccountId && b.isActive);
-    if (!bank || !bank.ledgerId) {
-      throw new Error('Selected bank account is not active or not mapped to a General Ledger account.');
-    }
+    const resolvedSource = this.resolvePreviewPaymentSource(
+      payload.paymentMethod,
+      payload.bankAccountId,
+      payload.paymentFromLedgerId
+    );
 
     const rawLines =
       Array.isArray(payload.lines) && payload.lines.length > 0
@@ -4353,7 +4612,12 @@ class PreviewUserStore {
 
     const seq = this.paymentVouchers.length + 1;
     const voucherId = `preview-pv-${Date.now()}-${seq}`;
-    const built = this.buildPreviewPaymentLines(voucherId, payload.category, bank.ledgerId, rawLines);
+    const built = this.buildPreviewPaymentLines(
+      voucherId,
+      payload.category,
+      resolvedSource.paymentFromLedgerId,
+      rawLines
+    );
     const singleLine = built.lines.length === 1 ? built.lines[0] : null;
     const payeeName = payload.payeeName?.trim() || null;
 
@@ -4376,13 +4640,13 @@ class PreviewUserStore {
       advanceLedgerId: singleLine ? singleLine.advanceLedgerId ?? null : null,
       advanceLedgerCode: singleLine ? singleLine.advanceLedgerCode ?? null : null,
       advanceLedgerName: singleLine ? singleLine.advanceLedgerName ?? null : null,
-      bankAccountId: bank.id,
-      bankAccountName: bank.bankName,
-      bankAccountMaskedNumber: bank.accountNumber,
-      paymentFromLedgerId: bank.ledgerId,
-      paymentFromLedgerCode: bank.ledgerCode ?? null,
-      paymentFromLedgerName: bank.ledgerName || bank.bankName,
-      currency: bank.currency || 'USD',
+      bankAccountId: resolvedSource.bankAccountId,
+      bankAccountName: resolvedSource.bankAccountName,
+      bankAccountMaskedNumber: resolvedSource.bankAccountMaskedNumber,
+      paymentFromLedgerId: resolvedSource.paymentFromLedgerId,
+      paymentFromLedgerCode: resolvedSource.paymentFromLedgerCode,
+      paymentFromLedgerName: resolvedSource.paymentFromLedgerName,
+      currency: resolvedSource.currency,
       amount: built.totalAmount.toFixed(4),
       supportsOutstandingBalance: built.anySupportsOutstanding,
       outstandingBalanceSnapshot:
@@ -4413,12 +4677,24 @@ class PreviewUserStore {
     if (existing.status !== 'DRAFT') {
       throw new Error('Only DRAFT Payment Vouchers can be edited.');
     }
-    const bank = this.companyBankAccounts.find(
-      (b) => b.id === (payload.bankAccountId || existing.bankAccountId) && b.isActive
+    const nextPaymentMethod = payload.paymentMethod || existing.paymentMethod;
+    const nextBankAccountId =
+      payload.bankAccountId !== undefined
+        ? payload.bankAccountId
+        : nextPaymentMethod === 'CASH'
+          ? null
+          : existing.bankAccountId;
+    const nextPaymentFromLedgerId =
+      payload.paymentFromLedgerId !== undefined
+        ? payload.paymentFromLedgerId
+        : existing.paymentFromLedgerId;
+
+    const resolvedSource = this.resolvePreviewPaymentSource(
+      nextPaymentMethod,
+      nextBankAccountId,
+      nextPaymentFromLedgerId
     );
-    if (!bank || !bank.ledgerId) {
-      throw new Error('Selected bank account is not active or mapped to a GL ledger.');
-    }
+
     const nextCategory = payload.category || existing.category;
     const nextPayeeName =
       payload.payeeName !== undefined ? payload.payeeName?.trim() || null : existing.payeeName ?? null;
@@ -4461,7 +4737,12 @@ class PreviewUserStore {
                 ]
               : [];
 
-    const built = this.buildPreviewPaymentLines(existing.id, nextCategory, bank.ledgerId, rawLines);
+    const built = this.buildPreviewPaymentLines(
+      existing.id,
+      nextCategory,
+      resolvedSource.paymentFromLedgerId,
+      rawLines
+    );
     const singleLine = built.lines.length === 1 ? built.lines[0] : null;
 
     const updated: PaymentVoucherItem = {
@@ -4479,18 +4760,19 @@ class PreviewUserStore {
       advanceLedgerId: singleLine ? singleLine.advanceLedgerId ?? null : null,
       advanceLedgerCode: singleLine ? singleLine.advanceLedgerCode ?? null : null,
       advanceLedgerName: singleLine ? singleLine.advanceLedgerName ?? null : null,
-      bankAccountId: bank.id,
-      bankAccountName: bank.bankName,
-      paymentFromLedgerId: bank.ledgerId,
-      paymentFromLedgerCode: bank.ledgerCode ?? null,
-      paymentFromLedgerName: bank.ledgerName || bank.bankName,
+      bankAccountId: resolvedSource.bankAccountId,
+      bankAccountName: resolvedSource.bankAccountName,
+      bankAccountMaskedNumber: resolvedSource.bankAccountMaskedNumber,
+      paymentFromLedgerId: resolvedSource.paymentFromLedgerId,
+      paymentFromLedgerCode: resolvedSource.paymentFromLedgerCode,
+      paymentFromLedgerName: resolvedSource.paymentFromLedgerName,
       amount: built.totalAmount.toFixed(4),
       supportsOutstandingBalance: built.anySupportsOutstanding,
       outstandingBalanceSnapshot:
         built.headerOutstanding !== null ? built.headerOutstanding.toFixed(4) : null,
       settlementAmount: built.totalSettlement.toFixed(4),
       excessAdvanceAmount: built.totalExcess.toFixed(4),
-      paymentMethod: payload.paymentMethod || existing.paymentMethod,
+      paymentMethod: nextPaymentMethod,
       referenceNumber:
         payload.referenceNumber !== undefined ? payload.referenceNumber : existing.referenceNumber,
       narration: payload.narration ? payload.narration.trim() : existing.narration,
@@ -4629,7 +4911,7 @@ class PreviewUserStore {
       ledgerId: existing.paymentFromLedgerId,
       debit: '0.0000',
       credit: existing.amount,
-      description: `Payment from ${existing.bankAccountName}`,
+      description: `Payment from ${existing.bankAccountName || existing.paymentFromLedgerName}`,
     });
 
     const journal = this.createJournal(

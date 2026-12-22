@@ -220,24 +220,112 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
   const [receivingLedgerId, setReceivingLedgerId] = useState('');
   const [receivableLedgerId, setReceivableLedgerId] = useState('');
   const [notes, setNotes] = useState('');
+  const [defaultCashLedgerId, setDefaultCashLedgerId] = useState<string | null>(null);
   const [isMultiLedgerMode, setIsMultiLedgerMode] = useState(false);
   const [receiptLines, setReceiptLines] = useState<ReceiptDraftLine[]>([
     createEmptyReceiptLine('DIRECT_REVENUE'),
   ]);
 
+  const resolvedDefaultCashLedgerId = useMemo<string>(() => {
+    const cashLedgers = eligibleReceivingLedgers.filter((l) => l.category === 'CASH');
+    if (defaultCashLedgerId && cashLedgers.some((c) => c.id === defaultCashLedgerId)) {
+      return defaultCashLedgerId;
+    }
+    return (
+      cashLedgers.find((c) => c.isDefaultCash)?.id ||
+      cashLedgers.find((c) => c.name.trim().toLowerCase() === 'cash')?.id ||
+      cashLedgers[0]?.id ||
+      ''
+    );
+  }, [eligibleReceivingLedgers, defaultCashLedgerId]);
+
+  const filteredReceivingLedgers = useMemo<ContraEligibleLedgerItem[]>(() => {
+    const seen = new Set<string>();
+    const deduped = eligibleReceivingLedgers.filter((l) => {
+      if (!l?.id || seen.has(l.id)) return false;
+      seen.add(l.id);
+      return true;
+    });
+
+    if (paymentMethod === 'CASH') {
+      return deduped
+        .filter((l) => l.category === 'CASH')
+        .sort((a, b) =>
+          a.id === resolvedDefaultCashLedgerId
+            ? -1
+            : b.id === resolvedDefaultCashLedgerId
+              ? 1
+              : 0
+        );
+    }
+    if (
+      paymentMethod === 'BANK_TRANSFER' ||
+      paymentMethod === 'CHEQUE' ||
+      paymentMethod === 'CREDIT_CARD'
+    ) {
+      return deduped.filter((l) => l.category === 'BANK');
+    }
+    // OTHER: permit both eligible Cash and Bank ledgers
+    return deduped;
+  }, [eligibleReceivingLedgers, paymentMethod, resolvedDefaultCashLedgerId]);
+
   const receivingLedgerComboboxOptions = useMemo<VoucherComboboxOption[]>(
     () =>
-      eligibleReceivingLedgers.map((l) => ({
+      filteredReceivingLedgers.map((l) => ({
         id: l.id,
         label: l.name,
         code: l.code || null,
         group: l.groupName || (l.category === 'BANK' ? 'Bank Accounts' : 'Cash-in-Hand'),
-        sublabel: l.bankName ? `Bank: ${l.bankName}` : null,
-        badge: l.category === 'BANK' ? l.bankName || 'BANK' : 'CASH',
+        sublabel:
+          l.category === 'CASH' && l.id === resolvedDefaultCashLedgerId
+            ? 'Default Company Cash Ledger'
+            : l.bankName
+              ? `Bank: ${l.bankName}`
+              : null,
+        badge:
+          l.category === 'BANK'
+            ? l.bankName || 'BANK'
+            : l.id === resolvedDefaultCashLedgerId
+              ? 'DEFAULT CASH'
+              : 'CASH',
         badgeTone: l.category === 'CASH' ? 'positive' : 'info',
-        keywords: `${l.category} ${l.bankName || ''} ${l.groupName || ''} ${l.rootType}`,
+        keywords: `${l.category} ${l.bankName || ''} ${l.groupName || ''} ${l.rootType} ${
+          l.id === resolvedDefaultCashLedgerId ? 'default cash' : ''
+        }`,
       })),
-    [eligibleReceivingLedgers]
+    [filteredReceivingLedgers, resolvedDefaultCashLedgerId]
+  );
+
+  const handlePaymentMethodChange = useCallback(
+    (nextMethod: PaymentMethod) => {
+      setPaymentMethod(nextMethod);
+      setModalFeedback(null);
+      const cashList = eligibleReceivingLedgers.filter((l) => l.category === 'CASH');
+      const bankList = eligibleReceivingLedgers.filter((l) => l.category === 'BANK');
+
+      if (nextMethod === 'CASH') {
+        if (!cashList.some((c) => c.id === receivingLedgerId)) {
+          setReceivingLedgerId(resolvedDefaultCashLedgerId || cashList[0]?.id || '');
+        }
+      } else if (
+        nextMethod === 'BANK_TRANSFER' ||
+        nextMethod === 'CHEQUE' ||
+        nextMethod === 'CREDIT_CARD'
+      ) {
+        if (!bankList.some((b) => b.id === receivingLedgerId)) {
+          const preferredBank =
+            (defaultBankAccount?.ledgerId &&
+              bankList.find((b) => b.id === defaultBankAccount.ledgerId)) ||
+            bankList[0];
+          setReceivingLedgerId(preferredBank?.id || '');
+        }
+      } else {
+        if (!eligibleReceivingLedgers.some((l) => l.id === receivingLedgerId)) {
+          setReceivingLedgerId(eligibleReceivingLedgers[0]?.id || '');
+        }
+      }
+    },
+    [eligibleReceivingLedgers, receivingLedgerId, resolvedDefaultCashLedgerId, defaultBankAccount]
   );
 
   const customerComboboxOptions = useMemo<VoucherComboboxOption[]>(
@@ -355,37 +443,12 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
         rctList = rctList.filter((r) => r.customerId === customerFilter);
       }
       const custList = previewStore.getCustomers({ isActive: true });
-      const ledgerList = previewStore.getAccountLedgers({ isActive: true });
-      const previewEligible: ContraEligibleLedgerItem[] = ledgerList
-        .filter((l: AccountLedgerItem) => {
-          if (!l.isActive || l.rootType !== 'ASSET' || l.paymentClassification != null) return false;
-          const text = `${l.name} ${l.groupName || ''}`.toLowerCase();
-          if (
-            /\b(receivables?|debtors?|inventories|inventory|stocks?|prepaids?|advances?|security\s*deposits?|deposits?|equipment|machinery|buildings?|furniture|vehicles?|asset\s*clearing|fixed\s*assets?|clearing|suspense|intangibles?|investments?|loans?|tax(?:es)?|tds|gst|vat)\b/i.test(
-              text
-            )
-          ) {
-            return false;
-          }
-          return /\b(cash|vault|till|drawer|petty|bank|checking|savings|current account|treasury)\b/i.test(
-            text
-          );
-        })
-        .map((l: AccountLedgerItem) => ({
-          id: l.id,
-          code: l.code ?? null,
-          name: l.name,
-          groupId: l.groupId,
-          groupName: l.groupName || 'Assets',
-          rootType: l.rootType,
-          category: /\b(cash|vault|till|drawer|petty)\b/i.test(`${l.name} ${l.groupName || ''}`)
-            ? 'CASH'
-            : 'BANK',
-        }));
+      const previewCashBank = previewStore.getEligibleCashBankLedgers();
 
       setReceipts(rctList);
       setCustomers(custList);
-      setEligibleReceivingLedgers(previewEligible);
+      setEligibleReceivingLedgers(previewCashBank.ledgers);
+      setDefaultCashLedgerId(previewCashBank.defaultCashLedgerId);
       setEligibleCreditLedgers(previewStore.getReceiptCreditLedgers());
       setIsLoading(false);
       return;
@@ -411,6 +474,11 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
       setReceipts(rctList);
       setCustomers(custList);
       setEligibleReceivingLedgers(eligibleRes.ledgers || []);
+      setDefaultCashLedgerId(
+        eligibleRes.defaultCashLedgerId ??
+          (eligibleRes.cashLedgers || []).find((c) => c.isDefaultCash)?.id ??
+          null
+      );
       setEligibleCreditLedgers(eligibleRes.creditLedgers || []);
       setDefaultBankAccount(bankList.find((b) => b.isDefault) || bankList[0] || null);
     } catch (err: unknown) {
@@ -1096,7 +1164,18 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
           <button
             onClick={() => {
               resetCreateForm();
-              if (eligibleReceivingLedgers.length > 0) {
+              const defaultBankLedger =
+                (defaultBankAccount?.ledgerId &&
+                  eligibleReceivingLedgers.find(
+                    (l) => l.category === 'BANK' && l.id === defaultBankAccount.ledgerId
+                  )) ||
+                eligibleReceivingLedgers.find((l) => l.category === 'BANK');
+              if (defaultBankLedger) {
+                setReceivingLedgerId(defaultBankLedger.id);
+              } else if (resolvedDefaultCashLedgerId) {
+                setPaymentMethod('CASH');
+                setReceivingLedgerId(resolvedDefaultCashLedgerId);
+              } else if (eligibleReceivingLedgers.length > 0) {
                 setReceivingLedgerId(eligibleReceivingLedgers[0].id);
               }
               setIsCreateModalOpen(true);
@@ -1428,7 +1507,7 @@ export const ReceiptsPage: React.FC<ReceiptsPageProps> = ({
               <select
                 id="receipt-payment-method"
                 value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                onChange={(e) => handlePaymentMethodChange(e.target.value as PaymentMethod)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
               >
                 <option value="BANK_TRANSFER">Bank Wire / Transfer</option>

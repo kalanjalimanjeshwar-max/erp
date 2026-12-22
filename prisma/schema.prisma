@@ -1703,6 +1703,8 @@ enum PaymentVoucherStatus {
 ///   - `CustomerReceipt_receivableAmount_nonneg_chk`
 ///   - `CustomerReceiptLine_amount_positive_chk`
 ///   - `PaymentVoucherLine_amount_positive_chk`, `_settlement_nonneg_chk`, `_excess_nonneg_chk`, `_settlement_pair_chk`
+/// Plus Phase 6 nullable Cash payment source in `20261222000000_phase6_payment_voucher_cash_source`:
+///   - `PaymentVoucher.bankAccountId` is nullable for CASH / OTHER Cash-ledger payments (`paymentFromLedgerId` remains NOT NULL).
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model PaymentVoucher {
   id                         String                 @id @default(uuid()) @db.Uuid
@@ -1716,8 +1718,8 @@ model PaymentVoucher {
   paidToLedger               AccountLedger?         @relation("PaymentVoucherPaidToLedger", fields: [paidToLedgerId], references: [id], onDelete: Restrict)
   advanceLedgerId            String?                @db.Uuid
   advanceLedger              AccountLedger?         @relation("PaymentVoucherAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
-  bankAccountId              String                 @db.Uuid
-  bankAccount                CompanyBankAccount     @relation("PaymentVoucherBankAccount", fields: [bankAccountId], references: [id], onDelete: Restrict)
+  bankAccountId              String?                @db.Uuid
+  bankAccount                CompanyBankAccount?    @relation("PaymentVoucherBankAccount", fields: [bankAccountId], references: [id], onDelete: Restrict)
   paymentFromLedgerId        String                 @db.Uuid
   paymentFromLedger          AccountLedger          @relation("PaymentVoucherPaymentFromLedger", fields: [paymentFromLedgerId], references: [id], onDelete: Restrict)
   currency                   String                 @default("USD") @db.VarChar(3)

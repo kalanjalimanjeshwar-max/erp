@@ -532,7 +532,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     selectComboboxOption(customerSelect, existingCustomer.name);
     fireEvent.change(dateInput, { target: { value: '2026-04-18' } });
     fireEvent.change(amountInput, { target: { value: '7500.50' } });
-    fireEvent.change(paymentMethodSelect, { target: { value: 'CHEQUE' } });
+    fireEvent.change(paymentMethodSelect, { target: { value: 'CASH' } });
     fireEvent.change(refInput, { target: { value: 'NEFT-5544' } });
     selectComboboxOption(receivingLedgerSelect, cashLedger.name);
     fireEvent.change(notesInput, { target: { value: 'Retainer installment' } });
@@ -585,7 +585,7 @@ describe('Record Customer Receipt — Inline + New Customer Creation', () => {
     expect(customerSelect.getAttribute('data-selected-value')).toBe(existingCustomer.id);
     expect(dateInput.value).toBe('2026-04-18');
     expect(amountInput.value).toBe('7500.50');
-    expect(paymentMethodSelect.value).toBe('CHEQUE');
+    expect(paymentMethodSelect.value).toBe('CASH');
     expect(refInput.value).toBe('NEFT-5544');
     expect(receivingLedgerSelect.getAttribute('data-selected-value')).toBe(cashLedger.id);
     expect(notesInput.value).toBe('Retainer installment');
