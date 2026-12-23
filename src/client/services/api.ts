@@ -170,6 +170,13 @@ import {
   EnhancedAuditLogResponse,
   ReportExportType,
   ReportExportQueryParams,
+  BackupListResponseDto,
+  CreateBackupApiResponseDto,
+  VerifyServerBackupResponseDto,
+  BackupUploadVerificationResponseDto,
+  RestorePreviewSummaryDto,
+  RestoreExecutionResponseDto,
+  PruneBackupsResponseDto,
 } from '../../shared/types.ts';
 import {
   MAX_BRANDING_FILE_SIZE_BYTES,
@@ -383,6 +390,69 @@ async function requestBlob(
   const fileName = match && match[1] ? decodeURIComponent(match[1].trim()) : null;
   const blob = await response.blob();
   return { blob, fileName };
+}
+
+async function requestMultipart<T>(path: string, formData: FormData): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      credentials: 'include',
+      // Do NOT set Content-Type manually so desktop & mobile browsers generate the exact boundary.
+      headers: {
+        'X-Requested-With': 'CoreERP',
+      },
+      body: formData,
+    });
+  } catch (err: unknown) {
+    throw new ApiError(
+      'Unable to connect to CoreERP backend server. Please check if the service is running.',
+      0,
+      'NETWORK_FAILURE',
+      err
+    );
+  }
+
+  if (!response.ok) {
+    let errorData: ApiErrorResponse | null = null;
+    try {
+      errorData = (await response.json()) as ApiErrorResponse;
+    } catch {
+      // Non-JSON response
+    }
+    const code = errorData?.error?.code || `HTTP_${response.status}`;
+    const message = errorData?.error?.message || response.statusText || 'An API error occurred';
+    throw new ApiError(message, response.status, code, errorData?.error?.details);
+  }
+
+  return response.json() as Promise<T>;
+}
+
+/**
+ * Triggers a standard browser file download suitable for desktop and mobile browsers.
+ * Returns `true` once the download action has been dispatched to the browser.
+ * Note: browsers do not report final local filesystem save completion to web apps.
+ */
+export function triggerBrowserFileDownload(blob: Blob, fileName: string): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return false;
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.rel = 'noopener';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    return true;
+  } finally {
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
 }
 
 export const api = {
@@ -1699,5 +1769,171 @@ export const api = {
         method: 'DELETE',
       }
     ),
+
+  // ==========================================
+  // Phase 11D: Backup Download, Local Upload Verification & Restore
+  // ==========================================
+  listBackups: () => request<BackupListResponseDto>('/api/backups'),
+
+  createBackup: (data: { passphrase: string; notes?: string | null; pinned?: boolean }) =>
+    request<CreateBackupApiResponseDto>('/api/backups', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  verifyBackup: (backupId: string, passphrase: string) =>
+    request<VerifyServerBackupResponseDto>(
+      `/api/backups/${encodeURIComponent(backupId)}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ passphrase }),
+      }
+    ),
+
+  downloadBackup: async (
+    backupId: string
+  ): Promise<{ blob: Blob; fileName: string; sha256: string | null; sizeBytes: number }> => {
+    let response: Response;
+    try {
+      response = await fetch(`/api/backups/${encodeURIComponent(backupId)}/download`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'CoreERP',
+        },
+      });
+    } catch (err: unknown) {
+      throw new ApiError(
+        'Unable to connect to CoreERP backend server. Please check if the service is running.',
+        0,
+        'NETWORK_FAILURE',
+        err
+      );
+    }
+
+    if (!response.ok) {
+      let errorData: ApiErrorResponse | null = null;
+      try {
+        errorData = (await response.json()) as ApiErrorResponse;
+      } catch {
+        // Non-JSON response
+      }
+      const code = errorData?.error?.code || `HTTP_${response.status}`;
+      const message = errorData?.error?.message || response.statusText || 'Download failed';
+      throw new ApiError(message, response.status, code, errorData?.error?.details);
+    }
+
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;\n]+)/i);
+    const basicMatch = disposition.match(/filename="([^";\n]+)"/i);
+    const rawName = utf8Match?.[1]
+      ? decodeURIComponent(utf8Match[1].trim())
+      : basicMatch?.[1]?.trim() || `backup-${backupId.slice(0, 8)}.coreerp-backup`;
+    const sha256 = response.headers.get('X-Backup-SHA256');
+    const blob = await response.blob();
+    return {
+      blob,
+      fileName: rawName,
+      sha256,
+      sizeBytes: blob.size,
+    };
+  },
+
+  deleteBackup: (backupId: string, allowPinned = false) =>
+    request<{ deletedArchive: boolean; deletedMeta: boolean }>(
+      `/api/backups/${encodeURIComponent(backupId)}${allowPinned ? '?allowPinned=true' : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  pruneBackups: (policy?: {
+    maxCount?: number;
+    maxAgeDays?: number;
+    maxTotalBytes?: number;
+    minKeepCount?: number;
+  }) =>
+    request<PruneBackupsResponseDto>('/api/backups/prune', {
+      method: 'POST',
+      body: JSON.stringify(policy ?? {}),
+    }),
+
+  previewServerBackupRestore: (backupId: string, passphrase: string) =>
+    request<{ valid: true; preview: RestorePreviewSummaryDto }>(
+      `/api/backups/${encodeURIComponent(backupId)}/restore-preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ passphrase }),
+      }
+    ),
+
+  restoreServerBackup: (
+    backupId: string,
+    data: {
+      passphrase: string;
+      safetyBackupPassphrase?: string;
+      confirmReplaceExisting: true;
+      confirmCompanyCode: string;
+    }
+  ) =>
+    request<RestoreExecutionResponseDto>(
+      `/api/backups/${encodeURIComponent(backupId)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  verifyUploadedBackup: (file: File, passphrase: string) => {
+    const formData = new FormData();
+    formData.append('passphrase', passphrase);
+    formData.append('backupFile', file, file.name);
+    return requestMultipart<BackupUploadVerificationResponseDto>(
+      '/api/backups/verify-upload',
+      formData
+    );
+  },
+
+  restoreUploadedBackup: (
+    file: File,
+    params: {
+      passphrase: string;
+      safetyBackupPassphrase?: string;
+      confirmReplaceExisting: true;
+      confirmCompanyCode: string;
+    }
+  ) => {
+    const formData = new FormData();
+    formData.append('passphrase', params.passphrase);
+    if (params.safetyBackupPassphrase) {
+      formData.append('safetyBackupPassphrase', params.safetyBackupPassphrase);
+    }
+    formData.append('confirmReplaceExisting', 'true');
+    formData.append('confirmCompanyCode', params.confirmCompanyCode);
+    formData.append('backupFile', file, file.name);
+    return requestMultipart<RestoreExecutionResponseDto>('/api/backups/restore-upload', formData);
+  },
+
+  verifyFreshInstallBackup: (file: File, passphrase: string) => {
+    const formData = new FormData();
+    formData.append('passphrase', passphrase);
+    formData.append('backupFile', file, file.name);
+    return requestMultipart<BackupUploadVerificationResponseDto>(
+      '/api/setup/recovery/verify-upload',
+      formData
+    );
+  },
+
+  restoreFreshInstallBackup: (
+    file: File,
+    passphrase: string,
+    confirmFreshInstallRecovery: true
+  ) => {
+    const formData = new FormData();
+    formData.append('passphrase', passphrase);
+    formData.append('confirmFreshInstallRecovery', confirmFreshInstallRecovery ? 'true' : 'false');
+    formData.append('backupFile', file, file.name);
+    return requestMultipart<RestoreExecutionResponseDto>('/api/setup/recovery/restore', formData);
+  },
 };
 

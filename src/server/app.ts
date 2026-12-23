@@ -59,6 +59,7 @@ function createStrictCorsMiddleware(allowedOrigins: ReadonlySet<string>) {
     cors({
       origin: normalizedOrigin,
       credentials: true,
+      exposedHeaders: ['Content-Disposition', 'X-Backup-SHA256'],
     })(req, res, next);
   };
 }
@@ -80,7 +81,13 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use('/api', requireCookieCsrfPreBody);
   // Enforce public login/setup origin & Fetch-Metadata checks before JSON/raw body parsers buffer payloads
   app.use(
-    ['/api/setup/bootstrap', '/api/setup/branding', '/api/auth/login', '/api/auth/preview-login'],
+    [
+      '/api/setup/bootstrap',
+      '/api/setup/branding',
+      '/api/setup/recovery',
+      '/api/auth/login',
+      '/api/auth/preview-login',
+    ],
     requirePublicMutationOrigin
   );
   app.use('/api/expenses/attachments', express.json({ limit: '15mb' }));

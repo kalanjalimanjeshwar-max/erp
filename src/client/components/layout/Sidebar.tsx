@@ -21,6 +21,7 @@ import {
   UserCheck,
   Receipt,
   CreditCard,
+  DatabaseBackup,
 } from 'lucide-react';
 import { AuthUser, CompanyProfile } from '../../../shared/types.ts';
 import { resolvePaymentVoucherAccessState } from '../../utils/authSessionState.ts';
@@ -59,6 +60,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'permissions', label: 'Permission Matrix', icon: Sliders },
         { id: 'audit', label: 'Audit Trail', icon: ShieldAlert },
         { id: 'company', label: 'Company Settings', icon: Building2 },
+        ...(currentUser?.role === 'SUPER_ADMIN'
+          ? [{ id: 'backups', label: 'Backup & Restore', icon: DatabaseBackup }]
+          : []),
       ]
     : !isEmployee
     ? [

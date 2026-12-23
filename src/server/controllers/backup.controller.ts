@@ -1,0 +1,646 @@
+import { pipeline } from 'node:stream/promises';
+import type { Request, Response, NextFunction } from 'express';
+import type { PrismaClient } from '@prisma/client';
+import { z } from 'zod';
+import { prisma as defaultPrisma } from '../db/client.js';
+import {
+  MAX_BACKUP_PASSPHRASE_LENGTH,
+  MIN_BACKUP_PASSPHRASE_LENGTH,
+  BackupScryptParams,
+} from '../security/backup-crypto.service.js';
+import { AuditService } from '../services/audit.service.js';
+import {
+  BackupService,
+  BackupHistoryEntry,
+  BackupRetentionPolicy,
+} from '../services/backup.service.js';
+import { BackupStorageRootConfig, BackupStorageService } from '../services/backup-storage.service.js';
+import {
+  BackupUploadStagingService,
+  buildContentDispositionAttachment,
+  resolveMaxBackupUploadBytes,
+} from '../services/backup-upload-staging.service.js';
+import { RestoreService, RestoreExecutionResult } from '../services/restore.service.js';
+import { RestoreValidationSummary } from '../services/restore-validator.service.js';
+import { RestoreReconcilerService } from '../services/restore-reconciler.service.js';
+import type {
+  BackupHistoryItemDto,
+  BackupListResponseDto,
+  BackupUploadVerificationResponseDto,
+  CreateBackupApiResponseDto,
+  PruneBackupsResponseDto,
+  RestoreExecutionResponseDto,
+  RestorePreviewSummaryDto,
+  VerifyServerBackupResponseDto,
+} from '../../shared/types.js';
+
+const createBackupSchema = z.object({
+  passphrase: z
+    .string()
+    .min(
+      MIN_BACKUP_PASSPHRASE_LENGTH,
+      `Backup passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters.`
+    )
+    .max(MAX_BACKUP_PASSPHRASE_LENGTH, 'Backup passphrase is too long.'),
+  notes: z.string().max(500).optional().nullable(),
+  pinned: z.boolean().optional(),
+});
+
+const passphraseOnlySchema = z.object({
+  passphrase: z
+    .string()
+    .min(1, 'Backup passphrase is required.')
+    .max(MAX_BACKUP_PASSPHRASE_LENGTH, 'Backup passphrase is too long.'),
+});
+
+const restoreExistingJsonSchema = z.object({
+  passphrase: z
+    .string()
+    .min(1, 'Backup passphrase is required.')
+    .max(MAX_BACKUP_PASSPHRASE_LENGTH, 'Backup passphrase is too long.'),
+  safetyBackupPassphrase: z
+    .string()
+    .min(
+      MIN_BACKUP_PASSPHRASE_LENGTH,
+      `Safety backup passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters.`
+    )
+    .max(MAX_BACKUP_PASSPHRASE_LENGTH, 'Safety backup passphrase is too long.')
+    .optional(),
+  confirmReplaceExisting: z.literal(true, {
+    message: 'Explicit restore confirmation (confirmReplaceExisting: true) is required.',
+  }),
+  confirmCompanyCode: z.string().min(1, 'Target company code confirmation is required.').max(64),
+});
+
+const pruneBackupsSchema = z.object({
+  maxCount: z.number().int().min(1).max(365).optional(),
+  maxAgeDays: z.number().int().min(1).max(3650).optional(),
+  maxTotalBytes: z.number().int().min(1).optional(),
+  minKeepCount: z.number().int().min(1).max(100).optional(),
+});
+
+function resolveDeps(req: Request): {
+  db: PrismaClient;
+  storageConfig?: BackupStorageRootConfig;
+  maxUploadBytes?: number;
+  testKdfOverride?: Partial<BackupScryptParams>;
+} {
+  const locals = (req.app?.locals || {}) as {
+    prismaClient?: PrismaClient;
+    backupStorageConfig?: BackupStorageRootConfig;
+    backupMaxUploadBytes?: number;
+    backupKdfParamsOverride?: Partial<BackupScryptParams>;
+  };
+  return {
+    db: locals.prismaClient ?? defaultPrisma,
+    storageConfig: locals.backupStorageConfig,
+    maxUploadBytes: locals.backupMaxUploadBytes,
+    testKdfOverride:
+      process.env.NODE_ENV === 'test' ? locals.backupKdfParamsOverride : undefined,
+  };
+}
+
+function buildActor(req: Request) {
+  return {
+    companyId: req.user!.companyId,
+    userId: req.user!.userId,
+    role: req.user!.role,
+    ipAddress: req.ip || req.socket?.remoteAddress || null,
+    userAgent: req.get('User-Agent') || null,
+    correlationId: req.correlationId || null,
+  };
+}
+
+function toHistoryDto(entry: BackupHistoryEntry): BackupHistoryItemDto {
+  return {
+    backupId: entry.backupId,
+    companyId: entry.companyId,
+    companyCode: entry.companyCode,
+    fileName: entry.fileName,
+    archiveSizeBytes: entry.archiveSizeBytes,
+    archiveSha256: entry.archiveSha256,
+    createdAt: entry.createdAt,
+    createdByUserId: entry.createdByUserId,
+    triggerType: entry.triggerType,
+    status: entry.status,
+    encryptionMode: entry.encryptionMode,
+    schemaVersion: entry.schemaVersion,
+    migrationCount: entry.migrationCount,
+    totalRows: entry.totalRows,
+    fileCount: entry.fileCount,
+    totalFileBytes: entry.totalFileBytes,
+    pinned: entry.pinned,
+    notes: entry.notes ?? null,
+    lastVerifiedAt: entry.lastVerifiedAt ?? null,
+    errorSummary: entry.errorSummary ?? null,
+    existsOnDisk: entry.existsOnDisk,
+  };
+}
+
+export function toRestorePreviewDto(summary: RestoreValidationSummary): RestorePreviewSummaryDto {
+  return {
+    valid: true,
+    backupId: summary.backupId,
+    companyId: summary.companyId,
+    companyCode: summary.companyCode,
+    companyName: summary.companyName,
+    createdAt: summary.createdAt,
+    archiveSha256: summary.archiveSha256,
+    schemaVersion: summary.schemaVersion,
+    migrationCount: summary.migrationCount,
+    modelCount: summary.modelCount,
+    totalRows: summary.totalRows,
+    tableCounts: { ...summary.tableCounts },
+    fileCount: summary.fileCount,
+    totalFileBytes: summary.totalFileBytes,
+    bankSecretCount: summary.bankSecretCount,
+    activeSuperAdminCount: summary.activeSuperAdminCount,
+    warnings: [...summary.warnings],
+  };
+}
+
+export function toRestoreExecutionDto(result: RestoreExecutionResult): RestoreExecutionResponseDto {
+  // Never expose absolute server filesystem paths (e.g., safetyBackupArchivePath) to API clients
+  return {
+    restoreId: result.restoreId,
+    mode: result.mode,
+    companyId: result.companyId,
+    companyCode: result.companyCode,
+    companyName: result.companyName,
+    sourceBackupId: result.sourceBackupId,
+    sourceArchiveSha256: result.sourceArchiveSha256,
+    safetyBackupId: result.safetyBackupId,
+    restoredModelCount: result.restoredModelCount,
+    restoredRowCount: result.restoredRowCount,
+    tableCounts: { ...result.tableCounts },
+    filesRestoredCount: result.filesRestored.totalFiles,
+    filesRestoredBytes: result.filesRestored.totalBytes,
+    invalidatedUserSessions: result.invalidatedUserSessions,
+    accountingVerified: result.accountingVerification.verified,
+    completedAt: result.completedAt,
+    requiresReauthentication: true,
+  };
+}
+
+function resolveValidatedServerArchivePath(
+  companyId: string,
+  meta: { companyId: string; fileName: string; status: string },
+  storageConfig?: BackupStorageRootConfig
+): string {
+  if (meta.companyId !== companyId) {
+    const err = new Error('Access denied: backup does not belong to this company.');
+    (err as { statusCode?: number; code?: string }).statusCode = 403;
+    (err as { statusCode?: number; code?: string }).code = 'CROSS_COMPANY_ACCESS_DENIED';
+    throw err;
+  }
+  if (meta.status !== 'COMPLETED' || !meta.fileName) {
+    const err = new Error('Only completed backups with an archive file can be restored.');
+    (err as { statusCode?: number; code?: string }).statusCode = 400;
+    (err as { statusCode?: number; code?: string }).code = 'BACKUP_NOT_RESTORABLE';
+    throw err;
+  }
+  return BackupStorageService.getBackupArchivePath(companyId, meta.fileName, storageConfig);
+}
+
+export class BackupController {
+  /**
+   * GET /api/backups
+   */
+  static async list(
+    req: Request,
+    res: Response<BackupListResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
+      const entries = await BackupService.listBackups(req.user!.companyId, {
+        storageConfig,
+        prismaClient: db,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        backups: entries.map(toHistoryDto),
+        maxUploadBytes: resolveMaxBackupUploadBytes(maxUploadBytes),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups
+   */
+  static async create(
+    req: Request,
+    res: Response<CreateBackupApiResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const parsed = createBackupSchema.parse(req.body);
+      const { db, storageConfig, testKdfOverride } = resolveDeps(req);
+      const result = await BackupService.createBackup({
+        companyId: req.user!.companyId,
+        passphrase: parsed.passphrase,
+        triggerType: 'MANUAL',
+        pinned: parsed.pinned ?? false,
+        notes: parsed.notes ?? null,
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+        kdfParamsOverride: testKdfOverride,
+      });
+
+      const meta = result.backup;
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({
+        backup: {
+          backupId: meta.backupId,
+          companyId: meta.companyId,
+          companyCode: meta.companyCode,
+          fileName: meta.fileName,
+          archiveSizeBytes: meta.archiveSizeBytes,
+          archiveSha256: meta.archiveSha256,
+          createdAt: meta.createdAt,
+          createdByUserId: meta.createdByUserId,
+          triggerType: meta.triggerType,
+          status: meta.status,
+          encryptionMode: meta.encryptionMode,
+          schemaVersion: meta.schemaVersion,
+          migrationCount: meta.migrationCount,
+          totalRows: meta.totalRows,
+          fileCount: meta.fileCount,
+          totalFileBytes: meta.totalFileBytes,
+          pinned: meta.pinned,
+          notes: meta.notes ?? null,
+          lastVerifiedAt: meta.lastVerifiedAt ?? null,
+          errorSummary: meta.errorSummary ?? null,
+          existsOnDisk: true,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * GET /api/backups/:backupId/download
+   * Streams the original encrypted `.coreerp-backup` directly from disk via `BackupService.getBackupStream()`.
+   * Never buffers the full archive in memory and never removes the server-side copy.
+   */
+  static async download(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { db, storageConfig } = resolveDeps(req);
+      const backupId = String(req.params.backupId || '').trim();
+      const opened = await BackupService.getBackupStream({
+        companyId: req.user!.companyId,
+        backupId,
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+      });
+
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', buildContentDispositionAttachment(opened.fileName));
+      res.setHeader('Content-Length', String(opened.contentLength));
+      if (opened.sha256) {
+        res.setHeader('X-Backup-SHA256', opened.sha256);
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      try {
+        await pipeline(opened.stream, res);
+      } catch (streamErr) {
+        opened.stream.destroy();
+        if (!res.headersSent) {
+          throw streamErr;
+        }
+        // Headers already flushed; close response gracefully without crashing server
+        if (!res.destroyed) {
+          res.end();
+        }
+      }
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups/:backupId/verify
+   */
+  static async verify(
+    req: Request,
+    res: Response<VerifyServerBackupResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const parsed = passphraseOnlySchema.parse(req.body);
+      const { db, storageConfig } = resolveDeps(req);
+      const backupId = String(req.params.backupId || '').trim();
+      const result = await BackupService.verifyBackup({
+        companyId: req.user!.companyId,
+        backupId,
+        passphrase: parsed.passphrase,
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        valid: result.valid,
+        backupId,
+        companyId: req.user!.companyId,
+        archiveSha256: result.archiveSha256,
+        verifiedAt: new Date().toISOString(),
+        entryCount: result.verifiedEntryCount,
+        totalUncompressedBytes: result.uncompressedBytes,
+        schemaVersion: result.header.schemaVersion,
+        migrationCount: result.header.migrationCount,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * DELETE /api/backups/:backupId
+   */
+  static async delete(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { db, storageConfig } = resolveDeps(req);
+      const backupId = String(req.params.backupId || '').trim();
+      const allowPinned = req.query.allowPinned === 'true';
+      const result = await BackupService.deleteBackup({
+        companyId: req.user!.companyId,
+        backupId,
+        allowPinned,
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups/prune
+   */
+  static async prune(
+    req: Request,
+    res: Response<PruneBackupsResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const policy = pruneBackupsSchema.parse(req.body ?? {}) as BackupRetentionPolicy;
+      const { db, storageConfig } = resolveDeps(req);
+      const result = await BackupService.pruneRetention({
+        companyId: req.user!.companyId,
+        policy,
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups/:backupId/restore-preview
+   * Validates an existing company-scoped server backup without modifying the DB or files.
+   */
+  static async previewServerRestore(
+    req: Request,
+    res: Response<{ valid: true; preview: RestorePreviewSummaryDto }>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const parsed = passphraseOnlySchema.parse(req.body);
+      const { storageConfig } = resolveDeps(req);
+      const companyId = req.user!.companyId;
+      const backupId = BackupStorageService.assertValidUuid(
+        String(req.params.backupId || '').trim(),
+        'backupId'
+      );
+
+      await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+
+      const meta = await BackupStorageService.readBackupMetadata(
+        companyId,
+        backupId,
+        storageConfig
+      );
+      if (!meta) {
+        const err = new Error(`Backup "${backupId}" was not found for this company.`);
+        (err as { statusCode?: number; code?: string }).statusCode = 404;
+        (err as { statusCode?: number; code?: string }).code = 'BACKUP_NOT_FOUND';
+        throw err;
+      }
+
+      const archivePath = resolveValidatedServerArchivePath(companyId, meta, storageConfig);
+      const summary = await RestoreService.validateBackupForRestore({
+        archivePath,
+        passphrase: parsed.passphrase,
+        expectedCompanyId: companyId,
+        requireActiveSuperAdmin: true,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        valid: true,
+        preview: toRestorePreviewDto(summary),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups/:backupId/restore
+   * Restores an existing company from a server-side backup using Phase 11C RestoreService.
+   */
+  static async restoreServerBackup(
+    req: Request,
+    res: Response<RestoreExecutionResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const parsed = restoreExistingJsonSchema.parse(req.body);
+      const { db, storageConfig, testKdfOverride } = resolveDeps(req);
+      const companyId = req.user!.companyId;
+      const backupId = BackupStorageService.assertValidUuid(
+        String(req.params.backupId || '').trim(),
+        'backupId'
+      );
+
+      await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+
+      const meta = await BackupStorageService.readBackupMetadata(
+        companyId,
+        backupId,
+        storageConfig
+      );
+      if (!meta) {
+        const err = new Error(`Backup "${backupId}" was not found for this company.`);
+        (err as { statusCode?: number; code?: string }).statusCode = 404;
+        (err as { statusCode?: number; code?: string }).code = 'BACKUP_NOT_FOUND';
+        throw err;
+      }
+
+      const archivePath = resolveValidatedServerArchivePath(companyId, meta, storageConfig);
+      const result = await RestoreService.restoreExistingCompany({
+        targetCompanyId: companyId,
+        archivePath,
+        passphrase: parsed.passphrase,
+        safetyBackupPassphrase: parsed.safetyBackupPassphrase,
+        confirmReplaceExisting: parsed.confirmReplaceExisting,
+        confirmCompanyCode: parsed.confirmCompanyCode.trim().toUpperCase(),
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+        kdfParamsOverride: testKdfOverride,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(toRestoreExecutionDto(result));
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/backups/verify-upload
+   * Streams a locally stored `.coreerp-backup` into isolated staging, verifies integrity,
+   * company ownership, schema compatibility, and passphrase WITHOUT touching DB or live files,
+   * then deletes the temporary upload immediately.
+   */
+  static async verifyUpload(
+    req: Request,
+    res: Response<BackupUploadVerificationResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
+      null;
+    try {
+      const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
+      const companyId = req.user!.companyId;
+
+      await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+
+      staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
+        storageConfig,
+        maxFileBytes: maxUploadBytes,
+      });
+
+      const passphrase = passphraseOnlySchema.parse({
+        passphrase: staged.fields.passphrase || '',
+      }).passphrase;
+
+      const summary = await RestoreService.validateBackupForRestore({
+        archivePath: staged.tempFilePath,
+        passphrase,
+        expectedCompanyId: companyId,
+        requireActiveSuperAdmin: true,
+      });
+
+      await AuditService.log(
+        {
+          companyId,
+          userId: req.user!.userId,
+          action: 'BACKUP_UPLOAD_VERIFIED',
+          entity: 'CompanyBackup',
+          entityId: summary.backupId,
+          severity: 'INFO',
+          correlationId: req.correlationId || `backup-upload-verify-${summary.backupId.slice(0, 8)}`,
+          ipAddress: req.ip || req.socket?.remoteAddress || null,
+          userAgent: req.get('User-Agent') || null,
+          metadata: {
+            backupId: summary.backupId,
+            fileName: staged.originalFileName,
+            archiveSizeBytes: staged.sizeBytes,
+            archiveSha256: staged.sha256,
+            totalRows: summary.totalRows,
+            fileCount: summary.fileCount,
+          },
+        },
+        db
+      ).catch(() => undefined);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        valid: true,
+        fileName: staged.originalFileName,
+        archiveSizeBytes: staged.sizeBytes,
+        archiveSha256: staged.sha256,
+        preview: toRestorePreviewDto(summary),
+      });
+    } catch (err) {
+      next(err);
+    } finally {
+      if (staged) {
+        await staged.cleanup();
+      }
+    }
+  }
+
+  /**
+   * POST /api/backups/restore-upload
+   * Streams a locally stored `.coreerp-backup` into isolated staging and restores the
+   * authenticated SuperAdmin's company via Phase 11C `RestoreService.restoreExistingCompany()`.
+   * Temp upload is always deleted in `finally`.
+   */
+  static async restoreUpload(
+    req: Request,
+    res: Response<RestoreExecutionResponseDto>,
+    next: NextFunction
+  ): Promise<void> {
+    let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
+      null;
+    try {
+      const { db, storageConfig, maxUploadBytes, testKdfOverride } = resolveDeps(req);
+      const companyId = req.user!.companyId;
+
+      await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+
+      staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
+        storageConfig,
+        maxFileBytes: maxUploadBytes,
+      });
+
+      const confirmReplace = staged.fields.confirmReplaceExisting === 'true';
+      const parsed = restoreExistingJsonSchema.parse({
+        passphrase: staged.fields.passphrase || '',
+        safetyBackupPassphrase: staged.fields.safetyBackupPassphrase || undefined,
+        confirmReplaceExisting: confirmReplace,
+        confirmCompanyCode: staged.fields.confirmCompanyCode || '',
+      });
+
+      const result = await RestoreService.restoreExistingCompany({
+        targetCompanyId: companyId,
+        archivePath: staged.tempFilePath,
+        passphrase: parsed.passphrase,
+        safetyBackupPassphrase: parsed.safetyBackupPassphrase,
+        confirmReplaceExisting: parsed.confirmReplaceExisting,
+        confirmCompanyCode: parsed.confirmCompanyCode.trim().toUpperCase(),
+        actor: buildActor(req),
+        storageConfig,
+        prismaClient: db,
+        kdfParamsOverride: testKdfOverride,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(toRestoreExecutionDto(result));
+    } catch (err) {
+      next(err);
+    } finally {
+      if (staged) {
+        await staged.cleanup();
+      }
+    }
+  }
+}

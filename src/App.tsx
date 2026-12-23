@@ -21,6 +21,9 @@ const UserAdminPage = lazy(() =>
 const CompanyAdminPage = lazy(() =>
   import('./client/pages/CompanyAdminPage.tsx').then((m) => ({ default: m.CompanyAdminPage }))
 );
+const BackupManagementPage = lazy(() =>
+  import('./client/pages/BackupManagementPage.tsx').then((m) => ({ default: m.BackupManagementPage }))
+);
 const PermissionMatrixPage = lazy(() =>
   import('./client/pages/PermissionMatrixPage.tsx').then((m) => ({ default: m.PermissionMatrixPage }))
 );
@@ -514,6 +517,10 @@ export default function App() {
               setupStatus={setupStatus}
               readiness={dbReadiness}
               onSetupSuccess={handleSetupSuccess}
+              onRecoverySuccess={() => {
+                void initializeApp();
+                setCurrentTab('login');
+              }}
               onNavigateToLogin={() => setCurrentTab('login')}
               onNavigateToDbStatus={() => setCurrentTab('db_status')}
             />
@@ -616,6 +623,27 @@ export default function App() {
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <CompanyAdminPage currentUser={currentUser} onProfileUpdated={(p) => setCompanyProfile(p)} />
+          ))}
+
+        {currentTab === 'backups' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="Backup & Disaster Recovery"
+              phaseTag="Phase 11D Operational"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : currentUser.role !== 'SUPER_ADMIN' || currentUser.isPreview ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="SUPER_ADMIN" />
+          ) : (
+            <BackupManagementPage
+              currentUser={currentUser}
+              companyProfile={companyProfile}
+              onRestoreSessionReset={() => void handleLogout()}
+            />
           ))}
 
         {currentTab === 'permissions' &&

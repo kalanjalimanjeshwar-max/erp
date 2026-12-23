@@ -27,12 +27,21 @@ import { ExpenseClaimController } from '../controllers/expense-claim.controller.
 import { DocumentExportController } from '../controllers/document-export.controller.js';
 import { FiscalPeriodController } from '../controllers/fiscal-period.controller.js';
 import { ReportExportController } from '../controllers/report-export.controller.js';
+import { BackupController } from '../controllers/backup.controller.js';
+import { SetupRecoveryController } from '../controllers/setup-recovery.controller.js';
 import {
   requireAuth,
   requirePermission,
   requireAnyPermission,
   requirePublicMutationOrigin,
 } from '../middleware/auth.middleware.js';
+import {
+  requireLiveSuperAdmin,
+  backupDownloadRateLimiter,
+  backupMutationRateLimiter,
+  backupVerifyOrRestoreRateLimiter,
+  setupRecoveryRateLimiter,
+} from '../middleware/backup-security.middleware.js';
 import { requireDeviceAuth } from '../middleware/device-auth.middleware.js';
 
 export const apiRouter = Router();
@@ -47,6 +56,18 @@ apiRouter.post('/setup/bootstrap', requirePublicMutationOrigin, SetupController.
 apiRouter.post('/setup/branding/upload', requirePublicMutationOrigin, SetupController.uploadBrandingAsset);
 apiRouter.get('/setup/branding/assets/:id/file', SetupController.getStagedBrandingAssetFile);
 apiRouter.delete('/setup/branding/assets/:id', requirePublicMutationOrigin, SetupController.deleteStagedBrandingAsset);
+apiRouter.post(
+  '/setup/recovery/verify-upload',
+  requirePublicMutationOrigin,
+  setupRecoveryRateLimiter,
+  SetupRecoveryController.verifyUpload
+);
+apiRouter.post(
+  '/setup/recovery/restore',
+  requirePublicMutationOrigin,
+  setupRecoveryRateLimiter,
+  SetupRecoveryController.restore
+);
 
 // 3. Authentication Endpoints
 apiRouter.post('/auth/login', requirePublicMutationOrigin, AuthController.login);
@@ -370,3 +391,68 @@ apiRouter.post('/expenses/claims/:id/pay', requireAuth, requirePermission('ACCOU
 
 apiRouter.get('/expenses/reports/summary', requireAuth, requirePermission('EXPENSE', 'VIEW'), ExpenseClaimController.getSummaryReport);
 
+// 24. Company Backup Download, Upload Verification & Restore Endpoints (Phase 11D — Live SUPER_ADMIN Only)
+apiRouter.get('/backups', requireAuth, requireLiveSuperAdmin, BackupController.list);
+apiRouter.post(
+  '/backups',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupMutationRateLimiter,
+  BackupController.create
+);
+apiRouter.post(
+  '/backups/prune',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupMutationRateLimiter,
+  BackupController.prune
+);
+apiRouter.post(
+  '/backups/verify-upload',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupVerifyOrRestoreRateLimiter,
+  BackupController.verifyUpload
+);
+apiRouter.post(
+  '/backups/restore-upload',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupVerifyOrRestoreRateLimiter,
+  BackupController.restoreUpload
+);
+apiRouter.get(
+  '/backups/:backupId/download',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupDownloadRateLimiter,
+  BackupController.download
+);
+apiRouter.post(
+  '/backups/:backupId/verify',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupVerifyOrRestoreRateLimiter,
+  BackupController.verify
+);
+apiRouter.post(
+  '/backups/:backupId/restore-preview',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupVerifyOrRestoreRateLimiter,
+  BackupController.previewServerRestore
+);
+apiRouter.post(
+  '/backups/:backupId/restore',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupVerifyOrRestoreRateLimiter,
+  BackupController.restoreServerBackup
+);
+apiRouter.delete(
+  '/backups/:backupId',
+  requireAuth,
+  requireLiveSuperAdmin,
+  backupMutationRateLimiter,
+  BackupController.delete
+);

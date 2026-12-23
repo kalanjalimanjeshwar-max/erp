@@ -11,6 +11,7 @@ export const OPERATIONAL_TABS = new Set<string>([
   'users',
   'users-create',
   'company',
+  'backups',
   'permissions',
   'customers',
   'quotations',

@@ -3553,6 +3553,117 @@ export interface ReportExportQueryParams {
   correlationId?: string;
 }
 
+// -----------------------------------------------------------------------------
+// Phase 11D: Backup Download, Local Upload Verification & Restore DTOs
+// -----------------------------------------------------------------------------
+
+export type BackupTriggerTypeDto = 'MANUAL' | 'SCHEDULED' | 'PRE_RESTORE_SAFETY';
+export type BackupRecordStatusDto = 'COMPLETED' | 'FAILED';
+export type BackupEncryptionModeDto = 'PASSPHRASE' | 'SERVER_KEY';
+
+export interface BackupHistoryItemDto {
+  backupId: string;
+  companyId: string;
+  companyCode: string;
+  fileName: string | null;
+  archiveSizeBytes: number;
+  archiveSha256: string | null;
+  createdAt: string;
+  createdByUserId: string | null;
+  triggerType: BackupTriggerTypeDto;
+  status: BackupRecordStatusDto;
+  encryptionMode: BackupEncryptionModeDto;
+  schemaVersion: string;
+  migrationCount: number;
+  totalRows: number;
+  fileCount: number;
+  totalFileBytes: number;
+  pinned: boolean;
+  notes?: string | null;
+  lastVerifiedAt?: string | null;
+  errorSummary?: string | null;
+  existsOnDisk?: boolean;
+}
+
+export interface BackupListResponseDto {
+  backups: BackupHistoryItemDto[];
+  maxUploadBytes: number;
+}
+
+export interface CreateBackupApiResponseDto {
+  backup: BackupHistoryItemDto;
+}
+
+export interface VerifyServerBackupResponseDto {
+  valid: boolean;
+  backupId: string;
+  companyId: string;
+  archiveSha256: string;
+  verifiedAt: string;
+  entryCount: number;
+  totalUncompressedBytes: number;
+  schemaVersion: string;
+  migrationCount: number;
+}
+
+export interface RestorePreviewSummaryDto {
+  valid: true;
+  backupId: string;
+  companyId: string;
+  companyCode: string;
+  companyName: string;
+  createdAt: string;
+  archiveSha256: string;
+  schemaVersion: string;
+  migrationCount: number;
+  modelCount: number;
+  totalRows: number;
+  tableCounts: Record<string, number>;
+  fileCount: number;
+  totalFileBytes: number;
+  bankSecretCount: number;
+  activeSuperAdminCount: number;
+  warnings: string[];
+}
+
+export interface BackupUploadVerificationResponseDto {
+  valid: true;
+  fileName: string;
+  archiveSizeBytes: number;
+  archiveSha256: string;
+  preview: RestorePreviewSummaryDto;
+}
+
+export interface RestoreExecutionResponseDto {
+  restoreId: string;
+  mode: 'FRESH_INSTALL' | 'EXISTING_COMPANY';
+  companyId: string;
+  companyCode: string;
+  companyName: string;
+  sourceBackupId: string;
+  sourceArchiveSha256: string;
+  safetyBackupId: string | null;
+  restoredModelCount: number;
+  restoredRowCount: number;
+  tableCounts: Record<string, number>;
+  filesRestoredCount: number;
+  filesRestoredBytes: number;
+  invalidatedUserSessions: number;
+  accountingVerified: boolean;
+  completedAt: string;
+  requiresReauthentication: boolean;
+}
+
+export interface PruneBackupsResponseDto {
+  companyId: string;
+  evaluatedCount: number;
+  deletedBackupIds: string[];
+  freedBytes: number;
+  retainedCount: number;
+  cleanedTempFiles: number;
+}
+
+
 
 
 
