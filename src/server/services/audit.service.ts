@@ -6,6 +6,9 @@ import { AuditSeverity } from '../../shared/types.js';
 // Values remain subject to recursive sanitization so embedded credentials are scrubbed.
 const ALLOWED_AUDIT_METADATA_KEYS = new Set(['authorizedAt']);
 
+// Structured metadata keys that legitimately carry non-secret 64-character SHA-256 hashes/digests
+const ALLOWED_HASH_METADATA_KEY_PATTERN = /(sha256|hash|digest)$/i;
+
 // Keys that must NEVER be written to audit log records
 const SENSITIVE_KEY_PATTERNS = [
   /password/i,
@@ -26,20 +29,42 @@ const SENSITIVE_KEY_PATTERNS = [
 ];
 
 /**
+ * Defense-in-depth redaction for free-text logs, error messages, journals, and audit strings.
+ * Strips PostgreSQL credentials, Bearer/JWT tokens, encrypted bank envelopes, and raw 64-hex keys
+ * while preserving non-secret diagnostics and error codes.
+ */
+export function sanitizeSensitiveText(
+  input: string,
+  options?: { preserveHexHashes?: boolean }
+): string {
+  let out = input
+    .replace(/(postgresql|postgres):\/\/[^@\s]+@/gi, '$1://***:***@')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(/enc:v\d+:[^\s"'`]+/gi, '[REDACTED_CIPHERTEXT]');
+
+  if (!options?.preserveHexHashes) {
+    out = out.replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, '[REDACTED_KEY]');
+  }
+  return out;
+}
+
+/**
  * Deeply sanitizes metadata objects to remove passwords, tokens, and secrets before persistence
  */
-export function sanitizeAuditMetadata(data: unknown): unknown {
+export function sanitizeAuditMetadata(data: unknown, parentKey?: string): unknown {
   if (data === null || data === undefined) {
     return data;
   }
 
   if (typeof data === 'string') {
-    // Redact connection strings or tokens embedded in strings
-    return data.replace(/(postgresql|postgres):\/\/[^@\s]+@/gi, '$1://***:***@');
+    const preserveHexHashes =
+      typeof parentKey === 'string' && ALLOWED_HASH_METADATA_KEY_PATTERN.test(parentKey);
+    return sanitizeSensitiveText(data, { preserveHexHashes });
   }
 
   if (Array.isArray(data)) {
-    return data.map((item) => sanitizeAuditMetadata(item));
+    return data.map((item) => sanitizeAuditMetadata(item, parentKey));
   }
 
   if (typeof data === 'object') {
@@ -51,7 +76,7 @@ export function sanitizeAuditMetadata(data: unknown): unknown {
       if (isSensitiveKey) {
         sanitizedObj[key] = '[REDACTED]';
       } else {
-        sanitizedObj[key] = sanitizeAuditMetadata(value);
+        sanitizedObj[key] = sanitizeAuditMetadata(value, key);
       }
     }
     return sanitizedObj;

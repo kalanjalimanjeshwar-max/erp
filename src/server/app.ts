@@ -7,6 +7,7 @@ import {
   requirePublicMutationOrigin,
 } from './middleware/auth.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
+import { RestoreReconcilerService } from './services/restore-reconciler.service.js';
 
 import {
   normalizeHttpOrigin as normalizeCorsOrigin,
@@ -95,6 +96,34 @@ export function createApp(options?: CreateAppOptions): Express {
     })
   );
   app.use(express.json());
+
+  // Fail-closed startup restore reconciliation gate:
+  // Only liveness (/api/health) and readiness (/api/ready) diagnostic endpoints are permitted
+  // until crash-recovery reconciliation succeeds with zero unresolved/corrupt restore journals.
+  app.use('/api', (req: Request, res: Response, next: NextFunction): void => {
+    if (req.path === '/health' || req.path === '/ready') {
+      next();
+      return;
+    }
+    const status = RestoreReconcilerService.getReadinessStatus();
+    if (!status.enforced || status.ready) {
+      next();
+      return;
+    }
+    const code =
+      status.state === 'BLOCKED'
+        ? 'RESTORE_RECONCILIATION_BLOCKED'
+        : 'RESTORE_RECONCILIATION_PENDING';
+    res.status(503).json({
+      error: {
+        code,
+        message:
+          status.state === 'BLOCKED'
+            ? 'Application is temporarily unavailable while unresolved or corrupt restore recovery journals require reconciliation.'
+            : 'Application is initializing and completing startup restore crash-recovery reconciliation. Please retry shortly.',
+      },
+    });
+  });
 
   // Mount API endpoints
   app.use('/api', apiRouter);

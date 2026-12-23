@@ -120,9 +120,18 @@ function createMockPrisma(options?: {
       };
     }
 
+    const auditLogCreate = async (args: { data: Record<string, unknown> }) => {
+      if (options?.failAuditAction && args.data.action === options.failAuditAction) {
+        throw new Error(`Simulated AuditLog failure for ${options.failAuditAction}`);
+      }
+      auditLogs.push(args.data);
+      return args.data;
+    };
+
     for (const model of BACKUP_COMPANY_MODELS) {
       tx[model.delegateName] = {
         ...(model.modelName === 'CompanySetting' ? settingDelegateImpl : {}),
+        ...(model.modelName === 'AuditLog' ? { create: auditLogCreate } : {}),
         findMany: async () => {
           if (model.modelName === 'Company') {
             if (!companyExists) return [];

@@ -1,0 +1,1939 @@
+import crypto from 'node:crypto';
+import { Prisma } from '@prisma/client';
+import {
+  BRANDING_ASSETS_SETTING_KEY,
+  DOCUMENT_BRANDING_SNAPSHOT_PREFIX,
+} from '../../shared/branding.js';
+import {
+  BACKUP_ARCHIVE_FORMAT,
+  BACKUP_ARCHIVE_VERSION,
+  BackupArchiveHeader,
+  BackupArchiveLimits,
+  BackupArchiveManifest,
+  BackupCryptoError,
+  BackupCryptoService,
+  DecryptedEntryRecord,
+  validateArchiveEntryPath,
+} from '../security/backup-crypto.service.js';
+import {
+  BACKUP_SECRET_REF_PREFIX,
+  BackupSecretBridge,
+  BackupSecretBridgeError,
+  PortableBankSecretsPayload,
+} from '../security/backup-secret-bridge.js';
+import {
+  BACKUP_COMPANY_MODELS,
+  CURRENT_BACKUP_MIGRATION_COUNT,
+  CURRENT_BACKUP_SCHEMA_VERSION,
+  EXCLUDED_GLOBAL_MODELS,
+  sortSelfReferencingRows,
+} from './backup-schema-registry.js';
+import { BACKUP_HISTORY_SETTING_KEY } from './backup.service.js';
+
+/**
+ * CoreERP Pre-Restore Archive Validator & Parser (Phase 11C — Remediated)
+ *
+ * Security & Integrity Guarantees:
+ * - ALWAYS executes full cryptographic verification (`BackupCryptoService.verifyArchive`)
+ *   BEFORE parsing a single row or touching any filesystem/database surface.
+ * - Preserves `COMPANY_MISMATCH` (403) error classification instead of flattening to `INVALID_ARCHIVE`.
+ * - Verifies format/version, schemaVersion, migrationCount, 45-model completeness, and strict
+ *   exclusion of global `SystemSetting` and host-local `BACKUP_HISTORY_V1`.
+ * - Dynamically validates every scalar type (`Decimal`, `DateTime`, `Int`, `Float`, `Boolean`,
+ *   required non-nulls), EVERY Prisma DMMF enum membership, primary key uniqueness, `@unique` /
+ *   `@@unique` constraints, self-referencing cycle freedom, and EVERY foreign-key reference.
+ * - Enforces ALL 10 PostgreSQL SQL-only partial unique indexes, ALL 19 PostgreSQL CHECK
+ *   constraints, and `EmployeeWorkPolicyRevision` non-overlapping date-range trigger invariants
+ *   before any database write or safety backup runs.
+ * - Dry-run validates `BackupSecretBridge` re-encryption across all 4 encrypted bank surfaces under
+ *   the current instance's `BANK_ENCRYPTION_KEY` without ever writing plaintext secrets to disk or logs.
+ * - Validates strict 1:1 file binding: every `ExpenseClaimAttachment` (with mandatory 64-hex SHA-256)
+ *   and every active `BRANDING_ASSETS_V1` slot (binary + meta + optional validated fallback PNG)
+ *   MUST exist with matching SHA-256, and ANY unreferenced archive file is rejected.
+ * - Transfers file `Buffer` ownership without cloning to avoid doubling peak heap usage.
+ */
+
+const FIXED_DECIMAL_REGEX = /^-?\d+(\.\d+)?$/;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+const SAFE_ASSET_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
+const PNG_MAGIC_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+const ZERO_DEC = new Prisma.Decimal(0);
+const TWENTY_FOUR_DEC = new Prisma.Decimal(24);
+const THIRTY_ONE_DEC = new Prisma.Decimal(31);
+
+export type RestoreValidationErrorCode =
+  | 'INVALID_ARCHIVE'
+  | 'AUTH_FAILED'
+  | 'COMPANY_MISMATCH'
+  | 'INCOMPATIBLE_SCHEMA'
+  | 'INCOMPATIBLE_MIGRATION'
+  | 'MISSING_MODEL'
+  | 'UNEXPECTED_MODEL'
+  | 'CORRUPT_NDJSON'
+  | 'COMPANY_ISOLATION_VIOLATION'
+  | 'FOREIGN_KEY_VIOLATION'
+  | 'CYCLE_DETECTED'
+  | 'DUPLICATE_ID'
+  | 'UNIQUE_CONSTRAINT_VIOLATION'
+  | 'INVALID_DECIMAL'
+  | 'INVALID_DATE'
+  | 'INVALID_FIELD_VALUE'
+  | 'INVALID_FILE_REFERENCE'
+  | 'FILE_HASH_MISMATCH'
+  | 'SECRET_VALIDATION_FAILED'
+  | 'MISSING_SUPER_ADMIN';
+
+export class RestoreValidationError extends Error {
+  public readonly code: RestoreValidationErrorCode;
+  public readonly statusCode: number;
+  public readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: RestoreValidationErrorCode,
+    message: string,
+    statusCode = 400,
+    details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'RestoreValidationError';
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+export interface ValidatedRestoreFile {
+  sourceArea: 'receipts' | 'branding';
+  fileName: string;
+  archivePath: string;
+  sha256: string;
+  byteLength: number;
+  content: Buffer;
+}
+
+export interface RestoreValidationSummary {
+  valid: true;
+  backupId: string;
+  companyId: string;
+  companyCode: string;
+  companyName: string;
+  createdAt: string;
+  archiveSha256: string;
+  schemaVersion: string;
+  migrationCount: number;
+  modelCount: number;
+  totalRows: number;
+  tableCounts: Record<string, number>;
+  fileCount: number;
+  totalFileBytes: number;
+  bankSecretCount: number;
+  activeSuperAdminCount: number;
+  strippedHostBackupHistoryRows: number;
+  warnings: string[];
+}
+
+export interface ValidatedRestoreBundle {
+  header: BackupArchiveHeader;
+  manifest: BackupArchiveManifest;
+  archiveSha256: string;
+  companyId: string;
+  companyCode: string;
+  companyName: string;
+  /** Hydrated, type-checked, topologically ordered rows per model (with bank secrets re-encrypted for target key). */
+  hydratedRowsByModel: Map<string, Record<string, unknown>[]>;
+  /** Validated files ready for staged extraction. */
+  files: ValidatedRestoreFile[];
+  summary: RestoreValidationSummary;
+  /** Explicitly zeroizes decrypted buffers and temporary structures. */
+  dispose: () => void;
+}
+
+interface DmmfScalarFieldMeta {
+  name: string;
+  type: string;
+  kind: string;
+  isRequired: boolean;
+  isUnique: boolean;
+  isId: boolean;
+  hasDefaultValue: boolean;
+  isList: boolean;
+}
+
+interface DmmfFkMeta {
+  fromFields: readonly string[];
+  toModel: string;
+  toFields: readonly string[];
+  isRequired: boolean;
+}
+
+interface DmmfModelMeta {
+  name: string;
+  scalarFields: Map<string, DmmfScalarFieldMeta>;
+  uniqueConstraints: readonly (readonly string[])[];
+  foreignKeys: readonly DmmfFkMeta[];
+}
+
+const DMMF_MODEL_CACHE = new Map<string, DmmfModelMeta>();
+let DMMF_ENUM_VALUES_CACHE: Map<string, Set<string>> | null = null;
+
+function getDmmfEnumValues(enumName: string): Set<string> | null {
+  if (!DMMF_ENUM_VALUES_CACHE) {
+    DMMF_ENUM_VALUES_CACHE = new Map<string, Set<string>>();
+    for (const enumDef of Prisma.dmmf.datamodel.enums) {
+      DMMF_ENUM_VALUES_CACHE.set(
+        enumDef.name,
+        new Set(enumDef.values.map((v) => v.name))
+      );
+    }
+  }
+  return DMMF_ENUM_VALUES_CACHE.get(enumName) ?? null;
+}
+
+function getDmmfModelMeta(modelName: string): DmmfModelMeta {
+  const cached = DMMF_MODEL_CACHE.get(modelName);
+  if (cached) return cached;
+
+  const model = Prisma.dmmf.datamodel.models.find((m) => m.name === modelName);
+  if (!model) {
+    throw new RestoreValidationError(
+      'INCOMPATIBLE_SCHEMA',
+      `Model "${modelName}" is not present in the active Prisma schema.`,
+      422
+    );
+  }
+
+  const scalarFields = new Map<string, DmmfScalarFieldMeta>();
+  const uniqueConstraints: (readonly string[])[] = [];
+  const foreignKeys: DmmfFkMeta[] = [];
+
+  for (const field of model.fields) {
+    if (field.kind === 'object') {
+      if (field.relationFromFields && field.relationFromFields.length > 0) {
+        foreignKeys.push({
+          fromFields: field.relationFromFields,
+          toModel: field.type,
+          toFields: field.relationToFields || ['id'],
+          isRequired: field.isRequired,
+        });
+      }
+    } else {
+      scalarFields.set(field.name, {
+        name: field.name,
+        type: field.type,
+        kind: field.kind,
+        isRequired: field.isRequired,
+        isUnique: field.isUnique,
+        isId: field.isId,
+        hasDefaultValue: field.hasDefaultValue,
+        isList: field.isList,
+      });
+      if (field.isUnique && !field.isId) {
+        uniqueConstraints.push([field.name]);
+      }
+    }
+  }
+
+  for (const composite of model.uniqueFields || []) {
+    if (composite.length > 0) {
+      uniqueConstraints.push(composite);
+    }
+  }
+
+  const meta: DmmfModelMeta = {
+    name: model.name,
+    scalarFields,
+    uniqueConstraints,
+    foreignKeys,
+  };
+  DMMF_MODEL_CACHE.set(modelName, meta);
+  return meta;
+}
+
+function parseNdjsonStrict(modelName: string, content: Buffer): Record<string, unknown>[] {
+  if (content.length === 0) {
+    return [];
+  }
+  const text = content.toString('utf8');
+  const lines = text.split('\n');
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (i === lines.length - 1 && line === '') {
+      continue;
+    }
+    if (!line.trim()) {
+      throw new RestoreValidationError(
+        'CORRUPT_NDJSON',
+        `Unexpected blank line at line ${i + 1} in db/${modelName}.ndjson.`
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new RestoreValidationError(
+        'CORRUPT_NDJSON',
+        `Malformed JSON at line ${i + 1} in db/${modelName}.ndjson.`
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new RestoreValidationError(
+        'CORRUPT_NDJSON',
+        `Expected JSON object at line ${i + 1} in db/${modelName}.ndjson.`
+      );
+    }
+    rows.push(parsed as Record<string, unknown>);
+  }
+  return rows;
+}
+
+function detectSelfReferenceCycle(
+  modelName: string,
+  rows: Record<string, unknown>[],
+  idField: string,
+  parentField: string
+): void {
+  const parentById = new Map<string, string | null>();
+  for (const row of rows) {
+    const id = typeof row[idField] === 'string' ? (row[idField] as string) : '';
+    const parent = typeof row[parentField] === 'string' ? (row[parentField] as string) : null;
+    if (id) {
+      parentById.set(id, parent);
+    }
+  }
+
+  const state = new Map<string, 'visiting' | 'done'>();
+  for (const id of parentById.keys()) {
+    if (state.get(id) === 'done') continue;
+    const chain = new Set<string>();
+    let curr: string | null = id;
+    while (curr !== null && parentById.has(curr)) {
+      if (chain.has(curr)) {
+        throw new RestoreValidationError(
+          'CYCLE_DETECTED',
+          `Circular self-reference detected in ${modelName}.${parentField} involving record "${curr}".`
+        );
+      }
+      if (state.get(curr) === 'done') break;
+      chain.add(curr);
+      state.set(curr, 'visiting');
+      curr = parentById.get(curr) ?? null;
+    }
+    for (const visitedId of chain) {
+      state.set(visitedId, 'done');
+    }
+  }
+}
+
+function hydrateAndValidateRow(
+  modelMeta: DmmfModelMeta,
+  rawRow: Record<string, unknown>,
+  rowIndex: number
+): Record<string, unknown> {
+  const hydrated: Record<string, unknown> = {};
+
+  for (const [key, val] of Object.entries(rawRow)) {
+    if (!modelMeta.scalarFields.has(key)) {
+      throw new RestoreValidationError(
+        'INCOMPATIBLE_SCHEMA',
+        `Unknown column "${key}" in ${modelMeta.name} row #${rowIndex + 1}.`,
+        422
+      );
+    }
+    if (val === undefined) continue;
+    const field = modelMeta.scalarFields.get(key)!;
+
+    if (val === null) {
+      if (field.isRequired) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Required field ${modelMeta.name}.${key} is null in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = field.type === 'Json' ? Prisma.DbNull : null;
+      continue;
+    }
+
+    if (field.type === 'Decimal') {
+      if (typeof val !== 'string' || !FIXED_DECIMAL_REGEX.test(val.trim())) {
+        throw new RestoreValidationError(
+          'INVALID_DECIMAL',
+          `Invalid Decimal value for ${modelMeta.name}.${key} in row #${rowIndex + 1}: expected canonical fixed-point decimal string.`,
+          422
+        );
+      }
+      try {
+        const dec = new Prisma.Decimal(val.trim());
+        if (!dec.isFinite()) {
+          throw new Error('non-finite decimal');
+        }
+        hydrated[key] = dec;
+      } catch {
+        throw new RestoreValidationError(
+          'INVALID_DECIMAL',
+          `Unparseable Decimal value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      continue;
+    }
+
+    if (field.type === 'DateTime') {
+      if (typeof val !== 'string' || val.trim().length === 0) {
+        throw new RestoreValidationError(
+          'INVALID_DATE',
+          `Invalid DateTime value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      const parsedDate = new Date(val);
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new RestoreValidationError(
+          'INVALID_DATE',
+          `Unparseable ISO DateTime for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = parsedDate;
+      continue;
+    }
+
+    if (field.type === 'Int') {
+      if (typeof val !== 'number' || !Number.isInteger(val)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid Int value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = val;
+      continue;
+    }
+
+    if (field.type === 'Float') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid Float value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = val;
+      continue;
+    }
+
+    if (field.type === 'Boolean') {
+      if (typeof val !== 'boolean') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid Boolean value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = val;
+      continue;
+    }
+
+    if (field.kind === 'enum') {
+      if (typeof val !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid enum value type for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      const allowedValues = getDmmfEnumValues(field.type);
+      if (!allowedValues || !allowedValues.has(val)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid enum value "${val}" for ${modelMeta.name}.${key} (enum ${field.type}) in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = val;
+      continue;
+    }
+
+    if (field.type === 'String') {
+      if (typeof val !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Invalid String value for ${modelMeta.name}.${key} in row #${rowIndex + 1}.`,
+          422
+        );
+      }
+      hydrated[key] = val;
+      continue;
+    }
+
+    if (field.type === 'Json') {
+      hydrated[key] = val;
+      continue;
+    }
+
+    hydrated[key] = val;
+  }
+
+  // Verify required scalar fields without defaults are present
+  for (const field of modelMeta.scalarFields.values()) {
+    if (field.isRequired && !(field.name in hydrated) && !field.hasDefaultValue) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Missing required field ${modelMeta.name}.${field.name} in row #${rowIndex + 1}.`,
+        422
+      );
+    }
+  }
+
+  return hydrated;
+}
+
+function asOptionalDecimal(value: unknown): Prisma.Decimal | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Prisma.Decimal) return value;
+  return new Prisma.Decimal(String(value));
+}
+
+function asOptionalNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  return typeof value === 'number' ? value : Number(value);
+}
+
+function asOptionalDate(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value : new Date(String(value));
+}
+
+function assertUniqueNonNull(
+  modelName: string,
+  constraintName: string,
+  rows: readonly Record<string, unknown>[],
+  keyExtractor: (row: Record<string, unknown>) => string | null
+): void {
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const key = keyExtractor(row);
+    if (key === null) continue;
+    if (seen.has(key)) {
+      throw new RestoreValidationError(
+        'UNIQUE_CONSTRAINT_VIOLATION',
+        `Partial unique constraint "${constraintName}" violated in ${modelName} (duplicate key "${key}").`,
+        409
+      );
+    }
+    seen.add(key);
+  }
+}
+
+/**
+ * Validates all PostgreSQL SQL-only constraints that cannot be expressed in Prisma DMMF:
+ * - All 10 SQL partial unique indexes
+ * - All 19 SQL CHECK constraints
+ * - `EmployeeWorkPolicyRevision` non-overlapping date-range trigger invariant
+ */
+function validatePostgreSqlConstraints(
+  hydratedRowsByModel: Map<string, Record<string, unknown>[]>
+): void {
+  // === 1. All 10 PostgreSQL Partial Unique Indexes ===
+  const bankAccounts = hydratedRowsByModel.get('CompanyBankAccount') ?? [];
+  assertUniqueNonNull(
+    'CompanyBankAccount',
+    'CompanyBankAccount_companyId_default_unique',
+    bankAccounts,
+    (r) => (r.isDefault === true && r.isActive === true ? String(r.companyId) : null)
+  );
+
+  const receipts = hydratedRowsByModel.get('CustomerReceipt') ?? [];
+  assertUniqueNonNull(
+    'CustomerReceipt',
+    'CustomerReceipt_journalEntryId_unique_not_null',
+    receipts,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+
+  const workPolicyRevisions = hydratedRowsByModel.get('EmployeeWorkPolicyRevision') ?? [];
+  assertUniqueNonNull(
+    'EmployeeWorkPolicyRevision',
+    'EmployeeWorkPolicyRevision_companyId_employeeId_open_key',
+    workPolicyRevisions,
+    (r) =>
+      r.effectiveTo === null || r.effectiveTo === undefined
+        ? `${String(r.companyId)}:${String(r.employeeId)}`
+        : null
+  );
+
+  const invoices = hydratedRowsByModel.get('Invoice') ?? [];
+  assertUniqueNonNull(
+    'Invoice',
+    'Invoice_journalEntryId_unique_not_null',
+    invoices,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+  assertUniqueNonNull(
+    'Invoice',
+    'Invoice_quotationId_not_null_key',
+    invoices,
+    (r) => (typeof r.quotationId === 'string' ? r.quotationId : null)
+  );
+
+  const paymentVouchers = hydratedRowsByModel.get('PaymentVoucher') ?? [];
+  assertUniqueNonNull(
+    'PaymentVoucher',
+    'PaymentVoucher_journalEntryId_unique_not_null',
+    paymentVouchers,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+  assertUniqueNonNull(
+    'PaymentVoucher',
+    'PaymentVoucher_reversalJournalEntryId_unique_not_null',
+    paymentVouchers,
+    (r) => (typeof r.reversalJournalEntryId === 'string' ? r.reversalJournalEntryId : null)
+  );
+
+  const quotations = hydratedRowsByModel.get('Quotation') ?? [];
+  assertUniqueNonNull(
+    'Quotation',
+    'Quotation_companyId_conversionIdempotencyKey_not_null_key',
+    quotations,
+    (r) =>
+      typeof r.conversionIdempotencyKey === 'string'
+        ? `${String(r.companyId)}:${r.conversionIdempotencyKey}`
+        : null
+  );
+  assertUniqueNonNull(
+    'Quotation',
+    'Quotation_companyId_idempotencyKey_not_null_key',
+    quotations,
+    (r) =>
+      typeof r.idempotencyKey === 'string' ? `${String(r.companyId)}:${r.idempotencyKey}` : null
+  );
+  assertUniqueNonNull(
+    'Quotation',
+    'Quotation_convertedToInvoiceId_not_null_key',
+    quotations,
+    (r) => (typeof r.convertedToInvoiceId === 'string' ? r.convertedToInvoiceId : null)
+  );
+
+  // === 2. All 19 PostgreSQL CHECK Constraints ===
+  // 1 & 2: Attendance
+  for (const row of hydratedRowsByModel.get('Attendance') ?? []) {
+    const worked = asOptionalNumber(row.actualWorkedMinutes);
+    if (worked !== null && worked < 0) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Attendance("${String(row.id)}").actualWorkedMinutes must be >= 0.`,
+        422
+      );
+    }
+    const pairs = asOptionalNumber(row.punchPairsCount);
+    if (pairs !== null && pairs < 0) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Attendance("${String(row.id)}").punchPairsCount must be >= 0.`,
+        422
+      );
+    }
+  }
+
+  // 3, 4, 5: AttendanceInterval
+  for (const row of hydratedRowsByModel.get('AttendanceInterval') ?? []) {
+    const checkIn = asOptionalDate(row.checkIn);
+    const checkOut = asOptionalDate(row.checkOut);
+    if (checkIn && checkOut && checkOut.getTime() < checkIn.getTime()) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `AttendanceInterval("${String(row.id)}") checkOut must be >= checkIn.`,
+        422
+      );
+    }
+    const duration = asOptionalNumber(row.durationMinutes);
+    if (duration !== null && duration < 0) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `AttendanceInterval("${String(row.id)}").durationMinutes must be >= 0.`,
+        422
+      );
+    }
+    const seq = asOptionalNumber(row.sequence);
+    if (seq !== null && seq < 1) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `AttendanceInterval("${String(row.id)}").sequence must be >= 1.`,
+        422
+      );
+    }
+  }
+
+  // 6: CustomerReceipt.receivableAmount
+  for (const row of receipts) {
+    const amount = asOptionalDecimal(row.amount);
+    const receivableAmount = asOptionalDecimal(row.receivableAmount);
+    if (receivableAmount !== null) {
+      if (receivableAmount.lt(ZERO_DEC) || (amount !== null && receivableAmount.gt(amount))) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `CustomerReceipt("${String(row.id)}").receivableAmount must satisfy 0 <= receivableAmount <= amount.`,
+          422
+        );
+      }
+    }
+  }
+
+  // 7: CustomerReceiptLine.amount > 0
+  for (const row of hydratedRowsByModel.get('CustomerReceiptLine') ?? []) {
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `CustomerReceiptLine("${String(row.id)}").amount must be > 0.`,
+        422
+      );
+    }
+  }
+
+  // 8 & 9: Employee work policy bounds
+  for (const row of hydratedRowsByModel.get('Employee') ?? []) {
+    const hours = asOptionalDecimal(row.dailyWorkingHours);
+    if (hours !== null && (hours.lte(ZERO_DEC) || hours.gt(TWENTY_FOUR_DEC))) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Employee("${String(row.id)}").dailyWorkingHours must be > 0 and <= 24.`,
+        422
+      );
+    }
+    const allowance = asOptionalDecimal(row.monthlyLeaveAllowance);
+    if (allowance !== null && (allowance.lt(ZERO_DEC) || allowance.gt(THIRTY_ONE_DEC))) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Employee("${String(row.id)}").monthlyLeaveAllowance must be >= 0 and <= 31.`,
+        422
+      );
+    }
+  }
+
+  // 10, 11, 12 + Trigger: EmployeeWorkPolicyRevision bounds & non-overlapping ranges
+  const revisionsByEmployee = new Map<string, Array<{ id: string; from: number; to: number | null }>>();
+  for (const row of workPolicyRevisions) {
+    const hours = asOptionalDecimal(row.dailyWorkingHours);
+    if (hours !== null && (hours.lte(ZERO_DEC) || hours.gt(TWENTY_FOUR_DEC))) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeWorkPolicyRevision("${String(row.id)}").dailyWorkingHours must be > 0 and <= 24.`,
+        422
+      );
+    }
+    const allowance = asOptionalDecimal(row.monthlyLeaveAllowance);
+    if (allowance !== null && (allowance.lt(ZERO_DEC) || allowance.gt(THIRTY_ONE_DEC))) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeWorkPolicyRevision("${String(row.id)}").monthlyLeaveAllowance must be >= 0 and <= 31.`,
+        422
+      );
+    }
+    const effectiveFrom = asOptionalDate(row.effectiveFrom);
+    const effectiveTo = asOptionalDate(row.effectiveTo);
+    if (!effectiveFrom) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeWorkPolicyRevision("${String(row.id)}") requires effectiveFrom.`,
+        422
+      );
+    }
+    if (effectiveTo && effectiveTo.getTime() < effectiveFrom.getTime()) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeWorkPolicyRevision("${String(row.id)}") effectiveTo must be >= effectiveFrom.`,
+        422
+      );
+    }
+    const groupKey = `${String(row.companyId)}:${String(row.employeeId)}`;
+    const list = revisionsByEmployee.get(groupKey) ?? [];
+    list.push({
+      id: String(row.id),
+      from: effectiveFrom.getTime(),
+      to: effectiveTo ? effectiveTo.getTime() : null,
+    });
+    revisionsByEmployee.set(groupKey, list);
+  }
+
+  for (const [groupKey, intervals] of revisionsByEmployee.entries()) {
+    intervals.sort((a, b) => a.from - b.from);
+    for (let i = 1; i < intervals.length; i += 1) {
+      const prev = intervals[i - 1];
+      const curr = intervals[i];
+      if (prev.to === null || prev.to >= curr.from) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Overlapping EmployeeWorkPolicyRevision date ranges detected for ${groupKey} between "${prev.id}" and "${curr.id}".`,
+          422
+        );
+      }
+    }
+  }
+
+  // 13, 14, 15: PaymentVoucher
+  for (const row of paymentVouchers) {
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${String(row.id)}").amount must be > 0.`,
+        422
+      );
+    }
+    const excess = asOptionalDecimal(row.excessAdvanceAmount);
+    if (excess !== null && excess.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${String(row.id)}").excessAdvanceAmount must be >= 0.`,
+        422
+      );
+    }
+    const settlement = asOptionalDecimal(row.settlementAmount);
+    if (settlement !== null && settlement.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${String(row.id)}").settlementAmount must be >= 0.`,
+        422
+      );
+    }
+  }
+
+  // 16, 17, 18, 19: PaymentVoucherLine
+  for (const row of hydratedRowsByModel.get('PaymentVoucherLine') ?? []) {
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucherLine("${String(row.id)}").amount must be > 0.`,
+        422
+      );
+    }
+    const excess = asOptionalDecimal(row.excessAdvanceAmount);
+    if (excess !== null && excess.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucherLine("${String(row.id)}").excessAdvanceAmount must be >= 0.`,
+        422
+      );
+    }
+    const settlement = asOptionalDecimal(row.settlementAmount);
+    if (settlement !== null && settlement.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucherLine("${String(row.id)}").settlementAmount must be >= 0.`,
+        422
+      );
+    }
+    if ((settlement === null) !== (excess === null)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucherLine("${String(row.id)}") must either set both settlementAmount and excessAdvanceAmount or leave both null.`,
+        422
+      );
+    }
+    if (settlement !== null && excess !== null && !settlement.plus(excess).equals(amount)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucherLine("${String(row.id)}") settlementAmount + excessAdvanceAmount must equal amount.`,
+        422
+      );
+    }
+  }
+}
+
+function resolveBrandingExtension(mimeType: unknown): string | null {
+  if (typeof mimeType !== 'string') return null;
+  const clean = mimeType.split(';')[0].trim().toLowerCase();
+  if (clean === 'image/png') return 'png';
+  if (clean === 'image/jpeg' || clean === 'image/jpg' || clean === 'image/pjpeg') return 'jpg';
+  if (clean === 'image/webp') return 'webp';
+  return null;
+}
+
+function assertNoResidualSecretRefs(modelName: string, rows: Record<string, unknown>[]): void {
+  const inspectValue = (val: unknown, pathLabel: string): void => {
+    if (typeof val === 'string') {
+      if (val.includes(BACKUP_SECRET_REF_PREFIX)) {
+        throw new RestoreValidationError(
+          'SECRET_VALIDATION_FAILED',
+          `Unresolved portable bank secret reference remained at ${pathLabel}.`
+        );
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) {
+        inspectValue(val[i], `${pathLabel}[${i}]`);
+      }
+      return;
+    }
+    if (val && typeof val === 'object' && !(val instanceof Date) && !(val instanceof Prisma.Decimal)) {
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        inspectValue(v, `${pathLabel}.${k}`);
+      }
+    }
+  };
+
+  for (let i = 0; i < rows.length; i += 1) {
+    inspectValue(rows[i], `${modelName}[${i}]`);
+  }
+}
+
+export class RestoreValidatorService {
+  /**
+   * Validates an archive completely and immediately releases all in-memory row and file buffers,
+   * returning only the lightweight `RestoreValidationSummary`. Used by `restoreExistingCompany()`
+   * before running the mandatory pre-restore safety backup so large restore bundles are never
+   * retained in RAM during safety backup creation.
+   */
+  static async validateArchiveSummaryOnly(params: {
+    archivePath: string;
+    passphrase: string;
+    expectedCompanyId?: string;
+    requireActiveSuperAdmin?: boolean;
+    limits?: Partial<BackupArchiveLimits>;
+  }): Promise<RestoreValidationSummary> {
+    const bundle = await this.validateAndParseArchive(params);
+    try {
+      return bundle.summary;
+    } finally {
+      bundle.dispose();
+    }
+  }
+
+  /**
+   * Cryptographically verifies, parses, and validates an entire `.coreerp-backup` archive
+   * completely in memory without executing SQL or writing any files to disk.
+   */
+  static async validateAndParseArchive(params: {
+    archivePath: string;
+    passphrase: string;
+    expectedCompanyId?: string;
+    requireActiveSuperAdmin?: boolean;
+    limits?: Partial<BackupArchiveLimits>;
+  }): Promise<ValidatedRestoreBundle> {
+    let verifyResult;
+    try {
+      verifyResult = await BackupCryptoService.verifyArchive({
+        archivePath: params.archivePath,
+        passphrase: params.passphrase,
+        expectedCompanyId: params.expectedCompanyId,
+        limits: params.limits,
+        collectEntries: true,
+      });
+    } catch (err) {
+      if (err instanceof BackupCryptoError) {
+        if (err.code === 'AUTH_FAILED') {
+          throw new RestoreValidationError('AUTH_FAILED', err.message, 401);
+        }
+        if (
+          err.statusCode === 403 &&
+          (err.code === 'MANIFEST_MISMATCH' ||
+            err.code === 'INVALID_ENTRY_PATH' ||
+            err.message.toLowerCase().includes('different company'))
+        ) {
+          throw new RestoreValidationError('COMPANY_MISMATCH', err.message, 403);
+        }
+        throw new RestoreValidationError('INVALID_ARCHIVE', err.message, err.statusCode);
+      }
+      throw err;
+    }
+
+    const { header, manifest, archiveSha256, entries } = verifyResult;
+    if (!entries) {
+      throw new RestoreValidationError(
+        'INVALID_ARCHIVE',
+        'Verified archive did not return decrypted entries.'
+      );
+    }
+
+    const transferredFiles: ValidatedRestoreFile[] = [];
+    const disposeEntries = () => {
+      for (const entry of entries.values()) {
+        entry.content.fill(0);
+      }
+      entries.clear();
+    };
+    const disposeTransferredFiles = () => {
+      for (const f of transferredFiles) {
+        f.content.fill(0);
+      }
+      transferredFiles.length = 0;
+    };
+
+    try {
+      // 1. Format & schema/migration compatibility verification
+      if (header.format !== BACKUP_ARCHIVE_FORMAT || manifest.format !== BACKUP_ARCHIVE_FORMAT) {
+        throw new RestoreValidationError(
+          'INVALID_ARCHIVE',
+          `Unsupported backup archive format "${header.format}".`
+        );
+      }
+      if (header.version !== BACKUP_ARCHIVE_VERSION || manifest.version !== BACKUP_ARCHIVE_VERSION) {
+        throw new RestoreValidationError(
+          'INCOMPATIBLE_SCHEMA',
+          `Unsupported backup archive format version "${header.version}".`,
+          422
+        );
+      }
+      if (
+        manifest.schemaVersion !== CURRENT_BACKUP_SCHEMA_VERSION ||
+        header.schemaVersion !== CURRENT_BACKUP_SCHEMA_VERSION
+      ) {
+        throw new RestoreValidationError(
+          'INCOMPATIBLE_SCHEMA',
+          `Incompatible backup schema version "${manifest.schemaVersion}". Current instance requires "${CURRENT_BACKUP_SCHEMA_VERSION}".`,
+          422,
+          {
+            archiveSchemaVersion: manifest.schemaVersion,
+            expectedSchemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+          }
+        );
+      }
+      if (
+        manifest.migrationCount !== CURRENT_BACKUP_MIGRATION_COUNT ||
+        header.migrationCount !== CURRENT_BACKUP_MIGRATION_COUNT
+      ) {
+        throw new RestoreValidationError(
+          'INCOMPATIBLE_MIGRATION',
+          `Incompatible migration count (${manifest.migrationCount}). Current instance requires ${CURRENT_BACKUP_MIGRATION_COUNT} applied migrations.`,
+          422,
+          {
+            archiveMigrationCount: manifest.migrationCount,
+            expectedMigrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+          }
+        );
+      }
+
+      const companyId = manifest.companyId;
+      if (!UUID_REGEX.test(companyId)) {
+        throw new RestoreValidationError(
+          'INVALID_ARCHIVE',
+          `Invalid companyId "${companyId}" in backup manifest.`
+        );
+      }
+      if (params.expectedCompanyId && companyId !== params.expectedCompanyId) {
+        throw new RestoreValidationError(
+          'COMPANY_MISMATCH',
+          `Backup archive belongs to company "${companyId}", not expected company "${params.expectedCompanyId}".`,
+          403
+        );
+      }
+
+      // 2. Verify strict SystemSetting exclusion & exact 45-model coverage
+      const excludedNames = new Set(EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName));
+      for (const entryPath of entries.keys()) {
+        if (entryPath.startsWith('db/')) {
+          const modelName = entryPath.slice(3, -'.ndjson'.length);
+          if (excludedNames.has(modelName)) {
+            throw new RestoreValidationError(
+              'UNEXPECTED_MODEL',
+              `Global model "${modelName}" must never be present in a company backup archive.`,
+              400
+            );
+          }
+        }
+      }
+
+      const expectedModelNames = BACKUP_COMPANY_MODELS.map((m) => m.modelName);
+      const expectedModelSet = new Set(expectedModelNames);
+
+      for (const modelName of expectedModelNames) {
+        const dbEntryPath = `db/${modelName}.ndjson`;
+        if (!entries.has(dbEntryPath)) {
+          throw new RestoreValidationError(
+            'MISSING_MODEL',
+            `Required company model entry "${dbEntryPath}" is missing from the backup archive.`,
+            422
+          );
+        }
+      }
+
+      for (const entryPath of entries.keys()) {
+        if (entryPath.startsWith('db/')) {
+          const modelName = entryPath.slice(3, -'.ndjson'.length);
+          if (!expectedModelSet.has(modelName)) {
+            throw new RestoreValidationError(
+              'UNEXPECTED_MODEL',
+              `Unexpected database entry "${entryPath}" is not a supported company-scoped model.`,
+              422
+            );
+          }
+        }
+      }
+
+      // 3. Parse portable bank secrets payload (in-memory only)
+      const secretsEntry = entries.get('secrets/bank-secrets.json');
+      if (!secretsEntry) {
+        throw new RestoreValidationError(
+          'SECRET_VALIDATION_FAILED',
+          'Backup archive is missing required "secrets/bank-secrets.json" entry.',
+          422
+        );
+      }
+
+      let secretsPayload: PortableBankSecretsPayload;
+      try {
+        secretsPayload = JSON.parse(
+          secretsEntry.content.toString('utf8')
+        ) as PortableBankSecretsPayload;
+      } catch {
+        throw new RestoreValidationError(
+          'SECRET_VALIDATION_FAILED',
+          'Corrupted JSON in encrypted "secrets/bank-secrets.json" entry.'
+        );
+      }
+
+      if (
+        !secretsPayload ||
+        secretsPayload.version !== 1 ||
+        secretsPayload.companyId !== companyId ||
+        typeof secretsPayload.secrets !== 'object' ||
+        secretsPayload.secrets === null
+      ) {
+        throw new RestoreValidationError(
+          'SECRET_VALIDATION_FAILED',
+          'Invalid or cross-company "secrets/bank-secrets.json" payload.'
+        );
+      }
+
+      // 4. Parse NDJSON, re-encrypt bank secrets under current BANK_ENCRYPTION_KEY, hydrate & validate
+      const hydratedRowsByModel = new Map<string, Record<string, unknown>[]>();
+      const primaryKeySetsByModel = new Map<string, Set<string>>();
+      const validatedTableCounts: Record<string, number> = {};
+      const warnings: string[] = [];
+      let strippedHostBackupHistoryRows = 0;
+
+      for (const descriptor of BACKUP_COMPANY_MODELS) {
+        const dbEntryPath = `db/${descriptor.modelName}.ndjson`;
+        const entry = entries.get(dbEntryPath)!;
+        let rawRows = parseNdjsonStrict(descriptor.modelName, entry.content);
+        // Zero and release raw NDJSON buffer immediately after parsing to bound peak memory
+        entry.content.fill(0);
+        entries.delete(dbEntryPath);
+
+        const declaredCount = manifest.tableCounts[descriptor.modelName];
+        if (typeof declaredCount === 'number' && declaredCount !== rawRows.length) {
+          throw new RestoreValidationError(
+            'CORRUPT_NDJSON',
+            `Row count mismatch for ${descriptor.modelName}: manifest declared ${declaredCount}, found ${rawRows.length}.`
+          );
+        }
+
+        // Never restore host-local BACKUP_HISTORY_V1 as portable company data
+        if (descriptor.modelName === 'CompanySetting') {
+          const beforeLen = rawRows.length;
+          rawRows = rawRows.filter((row) => row.key !== BACKUP_HISTORY_SETTING_KEY);
+          strippedHostBackupHistoryRows = beforeLen - rawRows.length;
+          if (strippedHostBackupHistoryRows > 0) {
+            warnings.push(
+              `Excluded ${strippedHostBackupHistoryRows} host-local ${BACKUP_HISTORY_SETTING_KEY} record(s) from portable restore data.`
+            );
+          }
+        }
+
+        // Re-encrypt portable bank secret placeholders under current instance's BANK_ENCRYPTION_KEY
+        let reencryptedRows: Record<string, unknown>[];
+        try {
+          reencryptedRows = BackupSecretBridge.reencryptModelRowsForTarget(
+            descriptor.modelName,
+            rawRows,
+            secretsPayload
+          );
+        } catch (err) {
+          if (err instanceof BackupSecretBridgeError) {
+            throw new RestoreValidationError('SECRET_VALIDATION_FAILED', err.message, err.statusCode);
+          }
+          throw err;
+        }
+
+        // Verify zero residual secret placeholders survived re-encryption
+        assertNoResidualSecretRefs(descriptor.modelName, reencryptedRows);
+
+        const modelMeta = getDmmfModelMeta(descriptor.modelName);
+        const pkSet = new Set<string>();
+        const uniqueValueMaps = modelMeta.uniqueConstraints.map(() => new Set<string>());
+        const hydratedRows: Record<string, unknown>[] = [];
+
+        for (let i = 0; i < reencryptedRows.length; i += 1) {
+          const row = hydrateAndValidateRow(modelMeta, reencryptedRows[i], i);
+
+          // Strict company isolation verification
+          if (descriptor.scope === 'company_root') {
+            if (row.id !== companyId) {
+              throw new RestoreValidationError(
+                'COMPANY_ISOLATION_VIOLATION',
+                `Company row id "${String(row.id)}" does not match archive companyId "${companyId}".`,
+                403
+              );
+            }
+          } else if (descriptor.scope === 'direct_company_id') {
+            if (row.companyId !== companyId) {
+              throw new RestoreValidationError(
+                'COMPANY_ISOLATION_VIOLATION',
+                `${descriptor.modelName} row "${String(row.id)}" belongs to company "${String(row.companyId)}" instead of "${companyId}".`,
+                403
+              );
+            }
+          }
+
+          // Primary key uniqueness check
+          const pkVal = typeof row.id === 'string' ? row.id : '';
+          if (!pkVal) {
+            throw new RestoreValidationError(
+              'INVALID_FIELD_VALUE',
+              `${descriptor.modelName} row #${i + 1} is missing a valid string primary key "id".`
+            );
+          }
+          if (pkSet.has(pkVal)) {
+            throw new RestoreValidationError(
+              'DUPLICATE_ID',
+              `Duplicate primary key "${pkVal}" detected in ${descriptor.modelName}.`,
+              409
+            );
+          }
+          pkSet.add(pkVal);
+
+          // Single & composite unique constraint checks (PostgreSQL treats NULLs as distinct)
+          for (let uIdx = 0; uIdx < modelMeta.uniqueConstraints.length; uIdx += 1) {
+            const fields = modelMeta.uniqueConstraints[uIdx];
+            const values = fields.map((f) => row[f]);
+            if (values.some((v) => v === null || v === undefined)) {
+              continue;
+            }
+            const tupleKey = JSON.stringify(
+              values.map((v) =>
+                v instanceof Date
+                  ? v.toISOString()
+                  : v instanceof Prisma.Decimal
+                    ? v.toFixed()
+                    : v
+              )
+            );
+            if (uniqueValueMaps[uIdx].has(tupleKey)) {
+              throw new RestoreValidationError(
+                'UNIQUE_CONSTRAINT_VIOLATION',
+                `Duplicate unique key (${fields.join(', ')}) detected in ${descriptor.modelName}.`,
+                409
+              );
+            }
+            uniqueValueMaps[uIdx].add(tupleKey);
+          }
+
+          hydratedRows.push(row);
+        }
+
+        // Detect cycles & enforce strict parent-before-child order on self-referencing models
+        if (descriptor.modelName === 'AccountGroup') {
+          detectSelfReferenceCycle('AccountGroup', hydratedRows, 'id', 'parentGroupId');
+        } else if (descriptor.modelName === 'JournalEntry') {
+          detectSelfReferenceCycle('JournalEntry', hydratedRows, 'id', 'reversalOfId');
+        }
+
+        const orderedRows =
+          descriptor.modelName === 'AccountGroup'
+            ? sortSelfReferencingRows(hydratedRows, 'id', 'parentGroupId')
+            : descriptor.modelName === 'JournalEntry'
+              ? sortSelfReferencingRows(hydratedRows, 'id', 'reversalOfId')
+              : hydratedRows;
+
+        hydratedRowsByModel.set(descriptor.modelName, orderedRows);
+        primaryKeySetsByModel.set(descriptor.modelName, pkSet);
+        validatedTableCounts[descriptor.modelName] = orderedRows.length;
+      }
+
+      // 5. Verify exact Company root record & active SuperAdmin requirement
+      const companyRows = hydratedRowsByModel.get('Company') || [];
+      if (companyRows.length !== 1) {
+        throw new RestoreValidationError(
+          'INVALID_ARCHIVE',
+          `Backup archive must contain exactly 1 Company record; found ${companyRows.length}.`
+        );
+      }
+      const companyRecord = companyRows[0];
+      const companyCode = String(companyRecord.code || manifest.companyCode);
+      const companyName = String(companyRecord.name || manifest.companyName);
+
+      const userRows = hydratedRowsByModel.get('User') || [];
+      const activeSuperAdminCount = userRows.filter(
+        (u) => u.role === 'SUPER_ADMIN' && u.isActive === true
+      ).length;
+      if (params.requireActiveSuperAdmin && activeSuperAdminCount < 1) {
+        throw new RestoreValidationError(
+          'MISSING_SUPER_ADMIN',
+          'Backup archive contains no active SUPER_ADMIN user; refusing recovery to prevent system lockout.',
+          422
+        );
+      }
+
+      // 6. Full cross-model Foreign-Key & Logical-Reference Integrity Check
+      for (const descriptor of BACKUP_COMPANY_MODELS) {
+        const modelMeta = getDmmfModelMeta(descriptor.modelName);
+        const rows = hydratedRowsByModel.get(descriptor.modelName) || [];
+
+        for (const row of rows) {
+          // Verify all Prisma DMMF foreign keys
+          for (const fk of modelMeta.foreignKeys) {
+            const targetPks = primaryKeySetsByModel.get(fk.toModel);
+            // Single-column FK (the dominant case) or composite (id, companyId)
+            const idFieldIndex = fk.toFields.indexOf('id');
+            const fkField =
+              idFieldIndex >= 0 ? fk.fromFields[idFieldIndex] : fk.fromFields[0];
+            const fkValue = row[fkField];
+            if (fkValue === null || fkValue === undefined) {
+              if (fk.isRequired) {
+                throw new RestoreValidationError(
+                  'FOREIGN_KEY_VIOLATION',
+                  `Required foreign key ${descriptor.modelName}.${fkField} -> ${fk.toModel} is null on row "${String(row.id)}".`,
+                  422
+                );
+              }
+              continue;
+            }
+            if (typeof fkValue !== 'string' || !targetPks || !targetPks.has(fkValue)) {
+              throw new RestoreValidationError(
+                'FOREIGN_KEY_VIOLATION',
+                `Broken foreign key in ${descriptor.modelName}("${String(row.id)}").${fkField} -> ${fk.toModel}("${String(fkValue)}").`,
+                422
+              );
+            }
+          }
+
+          // Additional logical UUID links not backed by a Prisma FK constraint
+          if (descriptor.modelName === 'JournalEntry' && typeof row.reversalOfId === 'string') {
+            const jeIds = primaryKeySetsByModel.get('JournalEntry')!;
+            if (!jeIds.has(row.reversalOfId)) {
+              throw new RestoreValidationError(
+                'FOREIGN_KEY_VIOLATION',
+                `JournalEntry("${String(row.id)}").reversalOfId references missing JournalEntry "${row.reversalOfId}".`,
+                422
+              );
+            }
+          }
+          if (descriptor.modelName === 'Quotation' && typeof row.convertedToInvoiceId === 'string') {
+            const invIds = primaryKeySetsByModel.get('Invoice')!;
+            if (!invIds.has(row.convertedToInvoiceId)) {
+              throw new RestoreValidationError(
+                'FOREIGN_KEY_VIOLATION',
+                `Quotation("${String(row.id)}").convertedToInvoiceId references missing Invoice "${row.convertedToInvoiceId}".`,
+                422
+              );
+            }
+          }
+          if (descriptor.modelName === 'AccountLedger' && typeof row.employeeId === 'string') {
+            const empIds = primaryKeySetsByModel.get('Employee')!;
+            if (!empIds.has(row.employeeId)) {
+              throw new RestoreValidationError(
+                'FOREIGN_KEY_VIOLATION',
+                `AccountLedger("${String(row.id)}").employeeId references missing Employee "${row.employeeId}".`,
+                422
+              );
+            }
+          }
+        }
+      }
+
+      // 6b. Validate all 10 PostgreSQL partial unique indexes, 19 CHECK constraints, and overlap trigger
+      validatePostgreSqlConstraints(hydratedRowsByModel);
+
+      // 7. Validate all bundled receipt & branding files, paths, DB SHA-256 bindings & 1:1 completeness
+      const filesByArchivePath = new Map<string, ValidatedRestoreFile>();
+      const referencedArchivePaths = new Set<string>();
+
+      const fileEntryPaths: string[] = [];
+      for (const entryPath of entries.keys()) {
+        if (entryPath.startsWith('files/')) {
+          fileEntryPaths.push(entryPath);
+        }
+      }
+      for (const entryPath of fileEntryPaths) {
+        const entry = entries.get(entryPath);
+        if (!entry) continue;
+        const pathCheck = validateArchiveEntryPath(entryPath, companyId);
+        if (!pathCheck.valid || pathCheck.kind !== 'file') {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `Disallowed or out-of-scope file entry "${entryPath}" in archive.`,
+            400
+          );
+        }
+        const segments = entryPath.split('/');
+        // Expected: files/<receipts|branding>/<companyId>/<fileName>
+        if (segments.length !== 4 || segments[2] !== companyId) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `Invalid file archive path structure "${entryPath}".`,
+            400
+          );
+        }
+        const sourceArea = segments[1] as 'receipts' | 'branding';
+        const fileName = segments[3];
+        const actualSha256 = crypto.createHash('sha256').update(entry.content).digest('hex');
+        if (actualSha256 !== entry.sha256) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `SHA-256 verification failed for archive file "${entryPath}".`,
+            400
+          );
+        }
+        // Transfer buffer ownership directly without cloning to avoid doubling peak heap usage
+        entries.delete(entryPath);
+        const fileObj: ValidatedRestoreFile = {
+          sourceArea,
+          fileName,
+          archivePath: entryPath,
+          sha256: actualSha256,
+          byteLength: entry.content.byteLength,
+          content: entry.content,
+        };
+        transferredFiles.push(fileObj);
+        filesByArchivePath.set(entryPath, fileObj);
+      }
+
+      // Verify every DB ExpenseClaimAttachment exists in archive with mandatory valid 64-hex SHA-256
+      const attachmentRows = hydratedRowsByModel.get('ExpenseClaimAttachment') || [];
+      for (const att of attachmentRows) {
+        const storageKey = typeof att.storageKey === 'string' ? att.storageKey.trim() : '';
+        const expectedPrefix = `${companyId}/`;
+        if (
+          !storageKey.startsWith(expectedPrefix) ||
+          storageKey.includes('..') ||
+          storageKey.includes('\\') ||
+          storageKey.includes('\0')
+        ) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `ExpenseClaimAttachment("${String(att.id)}") has invalid storageKey "${storageKey}".`
+          );
+        }
+        const fileName = storageKey.slice(expectedPrefix.length);
+        if (!fileName || fileName.includes('/')) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `ExpenseClaimAttachment("${String(att.id)}") has nested/invalid file segment in storageKey "${storageKey}".`
+          );
+        }
+        const expectedArchivePath = `files/receipts/${companyId}/${fileName}`;
+        const bundled = filesByArchivePath.get(expectedArchivePath);
+        if (!bundled) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `Referenced receipt file "${expectedArchivePath}" for ExpenseClaimAttachment("${String(att.id)}") is missing from archive.`,
+            422
+          );
+        }
+        const dbSha = typeof att.sha256Hash === 'string' ? att.sha256Hash.trim().toLowerCase() : '';
+        if (!SHA256_HEX_REGEX.test(dbSha)) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `ExpenseClaimAttachment("${String(att.id)}") is missing a valid 64-character hex sha256Hash.`,
+            422
+          );
+        }
+        if (bundled.sha256.toLowerCase() !== dbSha) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `Receipt file "${expectedArchivePath}" SHA-256 does not match ExpenseClaimAttachment("${String(att.id)}").sha256Hash.`,
+            422
+          );
+        }
+        referencedArchivePaths.add(expectedArchivePath);
+      }
+
+      // Helper to validate a branding asset's metadata, binary, SHA-256, company ownership, and optional fallback PNG.
+      const validatedBrandingAssetIds = new Set<string>();
+      const validateBrandingAssetBundle = (params: {
+        assetId: string;
+        sourceLabel: string;
+        allowedMetaStatuses: readonly string[];
+        requireStrictMetaFields: boolean;
+        expectedCompanyId?: unknown;
+        expectedMimeType?: unknown;
+        expectedSha256?: unknown;
+        expectedFileSizeBytes?: unknown;
+      }): void => {
+        const assetId = params.assetId.trim();
+        if (!assetId || !SAFE_ASSET_ID_REGEX.test(assetId)) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} has missing or unsafe branding asset id.`,
+            422
+          );
+        }
+
+        if (params.expectedCompanyId !== undefined && params.expectedCompanyId !== companyId) {
+          throw new RestoreValidationError(
+            'COMPANY_ISOLATION_VIOLATION',
+            `${params.sourceLabel} branding asset "${assetId}" belongs to company "${String(params.expectedCompanyId)}" instead of "${companyId}".`,
+            403
+          );
+        }
+
+        const metaPath = `files/branding/${companyId}/${assetId}.meta.json`;
+        const metaFile = filesByArchivePath.get(metaPath);
+        if (!metaFile) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" is missing from archive.`,
+            422
+          );
+        }
+
+        let parsedMeta: Record<string, unknown>;
+        try {
+          const rawMeta = JSON.parse(metaFile.content.toString('utf8'));
+          if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+            throw new Error('not an object');
+          }
+          parsedMeta = rawMeta as Record<string, unknown>;
+        } catch {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata file "${metaPath}" contains malformed JSON.`,
+            422
+          );
+        }
+
+        if (parsedMeta.id !== undefined && parsedMeta.id !== assetId) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" id mismatch ("${String(parsedMeta.id)}" != "${assetId}").`,
+            422
+          );
+        }
+        if (params.requireStrictMetaFields && parsedMeta.id !== assetId) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" is missing matching id.`,
+            422
+          );
+        }
+
+        if (parsedMeta.companyId !== undefined && parsedMeta.companyId !== companyId) {
+          throw new RestoreValidationError(
+            'COMPANY_ISOLATION_VIOLATION',
+            `${params.sourceLabel} branding metadata "${metaPath}" belongs to company "${String(parsedMeta.companyId)}" instead of "${companyId}".`,
+            403
+          );
+        }
+        if (params.requireStrictMetaFields && parsedMeta.companyId !== companyId) {
+          throw new RestoreValidationError(
+            'COMPANY_ISOLATION_VIOLATION',
+            `${params.sourceLabel} branding metadata "${metaPath}" is missing valid companyId ownership.`,
+            403
+          );
+        }
+
+        if (parsedMeta.status !== undefined) {
+          if (
+            typeof parsedMeta.status !== 'string' ||
+            !params.allowedMetaStatuses.includes(parsedMeta.status)
+          ) {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `${params.sourceLabel} branding metadata "${metaPath}" has unexpected status "${String(parsedMeta.status)}".`,
+              422
+            );
+          }
+        } else if (params.requireStrictMetaFields) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" is missing status.`,
+            422
+          );
+        }
+
+        const resolvedMimeType =
+          params.expectedMimeType !== undefined ? params.expectedMimeType : parsedMeta.mimeType;
+        const ext = resolveBrandingExtension(resolvedMimeType);
+        if (!ext) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding asset "${assetId}" has unsupported or missing mimeType.`,
+            422
+          );
+        }
+        if (
+          parsedMeta.mimeType !== undefined &&
+          resolveBrandingExtension(parsedMeta.mimeType) !== ext
+        ) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" mimeType does not match DB reference.`,
+            422
+          );
+        }
+
+        const expectedStorageKey = `${companyId}/${assetId}.${ext}`;
+        if (parsedMeta.storageKey !== undefined && parsedMeta.storageKey !== expectedStorageKey) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" storageKey "${String(parsedMeta.storageKey)}" does not match "${expectedStorageKey}".`,
+            422
+          );
+        }
+        if (params.requireStrictMetaFields && parsedMeta.storageKey !== expectedStorageKey) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding metadata "${metaPath}" is missing valid storageKey.`,
+            422
+          );
+        }
+
+        const metaSha =
+          typeof parsedMeta.sha256Hash === 'string'
+            ? parsedMeta.sha256Hash.trim().toLowerCase()
+            : '';
+        const dbSha =
+          typeof params.expectedSha256 === 'string'
+            ? params.expectedSha256.trim().toLowerCase()
+            : '';
+
+        if (params.expectedSha256 !== undefined && !SHA256_HEX_REGEX.test(dbSha)) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding asset "${assetId}" metadata is missing a valid 64-character hex sha256Hash.`,
+            422
+          );
+        }
+        if (parsedMeta.sha256Hash !== undefined && !SHA256_HEX_REGEX.test(metaSha)) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding metadata "${metaPath}" contains an invalid sha256Hash.`,
+            422
+          );
+        }
+        if (dbSha && metaSha && dbSha !== metaSha) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding metadata "${metaPath}" sha256Hash disagrees with DB record.`,
+            422
+          );
+        }
+        const expectedSha = dbSha || metaSha;
+        if (!SHA256_HEX_REGEX.test(expectedSha)) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding asset "${assetId}" is missing a valid 64-character hex sha256Hash.`,
+            422
+          );
+        }
+
+        const binPath = `files/branding/${companyId}/${assetId}.${ext}`;
+        const binFile = filesByArchivePath.get(binPath);
+        if (!binFile) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `${params.sourceLabel} branding binary "${binPath}" is missing from archive.`,
+            422
+          );
+        }
+        if (binFile.sha256.toLowerCase() !== expectedSha) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding binary "${binPath}" SHA-256 does not match metadata.`,
+            422
+          );
+        }
+        if (
+          typeof parsedMeta.fileSizeBytes === 'number' &&
+          parsedMeta.fileSizeBytes !== binFile.byteLength
+        ) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding binary "${binPath}" size (${binFile.byteLength}) does not match metadata (${parsedMeta.fileSizeBytes}).`,
+            422
+          );
+        }
+        if (
+          typeof params.expectedFileSizeBytes === 'number' &&
+          params.expectedFileSizeBytes !== binFile.byteLength
+        ) {
+          throw new RestoreValidationError(
+            'FILE_HASH_MISMATCH',
+            `${params.sourceLabel} branding binary "${binPath}" size (${binFile.byteLength}) does not match DB reference (${params.expectedFileSizeBytes}).`,
+            422
+          );
+        }
+
+        referencedArchivePaths.add(binPath);
+        referencedArchivePaths.add(metaPath);
+        validatedBrandingAssetIds.add(assetId);
+
+        // Optional rasterized fallback PNG referenced explicitly by meta.fallbackPngKey
+        if (typeof parsedMeta.fallbackPngKey === 'string' && parsedMeta.fallbackPngKey.trim()) {
+          const fallbackName = parsedMeta.fallbackPngKey.trim();
+          if (fallbackName !== `${assetId}.fallback.png`) {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `${params.sourceLabel} branding metadata "${metaPath}" specifies unsafe fallbackPngKey "${fallbackName}".`,
+              422
+            );
+          }
+          const fallbackPath = `files/branding/${companyId}/${fallbackName}`;
+          const fallbackFile = filesByArchivePath.get(fallbackPath);
+          if (!fallbackFile) {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `${params.sourceLabel} branding fallback image "${fallbackPath}" is missing from archive.`,
+              422
+            );
+          }
+          if (
+            fallbackFile.content.length < PNG_MAGIC_SIGNATURE.length ||
+            !fallbackFile.content.subarray(0, PNG_MAGIC_SIGNATURE.length).equals(PNG_MAGIC_SIGNATURE)
+          ) {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `${params.sourceLabel} branding fallback image "${fallbackPath}" is not a valid PNG binary.`,
+              422
+            );
+          }
+          referencedArchivePaths.add(fallbackPath);
+        }
+      };
+
+      // 1. Verify every active BRANDING_ASSETS_V1 asset exists in archive with strict fail-closed checks
+      const companySettings = hydratedRowsByModel.get('CompanySetting') || [];
+      for (const setting of companySettings) {
+        if (setting.key !== BRANDING_ASSETS_SETTING_KEY || typeof setting.value !== 'string') {
+          continue;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(setting.value);
+        } catch {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `CompanySetting "${BRANDING_ASSETS_SETTING_KEY}" contains malformed JSON.`,
+            422
+          );
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `CompanySetting "${BRANDING_ASSETS_SETTING_KEY}" must be a JSON object.`,
+            422
+          );
+        }
+        const state = parsed as Record<string, unknown>;
+        for (const slot of ['logo', 'seal', 'signature', 'paymentQr']) {
+          const item = state[slot];
+          if (item === null || item === undefined) continue;
+          if (typeof item !== 'object' || Array.isArray(item)) {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `BRANDING_ASSETS_V1 slot "${slot}" is malformed.`,
+              422
+            );
+          }
+          const asset = item as Record<string, unknown>;
+          if (asset.status !== 'ACTIVE') continue;
+          validateBrandingAssetBundle({
+            assetId: typeof asset.id === 'string' ? asset.id : '',
+            sourceLabel: `Active branding ${slot}`,
+            allowedMetaStatuses: ['ACTIVE'],
+            requireStrictMetaFields: false,
+            expectedCompanyId: asset.companyId,
+            expectedMimeType: asset.mimeType,
+            expectedSha256: asset.sha256Hash ?? '',
+            expectedFileSizeBytes: asset.fileSizeBytes,
+          });
+        }
+      }
+
+      // 2. Verify archived/active branding assets referenced by immutable DOC_BRANDING_SNAPSHOT:* settings
+      for (const setting of companySettings) {
+        if (
+          typeof setting.key !== 'string' ||
+          !setting.key.startsWith(DOCUMENT_BRANDING_SNAPSHOT_PREFIX) ||
+          typeof setting.value !== 'string' ||
+          !setting.value.trim()
+        ) {
+          continue;
+        }
+        let parsedSnapshot: unknown;
+        try {
+          parsedSnapshot = JSON.parse(setting.value);
+        } catch {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `CompanySetting "${setting.key}" contains malformed JSON.`,
+            422
+          );
+        }
+        if (!parsedSnapshot || typeof parsedSnapshot !== 'object' || Array.isArray(parsedSnapshot)) {
+          continue;
+        }
+        const snap = parsedSnapshot as Record<string, unknown>;
+        for (const idField of ['logoAssetId', 'sealAssetId', 'signatureAssetId', 'paymentQrAssetId'] as const) {
+          const rawId = snap[idField];
+          if (rawId === null || rawId === undefined || rawId === '') continue;
+          if (typeof rawId !== 'string') {
+            throw new RestoreValidationError(
+              'INVALID_FILE_REFERENCE',
+              `CompanySetting "${setting.key}" field "${idField}" must be a string.`,
+              422
+            );
+          }
+          const assetId = rawId.trim();
+          if (validatedBrandingAssetIds.has(assetId)) {
+            continue;
+          }
+          validateBrandingAssetBundle({
+            assetId,
+            sourceLabel: `Document branding snapshot ${setting.key} (${idField})`,
+            allowedMetaStatuses: ['ARCHIVED', 'ACTIVE'],
+            requireStrictMetaFields: true,
+          });
+        }
+      }
+
+      // 3. Verify PENDING_APPROVAL, REJECTED, and APPROVED/ARCHIVED branding assets referenced by CompanySettingsChangeRequest
+      const settingsChangeRequests = hydratedRowsByModel.get('CompanySettingsChangeRequest') || [];
+      for (const reqRow of settingsChangeRequests) {
+        const rawPayload = reqRow.payload;
+        if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+          continue;
+        }
+        const payload = rawPayload as Record<string, unknown>;
+        if (payload.type !== 'COMPANY_BRANDING_ASSET' || payload.operation !== 'UPLOAD') {
+          continue;
+        }
+        if (!payload.asset || typeof payload.asset !== 'object' || Array.isArray(payload.asset)) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `CompanySettingsChangeRequest "${String(reqRow.id)}" branding UPLOAD payload is missing asset metadata.`,
+            422
+          );
+        }
+        const asset = payload.asset as Record<string, unknown>;
+        const assetId = typeof asset.id === 'string' ? asset.id.trim() : '';
+        if (validatedBrandingAssetIds.has(assetId)) {
+          continue;
+        }
+        const reqStatus = String(reqRow.status || '');
+        const allowedMetaStatuses =
+          reqStatus === 'PENDING'
+            ? ['PENDING_APPROVAL']
+            : reqStatus === 'REJECTED'
+              ? ['REJECTED', 'ARCHIVED']
+              : ['ACTIVE', 'ARCHIVED'];
+
+        validateBrandingAssetBundle({
+          assetId,
+          sourceLabel: `CompanySettingsChangeRequest ${String(reqRow.id)} (${reqStatus})`,
+          allowedMetaStatuses,
+          requireStrictMetaFields: true,
+          expectedCompanyId: asset.companyId,
+          expectedMimeType: asset.mimeType,
+          expectedSha256: asset.sha256Hash,
+          expectedFileSizeBytes: asset.fileSizeBytes,
+        });
+      }
+
+      // 4. Support archived branding assets replaced/removed by SUPER_ADMIN prior to any document issuance
+      //    when explicitly anchored in company AuditLog (BRANDING_ASSET_UPLOADED) with valid ARCHIVED metadata.
+      const auditLogs = hydratedRowsByModel.get('AuditLog') || [];
+      for (const logRow of auditLogs) {
+        if (logRow.action !== 'BRANDING_ASSET_UPLOADED' || typeof logRow.details !== 'string') {
+          continue;
+        }
+        let parsedDetails: unknown;
+        try {
+          parsedDetails = JSON.parse(logRow.details);
+        } catch {
+          continue;
+        }
+        if (!parsedDetails || typeof parsedDetails !== 'object' || Array.isArray(parsedDetails)) {
+          continue;
+        }
+        const rawAssetId = (parsedDetails as Record<string, unknown>).assetId;
+        if (typeof rawAssetId !== 'string' || !rawAssetId.trim()) {
+          continue;
+        }
+        const assetId = rawAssetId.trim();
+        if (validatedBrandingAssetIds.has(assetId)) {
+          continue;
+        }
+        const metaPath = `files/branding/${companyId}/${assetId}.meta.json`;
+        if (!filesByArchivePath.has(metaPath)) {
+          continue;
+        }
+        validateBrandingAssetBundle({
+          assetId,
+          sourceLabel: `Archived branding audit record ${String(logRow.id)}`,
+          allowedMetaStatuses: ['ARCHIVED'],
+          requireStrictMetaFields: true,
+        });
+      }
+
+      // Reject ANY unreferenced file bundled under files/receipts/ or files/branding/
+      for (const file of transferredFiles) {
+        if (!referencedArchivePaths.has(file.archivePath)) {
+          throw new RestoreValidationError(
+            'INVALID_FILE_REFERENCE',
+            `Unreferenced archive file "${file.archivePath}" is not linked to any ExpenseClaimAttachment or authorized company branding record.`,
+            422
+          );
+        }
+      }
+
+      // Immediately clear decrypted bank secrets from in-memory payload & remaining raw archive entries
+      for (const refKey of Object.keys(secretsPayload.secrets)) {
+        delete secretsPayload.secrets[refKey];
+      }
+      disposeEntries();
+
+      const totalRows = Object.values(validatedTableCounts).reduce((acc, n) => acc + n, 0);
+      const totalFileBytes = transferredFiles.reduce((acc, f) => acc + f.byteLength, 0);
+
+      const summary: RestoreValidationSummary = {
+        valid: true,
+        backupId: manifest.backupId,
+        companyId,
+        companyCode,
+        companyName,
+        createdAt: manifest.createdAt,
+        archiveSha256,
+        schemaVersion: manifest.schemaVersion,
+        migrationCount: manifest.migrationCount,
+        modelCount: BACKUP_COMPANY_MODELS.length,
+        totalRows,
+        tableCounts: validatedTableCounts,
+        fileCount: transferredFiles.length,
+        totalFileBytes,
+        bankSecretCount: manifest.bankSecretCount,
+        activeSuperAdminCount,
+        strippedHostBackupHistoryRows,
+        warnings,
+      };
+
+      return {
+        header,
+        manifest,
+        archiveSha256,
+        companyId,
+        companyCode,
+        companyName,
+        hydratedRowsByModel,
+        files: transferredFiles,
+        summary,
+        dispose: () => {
+          disposeTransferredFiles();
+          hydratedRowsByModel.clear();
+        },
+      };
+    } catch (err) {
+      disposeEntries();
+      disposeTransferredFiles();
+      throw err;
+    }
+  }
+}
+
+export type { DecryptedEntryRecord };

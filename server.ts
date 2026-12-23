@@ -8,6 +8,7 @@ import { checkPostgresHealth } from './src/server/db/health.js';
 import { getPrismaClient, verifyDatabaseUrlConsistency } from './src/server/db/client.js';
 import { defaultAutoCheckoutScheduler } from './src/server/services/auto-checkout.scheduler.js';
 import { defaultPayrollMonthEndScheduler } from './src/server/services/payroll-month-end.scheduler.js';
+import { RestoreReconcilerService } from './src/server/services/restore-reconciler.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,32 +62,16 @@ async function startServer() {
     });
   }
 
-  // 4. Start listening on port 3000 (standard AI Studio upstream port)
-  const port = config.PORT || 3000;
-  const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`[CoreERP] Server running at http://0.0.0.0:${port}`);
-
-    // Non-blocking startup diagnostics probe so HTTP requests are served immediately
-    void checkPostgresHealth({
-      client: appPrisma,
-      targetUrl: config.DATABASE_URL,
-    })
-      .then((dbHealth) => {
-        if (dbHealth.status === 'connected') {
-          console.log(`[CoreERP] PostgreSQL Connected successfully (${dbHealth.latencyMs}ms).`);
-        } else {
-          console.warn(
-            `[CoreERP] Notice: PostgreSQL is currently not reachable (${dbHealth.error || 'Connection pending'}).`
-          );
-          console.warn(
-            `[CoreERP] The server is running to provide health diagnostic endpoints (/api/health, /api/ready) and setup guidance on the frontend.`
-          );
-        }
-      })
-      .catch((probeErr) => {
-        console.warn('[CoreERP] Startup PostgreSQL diagnostics probe failed:', probeErr);
-      });
-
+  // 4. Initialize fail-closed startup restore reconciliation lifecycle BEFORE opening business traffic.
+  // Business HTTP routes return 503 and /api/ready returns 503 until reconciliation succeeds.
+  // Background payroll and auto-checkout schedulers start ONLY inside `onReady` after successful
+  // reconciliation (with automatic retry if PostgreSQL becomes available after server boot).
+  let schedulersStarted = false;
+  const startBackgroundSchedulersOnce = (): void => {
+    if (schedulersStarted) {
+      return;
+    }
+    schedulersStarted = true;
     if (
       config.NODE_ENV !== 'test' &&
       process.env.DISABLE_AUTO_CHECKOUT_SCHEDULER !== 'true'
@@ -99,6 +84,45 @@ async function startServer() {
     ) {
       defaultPayrollMonthEndScheduler.start();
     }
+  };
+
+  void RestoreReconcilerService.startStartupLifecycle({
+    prismaClient: appPrisma,
+    checkDbHealth: async () => {
+      const dbHealth = await checkPostgresHealth({
+        client: appPrisma,
+        targetUrl: config.DATABASE_URL,
+      });
+      if (dbHealth.status === 'connected') {
+        console.log(`[CoreERP] PostgreSQL Connected successfully (${dbHealth.latencyMs}ms).`);
+      } else {
+        console.warn(
+          `[CoreERP] Notice: PostgreSQL is currently not reachable (${dbHealth.error || 'Connection pending'}).`
+        );
+        console.warn(
+          `[CoreERP] Business routes and schedulers remain paused until PostgreSQL connects and restore reconciliation succeeds.`
+        );
+      }
+      return dbHealth;
+    },
+    onReady: () => {
+      console.log(
+        '[CoreERP] Startup restore reconciliation succeeded; enabling business routes and background schedulers.'
+      );
+      startBackgroundSchedulersOnce();
+    },
+  }).then((status) => {
+    if (!status.ready) {
+      console.warn(
+        `[CoreERP] Startup restore reconciliation not ready (state=${status.state}, unresolved=${status.unresolvedJournalCount}, corrupt=${status.corruptJournalCount}).`
+      );
+    }
+  });
+
+  // 5. Start listening on port 3000 (standard AI Studio upstream port)
+  const port = config.PORT || 3000;
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`[CoreERP] Server running at http://0.0.0.0:${port}`);
   });
 
   // Prevent premature keep-alive socket resets behind reverse proxies / pre-warmers
@@ -122,6 +146,7 @@ async function startServer() {
     }
     isShuttingDown = true;
     console.log(`\n[CoreERP] Received ${signal}. Shutting down gracefully...`);
+    RestoreReconcilerService.stopStartupLifecycle();
     defaultAutoCheckoutScheduler.stop();
     const schedulerStopped = defaultPayrollMonthEndScheduler.stop();
 

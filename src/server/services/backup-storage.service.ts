@@ -31,7 +31,7 @@ const SAFE_FILE_NAME_REGEX = /^[A-Za-z0-9._-]{1,255}$/;
 const META_FILE_SUFFIX = '.meta.json';
 const TEMP_FILE_PREFIX = '.tmp-';
 
-export type BackupTriggerType = 'MANUAL' | 'SCHEDULED';
+export type BackupTriggerType = 'MANUAL' | 'SCHEDULED' | 'PRE_RESTORE_SAFETY';
 export type BackupRecordStatus = 'COMPLETED' | 'FAILED';
 
 export interface StoredBackupMetadata {
@@ -164,6 +164,39 @@ export class BackupStorageService {
     const safeCompanyId = this.assertValidUuid(companyId, 'companyId');
     const { backupsRoot } = this.resolveStorageRoots(config);
     return this.ensureContainedPath(backupsRoot, path.join(backupsRoot, safeCompanyId));
+  }
+
+  /**
+   * Resolves all company-scoped storage directories (receipts & branding) with strict
+   * UUID validation and root containment guarantees. Never resolves to `_setup` or another company.
+   */
+  static getCompanyStorageDirs(
+    companyId: string,
+    config?: BackupStorageRootConfig
+  ): {
+    storageRoot: string;
+    receiptsRoot: string;
+    brandingRoot: string;
+    companyReceiptsDir: string;
+    companyBrandingDir: string;
+  } {
+    const safeCompanyId = this.assertValidUuid(companyId, 'companyId');
+    const { storageRoot, receiptsRoot, brandingRoot } = this.resolveStorageRoots(config);
+    const companyReceiptsDir = this.ensureContainedPath(
+      receiptsRoot,
+      path.join(receiptsRoot, safeCompanyId)
+    );
+    const companyBrandingDir = this.ensureContainedPath(
+      brandingRoot,
+      path.join(brandingRoot, safeCompanyId)
+    );
+    return {
+      storageRoot,
+      receiptsRoot,
+      brandingRoot,
+      companyReceiptsDir,
+      companyBrandingDir,
+    };
   }
 
   static async ensureCompanyBackupDir(

@@ -107,6 +107,12 @@ export interface ReadinessResponse {
     migrations?: {
       status: 'applied' | 'pending' | 'unknown';
     };
+    restoreReconciliation?: {
+      status: 'ready' | 'pending' | 'db_unavailable' | 'blocked';
+      unresolvedJournalCount: number;
+      corruptJournalCount: number;
+      details?: string;
+    };
   };
   details?: string;
 }

@@ -31,6 +31,7 @@ import {
   BackupTriggerType,
   StoredBackupMetadata,
 } from './backup-storage.service.js';
+import { RestoreReconcilerService } from './restore-reconciler.service.js';
 
 /**
  * CoreERP Company-Scoped Backup Service (Phase 11B)
@@ -82,11 +83,25 @@ export interface CreateBackupParams {
   kdfParamsOverride?: Partial<BackupScryptParams>;
   storageConfig?: BackupStorageRootConfig;
   prismaClient?: PrismaClient;
+  /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
+  exclusiveLockToken?: symbol;
+}
+
+export interface CompanyStateWatermark {
+  version: 1;
+  companyId: string;
+  companyCode: string;
+  companyUpdatedAt: string;
+  totalRows: number;
+  modelDigest: string;
+  filesDigest: string;
+  capturedAt: string;
 }
 
 export interface CreateBackupResult {
   backup: StoredBackupMetadata;
   archivePath: string;
+  companyWatermark: CompanyStateWatermark;
 }
 
 export interface BackupHistoryEntry {
@@ -183,6 +198,147 @@ function computeCompanyBackupHistoryLockKeys(companyId: string): [number, number
     .update(`coreerp_company_backup_history_lock:v1:${companyId}`)
     .digest();
   return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+function filterRowsForCompanyWatermark(
+  modelName: string,
+  rows: Record<string, unknown>[]
+): Record<string, unknown>[] {
+  if (modelName === 'CompanySetting') {
+    return rows.filter((row) => row.key !== BACKUP_HISTORY_SETTING_KEY);
+  }
+  if (modelName === 'AuditLog') {
+    // Exclude BackupService's own lifecycle telemetry entries written after the safety backup
+    // snapshot so the safety backup + verification does not invalidate its own watermark.
+    return rows.filter((row) => row.entity !== 'CompanyBackup');
+  }
+  return rows;
+}
+
+function updateCompanyWatermarkModelHasher(
+  hasher: crypto.Hash,
+  modelName: string,
+  rawRows: Record<string, unknown>[]
+): number {
+  const filtered = filterRowsForCompanyWatermark(modelName, rawRows);
+  hasher.update(`${modelName}:${filtered.length}\n`, 'utf8');
+  if (filtered.length > 0) {
+    hasher.update(rowsToNdjsonBuffer(filtered));
+  }
+  hasher.update('\0', 'utf8');
+  return filtered.length;
+}
+
+function computeFilesDigestFromDescriptors(
+  entries: ReadonlyArray<{ path: string; byteLength: number; sha256: string }>
+): string {
+  const sorted = [...entries].sort((a, b) => a.path.localeCompare(b.path));
+  const hash = crypto.createHash('sha256');
+  for (const entry of sorted) {
+    hash.update(`${entry.path}|${entry.byteLength}|${entry.sha256}\n`, 'utf8');
+  }
+  return hash.digest('hex');
+}
+
+async function computeCompanyFilesWatermarkDigest(
+  companyId: string,
+  storageConfig?: BackupStorageRootConfig
+): Promise<string> {
+  // Reuse the EXACT same directory scanning, filename filtering (skipping dotfiles, `_`-prefixed
+  // files, and unsafe names), and fail-closed symlink rejection as `BackupService.createBackup()`.
+  const collectedFiles = await BackupStorageService.collectCompanyFilesForBackup({
+    companyId,
+    config: storageConfig,
+    verifyExpectedHashes: false,
+  });
+
+  const descriptors: Array<{ path: string; byteLength: number; sha256: string }> = [];
+  for (const file of collectedFiles) {
+    const sha256 = await BackupStorageService.computeFileSha256(file.diskPath);
+    descriptors.push({
+      path: file.archivePath,
+      byteLength: file.byteLength,
+      sha256,
+    });
+  }
+  return computeFilesDigestFromDescriptors(descriptors);
+}
+
+/**
+ * Computes a deterministic cryptographic watermark of a company's business database rows (all 45
+ * models, excluding host-local `BACKUP_HISTORY_V1` and `CompanyBackup` audit entries) and live
+ * storage files (`receipts` + `branding`) inside an active PostgreSQL transaction.
+ *
+ * Used to detect any concurrent modification between the pre-restore safety backup snapshot and
+ * the destructive restore transaction (`409 CONCURRENT_MODIFICATION_DETECTED`).
+ */
+export async function computeCompanyStateWatermarkInTx(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  storageConfig?: BackupStorageRootConfig
+): Promise<CompanyStateWatermark | null> {
+  const txRecord = tx as unknown as Record<string, unknown>;
+  const exportedParentIds = new Map<string, Set<string>>();
+  const modelHasher = crypto.createHash('sha256');
+  let totalRows = 0;
+
+  const companyDescriptor = BACKUP_COMPANY_MODELS[0];
+  const companyRows = await fetchScopedModelRows({
+    tx: txRecord,
+    descriptor: companyDescriptor,
+    companyId,
+    exportedParentIds,
+  });
+  if (companyRows.length === 0) {
+    return null;
+  }
+
+  const companyCode = String(companyRows[0].code || '');
+  const companyUpdatedRaw = companyRows[0].updatedAt;
+  const companyUpdatedAt =
+    companyUpdatedRaw instanceof Date
+      ? companyUpdatedRaw.toISOString()
+      : String(companyUpdatedRaw || '');
+
+  totalRows += updateCompanyWatermarkModelHasher(
+    modelHasher,
+    companyDescriptor.modelName,
+    companyRows
+  );
+
+  for (let i = 1; i < BACKUP_COMPANY_MODELS.length; i += 1) {
+    const descriptor = BACKUP_COMPANY_MODELS[i];
+    const delegate = txRecord[descriptor.delegateName] as
+      | { findMany?: unknown }
+      | undefined;
+    if (
+      (!delegate || typeof delegate.findMany !== 'function') &&
+      process.env.NODE_ENV === 'test'
+    ) {
+      totalRows += updateCompanyWatermarkModelHasher(modelHasher, descriptor.modelName, []);
+      continue;
+    }
+    const rows = await fetchScopedModelRows({
+      tx: txRecord,
+      descriptor,
+      companyId,
+      exportedParentIds,
+    });
+    totalRows += updateCompanyWatermarkModelHasher(modelHasher, descriptor.modelName, rows);
+  }
+
+  const filesDigest = await computeCompanyFilesWatermarkDigest(companyId, storageConfig);
+
+  return {
+    version: 1,
+    companyId,
+    companyCode,
+    companyUpdatedAt,
+    totalRows,
+    modelDigest: modelHasher.digest('hex'),
+    filesDigest,
+    capturedAt: new Date().toISOString(),
+  };
 }
 
 function extractValidatedReceiptFileName(companyId: string, storageKey: string): string {
@@ -306,8 +462,8 @@ function resolveEnvArchiveLimits(overrides?: Partial<BackupArchiveLimits>): Back
 }
 
 export class BackupService {
-  /** In-process per-company exclusive write locks (create, delete, prune). */
-  private static readonly activeCompanyLocks = new Set<string>();
+  /** In-process per-company exclusive write locks (companyId -> owner token). */
+  private static readonly activeCompanyLocks = new Map<string, symbol>();
   /** In-process per-company shared read/verify reference counts (verifyBackup, getBackupStream). */
   private static readonly activeCompanyReads = new Map<string, number>();
 
@@ -315,7 +471,22 @@ export class BackupService {
     return this.activeCompanyLocks.has(companyId);
   }
 
-  private static acquireInProcessLock(companyId: string): void {
+  private static acquireInProcessLock(companyId: string, providedToken?: symbol): {
+    token: symbol;
+    ownedByCaller: boolean;
+  } {
+    if (providedToken !== undefined) {
+      const currentOwner = this.activeCompanyLocks.get(companyId);
+      if (currentOwner !== providedToken) {
+        throw new BackupServiceError(
+          'BACKUP_IN_PROGRESS',
+          'Provided exclusive company lock token is invalid or no longer active.',
+          409
+        );
+      }
+      return { token: providedToken, ownedByCaller: true };
+    }
+
     const activeReads = this.activeCompanyReads.get(companyId) ?? 0;
     if (this.activeCompanyLocks.has(companyId) || activeReads > 0) {
       throw new BackupServiceError(
@@ -324,14 +495,50 @@ export class BackupService {
         409
       );
     }
-    this.activeCompanyLocks.add(companyId);
+    const token = Symbol(`company-lock:${companyId}`);
+    this.activeCompanyLocks.set(companyId, token);
+    return { token, ownedByCaller: false };
   }
 
-  private static releaseInProcessLock(companyId: string): void {
-    this.activeCompanyLocks.delete(companyId);
+  private static releaseInProcessLock(companyId: string, token: symbol, ownedByCaller: boolean): void {
+    if (ownedByCaller) {
+      return;
+    }
+    if (this.activeCompanyLocks.get(companyId) === token) {
+      this.activeCompanyLocks.delete(companyId);
+    }
   }
 
-  private static acquireCompanyReadLease(companyId: string): void {
+  /**
+   * Executes a critical company-scoped operation (e.g., RestoreService) under the exact same
+   * in-process exclusive lock used by BackupService, passing a scoped reentrant `lockToken`
+   * so nested safety-backup and verification steps can execute within ONE continuous exclusive
+   * lock span while blocking all external concurrent backup/delete/prune/verify/stream calls.
+   */
+  static async withExclusiveCompanyLock<T>(
+    companyId: string,
+    fn: (lockToken: symbol) => Promise<T>
+  ): Promise<T> {
+    const safeCompanyId = BackupStorageService.assertValidUuid(companyId, 'companyId');
+    const lease = this.acquireInProcessLock(safeCompanyId);
+    try {
+      return await fn(lease.token);
+    } finally {
+      this.releaseInProcessLock(safeCompanyId, lease.token, lease.ownedByCaller);
+    }
+  }
+
+  private static acquireCompanyReadLease(companyId: string, exclusiveLockToken?: symbol): boolean {
+    if (exclusiveLockToken !== undefined) {
+      if (this.activeCompanyLocks.get(companyId) !== exclusiveLockToken) {
+        throw new BackupServiceError(
+          'BACKUP_IN_PROGRESS',
+          'Provided exclusive company lock token is invalid or no longer active.',
+          409
+        );
+      }
+      return false;
+    }
     if (this.activeCompanyLocks.has(companyId)) {
       throw new BackupServiceError(
         'BACKUP_IN_PROGRESS',
@@ -340,9 +547,13 @@ export class BackupService {
       );
     }
     this.activeCompanyReads.set(companyId, (this.activeCompanyReads.get(companyId) ?? 0) + 1);
+    return true;
   }
 
-  private static releaseCompanyReadLease(companyId: string): void {
+  private static releaseCompanyReadLease(companyId: string, acquiredLease: boolean): void {
+    if (!acquiredLease) {
+      return;
+    }
     const current = this.activeCompanyReads.get(companyId) ?? 0;
     if (current <= 1) {
       this.activeCompanyReads.delete(companyId);
@@ -366,6 +577,9 @@ export class BackupService {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     validateBackupPassphrase(params.passphrase);
 
+    // Fail closed if startup reconciliation is pending or an unresolved restore journal exists
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
     const db = params.prismaClient || defaultPrisma;
     const triggerType: BackupTriggerType = params.triggerType || 'MANUAL';
     const encryptionMode: BackupEncryptionMode = params.encryptionMode || 'PASSPHRASE';
@@ -373,7 +587,7 @@ export class BackupService {
     const createdAt = new Date().toISOString();
     const correlationId = params.actor?.correlationId || `backup-${backupId.slice(0, 8)}`;
 
-    this.acquireInProcessLock(companyId);
+    const lockLease = this.acquireInProcessLock(companyId, params.exclusiveLockToken);
 
     let tempArchivePath: string | null = null;
     let promotedArchivePath: string | null = null;
@@ -386,7 +600,7 @@ export class BackupService {
       // Steps 1–5 execute inside a single REPEATABLE READ, READ ONLY transaction holding
       // the company-scoped PostgreSQL advisory lock continuously through archive promotion
       // and sidecar metadata creation.
-      const { metadata, finalArchivePath } = await db.$transaction(
+      const { metadata, finalArchivePath, companyWatermark } = await db.$transaction(
         async (tx) => {
           const txRecord = tx as unknown as Record<string, unknown>;
 
@@ -463,6 +677,8 @@ export class BackupService {
           const expectedReceiptHashes = new Map<string, string>();
           const expectedBrandingFiles = new Set<string>();
           const expectedBrandingHashes = new Map<string, string>();
+          const watermarkModelHasher = crypto.createHash('sha256');
+          let watermarkTotalRows = 0;
 
           const archiveMetadata = {
             backupId,
@@ -491,6 +707,12 @@ export class BackupService {
               limits: resolveEnvArchiveLimits(params.limits),
               metadata: archiveMetadata,
               writeEntries: async (writer) => {
+                watermarkTotalRows += updateCompanyWatermarkModelHasher(
+                  watermarkModelHasher,
+                  companyDescriptor.modelName,
+                  companyRows
+                );
+
                 // Write Company root entry first
                 const sanitizedCompanyRows = BackupSecretBridge.extractFromModelRows(
                   companyDescriptor.modelName,
@@ -533,6 +755,12 @@ export class BackupService {
                     // stale source-server archive filenames into future target instances.
                     rows = rows.filter((row) => row.key !== BACKUP_HISTORY_SETTING_KEY);
                   }
+
+                  watermarkTotalRows += updateCompanyWatermarkModelHasher(
+                    watermarkModelHasher,
+                    descriptor.modelName,
+                    rows
+                  );
 
                   if (descriptor.modelName === 'ExpenseClaimAttachment') {
                     for (const row of rows) {
@@ -651,9 +879,29 @@ export class BackupService {
             config: params.storageConfig,
           });
 
+          const companyUpdatedRaw = companyRows[0].updatedAt;
+          const companyUpdatedAt =
+            companyUpdatedRaw instanceof Date
+              ? companyUpdatedRaw.toISOString()
+              : String(companyUpdatedRaw || '');
+          const fileManifestEntries = archiveWriteResult.manifest.entries
+            .filter((e) => e.kind === 'file')
+            .map((e) => ({ path: e.path, byteLength: e.byteLength, sha256: e.sha256 }));
+          const builtWatermark: CompanyStateWatermark = {
+            version: 1,
+            companyId,
+            companyCode,
+            companyUpdatedAt,
+            totalRows: watermarkTotalRows,
+            modelDigest: watermarkModelHasher.digest('hex'),
+            filesDigest: computeFilesDigestFromDescriptors(fileManifestEntries),
+            capturedAt: createdAt,
+          };
+
           return {
             metadata: builtMetadata,
             finalArchivePath: targetFinalArchivePath,
+            companyWatermark: builtWatermark,
           };
         },
         {
@@ -704,6 +952,7 @@ export class BackupService {
       return {
         backup: metadata,
         archivePath: finalArchivePath,
+        companyWatermark,
       };
     } catch (err) {
       // Clean up any partial temp file AND any promoted archive/sidecar left behind by a
@@ -775,7 +1024,7 @@ export class BackupService {
 
       throw err;
     } finally {
-      this.releaseInProcessLock(companyId);
+      this.releaseInProcessLock(companyId, lockLease.token, lockLease.ownedByCaller);
     }
   }
 
@@ -857,12 +1106,14 @@ export class BackupService {
     const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
 
-    this.acquireCompanyReadLease(companyId);
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
+    const acquiredReadLease = this.acquireCompanyReadLease(companyId);
     let leaseReleased = false;
     const releaseOnce = () => {
       if (!leaseReleased) {
         leaseReleased = true;
-        this.releaseCompanyReadLease(companyId);
+        this.releaseCompanyReadLease(companyId, acquiredReadLease);
       }
     };
 
@@ -933,13 +1184,17 @@ export class BackupService {
     limits?: Partial<BackupArchiveLimits>;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
+    /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
+    exclusiveLockToken?: symbol;
   }): Promise<ArchiveVerificationResult> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
     const correlationId = params.actor?.correlationId || `backup-verify-${backupId.slice(0, 8)}`;
 
-    this.acquireCompanyReadLease(companyId);
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
+    const acquiredReadLease = this.acquireCompanyReadLease(companyId, params.exclusiveLockToken);
     try {
       const meta = await BackupStorageService.readBackupMetadata(
         companyId,
@@ -1054,13 +1309,54 @@ export class BackupService {
         throw err;
       }
     } finally {
-      this.releaseCompanyReadLease(companyId);
+      this.releaseCompanyReadLease(companyId, acquiredReadLease);
     }
+  }
+
+  /**
+   * Executes a backup maintenance operation while holding the PostgreSQL company transaction
+   * advisory lock (`pg_try_advisory_xact_lock`) for multi-process mutual exclusion against
+   * concurrent backups, restores, deletions, and retention pruning (LOW-1).
+   */
+  private static async runWithCompanyAdvisoryXactLock<T>(
+    db: PrismaClient,
+    companyId: string,
+    fn: (tx: Prisma.TransactionClient) => Promise<T>
+  ): Promise<T> {
+    const [lockKey1, lockKey2] = computeCompanyBackupAdvisoryLockKeys(companyId);
+    return await db.$transaction(
+      async (tx) => {
+        if (typeof tx.$queryRaw !== 'function') {
+          throw new BackupServiceError(
+            'BACKUP_LOCK_UNAVAILABLE',
+            'Database transaction client does not support PostgreSQL advisory locks.',
+            503
+          );
+        }
+        const lockRows = await tx.$queryRaw<Array<{ acquired: boolean }>>(
+          Prisma.sql`SELECT pg_try_advisory_xact_lock(${lockKey1}::int, ${lockKey2}::int) AS acquired`
+        );
+        const acquired = Array.isArray(lockRows) && lockRows[0]?.acquired === true;
+        if (!acquired) {
+          throw new BackupServiceError(
+            'BACKUP_IN_PROGRESS',
+            'Another backup or recovery operation currently holds the database lock for this company.',
+            409
+          );
+        }
+        return await fn(tx);
+      },
+      {
+        maxWait: 10_000,
+        timeout: 60_000,
+      }
+    );
   }
 
   /**
    * Deletes an existing company backup archive and sidecar metadata.
    * Refuses deletion of pinned backups unless `allowPinned: true`.
+   * Holds BOTH the in-process exclusive company lock and PostgreSQL company advisory lock (LOW-1).
    */
   static async deleteBackup(params: {
     companyId: string;
@@ -1069,66 +1365,76 @@ export class BackupService {
     actor?: Partial<BackupActorContext>;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
+    /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
+    exclusiveLockToken?: symbol;
   }): Promise<{ backupId: string; deleted: boolean }> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
 
-    this.acquireInProcessLock(companyId);
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
+    const lockLease = this.acquireInProcessLock(companyId, params.exclusiveLockToken);
     try {
-      const meta = await BackupStorageService.readBackupMetadata(
-        companyId,
-        backupId,
-        params.storageConfig
-      );
-      if (!meta) {
-        throw new BackupServiceError(
-          'BACKUP_NOT_FOUND',
-          `Backup "${backupId}" was not found for this company.`,
-          404
-        );
-      }
-      if (meta.companyId !== companyId) {
-        throw new BackupServiceError(
-          'CROSS_COMPANY_ACCESS_DENIED',
-          'Access denied: backup does not belong to the requested company.',
-          403
-        );
-      }
-      if (meta.pinned && !params.allowPinned) {
-        throw new BackupServiceError(
-          'BACKUP_PINNED',
-          'Backup is protected (pinned) and cannot be deleted without explicit unpinning/override.',
-          409
-        );
-      }
-
-      await BackupStorageService.deleteBackupFiles(companyId, backupId, meta, params.storageConfig);
-      await this.removeHistoryEntryFromCompanySetting(db, companyId, backupId).catch(() => undefined);
-
-      await AuditService.log(
-        {
+      return await this.runWithCompanyAdvisoryXactLock(db, companyId, async (tx) => {
+        const meta = await BackupStorageService.readBackupMetadata(
           companyId,
-          userId: params.actor?.userId ?? null,
-          action: 'BACKUP_DELETED',
-          entity: 'CompanyBackup',
-          entityId: backupId,
-          severity: 'WARN',
-          correlationId: params.actor?.correlationId || `backup-del-${backupId.slice(0, 8)}`,
-          ipAddress: params.actor?.ipAddress ?? null,
-          userAgent: params.actor?.userAgent ?? null,
-          metadata: {
-            backupId,
-            fileName: meta.fileName,
-            archiveSizeBytes: meta.archiveSizeBytes,
-          },
-        },
-        db
-      ).catch(() => undefined);
+          backupId,
+          params.storageConfig
+        );
+        if (!meta) {
+          throw new BackupServiceError(
+            'BACKUP_NOT_FOUND',
+            `Backup "${backupId}" was not found for this company.`,
+            404
+          );
+        }
+        if (meta.companyId !== companyId) {
+          throw new BackupServiceError(
+            'CROSS_COMPANY_ACCESS_DENIED',
+            'Access denied: backup does not belong to the requested company.',
+            403
+          );
+        }
+        if (meta.pinned && !params.allowPinned) {
+          throw new BackupServiceError(
+            'BACKUP_PINNED',
+            'Backup is protected (pinned) and cannot be deleted without explicit unpinning/override.',
+            409
+          );
+        }
 
-      return { backupId, deleted: true };
+        await BackupStorageService.deleteBackupFiles(companyId, backupId, meta, params.storageConfig);
+        await this.removeHistoryEntryFromCompanySetting(
+          tx as unknown as PrismaClient,
+          companyId,
+          backupId
+        ).catch(() => undefined);
+
+        await AuditService.log(
+          {
+            companyId,
+            userId: params.actor?.userId ?? null,
+            action: 'BACKUP_DELETED',
+            entity: 'CompanyBackup',
+            entityId: backupId,
+            severity: 'WARN',
+            correlationId: params.actor?.correlationId || `backup-del-${backupId.slice(0, 8)}`,
+            ipAddress: params.actor?.ipAddress ?? null,
+            userAgent: params.actor?.userAgent ?? null,
+            metadata: {
+              backupId,
+              fileName: meta.fileName,
+              archiveSizeBytes: meta.archiveSizeBytes,
+            },
+          },
+          tx
+        ).catch(() => undefined);
+
+        return { backupId, deleted: true };
+      });
     } finally {
-      this.releaseInProcessLock(companyId);
+      this.releaseInProcessLock(companyId, lockLease.token, lockLease.ownedByCaller);
     }
   }
 
@@ -1137,6 +1443,7 @@ export class BackupService {
    * - Protecting all `pinned: true` backups.
    * - Preserving at least `minKeepCount` (minimum 1) most recent completed backups.
    * - Cleaning up stale temporary files inside the company's backup directory.
+   * - Holding BOTH the in-process exclusive company lock and PostgreSQL company advisory lock (LOW-1).
    */
   static async pruneRetention(params: {
     companyId: string;
@@ -1144,6 +1451,8 @@ export class BackupService {
     actor?: Partial<BackupActorContext>;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
+    /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
+    exclusiveLockToken?: symbol;
   }): Promise<PruneRetentionResult> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     const db = params.prismaClient || defaultPrisma;
@@ -1175,104 +1484,112 @@ export class BackupService {
     const nowMs = (params.policy.now || new Date()).getTime();
     const maxAgeMs = maxAgeDays !== undefined ? maxAgeDays * 24 * 60 * 60 * 1000 : null;
 
-    this.acquireInProcessLock(companyId);
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
+    const lockLease = this.acquireInProcessLock(companyId, params.exclusiveLockToken);
     try {
-      const cleanedTempFiles = await BackupStorageService.cleanupStaleTempFiles(
-        companyId,
-        60 * 60 * 1000,
-        params.storageConfig
-      );
+      return await this.runWithCompanyAdvisoryXactLock(db, companyId, async (tx) => {
+        const cleanedTempFiles = await BackupStorageService.cleanupStaleTempFiles(
+          companyId,
+          60 * 60 * 1000,
+          params.storageConfig
+        );
 
-      const allDiskBackups = await BackupStorageService.listCompanyBackupsOnDisk(
-        companyId,
-        params.storageConfig
-      );
-      const completed = allDiskBackups
-        .filter((b) => b.companyId === companyId && b.status === 'COMPLETED')
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const allDiskBackups = await BackupStorageService.listCompanyBackupsOnDisk(
+          companyId,
+          params.storageConfig
+        );
+        const completed = allDiskBackups
+          .filter((b) => b.companyId === companyId && b.status === 'COMPLETED')
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-      // Always protect the newest `minKeepCount` completed backups + every pinned backup
-      const protectedIds = new Set<string>();
-      for (let i = 0; i < Math.min(minKeepCount, completed.length); i += 1) {
-        protectedIds.add(completed[i].backupId);
-      }
-      for (const b of completed) {
-        if (b.pinned) {
-          protectedIds.add(b.backupId);
+        // Always protect the newest `minKeepCount` completed backups + every pinned backup
+        const protectedIds = new Set<string>();
+        for (let i = 0; i < Math.min(minKeepCount, completed.length); i += 1) {
+          protectedIds.add(completed[i].backupId);
         }
-      }
-
-      const toDelete = new Map<string, StoredBackupMetadata>();
-      let keptNonPinnedCount = 0;
-      let cumulativeNonPinnedBytes = 0;
-
-      for (const backup of completed) {
-        if (backup.pinned) {
-          continue;
+        for (const b of completed) {
+          if (b.pinned) {
+            protectedIds.add(b.backupId);
+          }
         }
 
-        const ageMs = nowMs - new Date(backup.createdAt).getTime();
-        const exceedsCount = maxCount !== undefined && keptNonPinnedCount >= maxCount;
-        const exceedsAge = maxAgeMs !== undefined && ageMs > maxAgeMs;
-        const exceedsBytes =
-          maxTotalBytes !== undefined &&
-          cumulativeNonPinnedBytes + backup.archiveSizeBytes > maxTotalBytes;
+        const toDelete = new Map<string, StoredBackupMetadata>();
+        let keptNonPinnedCount = 0;
+        let cumulativeNonPinnedBytes = 0;
 
-        if ((exceedsCount || exceedsAge || exceedsBytes) && !protectedIds.has(backup.backupId)) {
-          toDelete.set(backup.backupId, backup);
-        } else {
-          keptNonPinnedCount += 1;
-          cumulativeNonPinnedBytes += backup.archiveSizeBytes;
+        for (const backup of completed) {
+          if (backup.pinned) {
+            continue;
+          }
+
+          const ageMs = nowMs - new Date(backup.createdAt).getTime();
+          const exceedsCount = maxCount !== undefined && keptNonPinnedCount >= maxCount;
+          const exceedsAge = maxAgeMs !== undefined && ageMs > maxAgeMs;
+          const exceedsBytes =
+            maxTotalBytes !== undefined &&
+            cumulativeNonPinnedBytes + backup.archiveSizeBytes > maxTotalBytes;
+
+          if ((exceedsCount || exceedsAge || exceedsBytes) && !protectedIds.has(backup.backupId)) {
+            toDelete.set(backup.backupId, backup);
+          } else {
+            keptNonPinnedCount += 1;
+            cumulativeNonPinnedBytes += backup.archiveSizeBytes;
+          }
         }
-      }
 
-      const deletedBackupIds: string[] = [];
-      let freedBytes = 0;
+        const deletedBackupIds: string[] = [];
+        let freedBytes = 0;
 
-      for (const [backupId, meta] of toDelete.entries()) {
-        await BackupStorageService.deleteBackupFiles(companyId, backupId, meta, params.storageConfig);
-        await this.removeHistoryEntryFromCompanySetting(db, companyId, backupId).catch(() => undefined);
-        deletedBackupIds.push(backupId);
-        freedBytes += meta.archiveSizeBytes;
-      }
-
-      const retainedCount = completed.length - deletedBackupIds.length;
-
-      if (deletedBackupIds.length > 0 || cleanedTempFiles > 0) {
-        await AuditService.log(
-          {
+        for (const [backupId, meta] of toDelete.entries()) {
+          await BackupStorageService.deleteBackupFiles(companyId, backupId, meta, params.storageConfig);
+          await this.removeHistoryEntryFromCompanySetting(
+            tx as unknown as PrismaClient,
             companyId,
-            userId: params.actor?.userId ?? null,
-            action: 'BACKUP_RETENTION_PRUNED',
-            entity: 'CompanyBackup',
-            entityId: companyId,
-            severity: 'INFO',
-            correlationId: params.actor?.correlationId || `backup-prune-${Date.now()}`,
-            ipAddress: params.actor?.ipAddress ?? null,
-            userAgent: params.actor?.userAgent ?? null,
-            metadata: {
-              evaluatedCount: completed.length,
-              deletedCount: deletedBackupIds.length,
-              deletedBackupIds,
-              freedBytes,
-              retainedCount,
-              cleanedTempFiles,
-            },
-          },
-          db
-        ).catch(() => undefined);
-      }
+            backupId
+          ).catch(() => undefined);
+          deletedBackupIds.push(backupId);
+          freedBytes += meta.archiveSizeBytes;
+        }
 
-      return {
-        companyId,
-        evaluatedCount: completed.length,
-        deletedBackupIds,
-        freedBytes,
-        retainedCount,
-        cleanedTempFiles,
-      };
+        const retainedCount = completed.length - deletedBackupIds.length;
+
+        if (deletedBackupIds.length > 0 || cleanedTempFiles > 0) {
+          await AuditService.log(
+            {
+              companyId,
+              userId: params.actor?.userId ?? null,
+              action: 'BACKUP_RETENTION_PRUNED',
+              entity: 'CompanyBackup',
+              entityId: companyId,
+              severity: 'INFO',
+              correlationId: params.actor?.correlationId || `backup-prune-${Date.now()}`,
+              ipAddress: params.actor?.ipAddress ?? null,
+              userAgent: params.actor?.userAgent ?? null,
+              metadata: {
+                evaluatedCount: completed.length,
+                deletedCount: deletedBackupIds.length,
+                deletedBackupIds,
+                freedBytes,
+                retainedCount,
+                cleanedTempFiles,
+              },
+            },
+            tx
+          ).catch(() => undefined);
+        }
+
+        return {
+          companyId,
+          evaluatedCount: completed.length,
+          deletedBackupIds,
+          freedBytes,
+          retainedCount,
+          cleanedTempFiles,
+        };
+      });
     } finally {
-      this.releaseInProcessLock(companyId);
+      this.releaseInProcessLock(companyId, lockLease.token, lockLease.ownedByCaller);
     }
   }
 
