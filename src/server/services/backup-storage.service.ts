@@ -150,7 +150,11 @@ export class BackupStorageService {
   static ensureContainedPath(baseDir: string, targetPath: string): string {
     const resolvedBase = path.resolve(baseDir);
     const resolvedTarget = path.resolve(targetPath);
-    if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    const isWin = process.platform === 'win32';
+    const baseCmp = isWin ? resolvedBase.toLowerCase() : resolvedBase;
+    const targetCmp = isWin ? resolvedTarget.toLowerCase() : resolvedTarget;
+    const basePrefix = baseCmp.endsWith(path.sep) ? baseCmp : `${baseCmp}${path.sep}`;
+    if (!targetCmp.startsWith(basePrefix)) {
       throw new BackupStorageError(
         'PATH_TRAVERSAL',
         'Resolved storage path escapes permitted containment directory.',

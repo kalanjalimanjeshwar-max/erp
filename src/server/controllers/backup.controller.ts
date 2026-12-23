@@ -1,3 +1,4 @@
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Request, Response, NextFunction } from 'express';
 import type { PrismaClient } from '@prisma/client';
@@ -8,11 +9,12 @@ import {
   MIN_BACKUP_PASSPHRASE_LENGTH,
   BackupScryptParams,
 } from '../security/backup-crypto.service.js';
-import { AuditService } from '../services/audit.service.js';
 import {
   BackupService,
   BackupHistoryEntry,
   BackupRetentionPolicy,
+  safeLogBackupAudit,
+  sanitizeLogTextNoPaths,
 } from '../services/backup.service.js';
 import { BackupStorageRootConfig, BackupStorageService } from '../services/backup-storage.service.js';
 import {
@@ -283,18 +285,42 @@ export class BackupController {
   }
 
   /**
-   * GET /api/backups/:backupId/download
-   * Streams the original encrypted `.coreerp-backup` directly from disk via `BackupService.getBackupStream()`.
-   * Never buffers the full archive in memory and never removes the server-side copy.
+   * GET / HEAD /api/backups/:backupId/download
+   * - `HEAD`: validates authorization, readiness, company ownership, and archive integrity
+   *   metadata without opening a read stream or emitting download audit records.
+   * - `GET`: streams the original encrypted `.coreerp-backup` directly from disk via
+   *   `BackupService.getBackupStream()`. Emits exactly ONE terminal audit event
+   *   (`BACKUP_DOWNLOADED`, `BACKUP_DOWNLOAD_ABORTED`, or `BACKUP_DOWNLOAD_FAILED`).
    */
   static async download(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { db, storageConfig } = resolveDeps(req);
+      const companyId = req.user!.companyId;
       const backupId = String(req.params.backupId || '').trim();
+      const actor = buildActor(req);
+
+      if (req.method === 'HEAD') {
+        const meta = await BackupService.getBackupDownloadMetadata({
+          companyId,
+          backupId,
+          storageConfig,
+        });
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', buildContentDispositionAttachment(meta.fileName));
+        res.setHeader('Content-Length', String(meta.contentLength));
+        if (meta.sha256) {
+          res.setHeader('X-Backup-SHA256', meta.sha256);
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(200).end();
+        return;
+      }
+
       const opened = await BackupService.getBackupStream({
-        companyId: req.user!.companyId,
+        companyId,
         backupId,
-        actor: buildActor(req),
+        actor,
         storageConfig,
         prismaClient: db,
       });
@@ -308,10 +334,138 @@ export class BackupController {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
+      let bytesSent = 0;
+      let reqAborted = false;
+      let resClosedEarly = false;
+      let sourceStreamError: unknown = null;
+      let firstFailureKind: 'source' | 'abort' | null = null;
+      let terminalOutcomeRecorded = false;
+
+      const recordTerminalAuditOnce = async (params: {
+        action: 'BACKUP_DOWNLOADED' | 'BACKUP_DOWNLOAD_ABORTED' | 'BACKUP_DOWNLOAD_FAILED';
+        severity: 'INFO' | 'WARN';
+        stage: 'COMPLETED' | 'ABORTED' | 'FAILED';
+        errorCode?: string;
+        errorSummary?: string;
+      }): Promise<void> => {
+        if (terminalOutcomeRecorded) {
+          return;
+        }
+        terminalOutcomeRecorded = true;
+        await safeLogBackupAudit(
+          {
+            companyId,
+            userId: actor.userId,
+            action: params.action,
+            entity: 'CompanyBackup',
+            entityId: backupId,
+            severity: params.severity,
+            correlationId: opened.correlationId,
+            ipAddress: actor.ipAddress,
+            userAgent: actor.userAgent,
+            metadata: {
+              backupId,
+              fileName: opened.fileName,
+              archiveSizeBytes: opened.contentLength,
+              archiveSha256: opened.sha256,
+              bytesSent,
+              stage: params.stage,
+              ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+              ...(params.errorSummary ? { errorSummary: params.errorSummary } : {}),
+            },
+          },
+          db,
+          { operation: `download.${params.stage.toLowerCase()}Audit`, companyId, backupId }
+        );
+      };
+
+      const byteCounter = new Transform({
+        transform(chunk, _encoding, callback) {
+          bytesSent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+          callback(null, chunk);
+        },
+      });
+      const onSourceError = (err: unknown) => {
+        sourceStreamError = err;
+        if (firstFailureKind === null) {
+          firstFailureKind = 'source';
+        }
+      };
+      const onReqAborted = () => {
+        reqAborted = true;
+        if (firstFailureKind === null) {
+          firstFailureKind = 'abort';
+        }
+      };
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          resClosedEarly = true;
+          if (firstFailureKind === null) {
+            firstFailureKind = 'abort';
+          }
+        }
+      };
+
+      // Register source error listener before pipeline() so server read failures (e.g. EIO)
+      // are captured before pipeline tears down the HTTP socket and fires req.aborted / res.close.
+      opened.stream.once('error', onSourceError);
+      req.once('aborted', onReqAborted);
+      res.once('close', onResClose);
+
       try {
-        await pipeline(opened.stream, res);
+        await pipeline(opened.stream, byteCounter, res);
+        if (reqAborted || resClosedEarly || !res.writableEnded) {
+          await recordTerminalAuditOnce({
+            action: 'BACKUP_DOWNLOAD_ABORTED',
+            severity: 'WARN',
+            stage: 'ABORTED',
+            errorCode: 'CLIENT_ABORTED',
+            errorSummary: 'Client disconnected before download completed.',
+          });
+        } else {
+          await recordTerminalAuditOnce({
+            action: 'BACKUP_DOWNLOADED',
+            severity: 'INFO',
+            stage: 'COMPLETED',
+          });
+        }
       } catch (streamErr) {
         opened.stream.destroy();
+        const isSourceFailure = firstFailureKind === 'source';
+        const effectiveErr = isSourceFailure ? (sourceStreamError ?? streamErr) : streamErr;
+        const errCode = String((effectiveErr as NodeJS.ErrnoException)?.code || 'STREAM_ERROR');
+        const isClientAbort =
+          !isSourceFailure &&
+          (firstFailureKind === 'abort' ||
+            reqAborted ||
+            resClosedEarly ||
+            errCode === 'ERR_STREAM_PREMATURE_CLOSE' ||
+            errCode === 'ECONNRESET' ||
+            errCode === 'EPIPE');
+
+        if (isClientAbort) {
+          await recordTerminalAuditOnce({
+            action: 'BACKUP_DOWNLOAD_ABORTED',
+            severity: 'WARN',
+            stage: 'ABORTED',
+            errorCode: errCode === 'STREAM_ERROR' ? 'CLIENT_ABORTED' : errCode,
+            errorSummary: 'Client disconnected before backup stream completed.',
+          });
+        } else {
+          const safeSummary = sanitizeLogTextNoPaths(
+            effectiveErr instanceof Error
+              ? effectiveErr.message
+              : 'Backup download stream failed.'
+          );
+          await recordTerminalAuditOnce({
+            action: 'BACKUP_DOWNLOAD_FAILED',
+            severity: 'WARN',
+            stage: 'FAILED',
+            errorCode: errCode,
+            errorSummary: safeSummary,
+          });
+        }
+
         if (!res.headersSent) {
           throw streamErr;
         }
@@ -319,8 +473,19 @@ export class BackupController {
         if (!res.destroyed) {
           res.end();
         }
+      } finally {
+        byteCounter.destroy();
+        opened.stream.removeListener('error', onSourceError);
+        req.removeListener('aborted', onReqAborted);
+        res.removeListener('close', onResClose);
       }
     } catch (err) {
+      if (req.method === 'HEAD' && !res.headersSent) {
+        const errCode = (err as { code?: string })?.code;
+        if (typeof errCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(errCode)) {
+          res.setHeader('X-Error-Code', errCode);
+        }
+      }
       next(err);
     }
   }
@@ -532,6 +697,9 @@ export class BackupController {
       const companyId = req.user!.companyId;
 
       await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+      BackupUploadStagingService.assertUploadStagingReady(storageConfig, {
+        gateEnforced: RestoreReconcilerService.isStartupGateEnforced(),
+      });
 
       staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
         storageConfig,
@@ -542,6 +710,7 @@ export class BackupController {
         passphrase: staged.fields.passphrase || '',
       }).passphrase;
 
+      await staged.setPhase('VERIFYING');
       const summary = await RestoreService.validateBackupForRestore({
         archivePath: staged.tempFilePath,
         passphrase,
@@ -549,7 +718,7 @@ export class BackupController {
         requireActiveSuperAdmin: true,
       });
 
-      await AuditService.log(
+      await safeLogBackupAudit(
         {
           companyId,
           userId: req.user!.userId,
@@ -569,8 +738,9 @@ export class BackupController {
             fileCount: summary.fileCount,
           },
         },
-        db
-      ).catch(() => undefined);
+        db,
+        { operation: 'verifyUpload.audit', companyId, backupId: summary.backupId }
+      );
 
       responseBody = {
         valid: true,
@@ -618,6 +788,9 @@ export class BackupController {
       const companyId = req.user!.companyId;
 
       await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, storageConfig);
+      BackupUploadStagingService.assertUploadStagingReady(storageConfig, {
+        gateEnforced: RestoreReconcilerService.isStartupGateEnforced(),
+      });
 
       staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
         storageConfig,
@@ -632,6 +805,7 @@ export class BackupController {
         confirmCompanyCode: staged.fields.confirmCompanyCode || '',
       });
 
+      await staged.setPhase('RESTORING');
       const result = await RestoreService.restoreExistingCompany({
         targetCompanyId: companyId,
         archivePath: staged.tempFilePath,

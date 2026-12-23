@@ -95,6 +95,9 @@ export class SetupRecoveryController {
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       await RestoreReconcilerService.assertReadyForBackupOrRestore(undefined, storageConfig);
+      BackupUploadStagingService.assertUploadStagingReady(storageConfig, {
+        gateEnforced: RestoreReconcilerService.isStartupGateEnforced(),
+      });
       await assertFreshInstallationPrecondition(db);
 
       staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
@@ -106,6 +109,7 @@ export class SetupRecoveryController {
         passphrase: staged.fields.passphrase || '',
       });
 
+      await staged.setPhase('VERIFYING');
       const summary = await RestoreService.validateBackupForRestore({
         archivePath: staged.tempFilePath,
         passphrase,
@@ -155,6 +159,9 @@ export class SetupRecoveryController {
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       await RestoreReconcilerService.assertReadyForBackupOrRestore(undefined, storageConfig);
+      BackupUploadStagingService.assertUploadStagingReady(storageConfig, {
+        gateEnforced: RestoreReconcilerService.isStartupGateEnforced(),
+      });
       await assertFreshInstallationPrecondition(db);
 
       staged = await BackupUploadStagingService.streamMultipartBackupUpload(req, {
@@ -174,6 +181,7 @@ export class SetupRecoveryController {
         throw err;
       }
 
+      await staged.setPhase('RESTORING');
       const result = await RestoreService.restoreFreshInstallation({
         archivePath: staged.tempFilePath,
         passphrase,

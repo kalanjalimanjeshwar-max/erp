@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { prisma as defaultPrisma } from '../db/client.js';
 import { BRANDING_ASSETS_SETTING_KEY } from '../../shared/branding.js';
-import { AuditService } from './audit.service.js';
+import { AuditService, sanitizeSensitiveText } from './audit.service.js';
 import {
   ArchiveVerificationResult,
   BackupArchiveLimits,
@@ -417,6 +417,53 @@ function sanitizeBackupErrorMessage(err: unknown): string {
     .replace(/(postgresql|postgres):\/\/[^@\s]+@/gi, '$1://***:***@')
     .replace(/enc:v\d+:[^\s'"]+/gi, '[ENCRYPTED_ENVELOPE]')
     .slice(0, 500);
+}
+
+/**
+ * Redacts secrets, credentials, passphrases, 64-hex keys, and absolute filesystem paths
+ * before writing structured operational warning telemetry.
+ */
+export function sanitizeLogTextNoPaths(input: string): string {
+  return sanitizeSensitiveText(input)
+    .replace(
+      /\b(passphrase|password|secret|token|apikey|api_key|bank_encryption_key|encryption_key)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1=[REDACTED]'
+    )
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[REDACTED_PATH]')
+    .replace(/[A-Za-z]:\\[A-Za-z0-9._\\-]+/g, '[REDACTED_PATH]')
+    .slice(0, 300);
+}
+
+/**
+ * Persists a backup/download/upload audit entry without allowing an audit-store outage
+ * to interrupt the primary operation, while emitting structured, sanitized warning telemetry
+ * instead of suppressing failures silently.
+ */
+export async function safeLogBackupAudit(
+  entry: Parameters<typeof AuditService.log>[0],
+  db: PrismaClient | Prisma.TransactionClient,
+  context: { operation: string; companyId?: string | null; backupId?: string | null }
+): Promise<boolean> {
+  try {
+    await AuditService.log(entry, db);
+    return true;
+  } catch (err) {
+    const errCode = (err as { code?: string })?.code;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      JSON.stringify({
+        event: 'BACKUP_AUDIT_WRITE_FAILED',
+        operation: context.operation,
+        action: entry.action,
+        companyId: context.companyId ?? entry.companyId ?? null,
+        backupId: context.backupId ?? entry.entityId ?? null,
+        errorCode: typeof errCode === 'string' ? errCode.slice(0, 64) : 'AUDIT_WRITE_ERROR',
+        message: sanitizeLogTextNoPaths(rawMsg),
+        timestamp: new Date().toISOString(),
+      })
+    );
+    return false;
+  }
 }
 
 function toHistoryEntry(
@@ -999,7 +1046,7 @@ export class BackupService {
         await this.upsertHistoryEntryInCompanySetting(db, companyId, failedHistoryEntry).catch(
           () => undefined
         );
-        await AuditService.log(
+        await safeLogBackupAudit(
           {
             companyId,
             userId: params.actor?.userId ?? null,
@@ -1018,8 +1065,9 @@ export class BackupService {
               errorSummary: safeSummary,
             },
           },
-          db
-        ).catch(() => undefined);
+          db,
+          { operation: 'createBackup.failureAudit', companyId, backupId }
+        );
       }
 
       throw err;
@@ -1087,7 +1135,91 @@ export class BackupService {
   }
 
   /**
+   * Read-only metadata & containment preflight for `HEAD /api/backups/:backupId/download`.
+   * Validates company ownership, readiness, sidecar presence, and non-symlink regular file
+   * status WITHOUT opening the archive stream or recording a download audit event.
+   */
+  static async getBackupDownloadMetadata(params: {
+    companyId: string;
+    backupId: string;
+    storageConfig?: BackupStorageRootConfig;
+  }): Promise<{
+    meta: StoredBackupMetadata;
+    fileName: string;
+    contentLength: number;
+    sha256: string;
+  }> {
+    const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
+    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
+
+    await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
+
+    const meta = await BackupStorageService.readBackupMetadata(
+      companyId,
+      backupId,
+      params.storageConfig
+    );
+    if (!meta) {
+      throw new BackupServiceError(
+        'BACKUP_NOT_FOUND',
+        `Backup "${backupId}" was not found for this company.`,
+        404
+      );
+    }
+    if (meta.companyId !== companyId) {
+      throw new BackupServiceError(
+        'CROSS_COMPANY_ACCESS_DENIED',
+        'Access denied: backup does not belong to the requested company.',
+        403
+      );
+    }
+    if (meta.status !== 'COMPLETED' || !meta.fileName) {
+      throw new BackupServiceError(
+        'BACKUP_NOT_FOUND',
+        'Requested backup archive is not available for download.',
+        404
+      );
+    }
+
+    const archivePath = BackupStorageService.getBackupArchivePath(
+      companyId,
+      meta.fileName,
+      params.storageConfig
+    );
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(archivePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new BackupServiceError(
+          'BACKUP_NOT_FOUND',
+          'Backup archive file was not found on storage.',
+          404
+        );
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new BackupStorageError(
+        'SYMLINK_REJECTED',
+        'Backup archive target is not a regular file.',
+        500
+      );
+    }
+
+    return {
+      meta,
+      fileName: meta.fileName,
+      contentLength: st.size,
+      sha256: meta.archiveSha256,
+    };
+  }
+
+  /**
    * Opens a bounded, company-isolated read stream for downloading an existing backup archive.
+   * Logs `BACKUP_DOWNLOAD_INITIATED` only; stream consumers (e.g., `BackupController.download`)
+   * emit the terminal `BACKUP_DOWNLOADED`, `BACKUP_DOWNLOAD_ABORTED`, or `BACKUP_DOWNLOAD_FAILED`
+   * audit event once streaming finishes or terminates.
    */
   static async getBackupStream(params: {
     companyId: string;
@@ -1101,10 +1233,12 @@ export class BackupService {
     fileName: string;
     contentLength: number;
     sha256: string;
+    correlationId: string;
   }> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
+    const correlationId = params.actor?.correlationId || `backup-dl-${backupId.slice(0, 8)}`;
 
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
 
@@ -1137,15 +1271,15 @@ export class BackupService {
       opened.stream.once('end', releaseOnce);
       opened.stream.once('error', releaseOnce);
 
-      await AuditService.log(
+      await safeLogBackupAudit(
         {
           companyId,
           userId: params.actor?.userId ?? null,
-          action: 'BACKUP_DOWNLOADED',
+          action: 'BACKUP_DOWNLOAD_INITIATED',
           entity: 'CompanyBackup',
           entityId: backupId,
           severity: 'INFO',
-          correlationId: params.actor?.correlationId || `backup-dl-${backupId.slice(0, 8)}`,
+          correlationId,
           ipAddress: params.actor?.ipAddress ?? null,
           userAgent: params.actor?.userAgent ?? null,
           metadata: {
@@ -1153,10 +1287,12 @@ export class BackupService {
             fileName: opened.meta.fileName,
             archiveSizeBytes: opened.sizeBytes,
             archiveSha256: opened.meta.archiveSha256,
+            stage: 'INITIATED',
           },
         },
-        db
-      ).catch(() => undefined);
+        db,
+        { operation: 'getBackupStream.initiateAudit', companyId, backupId }
+      );
 
       return {
         stream: opened.stream,
@@ -1164,6 +1300,7 @@ export class BackupService {
         fileName: opened.meta.fileName,
         contentLength: opened.sizeBytes,
         sha256: opened.meta.archiveSha256,
+        correlationId,
       };
     } catch (err) {
       releaseOnce();
@@ -1261,7 +1398,7 @@ export class BackupService {
           ).catch(() => undefined);
         }
 
-        await AuditService.log(
+        await safeLogBackupAudit(
           {
             companyId,
             userId: params.actor?.userId ?? null,
@@ -1281,12 +1418,13 @@ export class BackupService {
               schemaVersion: result.manifest.schemaVersion,
             },
           },
-          db
-        ).catch(() => undefined);
+          db,
+          { operation: 'verifyBackup.successAudit', companyId, backupId }
+        );
 
         return result;
       } catch (err) {
-        await AuditService.log(
+        await safeLogBackupAudit(
           {
             companyId,
             userId: params.actor?.userId ?? null,
@@ -1304,8 +1442,9 @@ export class BackupService {
               errorSummary: sanitizeBackupErrorMessage(err),
             },
           },
-          db
-        ).catch(() => undefined);
+          db,
+          { operation: 'verifyBackup.failureAudit', companyId, backupId }
+        );
         throw err;
       }
     } finally {
@@ -1411,7 +1550,7 @@ export class BackupService {
           backupId
         ).catch(() => undefined);
 
-        await AuditService.log(
+        await safeLogBackupAudit(
           {
             companyId,
             userId: params.actor?.userId ?? null,
@@ -1428,8 +1567,9 @@ export class BackupService {
               archiveSizeBytes: meta.archiveSizeBytes,
             },
           },
-          tx
-        ).catch(() => undefined);
+          tx,
+          { operation: 'deleteBackup.audit', companyId, backupId }
+        );
 
         return { backupId, deleted: true };
       });
@@ -1555,7 +1695,7 @@ export class BackupService {
         const retainedCount = completed.length - deletedBackupIds.length;
 
         if (deletedBackupIds.length > 0 || cleanedTempFiles > 0) {
-          await AuditService.log(
+          await safeLogBackupAudit(
             {
               companyId,
               userId: params.actor?.userId ?? null,
@@ -1575,8 +1715,9 @@ export class BackupService {
                 cleanedTempFiles,
               },
             },
-            tx
-          ).catch(() => undefined);
+            tx,
+            { operation: 'pruneRetention.audit', companyId }
+          );
         }
 
         return {

@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { prisma as defaultPrisma } from '../db/client.js';
 import { sanitizeSensitiveText } from './audit.service.js';
 import { BackupStorageRootConfig } from './backup-storage.service.js';
+import { BackupUploadStagingService } from './backup-upload-staging.service.js';
 import {
   FileArea,
   StagedCompanyFileRestore,
@@ -145,6 +146,7 @@ export class RestoreReconcilerService {
    */
   static stopStartupLifecycle(): void {
     this.stopStartupRetryTimer();
+    BackupUploadStagingService.stopAllRetryTimers();
   }
 
   private static stopStartupRetryTimer(): void {
@@ -255,6 +257,14 @@ export class RestoreReconcilerService {
         );
         return this.getReadinessStatus();
       }
+
+      // Run automatic stale upload cleanup before enabling upload traffic.
+      // Per-file EBUSY/EACCES errors are isolated inside runStartupCleanup() and do NOT block
+      // unrelated business startup; transient staging dir errors trigger automatic retry while
+      // keeping upload endpoints fail-closed (503) and accurately surfaced on /api/ready (F-2).
+      await BackupUploadStagingService.runStartupCleanup(storageConfig, {
+        retryIntervalMs: this.startupOptions?.retryIntervalMs,
+      });
 
       this.startupState = 'READY';
       this.lastStartupError = null;
@@ -428,6 +438,7 @@ export class RestoreReconcilerService {
     this.legacyStartupPromise = null;
     this.legacyStartupCompleted = false;
     this.activeReconciliation = null;
+    BackupUploadStagingService.resetStateForTesting();
   }
 
   /**

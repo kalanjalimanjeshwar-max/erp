@@ -4,7 +4,11 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { BackupManagementPage } from '../../src/client/pages/BackupManagementPage.tsx';
 import { SetupWizardPage } from '../../src/client/pages/SetupWizardPage.tsx';
-import { api } from '../../src/client/services/api.ts';
+import {
+  api,
+  ApiError,
+  MAX_BACKUP_BLOB_FALLBACK_BYTES,
+} from '../../src/client/services/api.ts';
 import type { AuthUser, BackupHistoryItemDto, BackupUploadVerificationResponseDto } from '../../src/shared/types.ts';
 
 const SUPER_ADMIN: AuthUser = {
@@ -94,11 +98,13 @@ describe('Phase 11D — Browser Backup Management & Fresh-Install Recovery UI', 
       backups: [SAMPLE_BACKUP],
       maxUploadBytes: 512 * 1024 * 1024,
     });
-    vi.spyOn(api, 'downloadBackup').mockResolvedValue({
-      blob: new Blob(['CERPBAK\0fake'], { type: 'application/octet-stream' }),
+    vi.spyOn(api, 'initiateBackupDownload').mockResolvedValue({
+      dispatched: true,
+      strategy: 'native-stream',
       fileName: SAMPLE_BACKUP.fileName!,
       sha256: SAMPLE_BACKUP.archiveSha256,
-      sizeBytes: 12,
+      sizeBytes: SAMPLE_BACKUP.archiveSizeBytes,
+      fallbackUrl: `/api/backups/${SAMPLE_BACKUP.backupId}/download`,
     });
     vi.spyOn(api, 'verifyUploadedBackup').mockResolvedValue(SAMPLE_VERIFICATION);
 
@@ -108,14 +114,18 @@ describe('Phase 11D — Browser Backup Management & Fresh-Install Recovery UI', 
       expect(screen.getAllByText(SAMPLE_BACKUP.fileName!).length).toBeGreaterThan(0);
     });
 
-    // Click Download -> dispatches browser download and avoids false "saved locally" claim
+    // Click Download -> dispatches native streaming browser download without false "saved locally" claim
     const dlButtons = screen.getAllByRole('button', { name: /Download/i });
     fireEvent.click(dlButtons[0]);
     await waitFor(() => {
-      expect(api.downloadBackup).toHaveBeenCalledWith(SAMPLE_BACKUP.backupId);
+      expect(api.initiateBackupDownload).toHaveBeenCalledWith(
+        SAMPLE_BACKUP.backupId,
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
       expect(
         screen.getByText(/Confirm in your browser downloads bar that the file is saved locally/i)
       ).toBeTruthy();
+      expect(screen.getByText(new RegExp(`SHA-256:\\s*${SAMPLE_BACKUP.archiveSha256}`))).toBeTruthy();
     });
 
     // Copy SHA-256 button works
@@ -228,5 +238,148 @@ describe('Phase 11D — Browser Backup Management & Fresh-Install Recovery UI', 
     );
 
     expect(screen.queryByRole('button', { name: /Recover from Backup/i })).toBeNull();
+  });
+
+  it('uses HEAD preflight + native anchor streaming for large backups without buffering Blob memory, handles 401/403, cancellation, and blocks oversized Blob fallback', async () => {
+    const largeBytes = 500 * 1024 * 1024;
+    const blobSpy = vi.fn(() => {
+      throw new Error('response.blob() MUST NOT be called for native streaming downloads');
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'Content-Disposition': `attachment; filename="${SAMPLE_BACKUP.fileName}"`,
+        'Content-Length': String(largeBytes),
+        'X-Backup-SHA256': SAMPLE_BACKUP.archiveSha256,
+      }),
+      blob: blobSpy,
+    } as unknown as Response);
+
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    const result = await api.initiateBackupDownload(SAMPLE_BACKUP.backupId);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      `/api/backups/${SAMPLE_BACKUP.backupId}/download`,
+      expect.objectContaining({ method: 'HEAD', credentials: 'include' })
+    );
+    expect(result.strategy).toBe('native-stream');
+    expect(result.dispatched).toBe(true);
+    expect(result.sizeBytes).toBe(largeBytes);
+    expect(result.sha256).toBe(SAMPLE_BACKUP.archiveSha256);
+    expect(blobSpy).not.toHaveBeenCalled();
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+
+    // Oversized Blob fallback refuses to load large archives into JS memory
+    await expect(
+      api.initiateBackupDownload(SAMPLE_BACKUP.backupId, { preferBlobFallback: true })
+    ).rejects.toMatchObject({ code: 'LARGE_DOWNLOAD_REQUIRES_NATIVE_STREAM', statusCode: 413 });
+
+    // Direct api.downloadBackup also enforces MAX_BACKUP_BLOB_FALLBACK_BYTES
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'Content-Length': String(MAX_BACKUP_BLOB_FALLBACK_BYTES + 1),
+      }),
+      body: { cancel: cancelSpy },
+      blob: blobSpy,
+    } as unknown as Response);
+    await expect(api.downloadBackup(SAMPLE_BACKUP.backupId)).rejects.toMatchObject({
+      code: 'LARGE_DOWNLOAD_REQUIRES_NATIVE_STREAM',
+    });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    // Expired session (401) returns clear ApiError
+    fetchSpy.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: new Headers({ 'X-Error-Code': 'SESSION_EXPIRED' }),
+    } as unknown as Response);
+    await expect(api.initiateBackupDownload(SAMPLE_BACKUP.backupId)).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'SESSION_EXPIRED',
+    });
+
+    // Cancellation via AbortSignal returns DOWNLOAD_CANCELLED cleanly
+    const ctrl = new AbortController();
+    fetchSpy.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+    ctrl.abort();
+    await expect(
+      api.initiateBackupDownload(SAMPLE_BACKUP.backupId, { signal: ctrl.signal })
+    ).rejects.toMatchObject({ code: 'DOWNLOAD_CANCELLED' });
+
+    // Small explicit fallback works cleanly when native dispatch is unavailable
+    const smallBlob = new Blob(['CERPBAK\0small'], { type: 'application/octet-stream' });
+    fetchSpy
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          'Content-Disposition': `attachment; filename="${SAMPLE_BACKUP.fileName}"`,
+          'Content-Length': String(smallBlob.size),
+          'X-Backup-SHA256': SAMPLE_BACKUP.archiveSha256,
+        }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          'Content-Disposition': `attachment; filename="${SAMPLE_BACKUP.fileName}"`,
+          'Content-Length': String(smallBlob.size),
+          'X-Backup-SHA256': SAMPLE_BACKUP.archiveSha256,
+        }),
+        blob: async () => smallBlob,
+      } as unknown as Response);
+    const fbRes = await api.initiateBackupDownload(SAMPLE_BACKUP.backupId, {
+      preferBlobFallback: true,
+    });
+    expect(fbRes.strategy).toBe('blob-fallback');
+    expect(fbRes.dispatched).toBe(true);
+  });
+
+  it('supports cancelling download preflight and shows direct fallback link when automatic browser dispatch is blocked', async () => {
+    vi.spyOn(api, 'listBackups').mockResolvedValue({
+      backups: [SAMPLE_BACKUP],
+      maxUploadBytes: 512 * 1024 * 1024,
+    });
+
+    // 1. Cancel during preflight
+    vi.spyOn(api, 'initiateBackupDownload').mockImplementationOnce(async (_id, opts) => {
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new ApiError('Cancelled', 0, 'DOWNLOAD_CANCELLED'));
+        });
+      });
+    });
+
+    render(<BackupManagementPage currentUser={SUPER_ADMIN} />);
+    await waitFor(() => {
+      expect(screen.getAllByText(SAMPLE_BACKUP.fileName!).length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /Download/i })[0]);
+    const cancelBtn = await screen.findByRole('button', { name: /^Cancel$/i });
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/cancelled before starting/i)).toBeTruthy();
+    });
+
+    // 2. When automatic dispatch fails (e.g., restricted mobile WebView), render direct fallback link
+    vi.spyOn(api, 'initiateBackupDownload').mockResolvedValueOnce({
+      dispatched: false,
+      strategy: 'native-stream',
+      fileName: SAMPLE_BACKUP.fileName!,
+      sha256: SAMPLE_BACKUP.archiveSha256,
+      sizeBytes: SAMPLE_BACKUP.archiveSizeBytes,
+      fallbackUrl: `/api/backups/${SAMPLE_BACKUP.backupId}/download`,
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /Download/i })[0]);
+    await waitFor(() => {
+      const link = screen.getByRole('link', { name: new RegExp(`Save ${SAMPLE_BACKUP.fileName}`) });
+      expect(link.getAttribute('href')).toBe(`/api/backups/${SAMPLE_BACKUP.backupId}/download`);
+      expect(link.getAttribute('download')).toBe(SAMPLE_BACKUP.fileName);
+    });
   });
 });

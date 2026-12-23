@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   DatabaseBackup,
   Download,
@@ -19,7 +19,7 @@ import {
   LogIn,
   X,
 } from 'lucide-react';
-import { api, ApiError, triggerBrowserFileDownload } from '../services/api.ts';
+import { api, ApiError } from '../services/api.ts';
 import type {
   AuthUser,
   BackupHistoryItemDto,
@@ -84,6 +84,20 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
 
   // Download tracking (never claims local save completed before browser confirms action)
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [manualDownloadFallback, setManualDownloadFallback] = useState<{
+    backupId: string;
+    url: string;
+    fileName: string;
+    sha256: string | null;
+    sizeBytes: number | null;
+  } | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      downloadAbortRef.current?.abort();
+    };
+  }, []);
 
   // Server backup verify modal
   const [verifyTarget, setVerifyTarget] = useState<BackupHistoryItemDto | null>(null);
@@ -196,25 +210,55 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
     }
   };
 
+  const handleCancelDownload = () => {
+    if (downloadAbortRef.current) {
+      downloadAbortRef.current.abort();
+      downloadAbortRef.current = null;
+    }
+  };
+
   const handleDownload = async (item: BackupHistoryItemDto) => {
     setErrorBanner(null);
     setStatusBanner(null);
+    setManualDownloadFallback(null);
+    downloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
     setDownloadingId(item.backupId);
     try {
-      const downloaded = await api.downloadBackup(item.backupId);
-      const dispatched = triggerBrowserFileDownload(downloaded.blob, downloaded.fileName);
-      if (dispatched) {
-        const checksumNote = downloaded.sha256 ? ` SHA-256: ${downloaded.sha256}` : '';
+      const initiated = await api.initiateBackupDownload(item.backupId, {
+        signal: controller.signal,
+      });
+      const sizeLabel =
+        initiated.sizeBytes !== null ? ` (${formatBytes(initiated.sizeBytes)})` : '';
+      const checksumNote = initiated.sha256 ? ` SHA-256: ${initiated.sha256}` : '';
+      if (initiated.dispatched) {
         setStatusBanner(
-          `Download requested in your browser for "${downloaded.fileName}" (${formatBytes(downloaded.sizeBytes)}). Confirm in your browser downloads bar that the file is saved locally — the server copy remains intact.${checksumNote}`
+          `Download requested in your browser for "${initiated.fileName}"${sizeLabel}. Confirm in your browser downloads bar that the file is saved locally — your browser streams this file directly to disk without buffering it in page memory, and the server copy remains intact.${checksumNote}`
         );
       } else {
-        setErrorBanner('Your browser could not initiate the file download automatically.');
+        setManualDownloadFallback({
+          backupId: item.backupId,
+          url: initiated.fallbackUrl,
+          fileName: initiated.fileName,
+          sha256: initiated.sha256,
+          sizeBytes: initiated.sizeBytes,
+        });
+        setStatusBanner(
+          `Automatic download was blocked by this browser. Use the direct download link below to save "${initiated.fileName}"${sizeLabel} securely.${checksumNote}`
+        );
       }
     } catch (err) {
-      setErrorBanner(err instanceof ApiError ? err.message : 'Failed to download backup archive.');
+      if (err instanceof ApiError && err.code === 'DOWNLOAD_CANCELLED') {
+        setStatusBanner('Backup download request was cancelled before starting.');
+      } else {
+        setErrorBanner(err instanceof ApiError ? err.message : 'Failed to download backup archive.');
+      }
     } finally {
-      setDownloadingId(null);
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
+      setDownloadingId((curr) => (curr === item.backupId ? null : curr));
     }
   };
 
@@ -502,17 +546,58 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
           role="status"
           className="bg-emerald-950/50 border border-emerald-800/60 rounded-xl p-4 text-xs text-emerald-200 flex items-start justify-between gap-3"
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <span className="break-all">{statusBanner}</span>
+            <div className="space-y-2 min-w-0">
+              <span className="break-all block">{statusBanner}</span>
+              {manualDownloadFallback && (
+                <a
+                  href={manualDownloadFallback.url}
+                  download={manualDownloadFallback.fileName}
+                  rel="noopener"
+                  onClick={() => {
+                    const checksumNote = manualDownloadFallback.sha256
+                      ? ` SHA-256: ${manualDownloadFallback.sha256}`
+                      : '';
+                    setStatusBanner(
+                      `Download requested in your browser for "${manualDownloadFallback.fileName}". Confirm in your browser downloads bar that the file is saved locally — the server copy remains intact.${checksumNote}`
+                    );
+                    setManualDownloadFallback(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-[11px] font-semibold transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Save {manualDownloadFallback.fileName}</span>
+                </a>
+              )}
+            </div>
           </div>
           <button
             type="button"
-            onClick={() => setStatusBanner(null)}
+            onClick={() => {
+              setStatusBanner(null);
+              setManualDownloadFallback(null);
+            }}
             className="text-emerald-300 hover:text-white cursor-pointer"
             aria-label="Dismiss status message"
           >
             <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {downloadingId && (
+        <div className="bg-indigo-950/50 border border-indigo-800/60 rounded-xl px-4 py-3 text-xs text-indigo-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+            <span>Verifying session and preparing direct browser download stream…</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelDownload}
+            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md text-[11px] font-semibold cursor-pointer"
+          >
+            Cancel
           </button>
         </div>
       )}

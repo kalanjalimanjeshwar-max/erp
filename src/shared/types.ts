@@ -113,6 +113,12 @@ export interface ReadinessResponse {
       corruptJournalCount: number;
       details?: string;
     };
+    uploadStaging?: {
+      status: 'ready' | 'pending' | 'retrying' | 'blocked';
+      lastErrorCode?: string | null;
+      attemptCount?: number;
+      details?: string;
+    };
   };
   details?: string;
 }

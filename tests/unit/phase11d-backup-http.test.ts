@@ -11,6 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/server/app.js';
 import { AuthService } from '../../src/server/services/auth.service.js';
 import {
+  BackupService,
+  safeLogBackupAudit,
+  sanitizeLogTextNoPaths,
+} from '../../src/server/services/backup.service.js';
+import {
   BackupCryptoService,
   BackupScryptParams,
 } from '../../src/server/security/backup-crypto.service.js';
@@ -327,6 +332,10 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       expect(fs.existsSync(archivePath)).toBe(true);
 
       // Single BACKUP_DOWNLOADED audit entry logged without passphrase/secrets
+      await vi.waitFor(() => {
+        const dlLogs = auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED');
+        expect(dlLogs).toHaveLength(1);
+      });
       const dlLogs = auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED');
       expect(dlLogs).toHaveLength(1);
       expect(String(dlLogs[0].details || '')).toContain(created.sha256);
@@ -788,17 +797,19 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     streamA.write(partHeader);
     streamA.write(partialPayload);
 
-    // Wait until upload A's staging file is physically created on disk
+    // Wait until upload A's staging archive and durable lease sidecar are physically created on disk
     let fileAName = '';
     for (let i = 0; i < 40; i++) {
       const entries = fs.existsSync(stagingDir) ? fs.readdirSync(stagingDir) : [];
-      if (entries.length === 1) {
-        fileAName = entries[0];
+      const archiveEntry = entries.find((e) => e.endsWith('.coreerp-backup'));
+      if (archiveEntry && entries.includes(`${archiveEntry}.lease.json`)) {
+        fileAName = archiveEntry;
         break;
       }
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(fileAName).toMatch(/^upload-.*\.coreerp-backup$/);
+    const leaseAName = `${fileAName}.lease.json`;
 
     // While upload A is active, run upload B (failure: wrong passphrase)
     const badResB = await request(app)
@@ -807,7 +818,7 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       .field('passphrase', WRONG_PASSPHRASE)
       .attach('backupFile', validBuf, 'sibling-bad.coreerp-backup');
     expect(badResB.status).toBeGreaterThanOrEqual(400);
-    expect(fs.readdirSync(stagingDir)).toEqual([fileAName]);
+    expect(fs.readdirSync(stagingDir).sort()).toEqual([fileAName, leaseAName].sort());
 
     // While upload A is active, run upload C (success)
     const okResC = await request(app)
@@ -816,12 +827,376 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       .field('passphrase', PASSPHRASE)
       .attach('backupFile', validBuf, 'sibling-ok.coreerp-backup');
     expect(okResC.status).toBe(200);
-    expect(fs.readdirSync(stagingDir)).toEqual([fileAName]);
+    expect(fs.readdirSync(stagingDir).sort()).toEqual([fileAName, leaseAName].sort());
 
-    // Now abort upload A and confirm staging directory is completely clean
+    // Now abort upload A and confirm staging directory is completely clean (archive + lease removed)
     streamA.emit('aborted');
     streamA.end();
     await expect(promiseA).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
     expect(fs.readdirSync(stagingDir)).toEqual([]);
+  });
+
+  it('cleans up stale orphan uploads automatically at startup, preserves recent/active uploads, rejects symlinks, isolates EBUSY/EACCES, serializes concurrent sweeps, and gates unready uploads', async () => {
+    const storageConfig = { storageRoot: tempDir };
+    const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
+    const nowMs = Date.now();
+    const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000);
+    const fiveMinAgo = new Date(nowMs - 5 * 60 * 1000);
+
+    // 1. Create stale orphan, recent upload, unrelated file, and symlink inside staging dir
+    const staleFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
+    const staleLockedFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
+    const recentFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
+    const outsideTarget = path.join(tempDir, 'outside-secret.txt');
+    const symlinkFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
+
+    await fs.promises.writeFile(staleFile, 'stale');
+    await fs.promises.writeFile(staleLockedFile, 'locked');
+    await fs.promises.writeFile(recentFile, 'recent');
+    await fs.promises.writeFile(outsideTarget, 'do-not-delete');
+    await fs.promises.utimes(staleFile, twoHoursAgo, twoHoursAgo);
+    await fs.promises.utimes(staleLockedFile, twoHoursAgo, twoHoursAgo);
+    await fs.promises.utimes(recentFile, fiveMinAgo, fiveMinAgo);
+    await fs.promises.symlink(outsideTarget, symlinkFile);
+
+    // 2. Also hold an active upload whose mtime is artificially aged > 1h (must NEVER be deleted)
+    const boundary = '----CoreERPStaleActiveBoundary';
+    const activeStream = new PassThrough();
+    Object.assign(activeStream, {
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    });
+    const activePromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      activeStream as unknown as Request,
+      { storageConfig, maxFileBytes: 1024 * 1024 }
+    );
+    activeStream.write(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="backupFile"; filename="active.coreerp-backup"\r\n\r\n`,
+        'utf8'
+      )
+    );
+    activeStream.write(Buffer.concat([Buffer.from('CERPBAK\0', 'ascii'), Buffer.alloc(64, 0x11)]));
+    let activeFilePath = '';
+    for (let i = 0; i < 40; i++) {
+      const files = fs.readdirSync(stagingDir).filter((n) => n.startsWith('upload-'));
+      const found = files.find(
+        (n) =>
+          ![path.basename(staleFile), path.basename(staleLockedFile), path.basename(recentFile), path.basename(symlinkFile)].includes(n)
+      );
+      if (found) {
+        activeFilePath = path.join(stagingDir, found);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(activeFilePath).toBeTruthy();
+    await fs.promises.utimes(activeFilePath, twoHoursAgo, twoHoursAgo);
+
+    // 3. Simulate EBUSY on one stale file while warning log must redact absolute paths & secrets
+    const realUnlink = fs.promises.unlink.bind(fs.promises);
+    const unlinkSpy = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+      if (String(target) === staleLockedFile) {
+        const err = new Error(`EBUSY: resource busy at ${staleLockedFile} passphrase=TopSecretValue!`);
+        (err as NodeJS.ErrnoException).code = 'EBUSY';
+        throw err;
+      }
+      return realUnlink(target);
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    // 4. Concurrent cleanup calls share the sweep and remain idempotent
+    const [r1, r2] = await Promise.all([
+      BackupUploadStagingService.cleanupStaleUploadsWithReport(60 * 60 * 1000, storageConfig, { nowMs }),
+      BackupUploadStagingService.cleanupStaleUploadsWithReport(60 * 60 * 1000, storageConfig, { nowMs }),
+    ]);
+    expect(r1).toEqual(r2);
+    expect(r1.removedCount).toBe(1);
+    expect(r1.skippedActiveCount).toBe(1);
+    expect(r1.skippedRecentCount).toBe(1);
+    expect(r1.skippedSymlinkCount).toBe(1);
+    expect(r1.skippedLockedCount).toBe(1);
+
+    expect(fs.existsSync(staleFile)).toBe(false);
+    expect(fs.existsSync(staleLockedFile)).toBe(true);
+    expect(fs.existsSync(recentFile)).toBe(true);
+    expect(fs.existsSync(activeFilePath)).toBe(true);
+    expect(fs.existsSync(outsideTarget)).toBe(true);
+
+    const warnOutput = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(warnOutput).toContain('EBUSY');
+    expect(warnOutput).toContain('SYMLINK_REJECTED');
+    expect(warnOutput).not.toContain(tempDir);
+    expect(warnOutput).not.toContain('TopSecretValue');
+
+    // Clean up active stream and spy
+    unlinkSpy.mockRestore();
+    activeStream.emit('aborted');
+    activeStream.end();
+    await expect(activePromise).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+
+    // 5. Persistent EACCES on staleLockedFile is also safely isolated during startup cleanup
+    const eaccesSpy = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (target) => {
+      if (String(target) === staleLockedFile) {
+        const err = new Error(`EACCES: permission denied ${staleLockedFile}`);
+        (err as NodeJS.ErrnoException).code = 'EACCES';
+        throw err;
+      }
+      return realUnlink(target);
+    });
+    const fakeDb = {
+      $queryRawUnsafe: vi.fn().mockResolvedValue([{ '?column?': 1 }]),
+      company: { count: vi.fn().mockResolvedValue(1), findUnique: vi.fn().mockResolvedValue({ id: COMPANY_A_ID }) },
+      user: {
+        count: vi.fn().mockResolvedValue(1),
+        findUnique: vi.fn().mockResolvedValue({
+          id: SUPER_ADMIN_A_ID,
+          companyId: COMPANY_A_ID,
+          role: 'SUPER_ADMIN',
+          isActive: true,
+        }),
+      },
+      auditLog: { create: vi.fn().mockResolvedValue({ id: '1' }), findFirst: vi.fn().mockResolvedValue(null) },
+    } as unknown as PrismaClient;
+
+    RestoreReconcilerService.resetStartupStateForTesting();
+    // Fail-closed check before startup cleanup completes when gate is enforced
+    RestoreReconcilerService.enableStartupGateForTesting({ prismaClient: fakeDb, storageConfig });
+    expect(() =>
+      BackupUploadStagingService.assertUploadStagingReady(storageConfig, { gateEnforced: true })
+    ).toThrow(/still pending/i);
+
+    // Startup lifecycle runs cleanup; EACCES on one stale file must NOT block business readiness
+    const readiness = await RestoreReconcilerService.startStartupLifecycle({
+      prismaClient: fakeDb,
+      storageConfig,
+      checkDbHealth: async () => ({ status: 'connected', latencyMs: 1 }),
+    });
+    eaccesSpy.mockRestore();
+    expect(readiness.ready).toBe(true);
+    expect(BackupUploadStagingService.getUploadStagingReadiness(storageConfig).ready).toBe(true);
+    expect(
+      BackupUploadStagingService.getUploadStagingReadiness(storageConfig).lastReport?.skippedLockedCount
+    ).toBe(1);
+
+    // 6. Symlinked staging directory fails closed on upload endpoints without crashing startup
+    const symlinkRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11d-symroot-'));
+    try {
+      const targetDir = path.join(symlinkRoot, 'external-dir');
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      await fs.promises.symlink(targetDir, path.join(symlinkRoot, '.backup-uploads'));
+
+      const symState = await BackupUploadStagingService.runStartupCleanup({ storageRoot: symlinkRoot });
+      expect(symState.ready).toBe(false);
+      expect(symState.lastErrorCode).toBe('SYMLINK_REJECTED');
+
+      mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+      const { app: symApp } = buildTestHarness({ storageRoot: symlinkRoot });
+      const uploadRes = await request(symApp)
+        .post('/api/backups/verify-upload')
+        .set('Authorization', 'Bearer test-token')
+        .field('passphrase', PASSPHRASE)
+        .attach('backupFile', Buffer.from('CERPBAK\x0012345'), 'test.coreerp-backup');
+      expect(uploadRes.status).toBe(500);
+      expect(uploadRes.body.error.code).toBe('SYMLINK_REJECTED');
+    } finally {
+      await fs.promises.rm(symlinkRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports HEAD download preflight without audit noise, separates initiation vs completion, handles audit failures safely, and avoids duplicate terminal download audits on abort or stream error', async () => {
+    const backupId = crypto.randomUUID();
+    const companyDir = await BackupStorageService.ensureCompanyBackupDir(COMPANY_A_ID, {
+      storageRoot: tempDir,
+    });
+    const fileName = BackupStorageService.buildArchiveFileName('ACME', backupId, NOW_ISO);
+    const archivePath = path.join(companyDir, fileName);
+    const created = await createEncryptedArchiveFile({ outputPath: archivePath, backupId });
+    await BackupStorageService.writeBackupMetadata(
+      {
+        version: 1,
+        backupId,
+        companyId: COMPANY_A_ID,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        fileName,
+        archiveSizeBytes: created.sizeBytes,
+        archiveSha256: created.sha256,
+        createdAt: NOW_ISO,
+        createdByUserId: SUPER_ADMIN_A_ID,
+        triggerType: 'MANUAL',
+        status: 'COMPLETED',
+        encryptionMode: 'PASSPHRASE',
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+        migrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+        totalRows: 2,
+        tableCounts: { Company: 1, User: 1 },
+        fileCount: 0,
+        totalFileBytes: 0,
+        bankSecretCount: 0,
+        pinned: false,
+      },
+      { config: { storageRoot: tempDir } }
+    );
+
+    mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+    const { app, fakeDb, auditLogs } = buildTestHarness({ storageRoot: tempDir });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      // 1. HEAD preflight succeeds with headers & checksum and emits ZERO audit events
+      const headRes = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+        method: 'HEAD',
+        headers: { Authorization: 'Bearer test-token' },
+      });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get('x-backup-sha256')).toBe(created.sha256);
+      expect(Number(headRes.headers.get('content-length'))).toBe(created.sizeBytes);
+      expect(headRes.headers.get('cache-control')).toBe('no-store');
+      expect(auditLogs).toHaveLength(0);
+
+      // 2. Successful GET download emits 1 BACKUP_DOWNLOAD_INITIATED + 1 BACKUP_DOWNLOADED
+      const getRes = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+        headers: { Authorization: 'Bearer test-token' },
+      });
+      expect(getRes.status).toBe(200);
+      const buf = Buffer.from(await getRes.arrayBuffer());
+      expect(buf.byteLength).toBe(created.sizeBytes);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_INITIATED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_ABORTED')).toHaveLength(0);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_FAILED')).toHaveLength(0);
+
+      // 3. Audit persistence failure must NOT corrupt/abort download or verify-upload and redacts secrets/paths
+      auditLogs.length = 0;
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new Error(
+          `DB write failed at ${archivePath} passphrase=SuperSecretPass! key=${'f'.repeat(64)}`
+        )
+      );
+      const resilientGet = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+        headers: { Authorization: 'Bearer test-token' },
+      });
+      expect(resilientGet.status).toBe(200);
+      const resilientBuf = Buffer.from(await resilientGet.arrayBuffer());
+      expect(sha256Hex(resilientBuf)).toBe(created.sha256);
+
+      const verifyRes = await request(app)
+        .post('/api/backups/verify-upload')
+        .set('Authorization', 'Bearer test-token')
+        .field('passphrase', PASSPHRASE)
+        .attach('backupFile', resilientBuf, 'audit-fail.coreerp-backup');
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.valid).toBe(true);
+
+      const combinedWarnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(combinedWarnings).toContain('BACKUP_AUDIT_WRITE_FAILED');
+      expect(combinedWarnings).toContain('BACKUP_UPLOAD_VERIFIED');
+      expect(combinedWarnings).not.toContain('SuperSecretPass!');
+      expect(combinedWarnings).not.toContain('f'.repeat(64));
+      expect(combinedWarnings).not.toContain(tempDir);
+      warnSpy.mockRestore();
+
+      // Restore audit log persistence mock for abort & stream error assertions
+      (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockImplementation(
+        async ({ data }: { data: Record<string, unknown> }) => {
+          auditLogs.push(data);
+          return { id: crypto.randomUUID(), ...data };
+        }
+      );
+
+      // 4. Client abort mid-stream records 1 BACKUP_DOWNLOAD_ABORTED, 0 BACKUP_DOWNLOADED
+      auditLogs.length = 0;
+      const origStreamFn = BackupService.getBackupStream.bind(BackupService);
+      vi.spyOn(BackupService, 'getBackupStream').mockImplementationOnce(async (params) => {
+        const opened = await origStreamFn(params);
+        const slowStream = new PassThrough();
+        slowStream.write(Buffer.from('CERPBAK\0partial'));
+        const mockStream = slowStream as unknown as fs.ReadStream;
+        // Never end automatically so client aborts mid-stream
+        setTimeout(() => slowStream.destroy(), 250);
+        return { ...opened, stream: mockStream, contentLength: 1024 * 1024 };
+      });
+      const abortCtrl = new AbortController();
+      try {
+        const abortRes = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+          headers: { Authorization: 'Bearer test-token' },
+          signal: abortCtrl.signal,
+        });
+        expect(abortRes.status).toBe(200);
+        const reader = abortRes.body!.getReader();
+        await reader.read();
+        abortCtrl.abort();
+        await reader.cancel().catch(() => undefined);
+      } catch {
+        // Expected AbortError
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_INITIATED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_ABORTED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED')).toHaveLength(0);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_FAILED')).toHaveLength(0);
+
+      // 5. Stream error mid-stream records 1 BACKUP_DOWNLOAD_FAILED, 0 BACKUP_DOWNLOADED, no duplicates
+      auditLogs.length = 0;
+      vi.spyOn(BackupService, 'getBackupStream').mockImplementationOnce(async (params) => {
+        const opened = await origStreamFn(params);
+        const failingStream = new PassThrough();
+        setTimeout(() => {
+          failingStream.destroy(
+            Object.assign(new Error(`EIO reading ${archivePath} password=Hidden!`), { code: 'EIO' })
+          );
+        }, 10);
+        return { ...opened, stream: failingStream as unknown as fs.ReadStream };
+      });
+      try {
+        const errResp = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+          headers: { Authorization: 'Bearer test-token' },
+        });
+        await errResp.arrayBuffer();
+      } catch {
+        // Expected truncated stream
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_INITIATED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_FAILED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED')).toHaveLength(0);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_ABORTED')).toHaveLength(0);
+      const failedEntry = auditLogs.find((l) => l.action === 'BACKUP_DOWNLOAD_FAILED');
+      expect(String(failedEntry?.details || '')).not.toContain('Hidden!');
+      expect(String(failedEntry?.details || '')).not.toContain(tempDir);
+
+      // 6. Direct sanitizer helper coverage
+      const redacted = sanitizeLogTextNoPaths(
+        `err at /app/storage/backups/c/f.coreerp-backup passphrase="abc" enc:v1:secret Bearer eyJhbGciOiJIUzI1NiJ9.eyJ0ZXN0IjoxfQ.abcdefghi`
+      );
+      expect(redacted).not.toContain('/app/storage');
+      expect(redacted).not.toContain('abc');
+      expect(redacted).not.toContain('enc:v1:secret');
+      expect(redacted).not.toContain('eyJ');
+
+      // safeLogBackupAudit returns false without throwing when DB rejects
+      const warnSpy2 = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const ok = await safeLogBackupAudit(
+        {
+          companyId: COMPANY_A_ID,
+          action: 'BACKUP_UPLOAD_VERIFIED',
+          entity: 'CompanyBackup',
+          entityId: backupId,
+        },
+        {
+          auditLog: { create: vi.fn().mockRejectedValue(new Error('audit down')) },
+        } as unknown as PrismaClient,
+        { operation: 'unit.test', companyId: COMPANY_A_ID, backupId }
+      );
+      expect(ok).toBe(false);
+      expect(warnSpy2).toHaveBeenCalledTimes(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

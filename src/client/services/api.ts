@@ -429,6 +429,115 @@ async function requestMultipart<T>(path: string, formData: FormData): Promise<T>
 }
 
 /**
+ * Maximum archive size allowed when falling back to in-memory `response.blob()`.
+ * Primary downloads use browser-native streaming navigation (`triggerNativeBrowserDownload`)
+ * so large archives never allocate browser JavaScript heap memory.
+ */
+export const MAX_BACKUP_BLOB_FALLBACK_BYTES = 64 * 1024 * 1024;
+
+export interface BackupDownloadInitiationResult {
+  dispatched: boolean;
+  strategy: 'native-stream' | 'blob-fallback';
+  fileName: string;
+  sha256: string | null;
+  sizeBytes: number | null;
+  fallbackUrl: string;
+}
+
+function parseDownloadDispositionFileName(disposition: string, backupId: string): string {
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\n]+)/i);
+  const basicMatch = disposition.match(/filename="([^";\n]+)"/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // Fall through to safe fallback
+    }
+  }
+  return basicMatch?.[1]?.trim() || `backup-${backupId.slice(0, 8)}.coreerp-backup`;
+}
+
+function isDownloadAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function mapBackupDownloadPreflightError(response: Response): ApiError {
+  const serverCode = response.headers.get('X-Error-Code') || '';
+  if (response.status === 401) {
+    return new ApiError(
+      'Your session has expired. Please sign in again to download backups.',
+      401,
+      serverCode || 'SESSION_EXPIRED'
+    );
+  }
+  if (response.status === 403) {
+    return new ApiError(
+      'Access denied. Live Super Admin authorization in this company is required.',
+      403,
+      serverCode || 'SUPER_ADMIN_REQUIRED'
+    );
+  }
+  if (response.status === 404) {
+    return new ApiError(
+      'Backup archive was not found for this company.',
+      404,
+      serverCode || 'BACKUP_NOT_FOUND'
+    );
+  }
+  if (response.status === 429) {
+    return new ApiError(
+      'Too many backup download attempts. Please wait a moment and try again.',
+      429,
+      serverCode || 'RATE_LIMIT_EXCEEDED'
+    );
+  }
+  if (response.status === 503) {
+    return new ApiError(
+      'Backup storage is temporarily unavailable. Please try again shortly.',
+      503,
+      serverCode || 'BACKUP_STORAGE_UNAVAILABLE'
+    );
+  }
+  return new ApiError(
+    response.statusText || 'Unable to initiate backup download.',
+    response.status,
+    serverCode || `HTTP_${response.status}`
+  );
+}
+
+/**
+ * Triggers a browser-native streaming download via a same-origin anchor click.
+ * Relies on the `HttpOnly` session cookie (never places credentials or passphrases in URLs)
+ * and avoids loading the archive into JavaScript memory on desktop and mobile browsers.
+ * Never calls `window.open()` so the user stays on the current page.
+ */
+export function triggerNativeBrowserDownload(downloadUrl: string, fileName: string): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return false;
+  }
+  // Strict same-origin relative path guard
+  if (!downloadUrl.startsWith('/api/backups/') || downloadUrl.includes('..') || downloadUrl.includes('\\')) {
+    return false;
+  }
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = downloadUrl;
+    anchor.download = fileName;
+    anchor.rel = 'noopener';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Triggers a standard browser file download suitable for desktop and mobile browsers.
  * Returns `true` once the download action has been dispatched to the browser.
  * Note: browsers do not report final local filesystem save completion to web apps.
@@ -1790,8 +1899,99 @@ export const api = {
       }
     ),
 
+  /**
+   * Hardened streaming download flow for desktop & mobile browsers:
+   * 1. Issues an authenticated `HEAD` preflight request to verify session, live SuperAdmin
+   *    authorization, company ownership, archive availability, filename, size, and SHA-256
+   *    without buffering any archive bytes or emitting duplicate download audit logs.
+   * 2. Dispatches a native browser-streaming same-origin anchor download (`HttpOnly` cookie,
+   *    zero JS heap / Blob allocation, zero credentials in URL).
+   * 3. Never silently buffers large files (> 64 MB) into `Blob` memory if native navigation
+   *    is unavailable; callers receive an explicit `dispatched: false` + safe fallback URL.
+   */
+  initiateBackupDownload: async (
+    backupId: string,
+    options?: { signal?: AbortSignal; preferBlobFallback?: boolean }
+  ): Promise<BackupDownloadInitiationResult> => {
+    const downloadUrl = `/api/backups/${encodeURIComponent(backupId)}/download`;
+    let headResponse: Response;
+    try {
+      headResponse = await fetch(downloadUrl, {
+        method: 'HEAD',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'CoreERP',
+        },
+        signal: options?.signal,
+      });
+    } catch (err: unknown) {
+      if (isDownloadAbortError(err)) {
+        throw new ApiError('Backup download was cancelled before starting.', 0, 'DOWNLOAD_CANCELLED');
+      }
+      throw new ApiError(
+        'Unable to connect to CoreERP backend server. Please check if the service is running.',
+        0,
+        'NETWORK_FAILURE',
+        err
+      );
+    }
+
+    if (!headResponse.ok) {
+      throw mapBackupDownloadPreflightError(headResponse);
+    }
+
+    const disposition = headResponse.headers.get('Content-Disposition') || '';
+    const fileName = parseDownloadDispositionFileName(disposition, backupId);
+    const sha256 = headResponse.headers.get('X-Backup-SHA256');
+    const rawLen = headResponse.headers.get('Content-Length');
+    const parsedLen = rawLen ? Number(rawLen) : NaN;
+    const sizeBytes = Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : null;
+
+    if (options?.signal?.aborted) {
+      throw new ApiError('Backup download was cancelled before starting.', 0, 'DOWNLOAD_CANCELLED');
+    }
+
+    if (!options?.preferBlobFallback) {
+      const dispatched = triggerNativeBrowserDownload(downloadUrl, fileName);
+      return {
+        dispatched,
+        strategy: 'native-stream',
+        fileName,
+        sha256,
+        sizeBytes,
+        fallbackUrl: downloadUrl,
+      };
+    }
+
+    // Explicit small-file fallback only (refuses to buffer large archives into browser memory)
+    if (sizeBytes !== null && sizeBytes > MAX_BACKUP_BLOB_FALLBACK_BYTES) {
+      throw new ApiError(
+        'This backup archive is too large for in-memory browser fallback. Use direct browser download instead.',
+        413,
+        'LARGE_DOWNLOAD_REQUIRES_NATIVE_STREAM'
+      );
+    }
+
+    const blobResult = await api.downloadBackup(backupId, { signal: options?.signal });
+    const dispatched = triggerBrowserFileDownload(blobResult.blob, blobResult.fileName);
+    return {
+      dispatched,
+      strategy: 'blob-fallback',
+      fileName: blobResult.fileName,
+      sha256: blobResult.sha256 ?? sha256,
+      sizeBytes: blobResult.sizeBytes,
+      fallbackUrl: downloadUrl,
+    };
+  },
+
+  /**
+   * Direct Blob fetch helper retained for compatibility and small explicit fallbacks.
+   * Refuses to buffer archives larger than `MAX_BACKUP_BLOB_FALLBACK_BYTES` (64 MB) to
+   * prevent mobile browser OOM crashes; use `api.initiateBackupDownload()` instead.
+   */
   downloadBackup: async (
-    backupId: string
+    backupId: string,
+    options?: { signal?: AbortSignal }
   ): Promise<{ blob: Blob; fileName: string; sha256: string | null; sizeBytes: number }> => {
     let response: Response;
     try {
@@ -1801,8 +2001,12 @@ export const api = {
         headers: {
           'X-Requested-With': 'CoreERP',
         },
+        signal: options?.signal,
       });
     } catch (err: unknown) {
+      if (isDownloadAbortError(err)) {
+        throw new ApiError('Backup download was cancelled.', 0, 'DOWNLOAD_CANCELLED');
+      }
       throw new ApiError(
         'Unable to connect to CoreERP backend server. Please check if the service is running.',
         0,
@@ -1823,12 +2027,23 @@ export const api = {
       throw new ApiError(message, response.status, code, errorData?.error?.details);
     }
 
+    const rawLen = response.headers.get('Content-Length');
+    const parsedLen = rawLen ? Number(rawLen) : NaN;
+    if (Number.isFinite(parsedLen) && parsedLen > MAX_BACKUP_BLOB_FALLBACK_BYTES) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore cancellation errors
+      }
+      throw new ApiError(
+        'Backup archive exceeds the safe in-memory download limit. Use native browser streaming download instead.',
+        413,
+        'LARGE_DOWNLOAD_REQUIRES_NATIVE_STREAM'
+      );
+    }
+
     const disposition = response.headers.get('Content-Disposition') || '';
-    const utf8Match = disposition.match(/filename\*=UTF-8''([^;\n]+)/i);
-    const basicMatch = disposition.match(/filename="([^";\n]+)"/i);
-    const rawName = utf8Match?.[1]
-      ? decodeURIComponent(utf8Match[1].trim())
-      : basicMatch?.[1]?.trim() || `backup-${backupId.slice(0, 8)}.coreerp-backup`;
+    const rawName = parseDownloadDispositionFileName(disposition, backupId);
     const sha256 = response.headers.get('X-Backup-SHA256');
     const blob = await response.blob();
     return {
