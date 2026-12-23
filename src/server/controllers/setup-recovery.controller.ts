@@ -91,6 +91,7 @@ export class SetupRecoveryController {
   ): Promise<void> {
     let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
       null;
+    let responseBody: BackupUploadVerificationResponseDto;
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       await RestoreReconcilerService.assertReadyForBackupOrRestore(undefined, storageConfig);
@@ -111,21 +112,31 @@ export class SetupRecoveryController {
         requireActiveSuperAdmin: true,
       });
 
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json({
+      responseBody = {
         valid: true,
         fileName: staged.originalFileName,
         archiveSizeBytes: staged.sizeBytes,
         archiveSha256: staged.sha256,
         preview: toRestorePreviewDto(summary),
-      });
+      };
     } catch (err) {
+      if (staged) {
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
+      }
       next(err);
+      return;
     } finally {
       if (staged) {
-        await staged.cleanup();
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
       }
     }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(responseBody);
   }
 
   /**
@@ -140,6 +151,7 @@ export class SetupRecoveryController {
   ): Promise<void> {
     let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
       null;
+    let responseBody: RestoreExecutionResponseDto;
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       await RestoreReconcilerService.assertReadyForBackupOrRestore(undefined, storageConfig);
@@ -175,14 +187,24 @@ export class SetupRecoveryController {
         prismaClient: db,
       });
 
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json(toRestoreExecutionDto(result));
+      responseBody = toRestoreExecutionDto(result);
     } catch (err) {
+      if (staged) {
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
+      }
       next(err);
+      return;
     } finally {
       if (staged) {
-        await staged.cleanup();
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
       }
     }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(responseBody);
   }
 }

@@ -526,6 +526,7 @@ export class BackupController {
   ): Promise<void> {
     let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
       null;
+    let responseBody: BackupUploadVerificationResponseDto;
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       const companyId = req.user!.companyId;
@@ -571,28 +572,38 @@ export class BackupController {
         db
       ).catch(() => undefined);
 
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json({
+      responseBody = {
         valid: true,
         fileName: staged.originalFileName,
         archiveSizeBytes: staged.sizeBytes,
         archiveSha256: staged.sha256,
         preview: toRestorePreviewDto(summary),
-      });
+      };
     } catch (err) {
+      if (staged) {
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
+      }
       next(err);
+      return;
     } finally {
       if (staged) {
-        await staged.cleanup();
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
       }
     }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(responseBody);
   }
 
   /**
    * POST /api/backups/restore-upload
    * Streams a locally stored `.coreerp-backup` into isolated staging and restores the
    * authenticated SuperAdmin's company via Phase 11C `RestoreService.restoreExistingCompany()`.
-   * Temp upload is always deleted in `finally`.
+   * Temp upload is always closed and deleted before the HTTP response is sent.
    */
   static async restoreUpload(
     req: Request,
@@ -601,6 +612,7 @@ export class BackupController {
   ): Promise<void> {
     let staged: Awaited<ReturnType<typeof BackupUploadStagingService.streamMultipartBackupUpload>> | null =
       null;
+    let responseBody: RestoreExecutionResponseDto;
     try {
       const { db, storageConfig, maxUploadBytes, testKdfOverride } = resolveDeps(req);
       const companyId = req.user!.companyId;
@@ -633,14 +645,24 @@ export class BackupController {
         kdfParamsOverride: testKdfOverride,
       });
 
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(200).json(toRestoreExecutionDto(result));
+      responseBody = toRestoreExecutionDto(result);
     } catch (err) {
+      if (staged) {
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
+      }
       next(err);
+      return;
     } finally {
       if (staged) {
-        await staged.cleanup();
+        const toClean = staged;
+        staged = null;
+        await toClean.cleanup();
       }
     }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(responseBody);
   }
 }

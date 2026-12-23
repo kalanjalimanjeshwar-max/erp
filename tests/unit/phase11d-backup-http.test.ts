@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import type { PrismaClient } from '@prisma/client';
+import type { Request } from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/server/app.js';
@@ -618,5 +620,208 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       }
     }
     expect(saw429).toBe(true);
+  });
+
+  it('cleans up temp staging immediately after fresh-install recovery verify-upload and restore failures', async () => {
+    const validPath = path.join(tempDir, 'fresh-cleanup.coreerp-backup');
+    await createEncryptedArchiveFile({ outputPath: validPath });
+    const validBuf = await fs.promises.readFile(validPath);
+
+    const { app: freshApp } = buildTestHarness({
+      storageRoot: tempDir,
+      companyCount: 0,
+      superAdminCount: 0,
+    });
+    const stagingDir = BackupUploadStagingService.getStagingDir({ storageRoot: tempDir });
+
+    const okRes = await request(freshApp)
+      .post('/api/setup/recovery/verify-upload')
+      .field('passphrase', PASSPHRASE)
+      .attach('backupFile', validBuf, 'fresh.coreerp-backup');
+    expect(okRes.status).toBe(200);
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    const wrongPassRes = await request(freshApp)
+      .post('/api/setup/recovery/verify-upload')
+      .field('passphrase', WRONG_PASSPHRASE)
+      .attach('backupFile', validBuf, 'fresh.coreerp-backup');
+    expect(wrongPassRes.status).toBeGreaterThanOrEqual(400);
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    const badMagicRes = await request(freshApp)
+      .post('/api/setup/recovery/verify-upload')
+      .field('passphrase', PASSPHRASE)
+      .attach('backupFile', Buffer.from('NOT-A-VALID-ARCHIVE'), 'bad.coreerp-backup');
+    expect(badMagicRes.status).toBe(400);
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    const noConfirmRes = await request(freshApp)
+      .post('/api/setup/recovery/restore')
+      .field('passphrase', PASSPHRASE)
+      .field('confirmFreshInstallRecovery', 'false')
+      .attach('backupFile', validBuf, 'fresh.coreerp-backup');
+    expect(noConfirmRes.status).toBe(400);
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+  });
+
+  it('cleans up temp staging on stream errors, client aborts, chunked size-limit overrun, and concurrent idempotent cleanup calls', async () => {
+    const boundary = '----CoreERPCleanupTestBoundary';
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const partHeader = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="backupFile"; filename="stream.coreerp-backup"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`,
+      'utf8'
+    );
+    const validMagicPrefix = Buffer.concat([
+      Buffer.from('CERPBAK\0', 'ascii'),
+      Buffer.alloc(256, 0x42),
+    ]);
+    const closingBoundary = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const stagingDir = BackupUploadStagingService.getStagingDir({ storageRoot: tempDir });
+
+    // 1. Mid-upload stream error
+    const errStream = new PassThrough();
+    Object.assign(errStream, { headers: { 'content-type': contentType } });
+    const errPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      errStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    errStream.write(partHeader);
+    errStream.write(validMagicPrefix);
+    await new Promise((r) => setTimeout(r, 20));
+    errStream.destroy(Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+    await expect(errPromise).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    // 2. Client abort event mid-upload
+    const abortStream = new PassThrough();
+    Object.assign(abortStream, { headers: { 'content-type': contentType } });
+    const abortPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      abortStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    abortStream.write(partHeader);
+    abortStream.write(validMagicPrefix);
+    await new Promise((r) => setTimeout(r, 20));
+    abortStream.emit('aborted');
+    abortStream.end();
+    await expect(abortPromise).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    // 3. Streaming size-limit overrun without Content-Length header
+    const bigStream = new PassThrough();
+    Object.assign(bigStream, { headers: { 'content-type': contentType } });
+    const bigPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      bigStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 128 }
+    );
+    bigStream.write(partHeader);
+    bigStream.write(validMagicPrefix);
+    bigStream.end(closingBoundary);
+    await expect(bigPromise).rejects.toMatchObject({ code: 'UPLOAD_TOO_LARGE', statusCode: 413 });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    // 4. Concurrent idempotent cleanup() waits until unlink finishes
+    const okStream = new PassThrough();
+    Object.assign(okStream, { headers: { 'content-type': contentType } });
+    const okPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      okStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    okStream.write(partHeader);
+    okStream.write(validMagicPrefix);
+    okStream.end(closingBoundary);
+    const staged = await okPromise;
+    expect(fs.existsSync(staged.tempFilePath)).toBe(true);
+
+    const unlinkCompletionOrder: string[] = [];
+    await Promise.all([
+      staged.cleanup().then(() => {
+        expect(fs.existsSync(staged.tempFilePath)).toBe(false);
+        unlinkCompletionOrder.push('c1');
+      }),
+      staged.cleanup().then(() => {
+        expect(fs.existsSync(staged.tempFilePath)).toBe(false);
+        unlinkCompletionOrder.push('c2');
+      }),
+      staged.cleanup().then(() => {
+        expect(fs.existsSync(staged.tempFilePath)).toBe(false);
+        unlinkCompletionOrder.push('c3');
+      }),
+    ]);
+    expect(unlinkCompletionOrder).toHaveLength(3);
+    await expect(staged.cleanup()).resolves.toBeUndefined();
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+  });
+
+  it('never deletes another active concurrent upload staging file when a sibling upload succeeds or fails', async () => {
+    const validPath = path.join(tempDir, 'concurrent-valid.coreerp-backup');
+    await createEncryptedArchiveFile({ outputPath: validPath });
+    const validBuf = await fs.promises.readFile(validPath);
+
+    mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+    const { app } = buildTestHarness({ storageRoot: tempDir });
+    const stagingDir = BackupUploadStagingService.getStagingDir({ storageRoot: tempDir });
+
+    const boundary = '----CoreERPConcurrentBoundary';
+    const partHeader = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="backupFile"; filename="active-a.coreerp-backup"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`,
+      'utf8'
+    );
+    const partialPayload = Buffer.concat([
+      Buffer.from('CERPBAK\0', 'ascii'),
+      Buffer.alloc(512, 0x33),
+    ]);
+
+    // Start upload A and hold it open while its temp file sits on disk
+    const streamA = new PassThrough();
+    Object.assign(streamA, {
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    });
+    const promiseA = BackupUploadStagingService.streamMultipartBackupUpload(
+      streamA as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    streamA.write(partHeader);
+    streamA.write(partialPayload);
+
+    // Wait until upload A's staging file is physically created on disk
+    let fileAName = '';
+    for (let i = 0; i < 40; i++) {
+      const entries = fs.existsSync(stagingDir) ? fs.readdirSync(stagingDir) : [];
+      if (entries.length === 1) {
+        fileAName = entries[0];
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(fileAName).toMatch(/^upload-.*\.coreerp-backup$/);
+
+    // While upload A is active, run upload B (failure: wrong passphrase)
+    const badResB = await request(app)
+      .post('/api/backups/verify-upload')
+      .set('Authorization', 'Bearer test-token')
+      .field('passphrase', WRONG_PASSPHRASE)
+      .attach('backupFile', validBuf, 'sibling-bad.coreerp-backup');
+    expect(badResB.status).toBeGreaterThanOrEqual(400);
+    expect(fs.readdirSync(stagingDir)).toEqual([fileAName]);
+
+    // While upload A is active, run upload C (success)
+    const okResC = await request(app)
+      .post('/api/backups/verify-upload')
+      .set('Authorization', 'Bearer test-token')
+      .field('passphrase', PASSPHRASE)
+      .attach('backupFile', validBuf, 'sibling-ok.coreerp-backup');
+    expect(okResC.status).toBe(200);
+    expect(fs.readdirSync(stagingDir)).toEqual([fileAName]);
+
+    // Now abort upload A and confirm staging directory is completely clean
+    streamA.emit('aborted');
+    streamA.end();
+    await expect(promiseA).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
   });
 });

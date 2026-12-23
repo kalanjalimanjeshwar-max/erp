@@ -387,25 +387,64 @@ export class BackupUploadStagingService {
     let sawFile = false;
     let originalFileName: string | null = null;
     let fileHandle: fs.promises.FileHandle | null = null;
+    let pendingOpen: Promise<fs.promises.FileHandle> | null = null;
+    let pendingWrite: Promise<void> | null = null;
     let fileSizeBytes = 0;
     const sha256Hasher = crypto.createHash('sha256');
     let magicProbe = Buffer.alloc(0);
     let magicValidated = false;
-    let cleanupDone = false;
+    let cleanupStarted = false;
+    let cleanupPromise: Promise<void> | null = null;
+    let requestAborted = false;
 
-    const cleanup = async (): Promise<void> => {
-      if (cleanupDone) return;
-      cleanupDone = true;
-      if (fileHandle) {
-        const fh = fileHandle;
-        fileHandle = null;
-        await fh.close().catch(() => undefined);
+    const onRequestAborted = () => {
+      requestAborted = true;
+    };
+    req.once('aborted', onRequestAborted);
+
+    const cleanup = (): Promise<void> => {
+      if (cleanupPromise) {
+        return cleanupPromise;
       }
-      await this.safeUnlinkStagedFile(tempFilePath, options?.storageConfig);
+      cleanupStarted = true;
+      cleanupPromise = (async () => {
+        if (pendingOpen) {
+          const openPromise = pendingOpen;
+          pendingOpen = null;
+          try {
+            const openedHandle = await openPromise;
+            if (!fileHandle) {
+              fileHandle = openedHandle;
+            }
+          } catch {
+            // Open failed; nothing to close
+          }
+        }
+        if (pendingWrite) {
+          const writePromise = pendingWrite;
+          pendingWrite = null;
+          await writePromise.catch(() => undefined);
+        }
+        if (fileHandle) {
+          const fh = fileHandle;
+          fileHandle = null;
+          await fh.close().catch(() => undefined);
+        }
+        await this.safeUnlinkStagedFile(tempFilePath, options?.storageConfig);
+      })();
+      return cleanupPromise;
     };
 
     const writeFileBytes = async (chunk: Buffer): Promise<void> => {
       if (chunk.length === 0) return;
+
+      if (cleanupStarted || requestAborted) {
+        throw new BackupUploadError(
+          'UPLOAD_ABORTED',
+          'Backup upload connection was interrupted before completion.',
+          400
+        );
+      }
 
       if (fileSizeBytes + chunk.length > maxFileBytes) {
         throw new BackupUploadError(
@@ -432,21 +471,48 @@ export class BackupUploadStagingService {
       }
 
       if (!fileHandle) {
-        fileHandle = await fs.promises.open(tempFilePath, 'wx', 0o600);
-      }
-
-      let offset = 0;
-      while (offset < chunk.length) {
-        const { bytesWritten } = await fileHandle.write(chunk, offset, chunk.length - offset);
-        if (bytesWritten <= 0) {
+        const openTask = fs.promises.open(tempFilePath, 'wx', 0o600);
+        pendingOpen = openTask;
+        try {
+          fileHandle = await openTask;
+        } finally {
+          if (pendingOpen === openTask) {
+            pendingOpen = null;
+          }
+        }
+        if (cleanupStarted || requestAborted) {
           throw new BackupUploadError(
-            'UPLOAD_IO_ERROR',
-            'Failed writing uploaded backup bytes to temporary staging storage.',
-            500
+            'UPLOAD_ABORTED',
+            'Backup upload connection was interrupted before completion.',
+            400
           );
         }
-        offset += bytesWritten;
       }
+
+      const activeHandle = fileHandle;
+      const writeTask = (async () => {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const { bytesWritten } = await activeHandle.write(chunk, offset, chunk.length - offset);
+          if (bytesWritten <= 0) {
+            throw new BackupUploadError(
+              'UPLOAD_IO_ERROR',
+              'Failed writing uploaded backup bytes to temporary staging storage.',
+              500
+            );
+          }
+          offset += bytesWritten;
+        }
+      })();
+      pendingWrite = writeTask;
+      try {
+        await writeTask;
+      } finally {
+        if (pendingWrite === writeTask) {
+          pendingWrite = null;
+        }
+      }
+
       sha256Hasher.update(chunk);
       fileSizeBytes += chunk.length;
     };
@@ -464,9 +530,10 @@ export class BackupUploadStagingService {
           );
         }
         if (fileHandle) {
-          await fileHandle.sync();
-          await fileHandle.close();
+          const fh = fileHandle;
+          await fh.sync();
           fileHandle = null;
+          await fh.close();
         }
       } else {
         fields[currentFieldName] = Buffer.concat(currentFieldChunks).toString('utf8');
@@ -617,6 +684,13 @@ export class BackupUploadStagingService {
 
     try {
       for await (const rawChunk of req) {
+        if (requestAborted) {
+          throw new BackupUploadError(
+            'UPLOAD_ABORTED',
+            'Backup upload connection was interrupted before completion.',
+            400
+          );
+        }
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
         await processBuffer();
@@ -625,7 +699,7 @@ export class BackupUploadStagingService {
         }
       }
 
-      if ((state as ParserState) !== 'DONE') {
+      if (requestAborted || (state as ParserState) !== 'DONE') {
         throw new BackupUploadError(
           'UPLOAD_ABORTED',
           'Upload stream ended before the backup archive transfer completed.',
@@ -681,6 +755,8 @@ export class BackupUploadStagingService {
         'Failed to process streaming backup upload.',
         500
       );
+    } finally {
+      req.removeListener('aborted', onRequestAborted);
     }
   }
 }
