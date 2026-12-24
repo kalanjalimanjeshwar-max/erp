@@ -1,39 +1,41 @@
-version: '3.8'
-
 services:
   # ============================================================================
-  # Sole Operational Database: PostgreSQL 16
+  # Sole Operational Database: PostgreSQL 16 (Internal Network Only)
   # ============================================================================
   postgres:
     image: postgres:16-alpine
     container_name: coreerp-postgres
     restart: unless-stopped
     environment:
-      # Operator input requirements (not regex-validated by Docker Compose; interpolated directly into DATABASE_URL and healthcheck):
-      # - POSTGRES_USER: URI-safe and shell-safe characters only: ASCII letters, digits, and underscore (pattern: ^[A-Za-z0-9_]+$).
-      # - POSTGRES_PASSWORD: Exactly 64 hexadecimal characters (256-bit random value), URL-safe for direct DATABASE_URL interpolation (generate via: openssl rand -hex 32).
-      # - POSTGRES_DB: URI-safe database-name characters only: ASCII letters, digits, and underscore (pattern: ^[A-Za-z0-9_]+$).
-      POSTGRES_USER: "${POSTGRES_USER:?POSTGRES_USER must be set in your external env file (operator input requirement: URI-safe and shell-safe ASCII letters, digits, and underscore only)}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set to exactly 64 hexadecimal characters (256-bit random value), URL-safe for direct DATABASE_URL interpolation (generate via: openssl rand -hex 32)}"
-      POSTGRES_DB: "${POSTGRES_DB:?POSTGRES_DB must be set in your external env file (operator input requirement: URI-safe database-name ASCII letters, digits, and underscore only)}"
+      # Operator input requirements (not regex-validated by Docker Compose):
+      # - POSTGRES_USER / POSTGRES_DB: ^[A-Za-z0-9_]+$
+      # - POSTGRES_PASSWORD: 64 hex chars (generate via: openssl rand -hex 32)
+      POSTGRES_USER: "${POSTGRES_USER:?POSTGRES_USER must be set in your external env file}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (64 hex chars via openssl rand -hex 32)}"
+      POSTGRES_DB: "${POSTGRES_DB:?POSTGRES_DB must be set in your external env file}"
       TZ: UTC
       PGTZ: UTC
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER must be set in your external env file (operator input requirement: URI-safe and shell-safe ASCII letters, digits, and underscore only)} -d ${POSTGRES_DB:?POSTGRES_DB must be set in your external env file (operator input requirement: URI-safe database-name ASCII letters, digits, and underscore only)}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1536m}
+    cpus: ${POSTGRES_CPUS:-1.5}
     networks:
       - coreerp-db-internal
 
   # ============================================================================
   # One-Shot Database Migration Runner (Prisma Migrate Deploy)
-  # Applies pending migrations in order and exits with code 0.
-  # Migrations do NOT run inside application replicas or on ordinary `docker compose up -d`.
-  # Run explicitly via the migration profile after building the shared app image:
+  # Run explicitly BEFORE starting/updating the app service:
   #   docker compose --env-file .env.production build app
   #   docker compose --env-file .env.production --profile migration run --rm migration
   # ============================================================================
@@ -44,19 +46,20 @@ services:
     restart: "no"
     command: ["npx", "prisma", "migrate", "deploy"]
     environment:
-      # Operator input requirements for direct DATABASE_URL interpolation (not regex-validated by Docker Compose):
-      # POSTGRES_USER and POSTGRES_DB must match ^[A-Za-z0-9_]+$; POSTGRES_PASSWORD must be 64 hex chars (generate via: openssl rand -hex 32).
-      DATABASE_URL: "postgresql://${POSTGRES_USER:?POSTGRES_USER must be set in your external env file (operator input requirement: URI-safe and shell-safe ASCII letters, digits, and underscore only)}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set to exactly 64 hexadecimal characters (256-bit random value), URL-safe for direct DATABASE_URL interpolation (generate via: openssl rand -hex 32)}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in your external env file (operator input requirement: URI-safe database-name ASCII letters, digits, and underscore only)}?schema=public"
+      DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public"
     depends_on:
       postgres:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - coreerp-db-internal
 
   # ============================================================================
-  # CoreERP Application Server (Express API + React Frontend)
-  # Multi-stage container running as non-root user 'erpuser'.
-  # Starts against healthy PostgreSQL only; migrations are run explicitly via the migration profile.
+  # CoreERP Application Server (Express API + React SPA, Non-root Node.js 22 PID 1)
   # ============================================================================
   app:
     image: coreerp:local
@@ -65,26 +68,48 @@ services:
       dockerfile: Dockerfile
     container_name: coreerp-app
     restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:${APP_BIND_PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
-      # Operator input requirements for direct DATABASE_URL interpolation (not regex-validated by Docker Compose):
-      # POSTGRES_USER and POSTGRES_DB must match ^[A-Za-z0-9_]+$; POSTGRES_PASSWORD must be 64 hex chars (generate via: openssl rand -hex 32).
-      DATABASE_URL: "postgresql://${POSTGRES_USER:?POSTGRES_USER must be set in your external env file (operator input requirement: URI-safe and shell-safe ASCII letters, digits, and underscore only)}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set to exactly 64 hexadecimal characters (256-bit random value), URL-safe for direct DATABASE_URL interpolation (generate via: openssl rand -hex 32)}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in your external env file (operator input requirement: URI-safe database-name ASCII letters, digits, and underscore only)}?schema=public"
-      # Production secret safety: SESSION_SECRET must be explicitly provided in environment.
-      # Insecure/default fallback has been removed. Generate via: openssl rand -hex 32
+      TZ: UTC
+      APP_ROOT: /app
+      STORAGE_ROOT: /app/storage
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      DATABASE_URL: "postgresql://${POSTGRES_USER:?POSTGRES_USER must be set in your external env file (operator input requirement: URI-safe and shell-safe ASCII letters, digits, and underscore only)}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set to exactly 64 hexadecimal characters (256-bit random value), URL-safe for direct DATABASE_URL interpolation (generate via: openssl rand -hex 32)}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in your external env file (operator input requirement: URI-safe database-name ASCII letters, digits, and underscore only)}?schema=public${DATABASE_URL_EXTRA_PARAMS:-}"
       SESSION_SECRET: "${SESSION_SECRET:?SESSION_SECRET must be explicitly set with a high-entropy string in production (generate via: openssl rand -hex 32)}"
-      # Dedicated 256-bit AES-GCM encryption key for corporate bank credentials (Phase 2.3)
       BANK_ENCRYPTION_KEY: "${BANK_ENCRYPTION_KEY:?BANK_ENCRYPTION_KEY must be set to a 64-character hexadecimal 256-bit key (generate via: openssl rand -hex 32)}"
       BANK_ACTIVE_KEY_ID: "${BANK_ACTIVE_KEY_ID:?BANK_ACTIVE_KEY_ID must be set (1-32 alphanumeric, dash, or underscore characters, e.g. k1)}"
       BANK_HISTORICAL_KEYS: "${BANK_HISTORICAL_KEYS:?BANK_HISTORICAL_KEYS must be set to a valid JSON object (use an empty JSON object when no historical keys are active)}"
+      APP_URL: "${APP_URL:-}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
+      CSP_MODE: "${CSP_MODE:-report-only}"
+      BACKUP_STORAGE_DIR: "${BACKUP_STORAGE_DIR:-}"
+      BACKUP_MAX_ARCHIVE_MB: "${BACKUP_MAX_ARCHIVE_MB:-512}"
+      BACKUP_MAX_UPLOAD_MB: "${BACKUP_MAX_UPLOAD_MB:-512}"
+      BACKUP_UPLOAD_LEASE_TTL_MS: "${BACKUP_UPLOAD_LEASE_TTL_MS:-120000}"
+      BACKUP_STALE_UPLOAD_MAX_AGE_MS: "${BACKUP_STALE_UPLOAD_MAX_AGE_MS:-3600000}"
+      DISABLE_AUTO_CHECKOUT_SCHEDULER: "${DISABLE_AUTO_CHECKOUT_SCHEDULER:-false}"
+      DISABLE_PAYROLL_MONTH_END_SCHEDULER: "${DISABLE_PAYROLL_MONTH_END_SCHEDULER:-false}"
+      PAYROLL_MONTH_END_POLL_INTERVAL_MS: "${PAYROLL_MONTH_END_POLL_INTERVAL_MS:-60000}"
     volumes:
       - coreerp_storage:/app/storage
     depends_on:
       postgres:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    mem_limit: ${APP_MEM_LIMIT:-1536m}
+    cpus: ${APP_CPUS:-1.5}
     networks:
       - coreerp-db-internal
       - coreerp-edge
@@ -97,9 +122,7 @@ networks:
     driver: bridge
 
 volumes:
-  # Persistent database volume ensures data survives restarts
   postgres_data:
     driver: local
-  # Persistent application upload storage (branding assets and expense receipts)
   coreerp_storage:
     driver: local

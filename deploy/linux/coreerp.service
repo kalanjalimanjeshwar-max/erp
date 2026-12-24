@@ -1,0 +1,53 @@
+# CoreERP systemd Unit (Bare-Metal Linux VPS / Dedicated Server)
+# Install to: /etc/systemd/system/coreerp.service
+# Secrets belong strictly in /etc/coreerp/coreerp.env (chmod 600, owned by root:coreerp or coreerp:coreerp).
+
+[Unit]
+Description=CoreERP Production Server (Node.js 22)
+After=network-online.target postgresql.service
+# Uses Wants (not Requires) so both local PostgreSQL ordering and remote/managed DB hosts work.
+# CoreERP retries DB connectivity automatically before opening business traffic or schedulers.
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=coreerp
+Group=coreerp
+WorkingDirectory=/opt/coreerp
+EnvironmentFile=/etc/coreerp/coreerp.env
+
+# Non-secret defaults (override via EnvironmentFile if needed)
+Environment=NODE_ENV=production
+Environment=TZ=UTC
+Environment=APP_ROOT=/opt/coreerp
+Environment=STORAGE_ROOT=/var/lib/coreerp/storage
+Environment=LOG_FORMAT=json
+
+# Run compiled server directly without tsx or npm wrapper for clean SIGTERM handling
+ExecStart=/usr/bin/node /opt/coreerp/dist-server/server.js
+
+# Graceful shutdown & crash recovery
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=5s
+
+# Process & filesystem hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/coreerp/storage
+UMask=0027
+
+# Basic resource safety (adjust to server size)
+MemoryMax=1536M
+LimitNOFILE=65536
+
+# Structured logs captured by journald (configure SystemMaxUse in /etc/systemd/journald.conf)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=coreerp
+
+[Install]
+WantedBy=multi-user.target

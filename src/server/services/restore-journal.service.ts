@@ -5,7 +5,12 @@ import {
   BackupStorageRootConfig,
   BackupStorageService,
 } from './backup-storage.service.js';
+import {
+  areNormalizedPathsEqual,
+  normalizeWindowsDriveLetter,
+} from '../config/runtime-paths.js';
 import { sanitizeSensitiveText } from './audit.service.js';
+import { renameWithNtfsRetry, unlinkWithNtfsRetry } from '../utils/fs-retry.js';
 
 /**
  * CoreERP Persistent Crash-Recovery Restore Journal (Phase 11C Security Remediation — CRITICAL-1)
@@ -215,16 +220,19 @@ export function buildExpectedRestoreAreaPaths(
   };
 }
 
-function assertExactNormalizedJournalPath(
+export function assertExactNormalizedJournalPath(
   rawPath: unknown,
   expectedPath: string,
-  label: string
+  label: string,
+  platform: NodeJS.Platform = process.platform
 ): string {
   if (
     typeof rawPath !== 'string' ||
     rawPath.length === 0 ||
     rawPath.includes('\0') ||
-    !path.isAbsolute(rawPath)
+    !(platform === 'win32'
+      ? /^[a-zA-Z]:[\\/]/.test(rawPath) || /^\\\\[^\\]+\\[^\\]+/.test(rawPath)
+      : path.isAbsolute(rawPath))
   ) {
     throw new RestoreJournalError(
       'INVALID_JOURNAL',
@@ -239,6 +247,22 @@ function assertExactNormalizedJournalPath(
       `Restore journal ${label} contains forbidden traversal or dot segments.`,
       500
     );
+  }
+  if (platform === 'win32') {
+    const normalizedWin = path.win32.normalize(rawPath);
+    const resolvedWin = path.win32.resolve(rawPath);
+    if (
+      !areNormalizedPathsEqual(normalizedWin, rawPath, 'win32') ||
+      !areNormalizedPathsEqual(resolvedWin, rawPath, 'win32') ||
+      !areNormalizedPathsEqual(rawPath, expectedPath, 'win32')
+    ) {
+      throw new RestoreJournalError(
+        'INVALID_JOURNAL',
+        `Restore journal ${label} does not match expected canonical restore run directory.`,
+        500
+      );
+    }
+    return normalizeWindowsDriveLetter(expectedPath, 'win32');
   }
   const normalized = path.normalize(rawPath);
   const resolved = path.resolve(rawPath);
@@ -542,14 +566,14 @@ export class RestoreJournalService {
       await fh.close();
       fh = null;
 
-      await fs.promises.rename(tmpPath, finalPath);
+      await renameWithNtfsRetry(tmpPath, finalPath, { windowsOnly: true });
       await fsyncDirectory(journalDir);
       return finalPath;
     } catch (err) {
       if (fh) {
         await fh.close().catch(() => undefined);
       }
-      await fs.promises.unlink(tmpPath).catch(() => undefined);
+      await unlinkWithNtfsRetry(tmpPath, { windowsOnly: true }).catch(() => undefined);
       if (err instanceof RestoreJournalError) {
         throw err;
       }
@@ -747,7 +771,7 @@ export class RestoreJournalService {
     if (!st) {
       return;
     }
-    await fs.promises.unlink(journalPath);
+    await unlinkWithNtfsRetry(journalPath, { windowsOnly: true });
     await fsyncDirectory(journalDir);
   }
 
@@ -777,7 +801,7 @@ export class RestoreJournalService {
       try {
         const st = await fs.promises.lstat(fullPath);
         if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs >= maxAgeMs) {
-          await fs.promises.unlink(fullPath);
+          await unlinkWithNtfsRetry(fullPath, { windowsOnly: true });
           cleaned += 1;
         }
       } catch {

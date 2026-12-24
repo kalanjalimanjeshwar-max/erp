@@ -1,0 +1,58 @@
+<!--
+  CoreERP Windows Service Configuration (WinSW v2.12+ / v3.x)
+  Place beside winsw.exe renamed to CoreERP.exe and CoreERP.xml inside D:\CoreERP\service\
+  NEVER embed real secrets or passwords directly in this file.
+  Load production secrets via protected environment file or restricted machine/service env vars.
+-->
+<service>
+  <id>CoreERP</id>
+  <name>CoreERP Production Server</name>
+  <description>CoreERP Node.js 22 ERP Platform (Express API + React SPA)</description>
+
+  <!-- Pin exact Node.js 22 executable and compiled dist-server bundle (no tsx required) -->
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>dist-server\server.js</arguments>
+
+  <!-- Explicit uppercase drive-letter Working Directory (never rely on C:\Windows\System32) -->
+  <workingdirectory>D:\CoreERP</workingdirectory>
+
+  <!-- Non-secret runtime defaults (override secrets via restricted environment/service config) -->
+  <env name="NODE_ENV" value="production" />
+  <env name="PORT" value="3000" />
+  <env name="TZ" value="UTC" />
+  <env name="APP_ROOT" value="D:\CoreERP" />
+  <env name="STORAGE_ROOT" value="D:\CoreERP-Data\storage" />
+  <env name="LOG_FORMAT" value="json" />
+  <env name="COOKIE_SECURE" value="true" />
+  <env name="TRUST_PROXY_HOPS" value="1" />
+  <env name="CSP_MODE" value="report-only" />
+
+  <!-- Graceful stop timeout (matches server.ts 10s HTTP drain + scheduler shutdown) -->
+  <stoptimeout>20sec</stoptimeout>
+  <stopparentprocessfirst>true</stopparentprocessfirst>
+
+  <!-- Automatic crash recovery -->
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 hour</resetfailure>
+
+  <!-- Built-in log rotation (20 MiB x 10 archives) -->
+  <logpath>D:\CoreERP-Data\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>20480</sizeThreshold>
+    <keepFiles>10</keepFiles>
+  </log>
+
+  <!-- Dedicated least-privilege Windows service account (do NOT use LocalSystem or Administrator) -->
+  <!-- Create account first, grant Log on as a service, and apply strict NTFS ACLs (see README-WINDOWS.md) -->
+  <serviceaccount>
+    <domain>.</domain>
+    <user>svc_coreerp</user>
+    <allowservicelogon>true</allowservicelogon>
+  </serviceaccount>
+
+  <!-- Start after PostgreSQL 16 Windows service -->
+  <depend>postgresql-x64-16</depend>
+  <startmode>Automatic</startmode>
+</service>

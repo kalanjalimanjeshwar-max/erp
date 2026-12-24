@@ -5,6 +5,11 @@ import {
   BACKUP_ARCHIVE_EXTENSION,
   BackupEncryptionMode,
 } from '../security/backup-crypto.service.js';
+import {
+  isPathStrictlyContained,
+  resolveStorageRoot,
+} from '../config/runtime-paths.js';
+import { renameWithNtfsRetry, unlinkWithNtfsRetry } from '../utils/fs-retry.js';
 
 /**
  * CoreERP Backup Storage & Company File Bundler Service (Phase 11B)
@@ -126,9 +131,9 @@ export class BackupStorageService {
   } {
     const envBackupDir = process.env.BACKUP_STORAGE_DIR?.trim();
     const hasExplicitStorageRoot = Boolean(config?.storageRoot);
-    const storageRoot = path.resolve(config?.storageRoot || path.resolve(process.cwd(), 'storage'));
+    const storageRoot = resolveStorageRoot(config?.storageRoot);
     // Precedence: explicit `config.backupsRoot` > explicit `config.storageRoot/backups`
-    // > `BACKUP_STORAGE_DIR` env override > default `<cwd>/storage/backups`.
+    // > `BACKUP_STORAGE_DIR` env override > default `<STORAGE_ROOT>/backups`.
     const backupsRoot = path.resolve(
       config?.backupsRoot ||
         (hasExplicitStorageRoot
@@ -150,11 +155,7 @@ export class BackupStorageService {
   static ensureContainedPath(baseDir: string, targetPath: string): string {
     const resolvedBase = path.resolve(baseDir);
     const resolvedTarget = path.resolve(targetPath);
-    const isWin = process.platform === 'win32';
-    const baseCmp = isWin ? resolvedBase.toLowerCase() : resolvedBase;
-    const targetCmp = isWin ? resolvedTarget.toLowerCase() : resolvedTarget;
-    const basePrefix = baseCmp.endsWith(path.sep) ? baseCmp : `${baseCmp}${path.sep}`;
-    if (!targetCmp.startsWith(basePrefix)) {
+    if (!isPathStrictlyContained(resolvedBase, resolvedTarget)) {
       throw new BackupStorageError(
         'PATH_TRAVERSAL',
         'Resolved storage path escapes permitted containment directory.',
@@ -297,7 +298,7 @@ export class BackupStorageService {
         500
       );
     }
-    await fs.promises.unlink(tempPath).catch(() => undefined);
+    await unlinkWithNtfsRetry(tempPath, { windowsOnly: true }).catch(() => undefined);
   }
 
   /**
@@ -350,11 +351,11 @@ export class BackupStorageService {
       await fh.sync();
       await fh.close();
       fh = null;
-      await fs.promises.rename(tmpMeta, metaPath);
+      await renameWithNtfsRetry(tmpMeta, metaPath, { windowsOnly: true });
       return metaPath;
     } catch (err) {
       if (fh) await fh.close().catch(() => undefined);
-      await fs.promises.unlink(tmpMeta).catch(() => undefined);
+      await unlinkWithNtfsRetry(tmpMeta, { windowsOnly: true }).catch(() => undefined);
       throw new BackupStorageError(
         'IO_ERROR',
         `Failed to update backup metadata: ${err instanceof Error ? err.message : 'unknown error'}`,
@@ -555,7 +556,7 @@ export class BackupStorageService {
       try {
         const st = await fs.promises.lstat(archivePath);
         if (st.isFile() && !st.isSymbolicLink()) {
-          await fs.promises.unlink(archivePath);
+          await unlinkWithNtfsRetry(archivePath, { windowsOnly: true });
           deletedArchive = true;
         }
       } catch (err) {
@@ -573,7 +574,7 @@ export class BackupStorageService {
     try {
       const st = await fs.promises.lstat(metaPath);
       if (st.isFile() && !st.isSymbolicLink()) {
-        await fs.promises.unlink(metaPath);
+        await unlinkWithNtfsRetry(metaPath, { windowsOnly: true });
         deletedMeta = true;
       }
     } catch (err) {
@@ -615,7 +616,7 @@ export class BackupStorageService {
       try {
         const st = await fs.promises.lstat(fullPath);
         if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs >= maxAgeMs) {
-          await fs.promises.unlink(fullPath);
+          await unlinkWithNtfsRetry(fullPath, { windowsOnly: true });
           cleaned += 1;
         }
       } catch {

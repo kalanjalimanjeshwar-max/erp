@@ -203,6 +203,26 @@ function parseOptionalHopsOverride(rawHops?: number | string): number | null {
 }
 
 /**
+ * Resolves the Express `trust proxy` setting from `TRUST_PROXY_HOPS` (or an explicit override).
+ * - Unset/empty: defaults to `1` (single reverse proxy; preserves existing deployment behavior).
+ * - `0`: returns `false` (direct exposure; Express ignores all `X-Forwarded-*` headers).
+ * - `1..5`: returns that exact hop count so `req.ip`, `req.protocol`, rate limiters, cookies,
+ *   CSRF origin checks, and HSTS share identical proxy-hop assumptions.
+ * - Invalid value: fails closed to `false` (never trust arbitrary forwarded headers).
+ */
+export function resolveExpressTrustProxy(rawHops?: number | string): number | false {
+  const candidate = rawHops !== undefined ? rawHops : process.env.TRUST_PROXY_HOPS;
+  if (candidate === undefined || candidate === null || candidate === '') {
+    return 1;
+  }
+  const parsed = parseOptionalHopsOverride(candidate);
+  if (parsed === null || parsed === 0) {
+    return false;
+  }
+  return parsed;
+}
+
+/**
  * Resolves the effective trusted proxy hop count for forwarded header evaluation.
  * - If Express `trust proxy` is explicitly disabled (`false` or `0`), always returns `0`.
  * - Otherwise honors a validated `TRUST_PROXY_HOPS` integer override (`0..5`) when provided.
@@ -241,12 +261,18 @@ export interface HttpsDetectionOptions {
   cookieSecure?: string;
   /** Optional explicit trusted proxy hop count (`0..5`), defaulting to `process.env.TRUST_PROXY_HOPS`. */
   trustProxyHops?: number | string;
+  /**
+   * When true, ignores `COOKIE_SECURE` env/option override and relies solely on direct TLS
+   * sockets or trusted `X-Forwarded-Proto` headers (used for HSTS so plain HTTP never pins HSTS).
+   */
+  ignoreCookieSecureOverride?: boolean;
 }
 
 /**
  * Deployment-safe HTTPS detection:
  * 1. Direct TLS socket (`req.socket.encrypted === true`) -> always `true`.
- * 2. Explicit operator override (`COOKIE_SECURE=true|false`) -> deterministic regardless of proxy headers.
+ * 2. Explicit operator override (`COOKIE_SECURE=true|false`) -> deterministic regardless of proxy headers
+ *    (unless `ignoreCookieSecureOverride: true` is set, e.g., for HSTS emission).
  * 3. If Express `trust proxy` is disabled -> ignores `X-Forwarded-Proto` (`false`).
  * 4. If `trust proxy` is enabled with `H` hops -> validates all comma-separated `X-Forwarded-Proto`
  *    tokens strictly (`http` | `https` only) and inspects the trusted hop boundary `tokens[tokens.length - H]`
@@ -261,12 +287,14 @@ export function isHttpsRequest(
     return true;
   }
 
-  const rawCookieSecure =
-    options?.cookieSecure !== undefined ? options.cookieSecure : process.env.COOKIE_SECURE;
-  if (typeof rawCookieSecure === 'string') {
-    const normalized = rawCookieSecure.trim().toLowerCase();
-    if (normalized === 'true') return true;
-    if (normalized === 'false') return false;
+  if (!options?.ignoreCookieSecureOverride) {
+    const rawCookieSecure =
+      options?.cookieSecure !== undefined ? options.cookieSecure : process.env.COOKIE_SECURE;
+    if (typeof rawCookieSecure === 'string') {
+      const normalized = rawCookieSecure.trim().toLowerCase();
+      if (normalized === 'true') return true;
+      if (normalized === 'false') return false;
+    }
   }
 
   const hops = getTrustedProxyHops(req, { trustProxyHops: options?.trustProxyHops });

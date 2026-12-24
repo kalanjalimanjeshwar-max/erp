@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isPathStrictlyContained } from '../config/runtime-paths.js';
 import PDFDocument from 'pdfkit';
 import {
   assertKannadaFontAvailable,
@@ -417,9 +418,12 @@ export function resolveSafeLocalImagePath(url?: string | null): string | null {
   const cleaned = trimmed.replace(/^\/+/, '');
   if (!cleaned || cleaned.includes('..')) return null;
 
-  const publicRoot = path.resolve(process.cwd(), 'public');
+  const appBase = process.env.APP_ROOT?.trim()
+    ? path.resolve(process.env.APP_ROOT.trim())
+    : process.cwd();
+  const publicRoot = path.resolve(appBase, 'public');
   const candidate = path.resolve(publicRoot, cleaned);
-  if (!candidate.startsWith(publicRoot + path.sep)) {
+  if (!isPathStrictlyContained(publicRoot, candidate)) {
     return null;
   }
 
@@ -429,7 +433,7 @@ export function resolveSafeLocalImagePath(url?: string | null): string | null {
     }
     const realPublicRoot = fs.realpathSync(publicRoot);
     const realCandidate = fs.realpathSync(candidate);
-    if (!realCandidate.startsWith(realPublicRoot + path.sep)) {
+    if (!isPathStrictlyContained(realPublicRoot, realCandidate)) {
       return null;
     }
     return realCandidate;

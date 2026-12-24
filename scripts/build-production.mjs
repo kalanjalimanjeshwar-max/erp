@@ -3,6 +3,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const projectRoot = path.resolve(__dirname, '..');
 
 const require = createRequire(import.meta.url);
 const vitePackageJsonPath = require.resolve('vite/package.json');
@@ -20,7 +25,9 @@ if (!viteBinRelative) {
 const viteBinPath = path.resolve(path.dirname(vitePackageJsonPath), viteBinRelative);
 const extraArgs = process.argv.slice(2);
 
-const result = spawnSync(process.execPath, [viteBinPath, 'build', ...extraArgs], {
+// 1. Build frontend static SPA bundle -> dist/
+const viteResult = spawnSync(process.execPath, [viteBinPath, 'build', ...extraArgs], {
+  cwd: projectRoot,
   stdio: 'inherit',
   env: {
     ...process.env,
@@ -28,13 +35,38 @@ const result = spawnSync(process.execPath, [viteBinPath, 'build', ...extraArgs],
   },
 });
 
-if (result.error) {
-  console.error('[build-production] Failed to invoke Vite build:', result.error);
+if (viteResult.error) {
+  console.error('[build-production] Failed to invoke Vite build:', viteResult.error);
   process.exit(1);
 }
 
-if (result.signal) {
-  process.kill(process.pid, result.signal);
+if (viteResult.signal) {
+  process.kill(process.pid, viteResult.signal);
 }
 
-process.exit(result.status ?? 0);
+if ((viteResult.status ?? 0) !== 0) {
+  process.exit(viteResult.status ?? 1);
+}
+
+// 2. Build production Node.js server bundle -> dist-server/server.js (no tsx required at runtime)
+const distServerDir = path.resolve(projectRoot, 'dist-server');
+fs.rmSync(distServerDir, { recursive: true, force: true });
+fs.mkdirSync(distServerDir, { recursive: true });
+
+const esbuild = await import('esbuild');
+await esbuild.build({
+  entryPoints: [path.resolve(projectRoot, 'server.ts')],
+  outfile: path.resolve(distServerDir, 'server.js'),
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  format: 'esm',
+  packages: 'external',
+  sourcemap: true,
+  logLevel: 'info',
+  banner: {
+    js: '// CoreERP compiled production server bundle (Node.js 22 ESM). Run via: node dist-server/server.js',
+  },
+});
+
+console.log('[build-production] Built frontend (dist/) and server (dist-server/server.js) successfully.');

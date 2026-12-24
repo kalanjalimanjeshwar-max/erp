@@ -15,6 +15,7 @@ import {
   writeDurableExclusiveFile,
 } from './restore-journal.service.js';
 import type { ValidatedRestoreFile } from './restore-validator.service.js';
+import { renameWithNtfsRetry } from '../utils/fs-retry.js';
 
 /**
  * CoreERP Crash-Safe Staged File Restore Engine (Phase 11C — Remediated)
@@ -172,7 +173,7 @@ function assertSafeFileName(fileName: string): string {
  */
 async function atomicSameFsRename(srcPath: string, destPath: string, label: string): Promise<void> {
   try {
-    await fs.promises.rename(srcPath, destPath);
+    await renameWithNtfsRetry(srcPath, destPath, { windowsOnly: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'EXDEV') {
@@ -674,7 +675,7 @@ export class StagedCompanyFileRestore {
           } catch (restoreRenameErr) {
             // Best-effort put parked live dir back so live dir does not vanish; rollbackDir stays intact!
             if (parkedLivePath) {
-              await fs.promises.rename(parkedLivePath, liveDir).catch(() => undefined);
+              await renameWithNtfsRetry(parkedLivePath, liveDir, { windowsOnly: true }).catch(() => undefined);
             }
             throw restoreRenameErr;
           }
@@ -944,7 +945,7 @@ export class StagedCompanyFileRestore {
         await atomicSameFsRename(rollbackDir, liveDir, `aborted rollback ${area} -> live`);
       } catch (err) {
         if (parkedPath) {
-          await fs.promises.rename(parkedPath, liveDir).catch(() => undefined);
+          await renameWithNtfsRetry(parkedPath, liveDir, { windowsOnly: true }).catch(() => undefined);
         }
         throw err;
       }

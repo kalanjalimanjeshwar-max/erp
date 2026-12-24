@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { prisma } from '../db/client.js';
+import {
+  isPathStrictlyContained,
+  resolveStorageRoot,
+} from '../config/runtime-paths.js';
 import { executeInPgSavepoint } from '../db/tx-safety.js';
+import { unlinkWithNtfsRetry } from '../utils/fs-retry.js';
 import {
   AuthUser,
   BrandingAssetMutationResponse,
@@ -450,7 +455,9 @@ function assetTypeToSlot(
 }
 
 export class BrandingAssetService {
-  private static readonly STORAGE_ROOT = path.resolve(process.cwd(), 'storage', 'branding');
+  private static getStorageRoot(): string {
+    return path.resolve(resolveStorageRoot(), 'branding');
+  }
 
   private static getCompanyDir(companyId: string): string {
     const safeId = path.basename(companyId);
@@ -459,8 +466,9 @@ export class BrandingAssetService {
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
-    const dir = path.resolve(this.STORAGE_ROOT, safeId);
-    if (!dir.startsWith(this.STORAGE_ROOT + path.sep)) {
+    const storageRoot = this.getStorageRoot();
+    const dir = path.resolve(storageRoot, safeId);
+    if (!isPathStrictlyContained(storageRoot, dir)) {
       const err = new Error('Invalid storage directory.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
@@ -469,7 +477,7 @@ export class BrandingAssetService {
   }
 
   private static getSetupStagingDir(): string {
-    return path.resolve(this.STORAGE_ROOT, '_setup');
+    return path.resolve(this.getStorageRoot(), '_setup');
   }
 
   private static ensureContainedFile(baseDir: string, fileName: string): string {
@@ -480,7 +488,7 @@ export class BrandingAssetService {
       throw err;
     }
     const resolved = path.resolve(baseDir, clean);
-    if (!resolved.startsWith(baseDir + path.sep)) {
+    if (!isPathStrictlyContained(baseDir, resolved)) {
       const err = new Error('Invalid asset storage containment check.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
@@ -842,11 +850,11 @@ export class BrandingAssetService {
     if (!fs.existsSync(metaPath)) return;
     try {
       const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as StoredAssetMetaFile;
-      await fs.promises.unlink(this.ensureContainedFile(stagingDir, meta.storageKey)).catch(() => undefined);
+      await unlinkWithNtfsRetry(this.ensureContainedFile(stagingDir, meta.storageKey), { windowsOnly: true }).catch(() => undefined);
       if (meta.fallbackPngKey) {
-        await fs.promises.unlink(this.ensureContainedFile(stagingDir, meta.fallbackPngKey)).catch(() => undefined);
+        await unlinkWithNtfsRetry(this.ensureContainedFile(stagingDir, meta.fallbackPngKey), { windowsOnly: true }).catch(() => undefined);
       }
-      await fs.promises.unlink(metaPath).catch(() => undefined);
+      await unlinkWithNtfsRetry(metaPath, { windowsOnly: true }).catch(() => undefined);
     } catch {
       // ignore cleanup failure
     }
@@ -893,7 +901,7 @@ export class BrandingAssetService {
 
       const destBinaryPath = this.ensureContainedFile(companyDir, meta.storageKey);
       await fs.promises.copyFile(stagedBinaryPath, destBinaryPath);
-      await fs.promises.unlink(stagedBinaryPath).catch(() => undefined);
+      await unlinkWithNtfsRetry(stagedBinaryPath, { windowsOnly: true }).catch(() => undefined);
 
       if (meta.fallbackPngKey) {
         const stagedFallback = this.ensureContainedFile(stagingDir, meta.fallbackPngKey);
@@ -902,7 +910,7 @@ export class BrandingAssetService {
             stagedFallback,
             this.ensureContainedFile(companyDir, meta.fallbackPngKey)
           );
-          await fs.promises.unlink(stagedFallback).catch(() => undefined);
+          await unlinkWithNtfsRetry(stagedFallback, { windowsOnly: true }).catch(() => undefined);
         }
       }
 
@@ -916,7 +924,7 @@ export class BrandingAssetService {
         this.ensureContainedFile(companyDir, `${meta.id}.meta.json`),
         JSON.stringify(promotedMeta, null, 2)
       );
-      await fs.promises.unlink(stagedMetaPath).catch(() => undefined);
+      await unlinkWithNtfsRetry(stagedMetaPath, { windowsOnly: true }).catch(() => undefined);
 
       state[item.key] = this.toPublicAssetItem(promotedMeta, 'company');
     }
@@ -1566,9 +1574,12 @@ export class BrandingAssetService {
     // Fallback: safe local workspace static asset under /public
     if (trimmed.startsWith('/') && !trimmed.includes('..') && !trimmed.includes('\\')) {
       const cleaned = trimmed.replace(/^\/+/, '');
-      const publicRoot = path.resolve(process.cwd(), 'public');
+      const appBase = process.env.APP_ROOT?.trim()
+        ? path.resolve(process.env.APP_ROOT.trim())
+        : process.cwd();
+      const publicRoot = path.resolve(appBase, 'public');
       const candidate = path.resolve(publicRoot, cleaned);
-      if (candidate.startsWith(publicRoot + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      if (isPathStrictlyContained(publicRoot, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         const buf = await fs.promises.readFile(candidate);
         if (parsePngDimensions(buf) || parseJpegDimensions(buf)) {
           return buf;

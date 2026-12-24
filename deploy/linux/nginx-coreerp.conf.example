@@ -1,0 +1,61 @@
+# CoreERP Reverse Proxy Template (Nginx with TLS, Streaming Backups & Security Headers)
+# Replace erp.example.com and certificate paths before enabling.
+
+upstream coreerp_backend {
+    server 127.0.0.1:3000;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name erp.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name erp.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/erp.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/erp.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # Security headers are owned centrally by Express (`createSecurityHeadersMiddleware()`)
+    # so responses never emit duplicate X-Content-Type-Options, X-Frame-Options, Referrer-Policy,
+    # Permissions-Policy, Strict-Transport-Security, or Content-Security-Policy headers.
+    # Because Express emits HSTS when X-Forwarded-Proto is "https" (and TRUST_PROXY_HOPS >= 1),
+    # always preserve the X-Forwarded-Proto header below.
+    server_tokens off;
+
+    # Match BACKUP_MAX_UPLOAD_MB (default 512 MiB)
+    client_max_body_size 520m;
+
+    # Streaming backup upload/download/restore (disable buffering + generous timeouts)
+    location ~ ^/api/(backups|setup/recovery)/ {
+        proxy_pass http://coreerp_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location / {
+        proxy_pass http://coreerp_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}

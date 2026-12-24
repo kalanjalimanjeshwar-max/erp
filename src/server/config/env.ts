@@ -165,6 +165,22 @@ export const envSchema = z
     SHADOW_POSTGRES_USER: z.string().optional(),
     SHADOW_POSTGRES_PASSWORD: z.string().optional(),
     SHADOW_POSTGRES_DB: z.string().optional(),
+    APP_ROOT: z.string().optional(),
+    STORAGE_ROOT: z.string().optional(),
+    APP_URL: z.string().optional(),
+    ALLOWED_ORIGINS: z.string().optional(),
+    COOKIE_SECURE: z.enum(['true', 'false']).optional(),
+    TRUST_PROXY_HOPS: z.string().regex(/^[0-5]$/, 'TRUST_PROXY_HOPS must be an integer between 0 and 5').optional(),
+    CSP_MODE: z.enum(['report-only', 'enforce', 'disabled']).optional(),
+    LOG_FORMAT: z.enum(['text', 'json']).optional(),
+    BACKUP_STORAGE_DIR: z.string().optional(),
+    BACKUP_MAX_ARCHIVE_MB: z.string().optional(),
+    BACKUP_MAX_UPLOAD_MB: z.string().optional(),
+    BACKUP_UPLOAD_LEASE_TTL_MS: z.string().optional(),
+    BACKUP_STALE_UPLOAD_MAX_AGE_MS: z.string().optional(),
+    DISABLE_AUTO_CHECKOUT_SCHEDULER: z.enum(['true', 'false']).optional(),
+    DISABLE_PAYROLL_MONTH_END_SCHEDULER: z.enum(['true', 'false']).optional(),
+    PAYROLL_MONTH_END_POLL_INTERVAL_MS: z.string().optional(),
   })
   .superRefine((data, ctx) => {
     const isIntegrationFlagSet = data.COREERP_INTEGRATION_TEST_MODE === 'true';

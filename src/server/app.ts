@@ -7,14 +7,17 @@ import {
   requirePublicMutationOrigin,
 } from './middleware/auth.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
+import { createSecurityHeadersMiddleware } from './middleware/security-headers.middleware.js';
 import { RestoreReconcilerService } from './services/restore-reconciler.service.js';
 
 import {
+  isHttpsRequest,
   normalizeHttpOrigin as normalizeCorsOrigin,
   parseAllowedOrigins,
+  resolveExpressTrustProxy,
 } from './security/origin.policy.js';
 
-export { normalizeCorsOrigin, parseAllowedOrigins };
+export { normalizeCorsOrigin, parseAllowedOrigins, resolveExpressTrustProxy };
 
 export interface CreateAppOptions {
   /**
@@ -22,6 +25,11 @@ export interface CreateAppOptions {
    * When omitted, origins are read from `process.env.ALLOWED_ORIGINS` (comma-separated).
    */
   allowedOrigins?: string | readonly string[];
+  /**
+   * Optional explicit override for trusted reverse-proxy hop count (`0..5`).
+   * When omitted, read from `process.env.TRUST_PROXY_HOPS` (defaults to `1`, invalid fails closed to `false`).
+   */
+  trustProxyHops?: number | string;
 }
 
 function createStrictCorsMiddleware(allowedOrigins: ReadonlySet<string>) {
@@ -67,8 +75,26 @@ function createStrictCorsMiddleware(allowedOrigins: ReadonlySet<string>) {
 export function createApp(options?: CreateAppOptions): Express {
   const app = express();
 
-  // Respect X-Forwarded-Proto and X-Forwarded-For behind HTTPS reverse proxies
-  app.set('trust proxy', 1);
+  // Do not advertise Express version
+  app.disable('x-powered-by');
+
+  // Respect validated TRUST_PROXY_HOPS (0 -> false, 1..5 -> hop count, unset -> 1, invalid -> false)
+  app.set('trust proxy', resolveExpressTrustProxy(options?.trustProxyHops));
+
+  // Express 4's built-in req.protocol reads the leftmost X-Forwarded-Proto token even with numeric
+  // trust proxy hops. Align req.protocol (and therefore req.secure) with isHttpsRequest() boundary
+  // evaluation so leftmost spoofing cannot diverge from CSRF or HSTS checks.
+  Object.defineProperty(app.request, 'protocol', {
+    configurable: true,
+    enumerable: true,
+    get(this: Request) {
+      return isHttpsRequest(this, { ignoreCookieSecureOverride: true }) ? 'https' : 'http';
+    },
+  });
+
+  // Global security headers (nosniff, Referrer-Policy, Permissions-Policy, prod X-Frame-Options,
+  // conditional HTTPS HSTS, and CSP Report-Only by default / opt-in enforce via CSP_MODE=enforce)
+  app.use(createSecurityHeadersMiddleware());
 
   // Strict explicit CORS origin allowlist (H-01: never reflect arbitrary origins with credentials)
   const allowedOrigins = parseAllowedOrigins(

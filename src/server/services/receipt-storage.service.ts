@@ -3,6 +3,10 @@ import fs from 'fs';
 import path from 'path';
 import { AuthUser, ExpenseClaimAttachmentItem } from '../../shared/types.js';
 import { prisma } from '../db/client.js';
+import {
+  isPathStrictlyContained,
+  resolveStorageRoot,
+} from '../config/runtime-paths.js';
 
 export const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 
@@ -20,7 +24,9 @@ export interface ReceiptValidationResult {
 }
 
 export class ReceiptStorageService {
-  private static readonly STORAGE_ROOT = path.resolve(process.cwd(), 'storage', 'receipts');
+  private static getStorageRoot(): string {
+    return path.resolve(resolveStorageRoot(), 'receipts');
+  }
 
   /**
    * Validates file magic bytes to verify file authenticity and prevent MIME spoofing
@@ -154,11 +160,11 @@ export class ReceiptStorageService {
     const sanitizedFileName = path.basename(fileName || 'receipt').replace(/[^a-zA-Z0-9._-]/g, '_');
     const storageKey = `${crypto.randomUUID()}_${sanitizedFileName}`;
 
-    const companyDir = path.resolve(this.STORAGE_ROOT, actor.companyId);
+    const companyDir = path.resolve(this.getStorageRoot(), actor.companyId);
     const targetFilePath = path.resolve(companyDir, storageKey);
 
     // Verify strictly inside company directory (prevent sibling prefix collision and traversal)
-    if (!targetFilePath.startsWith(companyDir + path.sep)) {
+    if (!isPathStrictlyContained(companyDir, targetFilePath)) {
       const err = new Error('Invalid path traversal attempt.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
@@ -250,12 +256,12 @@ export class ReceiptStorageService {
       }
     }
 
-    const companyDir = path.resolve(this.STORAGE_ROOT, actor.companyId);
+    const companyDir = path.resolve(this.getStorageRoot(), actor.companyId);
     const targetFilePath = path.resolve(companyDir, attachment.storageKey);
 
     if (
       path.basename(attachment.storageKey) !== attachment.storageKey ||
-      !targetFilePath.startsWith(companyDir + path.sep) ||
+      !isPathStrictlyContained(companyDir, targetFilePath) ||
       !fs.existsSync(targetFilePath)
     ) {
       const err = new Error('Receipt file content missing from storage.');

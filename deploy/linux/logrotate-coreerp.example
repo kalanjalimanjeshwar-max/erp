@@ -1,0 +1,13 @@
+# Optional logrotate config when redirecting stdout/stderr to files (e.g. /var/log/coreerp/*.log).
+# Not required when using systemd journald or Docker json-file rotation (already configured in docker-compose.yml).
+
+/var/log/coreerp/*.log {
+    daily
+    rotate 14
+    size 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

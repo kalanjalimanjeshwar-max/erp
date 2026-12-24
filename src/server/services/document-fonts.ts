@@ -11,6 +11,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveAppRoot } from '../config/runtime-paths.js';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
@@ -165,9 +166,9 @@ function defaultResolvePackageAsset(specifier: string): string | null {
   try {
     return moduleRequire.resolve(specifier);
   } catch {
-    // Fallback to workspace node_modules relative to cwd for bundled/tsx runtimes
+    // Fallback to workspace node_modules relative to APP_ROOT for bundled/tsx/service runtimes
     const segments = specifier.split('/');
-    const candidate = path.resolve(process.cwd(), 'node_modules', ...segments);
+    const candidate = path.resolve(resolveAppRoot(), 'node_modules', ...segments);
     if (fs.existsSync(candidate)) {
       return candidate;
     }

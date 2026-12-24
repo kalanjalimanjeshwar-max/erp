@@ -10,6 +10,8 @@ import {
 import { sanitizeSensitiveText } from './audit.service.js';
 import { BackupStorageRootConfig, BackupStorageService } from './backup-storage.service.js';
 import { fsyncDirectory } from './restore-journal.service.js';
+import { renameWithNtfsRetry, unlinkWithNtfsRetry } from '../utils/fs-retry.js';
+export { renameWithNtfsRetry, unlinkWithNtfsRetry };
 
 /**
  * CoreERP Phase 11D — Streaming Multipart Backup Upload Staging Service
@@ -50,8 +52,6 @@ const BOUNDARY_TOKEN_REGEX = /^[A-Za-z0-9'()+_,-./:=?]{1,70}$/;
 const HEADER_SEPARATOR = Buffer.from('\r\n\r\n', 'ascii');
 const PROCESS_STARTED_AT_ISO = new Date().toISOString();
 const LEASE_HOSTNAME = os.hostname().slice(0, 128);
-const NTFS_RETRY_CODES = new Set(['EBUSY', 'EACCES', 'EPERM']);
-const NTFS_RETRY_DELAYS_MS = [15, 35, 75, 150];
 
 export type UploadLeasePhase = 'STREAMING' | 'VERIFYING' | 'RESTORING';
 
@@ -107,52 +107,6 @@ export function resolveUploadLeaseTtlMs(overrideMs?: number): number {
     }
   }
   return DEFAULT_UPLOAD_LEASE_TTL_MS;
-}
-
-/**
- * Windows NTFS-safe rename with bounded retries on transient `EBUSY`/`EACCES`/`EPERM`
- * (e.g., antivirus scanners or brief handle-release windows).
- */
-export async function renameWithNtfsRetry(srcPath: string, destPath: string): Promise<void> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= NTFS_RETRY_DELAYS_MS.length; attempt += 1) {
-    try {
-      await fs.promises.rename(srcPath, destPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (!code || !NTFS_RETRY_CODES.has(code) || attempt === NTFS_RETRY_DELAYS_MS.length) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, NTFS_RETRY_DELAYS_MS[attempt]));
-    }
-  }
-  throw lastErr;
-}
-
-/**
- * Windows NTFS-safe unlink with bounded retries on transient `EBUSY`/`EACCES`/`EPERM`.
- */
-export async function unlinkWithNtfsRetry(targetPath: string): Promise<void> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= NTFS_RETRY_DELAYS_MS.length; attempt += 1) {
-    try {
-      await fs.promises.unlink(targetPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') {
-        return;
-      }
-      if (!code || !NTFS_RETRY_CODES.has(code) || attempt === NTFS_RETRY_DELAYS_MS.length) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, NTFS_RETRY_DELAYS_MS[attempt]));
-    }
-  }
-  throw lastErr;
 }
 
 export function resolveStaleUploadMaxAgeMs(overrideMs?: number): number {
