@@ -983,7 +983,11 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     try {
       const targetDir = path.join(symlinkRoot, 'external-dir');
       await fs.promises.mkdir(targetDir, { recursive: true });
-      await fs.promises.symlink(targetDir, path.join(symlinkRoot, '.backup-uploads'));
+      await fs.promises.symlink(
+        targetDir,
+        path.join(symlinkRoot, '.backup-uploads'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
 
       const symState = await BackupUploadStagingService.runStartupCleanup({ storageRoot: symlinkRoot });
       expect(symState.ready).toBe(false);

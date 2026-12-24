@@ -1172,7 +1172,11 @@ describe('Phase 11C Sub-phase C — StagedCompanyFileRestore', () => {
     const outsideDir = path.join(storageRoot, 'outside');
     await fs.promises.mkdir(outsideDir, { recursive: true });
     await fs.promises.mkdir(path.join(storageRoot, 'receipts'), { recursive: true });
-    await fs.promises.symlink(outsideDir, path.join(storageRoot, 'receipts', COMPANY_ID));
+    await fs.promises.symlink(
+      outsideDir,
+      path.join(storageRoot, 'receipts', COMPANY_ID),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
 
     await expect(
       StagedCompanyFileRestore.stageFiles({
