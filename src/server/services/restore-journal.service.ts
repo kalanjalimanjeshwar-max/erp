@@ -232,7 +232,7 @@ export function assertExactNormalizedJournalPath(
     rawPath.includes('\0') ||
     !(platform === 'win32'
       ? /^[a-zA-Z]:[\\/]/.test(rawPath) || /^\\\\[^\\]+\\[^\\]+/.test(rawPath)
-      : path.isAbsolute(rawPath))
+      : path.posix.isAbsolute(rawPath))
   ) {
     throw new RestoreJournalError(
       'INVALID_JOURNAL',
@@ -264,8 +264,8 @@ export function assertExactNormalizedJournalPath(
     }
     return normalizeWindowsDriveLetter(expectedPath, 'win32');
   }
-  const normalized = path.normalize(rawPath);
-  const resolved = path.resolve(rawPath);
+  const normalized = path.posix.normalize(rawPath);
+  const resolved = path.posix.resolve(rawPath);
   if (normalized !== rawPath || resolved !== rawPath) {
     throw new RestoreJournalError(
       'INVALID_JOURNAL',

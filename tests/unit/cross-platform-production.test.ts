@@ -139,6 +139,64 @@ describe('Cross-Platform Production Compatibility (Phases A–E)', () => {
         'linux'
       )
     ).toThrow(/does not match/i);
+
+    // Regression proof: platform='linux' uses path.posix.* directly (never generic host path.*).
+    // On Linux path === path.posix so spying on path.* would intercept path.posix.* itself.
+    const hasSeparateHostPath = path !== path.posix;
+    const hostNormalizeSpy = hasSeparateHostPath ? vi.spyOn(path, 'normalize') : null;
+    const hostResolveSpy = hasSeparateHostPath ? vi.spyOn(path, 'resolve') : null;
+    const hostIsAbsSpy = hasSeparateHostPath ? vi.spyOn(path, 'isAbsolute') : null;
+    try {
+      expect(
+        assertExactNormalizedJournalPath(
+          '/opt/CoreERP/storage',
+          '/opt/CoreERP/storage',
+          'stagedDirs.receipts',
+          'linux'
+        )
+      ).toBe('/opt/CoreERP/storage');
+      expect(() =>
+        assertExactNormalizedJournalPath(
+          '/opt/coreerp/storage',
+          '/opt/CoreERP/storage',
+          'stagedDirs.receipts',
+          'linux'
+        )
+      ).toThrow(/does not match/i);
+      expect(() =>
+        assertExactNormalizedJournalPath(
+          '/opt//coreerp/storage',
+          '/opt/coreerp/storage',
+          'stagedDirs.receipts',
+          'linux'
+        )
+      ).toThrow(/canonical normalized form/i);
+      expect(() =>
+        assertExactNormalizedJournalPath(
+          '/opt/coreerp/../escape',
+          '/opt/coreerp/storage',
+          'stagedDirs.receipts',
+          'linux'
+        )
+      ).toThrow(/forbidden traversal/i);
+      expect(() =>
+        assertExactNormalizedJournalPath(
+          'C:\\opt\\coreerp\\storage',
+          '/opt/coreerp/storage',
+          'stagedDirs.receipts',
+          'linux'
+        )
+      ).toThrow(/absolute path/i);
+      if (hasSeparateHostPath) {
+        expect(hostNormalizeSpy).not.toHaveBeenCalled();
+        expect(hostResolveSpy).not.toHaveBeenCalled();
+        expect(hostIsAbsSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      hostNormalizeSpy?.mockRestore();
+      hostResolveSpy?.mockRestore();
+      hostIsAbsSpy?.mockRestore();
+    }
   });
 
   it('disables X-Powered-By and sets global security headers safely across HTTP/HTTPS and CSP modes', async () => {
