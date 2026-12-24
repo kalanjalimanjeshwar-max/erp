@@ -17,6 +17,7 @@ import { BACKUP_COMPANY_MODELS } from '../../src/server/services/backup-schema-r
 import { EncryptionService } from '../../src/server/security/encryption.service.js';
 import { BackupCryptoService } from '../../src/server/security/backup-crypto.service.js';
 import { BRANDING_ASSETS_SETTING_KEY } from '../../src/shared/branding.js';
+import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 
 const COMPANY_A = '11111111-1111-4111-8111-111111111111';
 const COMPANY_B = '22222222-2222-4222-8222-222222222222';
@@ -278,7 +279,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     vi.restoreAllMocks();
   });
 
-  it('collects company receipts and branding files while excluding _setup, other companies, hidden files, and rejecting symlinks', async () => {
+  it('collects company receipts and branding files while excluding _setup, other companies, and hidden files', async () => {
     const receiptsA = path.join(tmpStorageRoot, 'receipts', COMPANY_A);
     const receiptsB = path.join(tmpStorageRoot, 'receipts', COMPANY_B);
     const brandingA = path.join(tmpStorageRoot, 'branding', COMPANY_A);
@@ -323,6 +324,12 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
         verifyExpectedHashes: true,
       })
     ).rejects.toMatchObject({ code: 'FILE_HASH_MISMATCH' });
+  });
+
+  it('rejects symlinks inside company storage during backup collection', async (ctx) => {
+    requireFileSymlinkCapability(ctx, 'backup-storage collectCompanyFilesForBackup symlink');
+    const receiptsA = path.join(tmpStorageRoot, 'receipts', COMPANY_A);
+    await fs.promises.mkdir(receiptsA, { recursive: true });
 
     // Symlink inside company storage must be rejected (prevents reading .env or ESSL files)
     const outsideSecret = path.join(tmpStorageRoot, '.env');

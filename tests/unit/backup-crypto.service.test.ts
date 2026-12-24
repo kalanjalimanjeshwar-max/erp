@@ -11,6 +11,7 @@ import {
   readBackupArchiveHeader,
   validateArchiveEntryPath,
 } from '../../src/server/security/backup-crypto.service.js';
+import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 
 const FAST_TEST_KDF = { N: 1024, r: 8, p: 1, keyLen: 32 };
 const COMPANY_A = '11111111-1111-4111-8111-111111111111';
@@ -611,11 +612,11 @@ describe('BackupCryptoService (.coreerp-backup format)', () => {
     ).rejects.toMatchObject({ code: 'AUTH_FAILED', statusCode: 401 });
   });
 
-  it('rejects TOCTOU hash mismatch and symlink swap in writeFileEntryFromDisk (O_NOFOLLOW)', async () => {
+  it('rejects TOCTOU hash mismatch in writeFileEntryFromDisk', async () => {
     const realFile = path.join(tmpDir, 'receipt-real.pdf');
     await fs.promises.writeFile(realFile, Buffer.from('AAAA_ORIGINAL_BYTES'));
 
-    // 1. Same-size content mismatch against expectedDbSha256 (TOCTOU modification) -> TAMPERED
+    // Same-size content mismatch against expectedDbSha256 (TOCTOU modification) -> TAMPERED
     const expectedOtherHash = crypto.createHash('sha256').update('BBBB_TAMPERED_BYTES').digest('hex');
     await expect(
       BackupCryptoService.writeEncryptedArchive({
@@ -645,8 +646,14 @@ describe('BackupCryptoService (.coreerp-backup format)', () => {
         },
       })
     ).rejects.toMatchObject({ code: 'TAMPERED' });
+  });
 
-    // 2. Symlink passed to writeFileEntryFromDisk is rejected atomically via O_NOFOLLOW -> INVALID_ENTRY_PATH
+  it('rejects symlink swap in writeFileEntryFromDisk (O_NOFOLLOW)', async (ctx) => {
+    requireFileSymlinkCapability(ctx, 'backup-crypto writeFileEntryFromDisk symlink swap');
+    const realFile = path.join(tmpDir, 'receipt-real.pdf');
+    await fs.promises.writeFile(realFile, Buffer.from('AAAA_ORIGINAL_BYTES'));
+
+    // Symlink passed to writeFileEntryFromDisk is rejected atomically via O_NOFOLLOW -> INVALID_ENTRY_PATH
     const symlinkPath = path.join(tmpDir, 'symlink-receipt.pdf');
     await fs.promises.symlink(realFile, symlinkPath);
     await expect(

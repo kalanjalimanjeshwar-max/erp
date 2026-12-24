@@ -44,6 +44,7 @@ import {
   sanitizeErrorMessage,
 } from '../../src/server/services/restore.service.js';
 import { AuditService, sanitizeSensitiveText } from '../../src/server/services/audit.service.js';
+import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 
 const FAST_KDF: BackupScryptParams = { N: 1024, r: 8, p: 1, keyLen: 32 };
 const PASSPHRASE = 'Followup-Remediation-Pass-2026!';
@@ -682,11 +683,7 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
   });
 
   describe('MEDIUM-1: Unified company-file watermark filtering & symlink rejection', () => {
-    it('ignores dotfiles, underscore-prefixed files, and unsafe names identically in both watermark and backup collection, and rejects symlinks', async () => {
-      const dirs = BackupStorageService.getCompanyStorageDirs(COMPANY_ID, {
-        storageRoot: tempDir,
-      });
-
+    function buildEmptyWatermarkTx(): Prisma.TransactionClient {
       const emptyTx = {} as Record<string, unknown>;
       for (const desc of BACKUP_COMPANY_MODELS) {
         emptyTx[desc.delegateName] = {
@@ -697,7 +694,14 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
           ),
         };
       }
-      const typedTx = emptyTx as unknown as Prisma.TransactionClient;
+      return emptyTx as unknown as Prisma.TransactionClient;
+    }
+
+    it('ignores dotfiles, underscore-prefixed files, and unsafe names identically in both watermark and backup collection', async () => {
+      const dirs = BackupStorageService.getCompanyStorageDirs(COMPANY_ID, {
+        storageRoot: tempDir,
+      });
+      const typedTx = buildEmptyWatermarkTx();
 
       await fs.promises.mkdir(dirs.companyReceiptsDir, { recursive: true });
       await fs.promises.mkdir(dirs.companyBrandingDir, { recursive: true });
@@ -714,6 +718,17 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
         storageRoot: tempDir,
       });
       expect(afterNoiseWm.filesDigest).toBe(baseWm.filesDigest);
+    });
+
+    it('rejects symlinks inside company receipts dir during watermark calculation', async (ctx) => {
+      requireFileSymlinkCapability(ctx, 'phase11c watermark symlink rejection');
+      const dirs = BackupStorageService.getCompanyStorageDirs(COMPANY_ID, {
+        storageRoot: tempDir,
+      });
+      const typedTx = buildEmptyWatermarkTx();
+
+      await fs.promises.mkdir(dirs.companyReceiptsDir, { recursive: true });
+      await fs.promises.mkdir(dirs.companyBrandingDir, { recursive: true });
 
       // Adding a symlink inside receipts dir MUST fail closed with SYMLINK_REJECTED
       const outsideFile = path.join(tempDir, 'outside.txt');

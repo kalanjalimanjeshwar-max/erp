@@ -1168,7 +1168,7 @@ describe('Phase 11C Sub-phase C — StagedCompanyFileRestore', () => {
       })
     ).rejects.toMatchObject({ code: 'FILE_HASH_MISMATCH' });
 
-    // Symlink live company receipt dir -> must be rejected
+    // Symlinked live company receipt dir (NTFS junction on Windows, dir symlink on POSIX) -> must be rejected
     const outsideDir = path.join(storageRoot, 'outside');
     await fs.promises.mkdir(outsideDir, { recursive: true });
     await fs.promises.mkdir(path.join(storageRoot, 'receipts'), { recursive: true });

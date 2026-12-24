@@ -21,6 +21,7 @@ import {
   type UploadLeaseRecord,
 } from '../../src/server/services/backup-upload-staging.service.js';
 import { RestoreReconcilerService } from '../../src/server/services/restore-reconciler.service.js';
+import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 
 const COMPANY_A_ID = '11111111-1111-4111-8111-111111111111';
 const SUPER_ADMIN_A_ID = '22222222-2222-4222-8222-222222222222';
@@ -232,7 +233,7 @@ describe('Phase 11D — Cross-Process Upload Leases (F-1), Readiness Auto-Retry 
     }
   });
 
-  it('keeps lease heartbeat alive across long-running VERIFYING/RESTORING phases, defends against PID reuse, symlinks, and cleans orphan leases', async () => {
+  it('keeps lease heartbeat alive across long-running VERIFYING/RESTORING phases, defends against PID reuse, and cleans orphan leases', async () => {
     const storageConfig = { storageRoot: tempDir };
     const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
 
@@ -299,18 +300,8 @@ describe('Phase 11D — Cross-Process Upload Leases (F-1), Readiness Auto-Retry 
       { mode: 0o600 }
     );
 
-    // 3. Symlinked lease file fails closed (archive MUST NOT be deleted)
-    const symLeaseId = crypto.randomUUID();
-    const symLeaseArchive = path.join(stagingDir, `upload-${symLeaseId}.coreerp-backup`);
-    const symLeasePath = `${symLeaseArchive}${UPLOAD_LEASE_SUFFIX}`;
-    const externalTarget = path.join(tempDir, 'outside.json');
-    await fs.promises.writeFile(externalTarget, '{}');
-    await fs.promises.writeFile(symLeaseArchive, Buffer.from('CERPBAK\0SYMLINK-LEASE'));
+    // 3. Orphan expired lease file + stale .lease.json.*.tmp file are reclaimed
     const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    await fs.promises.utimes(symLeaseArchive, oldTime, oldTime);
-    await fs.promises.symlink(externalTarget, symLeasePath);
-
-    // 4. Orphan expired lease file + stale .lease.json.*.tmp file are reclaimed
     const orphanId = crypto.randomUUID();
     const orphanLease = path.join(stagingDir, `upload-${orphanId}.coreerp-backup${UPLOAD_LEASE_SUFFIX}`);
     await fs.promises.writeFile(
@@ -341,13 +332,37 @@ describe('Phase 11D — Cross-Process Upload Leases (F-1), Readiness Auto-Retry 
     expect(report.removedCount).toBe(1);
     expect(report.removedOrphanLeasesCount).toBe(1);
     expect(report.removedTempLeaseFilesCount).toBe(1);
-    expect(report.skippedSymlinkCount).toBeGreaterThanOrEqual(1);
+    expect(report.skippedSymlinkCount).toBe(0);
     expect(fs.existsSync(pidReuseArchive)).toBe(false);
     expect(fs.existsSync(pidReuseLease)).toBe(false);
-    expect(fs.existsSync(symLeaseArchive)).toBe(true);
-    expect(fs.existsSync(externalTarget)).toBe(true);
     expect(fs.existsSync(orphanLease)).toBe(false);
     expect(fs.existsSync(orphanTmp)).toBe(false);
+  });
+
+  it('fails closed on a symlinked upload lease sidecar without deleting the archive or external target', async (ctx) => {
+    requireFileSymlinkCapability(ctx, 'phase11d symlinked lease sidecar');
+    const storageConfig = { storageRoot: tempDir };
+    const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
+
+    // Symlinked lease file fails closed (archive MUST NOT be deleted)
+    const symLeaseId = crypto.randomUUID();
+    const symLeaseArchive = path.join(stagingDir, `upload-${symLeaseId}.coreerp-backup`);
+    const symLeasePath = `${symLeaseArchive}${UPLOAD_LEASE_SUFFIX}`;
+    const externalTarget = path.join(tempDir, 'outside.json');
+    await fs.promises.writeFile(externalTarget, '{}');
+    await fs.promises.writeFile(symLeaseArchive, Buffer.from('CERPBAK\0SYMLINK-LEASE'));
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await fs.promises.utimes(symLeaseArchive, oldTime, oldTime);
+    await fs.promises.symlink(externalTarget, symLeasePath);
+
+    const report = await BackupUploadStagingService.cleanupStaleUploadsWithReport(
+      60 * 60 * 1000,
+      storageConfig
+    );
+    expect(report.removedCount).toBe(0);
+    expect(report.skippedSymlinkCount).toBeGreaterThanOrEqual(1);
+    expect(fs.existsSync(symLeaseArchive)).toBe(true);
+    expect(fs.existsSync(externalTarget)).toBe(true);
   });
 
   it('retries transient startup cleanup failures automatically, keeps uploads 503 and /api/ready accurate until recovered, and does not block unrelated business routes (F-2)', async () => {

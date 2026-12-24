@@ -34,6 +34,7 @@ import {
 import { RestoreReconcilerService } from '../../src/server/services/restore-reconciler.service.js';
 import { resetBackupRateLimitersForTesting } from '../../src/server/middleware/backup-security.middleware.js';
 import { RestoreService } from '../../src/server/services/restore.service.js';
+import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 
 const FAST_KDF: BackupScryptParams = { N: 1024, r: 8, p: 1, keyLen: 32 };
 const PASSPHRASE = 'Phase11D-Strong-Passphrase-2026!';
@@ -836,28 +837,24 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     expect(fs.readdirSync(stagingDir)).toEqual([]);
   });
 
-  it('cleans up stale orphan uploads automatically at startup, preserves recent/active uploads, rejects symlinks, isolates EBUSY/EACCES, serializes concurrent sweeps, and gates unready uploads', async () => {
+  it('cleans up stale orphan uploads automatically at startup, preserves recent/active uploads, isolates EBUSY/EACCES, serializes concurrent sweeps, and gates unready uploads', async () => {
     const storageConfig = { storageRoot: tempDir };
     const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
     const nowMs = Date.now();
     const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000);
     const fiveMinAgo = new Date(nowMs - 5 * 60 * 1000);
 
-    // 1. Create stale orphan, recent upload, unrelated file, and symlink inside staging dir
+    // 1. Create stale orphan, locked stale orphan, and recent upload inside staging dir
     const staleFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
     const staleLockedFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
     const recentFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
-    const outsideTarget = path.join(tempDir, 'outside-secret.txt');
-    const symlinkFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
 
     await fs.promises.writeFile(staleFile, 'stale');
     await fs.promises.writeFile(staleLockedFile, 'locked');
     await fs.promises.writeFile(recentFile, 'recent');
-    await fs.promises.writeFile(outsideTarget, 'do-not-delete');
     await fs.promises.utimes(staleFile, twoHoursAgo, twoHoursAgo);
     await fs.promises.utimes(staleLockedFile, twoHoursAgo, twoHoursAgo);
     await fs.promises.utimes(recentFile, fiveMinAgo, fiveMinAgo);
-    await fs.promises.symlink(outsideTarget, symlinkFile);
 
     // 2. Also hold an active upload whose mtime is artificially aged > 1h (must NEVER be deleted)
     const boundary = '----CoreERPStaleActiveBoundary';
@@ -881,7 +878,7 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       const files = fs.readdirSync(stagingDir).filter((n) => n.startsWith('upload-'));
       const found = files.find(
         (n) =>
-          ![path.basename(staleFile), path.basename(staleLockedFile), path.basename(recentFile), path.basename(symlinkFile)].includes(n)
+          ![path.basename(staleFile), path.basename(staleLockedFile), path.basename(recentFile)].includes(n)
       );
       if (found) {
         activeFilePath = path.join(stagingDir, found);
@@ -913,18 +910,16 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     expect(r1.removedCount).toBe(1);
     expect(r1.skippedActiveCount).toBe(1);
     expect(r1.skippedRecentCount).toBe(1);
-    expect(r1.skippedSymlinkCount).toBe(1);
+    expect(r1.skippedSymlinkCount).toBe(0);
     expect(r1.skippedLockedCount).toBe(1);
 
     expect(fs.existsSync(staleFile)).toBe(false);
     expect(fs.existsSync(staleLockedFile)).toBe(true);
     expect(fs.existsSync(recentFile)).toBe(true);
     expect(fs.existsSync(activeFilePath)).toBe(true);
-    expect(fs.existsSync(outsideTarget)).toBe(true);
 
     const warnOutput = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
     expect(warnOutput).toContain('EBUSY');
-    expect(warnOutput).toContain('SYMLINK_REJECTED');
     expect(warnOutput).not.toContain(tempDir);
     expect(warnOutput).not.toContain('TopSecretValue');
 
@@ -977,8 +972,40 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     expect(
       BackupUploadStagingService.getUploadStagingReadiness(storageConfig).lastReport?.skippedLockedCount
     ).toBe(1);
+  });
 
-    // 6. Symlinked staging directory fails closed on upload endpoints without crashing startup
+  it('skips symlinked upload files during stale cleanup without deleting the target or leaking paths', async (ctx) => {
+    requireFileSymlinkCapability(ctx, 'phase11d stale upload file symlink');
+    const storageConfig = { storageRoot: tempDir };
+    const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
+    const nowMs = Date.now();
+    const outsideTarget = path.join(tempDir, 'outside-secret.txt');
+    const symlinkFile = path.join(stagingDir, `upload-${crypto.randomUUID()}.coreerp-backup`);
+
+    await fs.promises.writeFile(outsideTarget, 'do-not-delete');
+    await fs.promises.symlink(outsideTarget, symlinkFile);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const report = await BackupUploadStagingService.cleanupStaleUploadsWithReport(
+        60 * 60 * 1000,
+        storageConfig,
+        { nowMs }
+      );
+      expect(report.removedCount).toBe(0);
+      expect(report.skippedSymlinkCount).toBe(1);
+      expect(fs.existsSync(outsideTarget)).toBe(true);
+
+      const warnOutput = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(warnOutput).toContain('SYMLINK_REJECTED');
+      expect(warnOutput).not.toContain(tempDir);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('rejects symlinked upload staging directories on startup cleanup and HTTP upload endpoints', async () => {
+    // Symlinked staging directory (NTFS junction on Windows, dir symlink on POSIX) fails closed without crashing startup
     const symlinkRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11d-symroot-'));
     try {
       const targetDir = path.join(symlinkRoot, 'external-dir');
