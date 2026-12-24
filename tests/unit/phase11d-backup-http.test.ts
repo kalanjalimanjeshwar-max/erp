@@ -765,6 +765,47 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     expect(fs.readdirSync(stagingDir)).toEqual([]);
   });
 
+  it('handles immediately destroyed ECONNRESET and early aborted streams before async setup completes without unhandled errors', async () => {
+    const boundary = '----CoreERPEarlyResetBoundary';
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const partHeader = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="backupFile"; filename="early.coreerp-backup"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`,
+      'utf8'
+    );
+    const validMagicPrefix = Buffer.concat([
+      Buffer.from('CERPBAK\0', 'ascii'),
+      Buffer.alloc(256, 0x42),
+    ]);
+    const stagingDir = BackupUploadStagingService.getStagingDir({ storageRoot: tempDir });
+
+    // 1. Immediate (0ms) ECONNRESET before ensureStagingDir / lease creation completes
+    const resetStream = new PassThrough();
+    Object.assign(resetStream, { headers: { 'content-type': contentType } });
+    const resetPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      resetStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    resetStream.write(partHeader);
+    resetStream.write(validMagicPrefix);
+    resetStream.destroy(Object.assign(new Error('early reset'), { code: 'ECONNRESET' }));
+    await expect(resetPromise).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+
+    // 2. Immediate (0ms) aborted event before ensureStagingDir / lease creation completes
+    const abortStream = new PassThrough();
+    Object.assign(abortStream, { headers: { 'content-type': contentType } });
+    const abortPromise = BackupUploadStagingService.streamMultipartBackupUpload(
+      abortStream as unknown as Request,
+      { storageConfig: { storageRoot: tempDir }, maxFileBytes: 1024 * 1024 }
+    );
+    abortStream.emit('aborted');
+    abortStream.end();
+    await expect(abortPromise).rejects.toMatchObject({ code: 'UPLOAD_ABORTED' });
+    expect(fs.readdirSync(stagingDir)).toEqual([]);
+  });
+
   it('never deletes another active concurrent upload staging file when a sibling upload succeeds or fails', async () => {
     const validPath = path.join(tempDir, 'concurrent-valid.coreerp-backup');
     await createEncryptedArchiveFile({ outputPath: validPath });

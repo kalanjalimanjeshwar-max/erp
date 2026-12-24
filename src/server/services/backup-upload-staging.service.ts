@@ -1335,7 +1335,55 @@ export class BackupUploadStagingService {
   ): Promise<StagedBackupUpload> {
     const boundary = parseMultipartBoundary(req.headers['content-type']);
     const maxFileBytes = resolveMaxBackupUploadBytes(options?.maxFileBytes);
+
+    let requestAborted = false;
+    let earlyRequestError: unknown = null;
+    const onRequestAborted = () => {
+      requestAborted = true;
+    };
+    const onRequestError = (err: unknown) => {
+      if (earlyRequestError === null) {
+        earlyRequestError = err;
+      }
+    };
+    // Attach listeners synchronously before any async filesystem I/O so an early
+    // client reset (ECONNRESET) or abort never fires on a listener-less stream.
+    req.once('aborted', onRequestAborted);
+    req.on('error', onRequestError);
+
+    const throwIfEarlyRequestTerminated = (): void => {
+      if (earlyRequestError !== null) {
+        const errCode = (earlyRequestError as NodeJS.ErrnoException)?.code;
+        if (errCode === 'ECONNRESET' || errCode === 'ERR_STREAM_PREMATURE_CLOSE') {
+          throw new BackupUploadError(
+            'UPLOAD_ABORTED',
+            'Backup upload connection was interrupted before completion.',
+            400
+          );
+        }
+        throw new BackupUploadError(
+          'UPLOAD_IO_ERROR',
+          'Failed to process streaming backup upload.',
+          500
+        );
+      }
+      if (requestAborted) {
+        throw new BackupUploadError(
+          'UPLOAD_ABORTED',
+          'Backup upload connection was interrupted before completion.',
+          400
+        );
+      }
+    };
+
+    try {
     const stagingDir = await this.ensureStagingDir(options?.storageConfig);
+    if (earlyRequestError !== null || requestAborted) {
+      if (!req.readableEnded && !req.destroyed) {
+        req.resume();
+      }
+      throwIfEarlyRequestTerminated();
+    }
 
     // Quick fail-fast for obviously oversized Content-Length before streaming
     const rawContentLength = req.headers['content-length'];
@@ -1463,12 +1511,6 @@ export class BackupUploadStagingService {
     let magicProbe = Buffer.alloc(0);
     let magicValidated = false;
     let cleanupPromise: Promise<void> | null = null;
-    let requestAborted = false;
-
-    const onRequestAborted = () => {
-      requestAborted = true;
-    };
-    req.once('aborted', onRequestAborted);
 
     const cleanup = (): Promise<void> => {
       if (cleanupPromise) {
@@ -1758,6 +1800,7 @@ export class BackupUploadStagingService {
     };
 
     try {
+      throwIfEarlyRequestTerminated();
       for await (const rawChunk of req) {
         if (requestAborted) {
           throw new BackupUploadError(
@@ -1835,8 +1878,10 @@ export class BackupUploadStagingService {
         'Failed to process streaming backup upload.',
         500
       );
+    }
     } finally {
       req.removeListener('aborted', onRequestAborted);
+      req.removeListener('error', onRequestError);
     }
   }
 }

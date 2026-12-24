@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   REQUIRED_REPAIR_CONFIRMATION_FLAG,
@@ -826,7 +826,7 @@ describe('CoreERP Permanent Local Database Environment Repair', () => {
     expect(repairSource).not.toContain('system prune');
   });
 
-  it('11. CLI scripts (db:repair:check & db:repair:local) and package.json wiring work safely in isolated directory without mutating files', () => {
+  it('11. CLI scripts (db:repair:check & db:repair:local) and package.json wiring work safely in isolated directory without mutating files', async () => {
     const repoRoot = path.resolve(import.meta.dirname, '../..');
     const pkg = JSON.parse(
       fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf-8')
@@ -864,14 +864,43 @@ describe('CoreERP Permanent Local Database Environment Repair', () => {
       NODE_ENV: 'development',
     };
 
+    const runCli = (args: string[]) =>
+      new Promise<{
+        error: Error | undefined;
+        status: number | null;
+        stdout: string;
+        stderr: string;
+      }>((resolve) => {
+        execFile(
+          process.execPath,
+          [tsxCliPath, scriptPath, ...args],
+          {
+            cwd: dir,
+            env: cleanEnv,
+            encoding: 'utf-8',
+            timeout: 15_000,
+            killSignal: 'SIGTERM',
+            windowsHide: true,
+          },
+          (err, stdout, stderr) => {
+            if (!err) {
+              resolve({ error: undefined, status: 0, stdout, stderr });
+              return;
+            }
+            const exitCode = typeof err.code === 'number' ? err.code : null;
+            const isSpawnOrTimeoutError = err.killed === true || exitCode === null;
+            resolve({
+              error: isSpawnOrTimeoutError ? err : undefined,
+              status: exitCode,
+              stdout,
+              stderr,
+            });
+          }
+        );
+      });
+
     // Default dry-run (`db:repair:local` with no confirmation flag) exits 0 and mutates ZERO files
-    const dryRunRes = spawnSync(process.execPath, [tsxCliPath, scriptPath], {
-      cwd: dir,
-      env: cleanEnv,
-      encoding: 'utf-8',
-      timeout: 15_000,
-      windowsHide: true,
-    });
+    const dryRunRes = await runCli([]);
     const dryRunOut = `${dryRunRes.stdout || ''}\n${dryRunRes.stderr || ''}`;
     expect(dryRunRes.error).toBeUndefined();
     expect(dryRunRes.status, `Dry-run CLI exited with ${dryRunRes.status}:\n${dryRunOut}`).toBe(0);
@@ -888,17 +917,7 @@ describe('CoreERP Permanent Local Database Environment Repair', () => {
     );
 
     // `--check` exits 1 when issues exist, even if confirmation flag is also passed, and mutates ZERO files
-    const checkRes = spawnSync(
-      process.execPath,
-      [tsxCliPath, scriptPath, '--check', REQUIRED_REPAIR_CONFIRMATION_FLAG],
-      {
-        cwd: dir,
-        env: cleanEnv,
-        encoding: 'utf-8',
-        timeout: 15_000,
-        windowsHide: true,
-      }
-    );
+    const checkRes = await runCli(['--check', REQUIRED_REPAIR_CONFIRMATION_FLAG]);
     const checkOut = `${checkRes.stdout || ''}\n${checkRes.stderr || ''}`;
     expect(checkRes.error).toBeUndefined();
     expect(checkRes.status, `Check CLI exited with ${checkRes.status}:\n${checkOut}`).toBe(1);
@@ -913,7 +932,8 @@ describe('CoreERP Permanent Local Database Environment Repair', () => {
     expect(fs.readFileSync(path.join(dir, '.env.integration-test'), 'utf-8')).toBe(
       seeded.originalIntegration
     );
-  });
+    // Two sequential child processes each capped at 15s (Windows also runs PowerShell env probe sequentially)
+  }, 45_000);
 
   function seedCleanFiveEnvFiles(dir: string) {
     const devPass = 'CleanDevSecret_1010!';
