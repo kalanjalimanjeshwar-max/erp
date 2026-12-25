@@ -127,6 +127,7 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
   const [uploadConfirmChecked, setUploadConfirmChecked] = useState(false);
   const [isVerifyingUpload, setIsVerifyingUpload] = useState(false);
   const [isRestoringUpload, setIsRestoringUpload] = useState(false);
+  const [isRestoreExpanded, setIsRestoreExpanded] = useState(false);
 
   // Delete modal
   const [deleteTarget, setDeleteTarget] = useState<BackupHistoryItemDto | null>(null);
@@ -339,6 +340,7 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
     setUploadVerification(null);
     setUploadConfirmChecked(false);
     setUploadConfirmCompanyCode('');
+    setIsRestoreExpanded(false);
     setErrorBanner(null);
     if (!selected) {
       setUploadFile(null);
@@ -375,11 +377,13 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
     try {
       const res = await api.verifyUploadedBackup(uploadFile, uploadPassphrase);
       setUploadVerification(res);
+      setIsRestoreExpanded(false);
       setStatusBanner(
         `Uploaded archive "${res.fileName}" passed integrity verification. Review the restore preview below before confirming.`
       );
     } catch (err) {
       setUploadVerification(null);
+      setIsRestoreExpanded(false);
       setErrorBanner(err instanceof ApiError ? err.message : 'Uploaded backup verification failed.');
     } finally {
       setIsVerifyingUpload(false);
@@ -781,10 +785,7 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
           </form>
 
           {uploadVerification && (
-            <form
-              onSubmit={handleRestoreUploadedBackup}
-              className="mt-4 p-4 rounded-xl bg-slate-950 border border-emerald-800/50 space-y-3"
-            >
+            <div className="mt-4 p-4 rounded-xl bg-slate-950 border border-emerald-800/50 space-y-3">
               <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Archive Verified — Restore Preview</span>
@@ -821,73 +822,102 @@ export const BackupManagementPage: React.FC<BackupManagementPageProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label
-                    htmlFor="upload-confirm-company-code"
-                    className="block text-[11px] font-medium text-slate-300 mb-1"
+              <div className="pt-2 border-t border-slate-800">
+                {!isRestoreExpanded ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsRestoreExpanded(true)}
+                    className="w-full sm:w-auto px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-2 transition cursor-pointer"
                   >
-                    Type Company Code ({uploadVerification.preview.companyCode})
-                  </label>
-                  <input
-                    id="upload-confirm-company-code"
-                    type="text"
-                    required
-                    value={uploadConfirmCompanyCode}
-                    onChange={(e) => setUploadConfirmCompanyCode(e.target.value.toUpperCase())}
-                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 uppercase font-mono focus:outline-none focus:ring-2 focus:ring-rose-500"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="upload-safety-passphrase"
-                    className="block text-[11px] font-medium text-slate-300 mb-1"
-                  >
-                    Safety Backup Passphrase (optional)
-                  </label>
-                  <input
-                    id="upload-safety-passphrase"
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder="Defaults to archive passphrase"
-                    value={uploadSafetyPassphrase}
-                    onChange={(e) => setUploadSafetyPassphrase(e.target.value)}
-                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-              </div>
-
-              <label className="flex items-start gap-2 text-[11px] text-rose-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={uploadConfirmChecked}
-                  onChange={(e) => setUploadConfirmChecked(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-rose-600 focus:ring-rose-500"
-                />
-                <span>
-                  I understand this replaces current company data after creating a verified
-                  pre-restore safety backup and signs out all active users.
-                </span>
-              </label>
-
-              <button
-                type="submit"
-                disabled={
-                  isRestoringUpload ||
-                  !uploadConfirmChecked ||
-                  uploadConfirmCompanyCode.trim().toUpperCase() !==
-                    uploadVerification.preview.companyCode.toUpperCase()
-                }
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer"
-              >
-                {isRestoringUpload ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <RotateCcw className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Continue to Restore...</span>
+                  </button>
                 ) : (
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <form
+                    onSubmit={handleRestoreUploadedBackup}
+                    className="space-y-3 pt-2"
+                  >
+                    <div className="flex items-center justify-between pb-1">
+                      <span className="text-xs font-semibold text-rose-300">Restore Confirmation Options</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsRestoreExpanded(false)}
+                        className="text-[11px] text-slate-400 hover:text-slate-200 underline cursor-pointer"
+                      >
+                        Collapse
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label
+                          htmlFor="upload-confirm-company-code"
+                          className="block text-[11px] font-medium text-slate-300 mb-1"
+                        >
+                          Type Company Code ({uploadVerification.preview.companyCode})
+                        </label>
+                        <input
+                          id="upload-confirm-company-code"
+                          type="text"
+                          required
+                          value={uploadConfirmCompanyCode}
+                          onChange={(e) => setUploadConfirmCompanyCode(e.target.value.toUpperCase())}
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 uppercase font-mono focus:outline-none focus:ring-2 focus:ring-rose-500"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="upload-safety-passphrase"
+                          className="block text-[11px] font-medium text-slate-300 mb-1"
+                        >
+                          Safety Backup Passphrase (optional)
+                        </label>
+                        <input
+                          id="upload-safety-passphrase"
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder="Defaults to archive passphrase"
+                          value={uploadSafetyPassphrase}
+                          onChange={(e) => setUploadSafetyPassphrase(e.target.value)}
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-start gap-2 text-[11px] text-rose-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={uploadConfirmChecked}
+                        onChange={(e) => setUploadConfirmChecked(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-900 text-rose-600 focus:ring-rose-500"
+                      />
+                      <span>
+                        I understand this replaces current company data after creating a verified
+                        pre-restore safety backup and signs out all active users.
+                      </span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        isRestoringUpload ||
+                        !uploadConfirmChecked ||
+                        uploadConfirmCompanyCode.trim().toUpperCase() !==
+                          uploadVerification.preview.companyCode.toUpperCase()
+                      }
+                      className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer"
+                    >
+                      {isRestoringUpload ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isRestoringUpload ? 'Restoring Company...' : 'Restore from Local Backup'}</span>
+                    </button>
+                  </form>
                 )}
-                <span>{isRestoringUpload ? 'Restoring Company...' : 'Restore from Local Backup'}</span>
-              </button>
-            </form>
+              </div>
+            </div>
           )}
         </div>
       </div>
