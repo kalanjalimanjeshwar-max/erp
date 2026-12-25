@@ -1,3 +1,4 @@
+import http from 'node:http';
 import type { Express, NextFunction, Request, Response } from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -74,6 +75,135 @@ const TINY_PNG_BUFFER = Buffer.from(
 const OVERSIZED_RAW_PNG = Buffer.alloc(2_400_000, 0x41); // > 2.2 MiB (2,306,867 bytes) express.raw limit
 const OVERSIZED_JSON_BODY = `{"dataBase64":"${'A'.repeat(5_300_000)}"}`; // > 5 MB express.json limit
 const MALFORMED_JSON_BODY = '{"broken": ';
+
+const EARLY_WRITE_CLOSE_CODES = new Set([
+  'ECANCELED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+]);
+
+async function sendRawHttpRequest(
+  handler: http.RequestListener,
+  opts: {
+    method: string;
+    path: string;
+    headers?: Record<string, string>;
+    body: Buffer | string;
+  }
+): Promise<{
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: { error?: { code?: string; message?: string }; [key: string]: unknown } | null;
+  rawBody: string;
+}> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    server.close();
+    throw new Error('Failed to bind ephemeral HTTP server address');
+  }
+
+  const payload = Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(opts.body, 'utf8');
+  const headers: http.OutgoingHttpHeaders = {
+    'Content-Length': String(payload.length),
+    ...opts.headers,
+  };
+
+  try {
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let responseReceived = false;
+      let deferredWriteError: Error | null = null;
+
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: address.port,
+          method: opts.method,
+          path: opts.path,
+          headers,
+          agent: false,
+        },
+        (res) => {
+          responseReceived = true;
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('error', (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+          res.on('end', () => {
+            if (settled) return;
+            settled = true;
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            let parsed: Record<string, unknown> | null = null;
+            if (rawBody.trim()) {
+              try {
+                parsed = JSON.parse(rawBody) as Record<string, unknown>;
+              } catch {
+                parsed = null;
+              }
+            }
+            req.destroy();
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: parsed,
+              rawBody,
+            });
+          });
+        }
+      );
+
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        if (settled) return;
+        // On Windows Winsock, sending a multi-MB body to an endpoint that intentionally
+        // rejects pre-body-parser with 403/413 can cancel the in-flight client write
+        // with ECANCELED/ECONNRESET/ECONNABORTED/EPIPE before the response stream ends.
+        // Wait for the HTTP response; only reject if no response arrives.
+        if (
+          responseReceived ||
+          (typeof err.code === 'string' && EARLY_WRITE_CLOSE_CODES.has(err.code))
+        ) {
+          deferredWriteError = err;
+          return;
+        }
+        settled = true;
+        reject(err);
+      });
+
+      req.once('close', () => {
+        if (!settled && !responseReceived) {
+          settled = true;
+          reject(
+            deferredWriteError ??
+              new Error(
+                `HTTP request closed without receiving a response for ${opts.method} ${opts.path}`
+              )
+          );
+        }
+      });
+
+      req.end(payload);
+    });
+  } finally {
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Option A Regression Suite', () => {
   const originalAllowedOrigins = process.env.ALLOWED_ORIGINS;
@@ -172,12 +302,16 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       const app = createApp();
       const parsers = instrumentBodyParsers(app);
 
-      const res = await request(app)
-        .post('/api/setup/branding/upload?assetType=LOGO')
-        .set('Host', 'erp.alpha.local')
-        .set('Origin', 'https://attacker.example.com')
-        .set('Content-Type', 'image/png')
-        .send(OVERSIZED_RAW_PNG);
+      const res = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/setup/branding/upload?assetType=LOGO',
+        headers: {
+          Host: 'erp.alpha.local',
+          Origin: 'https://attacker.example.com',
+          'Content-Type': 'image/png',
+        },
+        body: OVERSIZED_RAW_PNG,
+      });
 
       expect(res.status).toBe(403);
       expect(res.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
@@ -201,12 +335,16 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       expect(malformedRes.status).toBe(403);
       expect(malformedRes.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
 
-      const oversizedJsonRes = await request(app)
-        .post('/api/setup/branding/upload')
-        .set('Host', 'erp.alpha.local')
-        .set('Origin', 'https://attacker.example.com')
-        .set('Content-Type', 'application/json')
-        .send(OVERSIZED_JSON_BODY);
+      const oversizedJsonRes = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/setup/branding/upload',
+        headers: {
+          Host: 'erp.alpha.local',
+          Origin: 'https://attacker.example.com',
+          'Content-Type': 'application/json',
+        },
+        body: OVERSIZED_JSON_BODY,
+      });
 
       expect(oversizedJsonRes.status).toBe(403);
       expect(oversizedJsonRes.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
@@ -388,10 +526,14 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
 
       // 4c. Headless POST /api/setup/branding/upload (raw PNG: >2.2MB -> 413 proves rawParser entered; valid PNG -> 201)
       parsers.resetCounts();
-      const uploadOversizedRaw = await request(app)
-        .post('/api/setup/branding/upload?assetType=LOGO')
-        .set('Content-Type', 'image/png')
-        .send(OVERSIZED_RAW_PNG);
+      const uploadOversizedRaw = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/setup/branding/upload?assetType=LOGO',
+        headers: {
+          'Content-Type': 'image/png',
+        },
+        body: OVERSIZED_RAW_PNG,
+      });
       expect(uploadOversizedRaw.status).toBe(413);
       expect(uploadOversizedRaw.body?.error?.code).toBe('REQUEST_ERROR');
       expect(parsers.rawParserSpy).toHaveBeenCalledTimes(1);
@@ -549,13 +691,17 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
 
       // Unlisted split-origin -> blocked pre-body with 0 parser calls and NO CORS allow headers
       parsers.resetCounts();
-      const unlistedSplit = await request(app)
-        .post('/api/setup/branding/upload?assetType=LOGO')
-        .set('Host', 'api.alpha.example')
-        .set('Origin', 'https://evil.alpha.example')
-        .set('Sec-Fetch-Site', 'cross-site')
-        .set('Content-Type', 'image/png')
-        .send(OVERSIZED_RAW_PNG);
+      const unlistedSplit = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/setup/branding/upload?assetType=LOGO',
+        headers: {
+          Host: 'api.alpha.example',
+          Origin: 'https://evil.alpha.example',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'image/png',
+        },
+        body: OVERSIZED_RAW_PNG,
+      });
       expect(unlistedSplit.status).toBe(403);
       expect(unlistedSplit.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
       expect(unlistedSplit.headers['access-control-allow-origin']).toBeUndefined();
@@ -589,13 +735,17 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       const parsers = instrumentBodyParsers(app);
 
       // 6a. Cookie-bearing setup upload with NO Origin/Referer/Sec-Fetch-Site must NOT use headless exception -> 403 CSRF_ORIGIN_MISSING pre-body
-      const cookieHeadlessUpload = await request(app)
-        .post('/api/setup/branding/upload?assetType=LOGO')
-        .set('Host', 'erp.alpha.local')
-        .set('Cookie', 'coreerp_session=existing.session.token')
-        .set('X-Requested-With', 'CoreERP')
-        .set('Content-Type', 'image/png')
-        .send(OVERSIZED_RAW_PNG);
+      const cookieHeadlessUpload = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/setup/branding/upload?assetType=LOGO',
+        headers: {
+          Host: 'erp.alpha.local',
+          Cookie: 'coreerp_session=existing.session.token',
+          'X-Requested-With': 'CoreERP',
+          'Content-Type': 'image/png',
+        },
+        body: OVERSIZED_RAW_PNG,
+      });
       expect(cookieHeadlessUpload.status).toBe(403);
       expect(cookieHeadlessUpload.body?.error?.code).toBe('CSRF_ORIGIN_MISSING');
 
@@ -704,14 +854,18 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       expect(expensesMissingXrw.body?.error?.code).toBe('CSRF_HEADER_REQUIRED');
 
       // 2.2 MB raw company branding route: hostile Origin -> 403 CSRF_ORIGIN_MISMATCH before rawParser
-      const companyRawHostile = await request(app)
-        .post('/api/company/branding/upload')
-        .set('Host', 'erp.alpha.local')
-        .set('Origin', 'https://attacker.example.com')
-        .set('X-Requested-With', 'CoreERP')
-        .set('Cookie', 'coreerp_session=valid.cookie.token')
-        .set('Content-Type', 'image/png')
-        .send(OVERSIZED_RAW_PNG);
+      const companyRawHostile = await sendRawHttpRequest(app, {
+        method: 'POST',
+        path: '/api/company/branding/upload',
+        headers: {
+          Host: 'erp.alpha.local',
+          Origin: 'https://attacker.example.com',
+          'X-Requested-With': 'CoreERP',
+          Cookie: 'coreerp_session=valid.cookie.token',
+          'Content-Type': 'image/png',
+        },
+        body: OVERSIZED_RAW_PNG,
+      });
       expect(companyRawHostile.status).toBe(403);
       expect(companyRawHostile.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
 
@@ -730,6 +884,40 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       expect(validCookieMalformedJson.status).toBe(400);
       expect(validCookieMalformedJson.body?.error?.code).toBe('REQUEST_ERROR');
       expect(parsers.jsonParserSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves early 403 responses on oversized raw uploads while still rejecting when the server closes without responding', async () => {
+      const earlyRejectRes = await sendRawHttpRequest(
+        (_req, res) => {
+          res.writeHead(403, {
+            'Content-Type': 'application/json',
+            Connection: 'close',
+          });
+          res.end(JSON.stringify({ error: { code: 'CSRF_ORIGIN_MISSING' } }));
+        },
+        {
+          method: 'POST',
+          path: '/api/setup/branding/upload?assetType=LOGO',
+          headers: { 'Content-Type': 'image/png' },
+          body: OVERSIZED_RAW_PNG,
+        }
+      );
+      expect(earlyRejectRes.status).toBe(403);
+      expect(earlyRejectRes.body?.error?.code).toBe('CSRF_ORIGIN_MISSING');
+
+      await expect(
+        sendRawHttpRequest(
+          (req) => {
+            req.socket.destroy();
+          },
+          {
+            method: 'POST',
+            path: '/api/setup/branding/upload?assetType=LOGO',
+            headers: { 'Content-Type': 'image/png' },
+            body: OVERSIZED_RAW_PNG,
+          }
+        )
+      ).rejects.toThrow();
     });
   });
 

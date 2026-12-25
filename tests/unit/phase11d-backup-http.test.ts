@@ -915,19 +915,26 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     );
     activeStream.write(Buffer.concat([Buffer.from('CERPBAK\0', 'ascii'), Buffer.alloc(64, 0x11)]));
     let activeFilePath = '';
-    for (let i = 0; i < 40; i++) {
-      const files = fs.readdirSync(stagingDir).filter((n) => n.startsWith('upload-'));
-      const found = files.find(
+    const excludedNames = new Set([
+      path.basename(staleFile),
+      path.basename(staleLockedFile),
+      path.basename(recentFile),
+    ]);
+    for (let i = 0; i < 200; i++) {
+      const entries = fs.readdirSync(stagingDir);
+      const found = entries.find(
         (n) =>
-          ![path.basename(staleFile), path.basename(staleLockedFile), path.basename(recentFile)].includes(n)
+          n.startsWith('upload-') &&
+          n.endsWith('.coreerp-backup') &&
+          !excludedNames.has(n)
       );
-      if (found) {
+      if (found && entries.includes(`${found}.lease.json`)) {
         activeFilePath = path.join(stagingDir, found);
         break;
       }
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(activeFilePath).toBeTruthy();
+    expect(activeFilePath).toMatch(/upload-.*\.coreerp-backup$/);
     await fs.promises.utimes(activeFilePath, twoHoursAgo, twoHoursAgo);
 
     // 3. Simulate EBUSY on one stale file while warning log must redact absolute paths & secrets
@@ -1013,6 +1020,60 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     expect(
       BackupUploadStagingService.getUploadStagingReadiness(storageConfig).lastReport?.skippedLockedCount
     ).toBe(1);
+  });
+
+  it('preserves an active lease sidecar before the archive is created and counts skippedActiveCount once the archive exists', async () => {
+    const storageConfig = { storageRoot: tempDir };
+    const stagingDir = await BackupUploadStagingService.ensureStagingDir(storageConfig);
+    const nowMs = Date.now();
+    const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000);
+    const uploadId = crypto.randomUUID();
+    const archiveName = `upload-${uploadId}.coreerp-backup`;
+    const archivePath = path.join(stagingDir, archiveName);
+    const leasePath = BackupUploadStagingService.getLeasePathForArchive(archivePath);
+
+    // Stage 1: lease sidecar exists on disk before the archive file is opened
+    const leaseRecord = {
+      version: 1 as const,
+      uploadId,
+      fileName: archiveName,
+      ownerToken: crypto.randomBytes(16).toString('hex'),
+      pid: process.pid,
+      hostname: os.hostname().slice(0, 128),
+      processStartedAt: new Date(nowMs).toISOString(),
+      phase: 'STREAMING' as const,
+      createdAt: new Date(nowMs).toISOString(),
+      heartbeatAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 2 * 60 * 1000).toISOString(),
+      leaseTtlMs: 2 * 60 * 1000,
+    };
+    await fs.promises.writeFile(leasePath, JSON.stringify(leaseRecord), 'utf8');
+    await fs.promises.utimes(leasePath, twoHoursAgo, twoHoursAgo);
+
+    const beforeArchiveReport = await BackupUploadStagingService.cleanupStaleUploadsWithReport(
+      60 * 60 * 1000,
+      storageConfig,
+      { nowMs }
+    );
+    expect(beforeArchiveReport.removedCount).toBe(0);
+    expect(beforeArchiveReport.removedOrphanLeasesCount).toBe(0);
+    expect(beforeArchiveReport.skippedActiveCount).toBe(0);
+    expect(fs.existsSync(leasePath)).toBe(true);
+
+    // Stage 2: archive file is created (even with mtime aged > 1h); both remain protected and counted
+    await fs.promises.writeFile(archivePath, 'in-progress-archive', 'utf8');
+    await fs.promises.utimes(archivePath, twoHoursAgo, twoHoursAgo);
+
+    const withArchiveReport = await BackupUploadStagingService.cleanupStaleUploadsWithReport(
+      60 * 60 * 1000,
+      storageConfig,
+      { nowMs }
+    );
+    expect(withArchiveReport.removedCount).toBe(0);
+    expect(withArchiveReport.removedOrphanLeasesCount).toBe(0);
+    expect(withArchiveReport.skippedActiveCount).toBe(1);
+    expect(fs.existsSync(archivePath)).toBe(true);
+    expect(fs.existsSync(leasePath)).toBe(true);
   });
 
   it('skips symlinked upload files during stale cleanup without deleting the target or leaking paths', async (ctx) => {
