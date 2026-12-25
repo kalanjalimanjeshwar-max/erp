@@ -76,13 +76,6 @@ const OVERSIZED_RAW_PNG = Buffer.alloc(2_400_000, 0x41); // > 2.2 MiB (2,306,867
 const OVERSIZED_JSON_BODY = `{"dataBase64":"${'A'.repeat(5_300_000)}"}`; // > 5 MB express.json limit
 const MALFORMED_JSON_BODY = '{"broken": ';
 
-const EARLY_WRITE_CLOSE_CODES = new Set([
-  'ECANCELED',
-  'ECONNRESET',
-  'ECONNABORTED',
-  'EPIPE',
-]);
-
 async function sendRawHttpRequest(
   handler: http.RequestListener,
   opts: {
@@ -90,6 +83,14 @@ async function sendRawHttpRequest(
     path: string;
     headers?: Record<string, string>;
     body: Buffer | string;
+  },
+  diagnostics?: {
+    onServerSocketClose?: (info: {
+      bytesRead: number;
+      hadError: boolean;
+      reqComplete: boolean;
+      responseFinished: boolean;
+    }) => void;
   }
 ): Promise<{
   status: number;
@@ -97,7 +98,74 @@ async function sendRawHttpRequest(
   body: { error?: { code?: string; message?: string }; [key: string]: unknown } | null;
   rawBody: string;
 }> {
-  const server = http.createServer(handler);
+  // When a server finishes an early 403/413 response without reading a multi-MB body,
+  // Node.js 22 forces Connection: close and destroys the socket immediately. On Windows
+  // Winsock (RFC 1122 §4.2.2.13), closesocket() with unread bytes in the receive buffer
+  // emits TCP RST, which can discard the unread 403 response and surface as `read ECONNRESET`.
+  // Deferring socket teardown until unread body bytes drain (strictly inside this test
+  // harness, after handler execution finishes) yields a graceful TCP FIN without changing
+  // production code, parser execution, or suppressing any real client/socket error.
+  const drainPromises: Promise<void>[] = [];
+  const server = http.createServer((req, res) => {
+    const sock = req.socket;
+    const origDestroy = sock.destroy.bind(sock);
+    let responseFinished = false;
+    let draining = false;
+    let drainSettled = false;
+
+    res.prependOnceListener('finish', () => {
+      responseFinished = true;
+    });
+
+    if (diagnostics?.onServerSocketClose) {
+      sock.once('close', (hadError) => {
+        diagnostics.onServerSocketClose?.({
+          bytesRead: sock.bytesRead,
+          hadError,
+          reqComplete: req.complete,
+          responseFinished,
+        });
+      });
+    }
+
+    sock.destroy = ((err?: Error) => {
+      if (responseFinished && !req.complete && !req.destroyed && !err && !draining) {
+        draining = true;
+        let resolveDrain!: () => void;
+        drainPromises.push(new Promise<void>((r) => { resolveDrain = r; }));
+
+        const timer = setTimeout(() => {
+          finishDrain();
+        }, 2_000);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+
+        const finishDrain = () => {
+          if (drainSettled) return;
+          drainSettled = true;
+          clearTimeout(timer);
+          origDestroy();
+        };
+
+        req.resume();
+        req.once('end', finishDrain);
+        req.once('error', finishDrain);
+        sock.once('close', () => {
+          if (!drainSettled) {
+            drainSettled = true;
+            clearTimeout(timer);
+          }
+          resolveDrain();
+        });
+        return sock;
+      }
+      return origDestroy(err);
+    }) as typeof sock.destroy;
+
+    handler(req, res);
+  });
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -122,7 +190,6 @@ async function sendRawHttpRequest(
     return await new Promise((resolve, reject) => {
       let settled = false;
       let responseReceived = false;
-      let deferredWriteError: Error | null = null;
 
       const req = http.request(
         {
@@ -147,15 +214,18 @@ async function sendRawHttpRequest(
             if (settled) return;
             settled = true;
             const rawBody = Buffer.concat(chunks).toString('utf8');
-            let parsed: Record<string, unknown> | null = null;
+            let parsed: { error?: { code?: string; message?: string }; [key: string]: unknown } | null =
+              null;
             if (rawBody.trim()) {
               try {
-                parsed = JSON.parse(rawBody) as Record<string, unknown>;
+                parsed = JSON.parse(rawBody) as {
+                  error?: { code?: string; message?: string };
+                  [key: string]: unknown;
+                };
               } catch {
                 parsed = null;
               }
             }
-            req.destroy();
             resolve({
               status: res.statusCode ?? 0,
               headers: res.headers,
@@ -166,19 +236,8 @@ async function sendRawHttpRequest(
         }
       );
 
-      req.on('error', (err: NodeJS.ErrnoException) => {
+      req.on('error', (err) => {
         if (settled) return;
-        // On Windows Winsock, sending a multi-MB body to an endpoint that intentionally
-        // rejects pre-body-parser with 403/413 can cancel the in-flight client write
-        // with ECANCELED/ECONNRESET/ECONNABORTED/EPIPE before the response stream ends.
-        // Wait for the HTTP response; only reject if no response arrives.
-        if (
-          responseReceived ||
-          (typeof err.code === 'string' && EARLY_WRITE_CLOSE_CODES.has(err.code))
-        ) {
-          deferredWriteError = err;
-          return;
-        }
         settled = true;
         reject(err);
       });
@@ -187,10 +246,9 @@ async function sendRawHttpRequest(
         if (!settled && !responseReceived) {
           settled = true;
           reject(
-            deferredWriteError ??
-              new Error(
-                `HTTP request closed without receiving a response for ${opts.method} ${opts.path}`
-              )
+            new Error(
+              `HTTP request closed without receiving a response for ${opts.method} ${opts.path}`
+            )
           );
         }
       });
@@ -198,6 +256,7 @@ async function sendRawHttpRequest(
       req.end(payload);
     });
   } finally {
+    await Promise.all(drainPromises);
     if (typeof server.closeAllConnections === 'function') {
       server.closeAllConnections();
     }
@@ -887,6 +946,13 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
     });
 
     it('preserves early 403 responses on oversized raw uploads while still rejecting when the server closes without responding', async () => {
+      // 1. Explicit Connection: close early 403 drains unread bytes before socket close (prevents Winsock RST)
+      let closeInfoExplicit: {
+        bytesRead: number;
+        hadError: boolean;
+        reqComplete: boolean;
+        responseFinished: boolean;
+      } | null = null;
       const earlyRejectRes = await sendRawHttpRequest(
         (_req, res) => {
           res.writeHead(403, {
@@ -900,11 +966,54 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
           path: '/api/setup/branding/upload?assetType=LOGO',
           headers: { 'Content-Type': 'image/png' },
           body: OVERSIZED_RAW_PNG,
-        }
+        },
+        { onServerSocketClose: (info) => { closeInfoExplicit = info; } }
       );
       expect(earlyRejectRes.status).toBe(403);
       expect(earlyRejectRes.body?.error?.code).toBe('CSRF_ORIGIN_MISSING');
+      expect(closeInfoExplicit).toMatchObject({
+        hadError: false,
+        reqComplete: true,
+        responseFinished: true,
+      });
+      expect(closeInfoExplicit!.bytesRead).toBeGreaterThanOrEqual(OVERSIZED_RAW_PNG.length);
 
+      // 2. Real Express app split-origin unlisted 403 (implicit Node shouldKeepAlive=false) also drains cleanly with 0 parser calls
+      const app = createApp({ allowedOrigins: 'https://ui.alpha.example' });
+      const parsers = instrumentBodyParsers(app);
+      let closeInfoImplicit: {
+        bytesRead: number;
+        hadError: boolean;
+        reqComplete: boolean;
+        responseFinished: boolean;
+      } | null = null;
+      const implicitRejectRes = await sendRawHttpRequest(
+        app,
+        {
+          method: 'POST',
+          path: '/api/setup/branding/upload?assetType=LOGO',
+          headers: {
+            Host: 'api.alpha.example',
+            Origin: 'https://evil.alpha.example',
+            'Sec-Fetch-Site': 'cross-site',
+            'Content-Type': 'image/png',
+          },
+          body: OVERSIZED_RAW_PNG,
+        },
+        { onServerSocketClose: (info) => { closeInfoImplicit = info; } }
+      );
+      expect(implicitRejectRes.status).toBe(403);
+      expect(implicitRejectRes.body?.error?.code).toBe('CSRF_ORIGIN_MISMATCH');
+      expect(implicitRejectRes.headers['access-control-allow-origin']).toBeUndefined();
+      expect(parsers.rawParserSpy).not.toHaveBeenCalled();
+      expect(closeInfoImplicit).toMatchObject({
+        hadError: false,
+        reqComplete: true,
+        responseFinished: true,
+      });
+      expect(closeInfoImplicit!.bytesRead).toBeGreaterThanOrEqual(OVERSIZED_RAW_PNG.length);
+
+      // 3. Server destroying socket with NO response is NEVER masked and still rejects loudly
       await expect(
         sendRawHttpRequest(
           (req) => {
