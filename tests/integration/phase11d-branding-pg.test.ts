@@ -71,8 +71,12 @@ describe('Phase 11D — Isolated PostgreSQL 16 Branding Metadata & Archive Resto
   let blockedReason = '';
   const activeScopes: IntegrationFixtureScope[] = [];
 
+  let originalStorageRoot: string | undefined;
+
   beforeAll(async () => {
     tmpStorageRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11d-branding-'));
+    originalStorageRoot = process.env.STORAGE_ROOT;
+    process.env.STORAGE_ROOT = tmpStorageRoot;
 
     const target = validateIntegrationDatabaseTarget({
       integrationMode: process.env.COREERP_INTEGRATION_TEST_MODE,
@@ -110,15 +114,23 @@ describe('Phase 11D — Isolated PostgreSQL 16 Branding Metadata & Archive Resto
   });
 
   afterAll(async () => {
-    for (const scope of activeScopes) {
-      await scope.cleanup(testPrisma!).catch(() => undefined);
-    }
-    if (testPrisma && isDbConnected) {
-      await disconnectIntegrationClients([{ label: 'testPrisma', client: testPrisma }]);
-    }
-    await resetPrismaClientForTesting();
-    if (tmpStorageRoot) {
-      await fs.promises.rm(tmpStorageRoot, { recursive: true, force: true });
+    try {
+      for (const scope of activeScopes) {
+        await scope.cleanup(testPrisma!).catch(() => undefined);
+      }
+      if (testPrisma && isDbConnected) {
+        await disconnectIntegrationClients([{ label: 'testPrisma', client: testPrisma }]);
+      }
+      await resetPrismaClientForTesting();
+      if (tmpStorageRoot) {
+        await fs.promises.rm(tmpStorageRoot, { recursive: true, force: true });
+      }
+    } finally {
+      if (originalStorageRoot !== undefined) {
+        process.env.STORAGE_ROOT = originalStorageRoot;
+      } else {
+        delete process.env.STORAGE_ROOT;
+      }
     }
   });
 
