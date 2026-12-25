@@ -57,6 +57,7 @@ import {
   SetupService,
 } from '../../src/server/services/setup.service.js';
 import {
+  assertHardCrashTermination,
   checkTcpPortReachable,
   disconnectIntegrationClients,
   generateUniqueFixtureIdentifiers,
@@ -1409,8 +1410,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // --- BOUNDARY 1: SIGKILL BEFORE DB COMMIT ---
     const b1Dirty = await mutateCompanyForCrashRun('B1');
     const b1Run = await spawnSigkillWorker('BEFORE_DB_COMMIT');
-    expect(b1Run.signal).toBe('SIGKILL');
-    expect(b1Run.stdout).toContain('SIGKILL_BOUNDARY_HIT:BEFORE_DB_COMMIT');
+    assertHardCrashTermination(b1Run, 'BEFORE_DB_COMMIT');
 
     // Mid-crash state: DB rolled back by PostgreSQL, live files untouched, PREPARED journal on disk
     expect((await testPrisma.company.findUnique({ where: { id: companyA.id } }))?.name).toBe('PRE_CRASH_B1');
@@ -1435,8 +1435,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // --- BOUNDARY 2: SIGKILL AFTER DB COMMIT, BEFORE FILE PROMOTE ---
     const b2Dirty = await mutateCompanyForCrashRun('B2');
     const b2Run = await spawnSigkillWorker('AFTER_DB_COMMIT_BEFORE_PROMOTE');
-    expect(b2Run.signal).toBe('SIGKILL');
-    expect(b2Run.stdout).toContain('SIGKILL_BOUNDARY_HIT:AFTER_DB_COMMIT_BEFORE_PROMOTE');
+    assertHardCrashTermination(b2Run, 'AFTER_DB_COMMIT_BEFORE_PROMOTE');
 
     // Mid-crash state: DB durably committed to NEW baseline, live files still OLD dirty, backup blocked 409!
     expect((await testPrisma.company.findUnique({ where: { id: companyA.id } }))?.name).toBe(
@@ -1470,8 +1469,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // --- BOUNDARY 3: SIGKILL MID-PROMOTION (AFTER RECEIPTS PROMOTED, BEFORE BRANDING PROMOTED) ---
     const b3Dirty = await mutateCompanyForCrashRun('B3');
     const b3Run = await spawnSigkillWorker('MID_PROMOTION_AFTER_RECEIPTS');
-    expect(b3Run.signal).toBe('SIGKILL');
-    expect(b3Run.stdout).toContain('SIGKILL_BOUNDARY_HIT:MID_PROMOTION_AFTER_RECEIPTS');
+    assertHardCrashTermination(b3Run, 'MID_PROMOTION_AFTER_RECEIPTS');
 
     // Mid-crash state: receipts ALREADY promoted to restored SHA, branding STILL dirty, journal PROMOTING!
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
@@ -1496,8 +1494,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // --- BOUNDARY 4: SIGKILL AFTER ALL FILES PROMOTED, BEFORE CLEANUP ---
     await mutateCompanyForCrashRun('B4');
     const b4Run = await spawnSigkillWorker('AFTER_PROMOTE_BEFORE_CLEANUP');
-    expect(b4Run.signal).toBe('SIGKILL');
-    expect(b4Run.stdout).toContain('SIGKILL_BOUNDARY_HIT:AFTER_PROMOTE_BEFORE_CLEANUP');
+    assertHardCrashTermination(b4Run, 'AFTER_PROMOTE_BEFORE_CLEANUP');
 
     // Mid-crash state: DB & both live file areas already restored, COMPLETED journal still on disk
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
@@ -1587,7 +1584,13 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       return;
     }
 
-    const storageConfig = { storageRoot: tmpStorageRoot };
+    // Isolate follow-up remediation test storage from prior crash-boundary tests so any
+    // un-reconciled recovery artifact from an earlier test failure cannot leak into listJournals().
+    const followupStorageRoot = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'coreerp-p11c-followup-')
+    );
+    try {
+    const storageConfig = { storageRoot: followupStorageRoot };
     const existingCompanies = await testPrisma.company.findMany({ select: { id: true } });
     for (const c of existingCompanies) {
       await wipeCompanyRowsInReverseOrder(testPrisma, c.id);
@@ -1622,8 +1625,8 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
       Buffer.from('pg16-followup-png-bytes'),
     ]);
-    const brandingDir = path.join(tmpStorageRoot, 'branding', company.id);
-    const receiptsDir = path.join(tmpStorageRoot, 'receipts', company.id);
+    const brandingDir = path.join(followupStorageRoot, 'branding', company.id);
+    const receiptsDir = path.join(followupStorageRoot, 'receipts', company.id);
     await fs.promises.mkdir(brandingDir, { recursive: true });
     await fs.promises.mkdir(receiptsDir, { recursive: true });
 
@@ -1834,6 +1837,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
 
     const pendingAfterExistingDrop = await RestoreJournalService.listJournals(storageConfig);
     expect(pendingAfterExistingDrop.journals).toHaveLength(1);
+    expect(pendingAfterExistingDrop.journals[0].companyId).toBe(company.id);
     expect(pendingAfterExistingDrop.journals[0].state).toBe('PROMOTION_PENDING_RECOVERY');
 
     const reconciledExisting = await RestoreReconcilerService.reconcilePendingRestores({
@@ -1877,6 +1881,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
 
     const pendingAfterFreshDrop = await RestoreJournalService.listJournals(storageConfig);
     expect(pendingAfterFreshDrop.journals).toHaveLength(1);
+    expect(pendingAfterFreshDrop.journals[0].companyId).toBe(company.id);
     expect(pendingAfterFreshDrop.journals[0].state).toBe('PROMOTION_PENDING_RECOVERY');
 
     const reconciledFresh = await RestoreReconcilerService.reconcilePendingRestores({
@@ -1901,5 +1906,8 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       actor: { companyId: company.id, userId: admin.id },
     });
     expect(del.deleted).toBe(true);
+    } finally {
+      await fs.promises.rm(followupStorageRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   }, 120_000);
 });

@@ -25,16 +25,16 @@ import { BackupUploadStagingService } from '../../src/server/services/backup-upl
 import { resetBackupRateLimitersForTesting } from '../../src/server/middleware/backup-security.middleware.js';
 import { RestoreReconcilerService } from '../../src/server/services/restore-reconciler.service.js';
 import { computeFreshInstallBootstrapLockKeys } from '../../src/server/services/setup.service.js';
+import {
+  INTEGRATION_TEST_DB_NAME,
+  validateIntegrationDatabaseTarget,
+} from '../helpers/integration-fixture-manager.js';
 
 const FAST_KDF = { N: 1024, r: 8, p: 1, keyLen: 32 };
 const PASSPHRASE = 'Phase11D-PG16-Integration-Pass-2026!';
 
 function sha256Hex(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function isStrictIntegrationModeEnabled(): boolean {
-  return process.env.COREERP_INTEGRATION_TEST_MODE === 'true' && !process.env.DATABASE_URL;
 }
 
 async function wipeAllCompanies(db: PrismaClient): Promise<void> {
@@ -69,30 +69,25 @@ describe('Phase 11D — Live PostgreSQL 16 Backup Download, Upload Restore & Fre
     RestoreReconcilerService.resetStartupStateForTesting();
     resetBackupRateLimitersForTesting();
 
-    if (!isStrictIntegrationModeEnabled()) {
-      blockedReason = 'Integration test mode disabled or DATABASE_URL is set.';
-      return;
-    }
+    const target = validateIntegrationDatabaseTarget({
+      integrationMode: process.env.COREERP_INTEGRATION_TEST_MODE,
+      testDatabaseUrl: process.env.TEST_DATABASE_URL,
+      databaseUrl: process.env.DATABASE_URL,
+      suiteLabel: 'Phase 11D HTTP Backup & Restore PostgreSQL 16 integration test',
+    });
 
-    const testUrl = process.env.TEST_DATABASE_URL || '';
-    try {
-      const parsed = new URL(testUrl);
-      if (parsed.hostname !== '127.0.0.1' || parsed.port !== '5434' || parsed.pathname !== '/core_erp_integration_test') {
-        blockedReason = 'TEST_DATABASE_URL must target 127.0.0.1:5434/core_erp_integration_test.';
-        return;
-      }
-    } catch {
-      blockedReason = 'TEST_DATABASE_URL is missing or malformed.';
+    if (target.status === 'blocked') {
+      blockedReason = target.reason;
       return;
     }
 
     try {
-      testPrisma = configureIntegrationPrismaClient(testUrl);
-      secondPrisma = new PrismaClient({ datasources: { db: { url: testUrl } } });
+      testPrisma = configureIntegrationPrismaClient(target.cleanedUrl);
+      secondPrisma = new PrismaClient({ datasources: { db: { url: target.cleanedUrl } } });
       const ver = await testPrisma.$queryRaw<Array<{ ver: string; db: string }>>`
         SELECT version() AS ver, current_database() AS db
       `;
-      if (!String(ver[0]?.ver || '').includes('PostgreSQL 16') || ver[0]?.db !== 'core_erp_integration_test') {
+      if (!String(ver[0]?.ver || '').includes('PostgreSQL 16') || ver[0]?.db !== INTEGRATION_TEST_DB_NAME) {
         blockedReason = `Unexpected database target: ${ver[0]?.db} / ${ver[0]?.ver}`;
         return;
       }

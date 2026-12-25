@@ -142,6 +142,54 @@ export function validateIntegrationDatabaseTarget(
   };
 }
 
+export interface CrashWorkerExitResult {
+  signal: NodeJS.Signals | null;
+  code: number | null;
+  stdout: string;
+  stderr?: string;
+}
+
+/**
+ * Verifies genuine uncatchable hard-termination of a child-process crash worker.
+ *
+ * - On POSIX (Linux/macOS): `process.kill(pid, 'SIGKILL')` delivers kernel `SIGKILL`,
+ *   so Node reports `{ signal: 'SIGKILL', code: null }`.
+ * - On Windows (`win32`): Node/libuv implements `process.kill(pid, 'SIGKILL')` via
+ *   Win32 `TerminateProcess(handle, 1)`, so there is no POSIX signal and Node reports
+ *   `{ signal: null, code: 1 }`.
+ * - Clean exits (`code === 0`), worker error exits (`code === 2`, `code === 3`,
+ *   fallback `code === 137`), and missing boundary markers are always rejected.
+ */
+export function assertHardCrashTermination(
+  result: CrashWorkerExitResult,
+  boundary: string,
+  platform: NodeJS.Platform = process.platform
+): void {
+  const expectedMarker = `SIGKILL_BOUNDARY_HIT:${boundary}`;
+  if (!result.stdout.includes(expectedMarker)) {
+    throw new Error(
+      `Crash worker for boundary "${boundary}" did not emit marker "${expectedMarker}". ` +
+        `Exit code=${String(result.code)}, signal=${String(result.signal)}` +
+        (result.stderr ? `, stderr=${result.stderr.slice(0, 500)}` : '')
+    );
+  }
+  if (platform === 'win32') {
+    if (result.signal !== null || result.code !== 1) {
+      throw new Error(
+        `Expected Windows hard termination (signal=null, code=1) via TerminateProcess for boundary "${boundary}", ` +
+          `received signal=${String(result.signal)}, code=${String(result.code)}.`
+      );
+    }
+    return;
+  }
+  if (result.signal !== 'SIGKILL') {
+    throw new Error(
+      `Expected POSIX SIGKILL termination for boundary "${boundary}", ` +
+        `received signal=${String(result.signal)}, code=${String(result.code)}.`
+    );
+  }
+}
+
 /**
  * Probes TCP reachability for the dedicated local integration PostgreSQL endpoint
  * before attempting Prisma `$connect()`.

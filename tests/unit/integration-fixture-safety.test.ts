@@ -1,7 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'fs';
+import os from 'node:os';
 import path from 'path';
 import {
+  assertHardCrashTermination,
   createIntegrationFixtureScope,
   disconnectIntegrationClients,
   FixturePrismaSubset,
@@ -10,6 +14,10 @@ import {
   throwIfCleanupErrors,
   validateIntegrationDatabaseTarget,
 } from '../helpers/integration-fixture-manager.js';
+import {
+  buildExpectedRestoreAreaPaths,
+  RestoreJournalService,
+} from '../../src/server/services/restore-journal.service.js';
 
 interface InMemoryStore {
   companies: Array<{ id: string; code: string; name: string }>;
@@ -714,6 +722,169 @@ describe('Integration Fixture & Cleanup Safety Protection', () => {
       expect(content).toContain('core_erp_integration_test');
       expect(content).toContain('createIntegrationFixtureScope');
       expect(content).not.toContain('cleanupTestData');
+    });
+  });
+
+  describe('8. Cross-platform crash termination, journal storage isolation & Phase 11D loopback URL regressions', () => {
+    it('accepts genuine POSIX SIGKILL and Windows TerminateProcess (signal=null, code=1) while rejecting clean/error exits and missing markers', () => {
+      const boundary = 'BEFORE_DB_COMMIT';
+      const markerStdout = `SIGKILL_BOUNDARY_HIT:${boundary}\n`;
+
+      // POSIX accepts signal === 'SIGKILL'
+      expect(() =>
+        assertHardCrashTermination({ signal: 'SIGKILL', code: null, stdout: markerStdout }, boundary, 'linux')
+      ).not.toThrow();
+
+      // POSIX rejects Windows-style signal=null, code=1 and other exits
+      expect(() =>
+        assertHardCrashTermination({ signal: null, code: 1, stdout: markerStdout }, boundary, 'linux')
+      ).toThrow(/POSIX SIGKILL/);
+      expect(() =>
+        assertHardCrashTermination({ signal: null, code: 0, stdout: markerStdout }, boundary, 'linux')
+      ).toThrow(/POSIX SIGKILL/);
+      expect(() =>
+        assertHardCrashTermination({ signal: 'SIGTERM', code: null, stdout: markerStdout }, boundary, 'linux')
+      ).toThrow(/POSIX SIGKILL/);
+
+      // Windows accepts TerminateProcess termination (signal === null, code === 1)
+      expect(() =>
+        assertHardCrashTermination({ signal: null, code: 1, stdout: markerStdout }, boundary, 'win32')
+      ).not.toThrow();
+
+      // Windows rejects clean exit, worker payload/catch error codes (2, 3), and fallback exit(137)
+      for (const badCode of [0, 2, 3, 137, null]) {
+        expect(() =>
+          assertHardCrashTermination({ signal: null, code: badCode, stdout: markerStdout }, boundary, 'win32')
+        ).toThrow(/Windows hard termination/);
+      }
+
+      // Both platforms reject missing boundary markers even when terminated abnormally
+      expect(() =>
+        assertHardCrashTermination({ signal: 'SIGKILL', code: null, stdout: '' }, boundary, 'linux')
+      ).toThrow(/did not emit marker/);
+      expect(() =>
+        assertHardCrashTermination({ signal: null, code: 1, stdout: '' }, boundary, 'win32')
+      ).toThrow(/did not emit marker/);
+    });
+
+    it('verifies a real spawned child executing process.kill(process.pid, "SIGKILL") satisfies assertHardCrashTermination on the current platform', async () => {
+      const boundary = 'UNIT_CRASH_PROBE';
+      const result = await new Promise<{
+        signal: NodeJS.Signals | null;
+        code: number | null;
+        stdout: string;
+        stderr: string;
+      }>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ['-e', `process.stdout.write('SIGKILL_BOUNDARY_HIT:${boundary}\\n'); process.kill(process.pid, 'SIGKILL'); process.exit(137);`],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
+      });
+
+      expect(() => assertHardCrashTermination(result, boundary)).not.toThrow();
+    });
+
+    it('isolates PROMOTION_PENDING_RECOVERY journal counts per storage root even when another root retains a PREPARED crash journal', async () => {
+      const sharedRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-journal-shared-'));
+      const isolatedRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-journal-isolated-'));
+      try {
+        const companyA = crypto.randomUUID();
+        const companyB = crypto.randomUUID();
+        const sha = 'a'.repeat(64);
+        // Simulate un-reconciled Boundary 1 PREPARED journal left in sharedRoot
+        const crashId = crypto.randomUUID();
+        const crashPaths = buildExpectedRestoreAreaPaths(companyA, crashId, {
+          storageRoot: sharedRoot,
+        });
+        await RestoreJournalService.createPreparedJournal({
+          restoreId: crashId,
+          companyId: companyA,
+          mode: 'EXISTING_COMPANY',
+          sourceBackupId: crypto.randomUUID(),
+          sourceArchiveSha256: sha,
+          safetyBackupId: crypto.randomUUID(),
+          stagedDirs: crashPaths.stagedDirs,
+          rollbackDirs: crashPaths.rollbackDirs,
+          liveDirs: crashPaths.liveDirs,
+          expectedFiles: { receipts: [], branding: [] },
+          storageConfig: { storageRoot: sharedRoot },
+        });
+
+        // Simulate Company B post-COMMIT drop journal in its own isolated root
+        const followupId = crypto.randomUUID();
+        const followupPaths = buildExpectedRestoreAreaPaths(companyB, followupId, {
+          storageRoot: isolatedRoot,
+        });
+        const preparedIsolated = await RestoreJournalService.createPreparedJournal({
+          restoreId: followupId,
+          companyId: companyB,
+          mode: 'EXISTING_COMPANY',
+          sourceBackupId: crypto.randomUUID(),
+          sourceArchiveSha256: sha,
+          safetyBackupId: crypto.randomUUID(),
+          stagedDirs: followupPaths.stagedDirs,
+          rollbackDirs: followupPaths.rollbackDirs,
+          liveDirs: followupPaths.liveDirs,
+          expectedFiles: { receipts: [], branding: [] },
+          storageConfig: { storageRoot: isolatedRoot },
+        });
+        await RestoreJournalService.transitionJournal(
+          preparedIsolated,
+          { state: 'PROMOTION_PENDING_RECOVERY', lastError: 'ECONNRESET simulated' },
+          { storageRoot: isolatedRoot }
+        );
+
+        // If assertNoUnresolvedJournalsForCompany runs for companyB on sharedRoot, companyA's
+        // PREPARED journal does NOT block it — explaining how sharing a root produced 2 entries.
+        await expect(
+          RestoreJournalService.assertNoUnresolvedJournalsForCompany(companyB, {
+            storageRoot: sharedRoot,
+          })
+        ).resolves.toBeUndefined();
+
+        // Isolated root contains strictly the 1 PROMOTION_PENDING_RECOVERY journal for companyB,
+        // while sharedRoot still preserves companyA's PREPARED recovery evidence untouched.
+        const isolatedListed = await RestoreJournalService.listJournals({ storageRoot: isolatedRoot });
+        expect(isolatedListed.journals).toHaveLength(1);
+        expect(isolatedListed.journals[0].companyId).toBe(companyB);
+        expect(isolatedListed.journals[0].state).toBe('PROMOTION_PENDING_RECOVERY');
+
+        const sharedListed = await RestoreJournalService.listJournals({ storageRoot: sharedRoot });
+        expect(sharedListed.journals).toHaveLength(1);
+        expect(sharedListed.journals[0].companyId).toBe(companyA);
+        expect(sharedListed.journals[0].state).toBe('PREPARED');
+      } finally {
+        await fs.promises.rm(sharedRoot, { recursive: true, force: true });
+        await fs.promises.rm(isolatedRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('ensures Phase 11C uses cross-platform crash checks + isolated follow-up storage and Phase 11D accepts localhost via shared target validation', () => {
+      const p11c = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/phase11c-restore-pg.test.ts'),
+        'utf8'
+      );
+      expect(p11c).toContain('assertHardCrashTermination');
+      expect(p11c).not.toMatch(/expect\(b[1-4]Run\.signal\)\.toBe\('SIGKILL'\)/);
+      expect(p11c).toContain('followupStorageRoot');
+
+      const p11d = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/phase11d-backup-http-pg.test.ts'),
+        'utf8'
+      );
+      expect(p11d).toContain('validateIntegrationDatabaseTarget({');
+      expect(p11d).not.toContain("parsed.hostname !== '127.0.0.1'");
     });
   });
 });
