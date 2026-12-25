@@ -13,6 +13,10 @@ import {
   runIntegrationTests,
 } from '../../scripts/run-integration-tests.mjs';
 import {
+  buildUnitChildEnv,
+  runUnitTests,
+} from '../../scripts/run-unit-tests.mjs';
+import {
   APPROVED_STANDARD_TEST_DB_URL,
   configureTestEnvironment,
   isBlockedRepoEnvPath,
@@ -22,6 +26,7 @@ import {
   initializePrismaWithoutRepoDotenv,
   getUnexpectedUnitDbCalls,
   consumeUnexpectedUnitDbCalls,
+  assertUnitFileNotInIntegrationMode,
 } from '../setup.js';
 import {
   validateIsolatedUnitDbEnv,
@@ -787,6 +792,155 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       } finally {
         vi.restoreAllMocks();
       }
+    });
+  });
+
+  describe('8. Cross-Platform Unit Test Runner & Integration-Mode Leakage Guard', () => {
+    it('strips all case-insensitive COREERP_INTEGRATION_TEST_MODE and TEST_DATABASE_URL variants without mutating caller env or stripping DATABASE_URL', () => {
+      const callerEnv: NodeJS.ProcessEnv = {
+        PATH: '/usr/bin',
+        COREERP_INTEGRATION_TEST_MODE: 'true',
+        coreerp_integration_test_mode: 'true',
+        TEST_DATABASE_URL: validLocalhostUrl,
+        test_database_url: validLoopbackUrl,
+        DATABASE_URL: 'postgresql://user:pass@localhost:5433/core_erp_test',
+        UNIT_TEST_DATABASE_URL: 'postgresql://user:pass@localhost:5433/core_erp_test',
+        NODE_ENV: 'development',
+      };
+
+      const childEnv = buildUnitChildEnv(callerEnv);
+
+      expect(childEnv.COREERP_INTEGRATION_TEST_MODE).toBeUndefined();
+      expect(childEnv.coreerp_integration_test_mode).toBeUndefined();
+      expect(childEnv.TEST_DATABASE_URL).toBeUndefined();
+      expect(childEnv.test_database_url).toBeUndefined();
+      expect(childEnv.NODE_ENV).toBe('test');
+      expect(childEnv.DATABASE_URL).toBe('postgresql://user:pass@localhost:5433/core_erp_test');
+      expect(childEnv.UNIT_TEST_DATABASE_URL).toBe('postgresql://user:pass@localhost:5433/core_erp_test');
+
+      // Caller environment must remain untouched
+      expect(callerEnv.COREERP_INTEGRATION_TEST_MODE).toBe('true');
+      expect(callerEnv.TEST_DATABASE_URL).toBe(validLocalhostUrl);
+      expect(callerEnv.NODE_ENV).toBe('development');
+    });
+
+    it('invokes process.execPath directly against the resolved Vitest CLI with default tests/unit or forwarded args and without shell: true', () => {
+      const spawnCalls: Array<{
+        cmd: string;
+        args: string[];
+        options: Record<string, unknown>;
+      }> = [];
+      const mockSpawn = ((cmd: string, args: string[], options: Record<string, unknown>) => {
+        spawnCalls.push({ cmd, args, options });
+        return { status: 0, signal: null, error: undefined };
+      }) as any;
+
+      const defaultExit = runUnitTests([], {
+        env: {
+          COREERP_INTEGRATION_TEST_MODE: 'true',
+          TEST_DATABASE_URL: validLocalhostUrl,
+          PATH: '/usr/bin',
+        },
+        spawnFn: mockSpawn,
+        execPath: '/custom/node',
+        vitestCliPath: '/repo/node_modules/vitest/vitest.mjs',
+      });
+
+      expect(defaultExit).toBe(0);
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0].cmd).toBe('/custom/node');
+      expect(spawnCalls[0].args).toEqual([
+        '/repo/node_modules/vitest/vitest.mjs',
+        'run',
+        'tests/unit',
+      ]);
+      expect(spawnCalls[0].options.shell).toBeUndefined();
+      const childEnv = spawnCalls[0].options.env as NodeJS.ProcessEnv;
+      expect(childEnv.COREERP_INTEGRATION_TEST_MODE).toBeUndefined();
+      expect(childEnv.TEST_DATABASE_URL).toBeUndefined();
+      expect(childEnv.NODE_ENV).toBe('test');
+
+      const targetedExit = runUnitTests(['tests/unit/auth-rbac-endpoints.test.ts', '--reporter=dot'], {
+        env: { PATH: '/usr/bin' },
+        spawnFn: mockSpawn,
+        execPath: '/custom/node',
+        vitestCliPath: '/repo/node_modules/vitest/vitest.mjs',
+      });
+
+      expect(targetedExit).toBe(0);
+      expect(spawnCalls[1].args).toEqual([
+        '/repo/node_modules/vitest/vitest.mjs',
+        'run',
+        'tests/unit/auth-rbac-endpoints.test.ts',
+        '--reporter=dot',
+      ]);
+
+      const flagOnlyEqualsExit = runUnitTests(['--reporter=dot'], {
+        env: { PATH: '/usr/bin' },
+        spawnFn: mockSpawn,
+        execPath: '/custom/node',
+        vitestCliPath: '/repo/node_modules/vitest/vitest.mjs',
+      });
+
+      expect(flagOnlyEqualsExit).toBe(0);
+      expect(spawnCalls[2].args).toEqual([
+        '/repo/node_modules/vitest/vitest.mjs',
+        'run',
+        'tests/unit',
+        '--reporter=dot',
+      ]);
+
+      const flagOnlySpaceExit = runUnitTests(['--reporter', 'dot', '-t', 'CSRF'], {
+        env: { PATH: '/usr/bin' },
+        spawnFn: mockSpawn,
+        execPath: '/custom/node',
+        vitestCliPath: '/repo/node_modules/vitest/vitest.mjs',
+      });
+
+      expect(flagOnlySpaceExit).toBe(0);
+      expect(spawnCalls[3].args).toEqual([
+        '/repo/node_modules/vitest/vitest.mjs',
+        'run',
+        'tests/unit',
+        '--reporter',
+        'dot',
+        '-t',
+        'CSRF',
+      ]);
+    });
+
+    it('rejects direct Vitest execution of unit test files (POSIX and Windows paths) when COREERP_INTEGRATION_TEST_MODE=true, while allowing integration tests', () => {
+      const integrationEnv: NodeJS.ProcessEnv = {
+        COREERP_INTEGRATION_TEST_MODE: 'true',
+      };
+
+      expect(() =>
+        assertUnitFileNotInIntegrationMode(
+          '/app/tests/unit/employee-biometric-mapping.test.ts',
+          integrationEnv
+        )
+      ).toThrow('[UNIT TEST DB SAFETY VIOLATION]');
+
+      expect(() =>
+        assertUnitFileNotInIntegrationMode(
+          'C:\\CoreERP\\tests\\unit\\phase11c-part1-followup.test.ts',
+          integrationEnv
+        )
+      ).toThrow('[UNIT TEST DB SAFETY VIOLATION]');
+
+      expect(() =>
+        assertUnitFileNotInIntegrationMode(
+          '/app/tests/integration/phase11c-restore-pg.test.ts',
+          integrationEnv
+        )
+      ).not.toThrow();
+
+      expect(() =>
+        assertUnitFileNotInIntegrationMode(
+          'C:\\CoreERP\\tests\\unit\\employee-biometric-mapping.test.ts',
+          { NODE_ENV: 'test' }
+        )
+      ).not.toThrow();
     });
   });
 });

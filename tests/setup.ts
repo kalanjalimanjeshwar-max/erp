@@ -24,7 +24,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { beforeAll, beforeEach, afterEach, expect, vi } from 'vitest';
 
 const cjsRequire = createRequire(import.meta.url);
 const cjsFs = cjsRequire('node:fs') as typeof fs;
@@ -69,6 +69,7 @@ export {
   withBlockedRepoDotenv,
   initializePrismaWithoutRepoDotenv,
   configureTestEnvironment,
+  assertUnitFileNotInIntegrationMode,
   getUnexpectedUnitDbCalls,
   consumeUnexpectedUnitDbCalls,
 };
@@ -659,7 +660,32 @@ async function ensureRolePermissionStub(): Promise<void> {
   }
 }
 
-beforeAll(ensureRolePermissionStub);
+/**
+ * Fail-fast guard preventing a stray `COREERP_INTEGRATION_TEST_MODE=true` shell variable
+ * from disabling the unit-test Prisma barrier or routing unit tests to the live PostgreSQL 16
+ * integration database when a unit test file is executed directly via `npx vitest run`.
+ */
+function assertUnitFileNotInIntegrationMode(
+  testPath: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (env.COREERP_INTEGRATION_TEST_MODE !== 'true' || !testPath) {
+    return;
+  }
+  const normalized = testPath.replace(/\\/g, '/');
+  if (/(^|\/)tests\/unit\//.test(normalized)) {
+    throw new Error(
+      `[UNIT TEST DB SAFETY VIOLATION] COREERP_INTEGRATION_TEST_MODE=true is active while running unit test "${testPath}". ` +
+        'Unit tests must stay isolated from the live PostgreSQL 16 integration database. ' +
+        'Run `npm test` (which clears integration env vars for the child process) or unset COREERP_INTEGRATION_TEST_MODE and TEST_DATABASE_URL in your shell.'
+    );
+  }
+}
+
+beforeAll(async () => {
+  assertUnitFileNotInIntegrationMode(expect.getState().testPath, process.env);
+  await ensureRolePermissionStub();
+});
 beforeEach(async () => {
   unexpectedUnitDbCalls.length = 0;
   await ensureRolePermissionStub();

@@ -15,7 +15,7 @@
     "build": "node scripts/build-production.mjs",
     "start": "node dist-server/server.js",
     "pretest": "prisma generate",
-    "test": "vitest run tests/unit",
+    "test": "node scripts/run-unit-tests.mjs",
     "prelint": "prisma generate",
     "lint": "tsc --noEmit",
     "postinstall": "prisma generate",
