@@ -31,6 +31,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BRANDING_ASSETS_SETTING_KEY } from '../../src/shared/branding.js';
@@ -46,8 +47,10 @@ import {
   computeCompanyBackupAdvisoryLockKeys,
 } from '../../src/server/services/backup.service.js';
 import { BACKUP_COMPANY_MODELS } from '../../src/server/services/backup-schema-registry.js';
+import { BrandingAssetService } from '../../src/server/services/branding-asset.service.js';
 import { RestoreJournalService } from '../../src/server/services/restore-journal.service.js';
 import { RestoreReconcilerService } from '../../src/server/services/restore-reconciler.service.js';
+import { RestoreValidatorService } from '../../src/server/services/restore-validator.service.js';
 import {
   RestoreService,
   RestoreServiceError,
@@ -1883,7 +1886,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         slot: 'logo',
         status,
         mimeType: 'image/png',
-        storageKey: `${company.id}/${assetId}.png`,
+        storageKey: `${assetId}.png`,
         sha256Hash: sha,
         fileSizeBytes: bin.byteLength,
       };
@@ -2147,6 +2150,203 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     expect(del.deleted).toBe(true);
     } finally {
       await fs.promises.rm(followupStorageRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('Phase 11D: validates real BrandingAssetService-uploaded JPG logo and PNG seal through Backup -> Download/Upload copy -> Restore Preview without mutating live DB', async () => {
+    const rtStorageRoot = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'coreerp-phase11d-branding-rt-')
+    );
+    const prevStorageRoot = process.env.STORAGE_ROOT;
+    process.env.STORAGE_ROOT = rtStorageRoot;
+    const storageConfig = { storageRoot: rtStorageRoot };
+
+    const makeValidPng = (width: number, height: number): Buffer => {
+      const crc32 = (buf: Buffer): number => {
+        let crc = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) {
+          crc ^= buf[i];
+          for (let j = 0; j < 8; j++) {
+            crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+          }
+        }
+        return (crc ^ 0xffffffff) >>> 0;
+      };
+      const chunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const t = Buffer.from(type, 'ascii');
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+        return Buffer.concat([len, t, data, crc]);
+      };
+      const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 6;
+      const stride = width * 4 + 1;
+      const raw = Buffer.alloc(stride * height, 0x7f);
+      for (let y = 0; y < height; y++) raw[y * stride] = 0;
+      return Buffer.concat([
+        sig,
+        chunk('IHDR', ihdr),
+        chunk('IDAT', zlib.deflateSync(raw)),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+
+    const makeValidJpeg = (width: number, height: number): Buffer => {
+      const soi = Buffer.from([0xff, 0xd8]);
+      const app0 = Buffer.from([
+        0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00,
+        0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      ]);
+      const dqt = Buffer.concat([
+        Buffer.from([0xff, 0xdb, 0x00, 0x43, 0x00]),
+        Buffer.alloc(64, 0x10),
+      ]);
+      const sof0 = Buffer.alloc(19);
+      sof0[0] = 0xff;
+      sof0[1] = 0xc0;
+      sof0.writeUInt16BE(17, 2);
+      sof0[4] = 8;
+      sof0.writeUInt16BE(height, 5);
+      sof0.writeUInt16BE(width, 7);
+      sof0[9] = 3;
+      sof0[10] = 1; sof0[11] = 0x11; sof0[12] = 0;
+      sof0[13] = 2; sof0[14] = 0x11; sof0[15] = 0;
+      sof0[16] = 3; sof0[17] = 0x11; sof0[18] = 0;
+      const dhtDc = Buffer.from([
+        0xff, 0xc4, 0x00, 0x14, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      ]);
+      const dhtAc = Buffer.from([
+        0xff, 0xc4, 0x00, 0x14, 0x10,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      ]);
+      const sos = Buffer.from([
+        0xff, 0xda, 0x00, 0x0c, 0x03,
+        0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+      ]);
+      return Buffer.concat([soi, app0, dqt, sof0, dhtDc, dhtAc, sos, Buffer.from([0x00, 0x3f]), Buffer.from([0xff, 0xd9])]);
+    };
+
+    try {
+      const tok = generateUniqueFixtureIdentifiers('P11DB');
+      const company = await testPrisma.company.create({
+        data: {
+          code: tok.companyCode,
+          name: 'Phase 11D Branding Corp',
+          currency: 'INR',
+          timezone: 'Asia/Kolkata',
+          isConfigured: true,
+        },
+      });
+      ownedCompanyIds.push(company.id);
+
+      const superAdmin = await testPrisma.user.create({
+        data: {
+          companyId: company.id,
+          email: `super_${tok.runToken}@branding11d.test`,
+          fullName: 'Branding SuperAdmin',
+          passwordHash: '$2b$10$dummyhashfortestingonly1234567890123456789012345678901',
+          role: 'SUPER_ADMIN',
+          isActive: true,
+          tokenVersion: 1,
+        },
+      });
+
+      const actor = {
+        id: superAdmin.id,
+        userId: superAdmin.id,
+        companyId: company.id,
+        email: superAdmin.email,
+        fullName: superAdmin.fullName,
+        role: 'SUPER_ADMIN' as const,
+        isActive: true,
+        tokenVersion: 1,
+      };
+
+      const logoBytes = makeValidJpeg(240, 100);
+      const sealBytes = makeValidPng(160, 160);
+
+      const logoUpload = await BrandingAssetService.uploadCompanyAsset(actor, {
+        assetType: 'LOGO',
+        fileName: 'company-logo.jpg',
+        mimeType: 'image/jpeg',
+        buffer: logoBytes,
+      });
+      const sealUpload = await BrandingAssetService.uploadCompanyAsset(actor, {
+        assetType: 'SEAL',
+        fileName: 'company-seal.png',
+        mimeType: 'image/png',
+        buffer: sealBytes,
+      });
+
+      // Confirm on-disk metadata produced by BrandingAssetService uses filename-only storageKey
+      const logoDiskMeta = JSON.parse(
+        await fs.promises.readFile(
+          path.join(rtStorageRoot, 'branding', company.id, `${logoUpload.asset.id}.meta.json`),
+          'utf8'
+        )
+      ) as { storageKey: string };
+      expect(logoDiskMeta.storageKey).toBe(`${logoUpload.asset.id}.jpg`);
+
+      const sealDiskMeta = JSON.parse(
+        await fs.promises.readFile(
+          path.join(rtStorageRoot, 'branding', company.id, `${sealUpload.asset.id}.meta.json`),
+          'utf8'
+        )
+      ) as { storageKey: string };
+      expect(sealDiskMeta.storageKey).toBe(`${sealUpload.asset.id}.png`);
+
+      // Backup -> simulate Download/Upload copy -> Restore Preview validation (non-destructive)
+      const backup = await BackupService.createBackup({
+        companyId: company.id,
+        passphrase: BACKUP_PASSPHRASE,
+        triggerType: 'MANUAL',
+        storageConfig,
+        prismaClient: testPrisma,
+        kdfParamsOverride: FAST_TEST_KDF,
+        actor: { companyId: company.id, userId: superAdmin.id },
+      });
+
+      const uploadedCopyPath = path.join(rtStorageRoot, 'simulated-upload.cebk');
+      await fs.promises.copyFile(backup.archivePath, uploadedCopyPath);
+
+      const previewSummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: uploadedCopyPath,
+        passphrase: BACKUP_PASSPHRASE,
+        expectedCompanyId: company.id,
+      });
+      expect(previewSummary.valid).toBe(true);
+      expect(previewSummary.companyId).toBe(company.id);
+
+      // Verify both branding assets remain readable through BrandingAssetService
+      const logoRead = await BrandingAssetService.getCompanyAssetFile(company.id, logoUpload.asset.id);
+      const sealRead = await BrandingAssetService.getCompanyAssetFile(company.id, sealUpload.asset.id);
+      expect(sha256Hex(await fs.promises.readFile(logoRead.filePath))).toBe(sha256Hex(logoBytes));
+      expect(sha256Hex(await fs.promises.readFile(sealRead.filePath))).toBe(sha256Hex(sealBytes));
+
+      await BackupService.deleteBackup({
+        companyId: company.id,
+        backupId: backup.backup.backupId,
+        allowPinned: true,
+        storageConfig,
+        prismaClient: testPrisma,
+        actor: { companyId: company.id, userId: superAdmin.id },
+      });
+    } finally {
+      if (prevStorageRoot === undefined) {
+        delete process.env.STORAGE_ROOT;
+      } else {
+        process.env.STORAGE_ROOT = prevStorageRoot;
+      }
+      await fs.promises.rm(rtStorageRoot, { recursive: true, force: true }).catch(() => undefined);
     }
   }, 120_000);
 });

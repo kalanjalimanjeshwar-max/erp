@@ -1568,7 +1568,7 @@ export class RestoreValidatorService {
           );
         }
 
-        const expectedStorageKey = `${companyId}/${assetId}.${ext}`;
+        const expectedStorageKey = `${assetId}.${ext}`;
         if (parsedMeta.storageKey !== undefined && parsedMeta.storageKey !== expectedStorageKey) {
           throw new RestoreValidationError(
             'INVALID_FILE_REFERENCE',

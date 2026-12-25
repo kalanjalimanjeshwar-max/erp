@@ -189,7 +189,7 @@ function makeBrandingBundle(params: {
     slot: 'logo',
     status: params.status,
     mimeType,
-    storageKey: `${companyId}/${params.assetId}.${ext}`,
+    storageKey: `${params.assetId}.${ext}`,
     sha256Hash: sha,
     fileSizeBytes: binary.byteLength,
     ...(params.includeFallbackPng ? { fallbackPngKey: `${params.assetId}.fallback.png` } : {}),
@@ -474,6 +474,261 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
           expectedCompanyId: COMPANY_ID,
         })
       ).rejects.toMatchObject({ code: 'INVALID_FILE_REFERENCE', statusCode: 422 });
+    });
+
+    it('Phase 11D: accepts filename-only branding storageKey across jpg/png/webp, all 4 slots, and all 4 validation sources, while rejecting company-prefixed, traversal, wrong-id, wrong-ext, and receipt filename-only keys', async () => {
+      const jpgMagic = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+      const webpMagic = Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 fake-webp-payload');
+
+      const logoId = 'bbbbbbbb-bbbb-4bbb-8bbb-111111111111';
+      const sealId = 'bbbbbbbb-bbbb-4bbb-8bbb-222222222222';
+      const sigId = 'bbbbbbbb-bbbb-4bbb-8bbb-333333333333';
+      const qrId = 'bbbbbbbb-bbbb-4bbb-8bbb-444444444444';
+      const snapId = 'bbbbbbbb-bbbb-4bbb-8bbb-555555555555';
+      const reqId = 'bbbbbbbb-bbbb-4bbb-8bbb-666666666666';
+      const auditId = 'bbbbbbbb-bbbb-4bbb-8bbb-777777777777';
+
+      const logoJpg = makeBrandingBundle({
+        assetId: logoId,
+        status: 'ACTIVE',
+        mimeType: 'image/jpeg',
+        ext: 'jpg',
+        binary: Buffer.concat([jpgMagic, Buffer.from(logoId)]),
+        metaOverrides: { slot: 'logo' },
+      });
+      const sealPng = makeBrandingBundle({
+        assetId: sealId,
+        status: 'ACTIVE',
+        mimeType: 'image/png',
+        ext: 'png',
+        metaOverrides: { slot: 'seal' },
+      });
+      const sigWebp = makeBrandingBundle({
+        assetId: sigId,
+        status: 'ACTIVE',
+        mimeType: 'image/webp',
+        ext: 'webp',
+        binary: webpMagic,
+        includeFallbackPng: true,
+        metaOverrides: { slot: 'signature' },
+      });
+      const qrJpg = makeBrandingBundle({
+        assetId: qrId,
+        status: 'ACTIVE',
+        mimeType: 'image/jpeg',
+        ext: 'jpg',
+        binary: Buffer.concat([jpgMagic, Buffer.from(qrId)]),
+        metaOverrides: { slot: 'paymentQr' },
+      });
+      const snapAsset = makeBrandingBundle({
+        assetId: snapId,
+        status: 'ARCHIVED',
+        mimeType: 'image/jpeg',
+        ext: 'jpg',
+        binary: Buffer.concat([jpgMagic, Buffer.from(snapId)]),
+      });
+      const reqAsset = makeBrandingBundle({
+        assetId: reqId,
+        status: 'PENDING_APPROVAL',
+        mimeType: 'image/webp',
+        ext: 'webp',
+        binary: webpMagic,
+        includeFallbackPng: true,
+      });
+      const auditAsset = makeBrandingBundle({
+        assetId: auditId,
+        status: 'ARCHIVED',
+        mimeType: 'image/png',
+        ext: 'png',
+      });
+
+      // Positive matrix: all 4 slots + jpg/png/webp + all 4 validation sources
+      const validArchive = await writeTestArchive({
+        dir: tempDir,
+        rowsByModel: {
+          CompanySetting: [
+            {
+              id: '00000000-0000-4000-8000-000000000101',
+              companyId: COMPANY_ID,
+              key: BRANDING_ASSETS_SETTING_KEY,
+              value: JSON.stringify({
+                logo: logoJpg.metaObj,
+                seal: sealPng.metaObj,
+                signature: sigWebp.metaObj,
+                paymentQr: qrJpg.metaObj,
+              }),
+              createdAt: NOW_ISO,
+              updatedAt: NOW_ISO,
+            },
+            {
+              id: '00000000-0000-4000-8000-000000000102',
+              companyId: COMPANY_ID,
+              key: `${DOCUMENT_BRANDING_SNAPSHOT_PREFIX}INVOICE:inv-11d`,
+              value: JSON.stringify({ logoAssetId: snapId }),
+              createdAt: NOW_ISO,
+              updatedAt: NOW_ISO,
+            },
+          ],
+          CompanySettingsChangeRequest: [
+            {
+              id: '00000000-0000-4000-8000-000000000111',
+              companyId: COMPANY_ID,
+              status: 'PENDING',
+              payload: {
+                type: 'COMPANY_BRANDING_ASSET',
+                operation: 'UPLOAD',
+                asset: reqAsset.metaObj,
+              },
+              requestedById: SUPER_ADMIN_ID,
+              createdAt: NOW_ISO,
+              updatedAt: NOW_ISO,
+            },
+          ],
+          AuditLog: [
+            {
+              id: '00000000-0000-4000-8000-000000000121',
+              companyId: COMPANY_ID,
+              userId: SUPER_ADMIN_ID,
+              action: 'BRANDING_ASSET_UPLOADED',
+              entity: 'CompanyBrandingAsset',
+              entityId: auditId,
+              severity: 'INFO',
+              details: JSON.stringify({ assetId: auditId }),
+              createdAt: NOW_ISO,
+            },
+          ],
+        },
+        extraFiles: [
+          ...logoJpg.files,
+          ...sealPng.files,
+          ...sigWebp.files,
+          ...qrJpg.files,
+          ...snapAsset.files,
+          ...reqAsset.files,
+          ...auditAsset.files,
+        ],
+      });
+
+      const validSummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: validArchive,
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_ID,
+      });
+      expect(validSummary.valid).toBe(true);
+      expect(validSummary.fileCount).toBe(16);
+
+      // Negative matrix for branding metadata storageKey
+      const invalidStorageKeys = [
+        `${COMPANY_ID}/${logoId}.jpg`, // company-prefixed (previously accepted bug)
+        `../${logoId}.jpg`, // parent path traversal
+        `${COMPANY_ID}/../${logoId}.jpg`, // nested path traversal
+        `${sealId}.jpg`, // wrong asset ID
+        `${logoId}.png`, // wrong extension for image/jpeg
+      ];
+
+      for (const badKey of invalidStorageKeys) {
+        const badLogo = makeBrandingBundle({
+          assetId: logoId,
+          status: 'ACTIVE',
+          mimeType: 'image/jpeg',
+          ext: 'jpg',
+          binary: Buffer.concat([jpgMagic, Buffer.from(logoId)]),
+          metaOverrides: { storageKey: badKey },
+        });
+        const badArchive = await writeTestArchive({
+          dir: tempDir,
+          rowsByModel: {
+            CompanySetting: [
+              {
+                id: '00000000-0000-4000-8000-000000000131',
+                companyId: COMPANY_ID,
+                key: BRANDING_ASSETS_SETTING_KEY,
+                value: JSON.stringify({ logo: badLogo.metaObj }),
+                createdAt: NOW_ISO,
+                updatedAt: NOW_ISO,
+              },
+            ],
+          },
+          extraFiles: badLogo.files,
+        });
+        await expect(
+          RestoreValidatorService.validateArchiveSummaryOnly({
+            archivePath: badArchive,
+            passphrase: PASSPHRASE,
+            expectedCompanyId: COMPANY_ID,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_FILE_REFERENCE', statusCode: 422 });
+      }
+
+      // Strict source (DOC_BRANDING_SNAPSHOT) must reject company-prefixed and missing storageKey
+      for (const strictOverride of [{ storageKey: `${COMPANY_ID}/${snapId}.jpg` }, { storageKey: undefined }]) {
+        const badSnap = makeBrandingBundle({
+          assetId: snapId,
+          status: 'ARCHIVED',
+          mimeType: 'image/jpeg',
+          ext: 'jpg',
+          binary: Buffer.concat([jpgMagic, Buffer.from(snapId)]),
+          metaOverrides: strictOverride,
+        });
+        const badSnapArchive = await writeTestArchive({
+          dir: tempDir,
+          rowsByModel: {
+            CompanySetting: [
+              {
+                id: '00000000-0000-4000-8000-000000000141',
+                companyId: COMPANY_ID,
+                key: `${DOCUMENT_BRANDING_SNAPSHOT_PREFIX}INVOICE:inv-bad-key`,
+                value: JSON.stringify({ logoAssetId: snapId }),
+                createdAt: NOW_ISO,
+                updatedAt: NOW_ISO,
+              },
+            ],
+          },
+          extraFiles: badSnap.files,
+        });
+        await expect(
+          RestoreValidatorService.validateArchiveSummaryOnly({
+            archivePath: badSnapArchive,
+            passphrase: PASSPHRASE,
+            expectedCompanyId: COMPANY_ID,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_FILE_REFERENCE', statusCode: 422 });
+      }
+
+      // Preserve ExpenseClaimAttachment company-prefixed storageKey enforcement
+      const receiptBytes = Buffer.from('PDF-BYTES-11D');
+      const receiptArchive = await writeTestArchive({
+        dir: tempDir,
+        rowsByModel: {
+          ExpenseClaimAttachment: [
+            {
+              id: '00000000-0000-4000-8000-000000000151',
+              claimId: null,
+              companyId: COMPANY_ID,
+              fileName: 'receipt-11d.pdf',
+              storageKey: 'receipt-11d.pdf', // missing required `${companyId}/` prefix
+              mimeType: 'application/pdf',
+              fileSizeBytes: receiptBytes.byteLength,
+              sha256Hash: sha256Hex(receiptBytes),
+              uploadedByUserId: SUPER_ADMIN_ID,
+              createdAt: NOW_ISO,
+            },
+          ],
+        },
+        extraFiles: [
+          {
+            path: `files/receipts/${COMPANY_ID}/receipt-11d.pdf`,
+            content: receiptBytes,
+          },
+        ],
+      });
+      await expect(
+        RestoreValidatorService.validateArchiveSummaryOnly({
+          archivePath: receiptArchive,
+          passphrase: PASSPHRASE,
+          expectedCompanyId: COMPANY_ID,
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_FILE_REFERENCE', statusCode: 400 });
     });
   });
 
