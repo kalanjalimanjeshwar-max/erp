@@ -4,6 +4,8 @@
  *
  * Strictly requires COREERP_INTEGRATION_TEST_MODE=true and TEST_DATABASE_URL
  * pointing to isolated localhost:5434/core_erp_integration_test with DATABASE_URL unset.
+ * Run via `npm run test:integration` or `npx vitest run --no-file-parallelism ...`
+ * because fresh-install recovery asserts an empty database.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,6 +30,7 @@ import { computeFreshInstallBootstrapLockKeys } from '../../src/server/services/
 import {
   INTEGRATION_TEST_DB_NAME,
   validateIntegrationDatabaseTarget,
+  wipeCompanyRecordsAtomically,
 } from '../helpers/integration-fixture-manager.js';
 
 const FAST_KDF = { N: 1024, r: 8, p: 1, keyLen: 32 };
@@ -39,21 +42,8 @@ function sha256Hex(buf: Buffer): string {
 
 async function wipeAllCompanies(db: PrismaClient): Promise<void> {
   const companies = await db.company.findMany({ select: { id: true } });
-  const reverseModels = [...BACKUP_COMPANY_MODELS].reverse();
   for (const c of companies) {
-    for (const desc of reverseModels) {
-      const delegate = (db as unknown as Record<string, { deleteMany?: (args: unknown) => Promise<unknown> }>)[
-        desc.delegateName
-      ];
-      if (!delegate?.deleteMany) continue;
-      if (desc.modelName === 'Company') {
-        await delegate.deleteMany({ where: { id: c.id } });
-      } else if (desc.scope === 'direct_company_id') {
-        await delegate.deleteMany({ where: { companyId: c.id } });
-      } else {
-        await delegate.deleteMany({});
-      }
-    }
+    await wipeCompanyRecordsAtomically(db, c.id, BACKUP_COMPANY_MODELS);
   }
 }
 

@@ -63,6 +63,7 @@ import {
   generateUniqueFixtureIdentifiers,
   INTEGRATION_TEST_DB_NAME,
   validateIntegrationDatabaseTarget,
+  wipeCompanyRecordsAtomically,
 } from '../helpers/integration-fixture-manager.js';
 
 const FAST_TEST_KDF = { N: 1024, r: 8, p: 1, keyLen: 32 };
@@ -75,20 +76,222 @@ function sha256Hex(buf: Buffer): string {
 }
 
 async function wipeCompanyRowsInReverseOrder(db: PrismaClient, companyId: string): Promise<void> {
-  const reverseModels = [...BACKUP_COMPANY_MODELS].reverse();
-  for (const desc of reverseModels) {
-    const delegate = (db as unknown as Record<string, any>)[desc.delegateName];
-    if (desc.modelName === 'AccountGroup') {
-      await delegate.updateMany({ where: { companyId }, data: { parentGroupId: null } });
-    }
-    if (desc.scope === 'company_root') {
-      await delegate.deleteMany({ where: { id: companyId } });
-    } else if (desc.scope === 'parent_relation') {
-      await delegate.deleteMany({ where: { [desc.parentRelationName!]: { companyId } } });
-    } else {
-      await delegate.deleteMany({ where: { companyId } });
-    }
-  }
+  await wipeCompanyRecordsAtomically(db, companyId, BACKUP_COMPANY_MODELS);
+}
+
+/**
+ * Creates a self-contained, restore-valid "Phase 11C Alpha Corp" company fixture with its own
+ * unique identifiers, active SUPER_ADMIN actor, balanced POSTED JournalEntry, receipt PDF, and
+ * branding PNG/meta files inside the caller's isolated `storageRoot`.
+ */
+async function createIsolatedAlphaFixture(db: PrismaClient, storageRoot: string) {
+  const tok = generateUniqueFixtureIdentifiers('P11CA');
+  const company = await db.company.create({
+    data: {
+      code: tok.companyCode,
+      name: 'Phase 11C Alpha Corp',
+      currency: 'USD',
+      timezone: 'UTC',
+      isConfigured: true,
+    },
+  });
+  const superAdmin = await db.user.create({
+    data: {
+      companyId: company.id,
+      email: `super_${tok.runToken}@alpha.test`,
+      fullName: 'Alpha SuperAdmin',
+      passwordHash: '$2b$10$dummyhashfortestingonly1234567890123456789012345678901',
+      role: 'SUPER_ADMIN',
+      isActive: true,
+      tokenVersion: 4,
+    },
+  });
+
+  const rootAssetGroup = await db.accountGroup.create({
+    data: {
+      companyId: company.id,
+      code: '1000',
+      name: 'Assets',
+      rootType: 'ASSET',
+      isSystem: true,
+    },
+  });
+  const cashBankGroup = await db.accountGroup.create({
+    data: {
+      companyId: company.id,
+      code: '1100',
+      name: 'Cash & Bank',
+      rootType: 'ASSET',
+      parentGroupId: rootAssetGroup.id,
+      isSystem: true,
+    },
+  });
+  const incomeGroup = await db.accountGroup.create({
+    data: {
+      companyId: company.id,
+      code: '4000',
+      name: 'Income',
+      rootType: 'INCOME',
+      isSystem: true,
+    },
+  });
+  const liabilityGroup = await db.accountGroup.create({
+    data: {
+      companyId: company.id,
+      code: '2000',
+      name: 'Liabilities',
+      rootType: 'LIABILITY',
+      isSystem: true,
+    },
+  });
+
+  const cashLedger = await db.accountLedger.create({
+    data: {
+      companyId: company.id,
+      groupId: cashBankGroup.id,
+      code: '1101',
+      name: 'Cash',
+      currency: 'USD',
+      openingBalance: new Prisma.Decimal('0.0000'),
+      openingBalanceType: 'DEBIT',
+    },
+  });
+  const salesLedger = await db.accountLedger.create({
+    data: {
+      companyId: company.id,
+      groupId: incomeGroup.id,
+      code: '4100',
+      name: 'Sales Revenue',
+      currency: 'USD',
+      openingBalanceType: 'CREDIT',
+    },
+  });
+  const empPayableLedger = await db.accountLedger.create({
+    data: {
+      companyId: company.id,
+      groupId: liabilityGroup.id,
+      code: '2101',
+      name: 'Employee Main Ledger - Jane',
+      currency: 'USD',
+      openingBalanceType: 'CREDIT',
+      paymentClassification: 'EMPLOYEE_PAYABLE',
+    },
+  });
+
+  const jePosted = await db.journalEntry.create({
+    data: {
+      companyId: company.id,
+      voucherNumber: 'JV-2026-0001',
+      entryDate: new Date('2026-06-01T00:00:00.000Z'),
+      narration: 'Baseline opening receipt posting',
+      status: 'POSTED',
+      totalDebit: new Prisma.Decimal('500.0000'),
+      totalCredit: new Prisma.Decimal('500.0000'),
+      postedAt: new Date('2026-06-01T10:00:00.000Z'),
+      postedByUserId: superAdmin.id,
+      createdByUserId: superAdmin.id,
+    },
+  });
+  await db.journalLine.createMany({
+    data: [
+      {
+        journalId: jePosted.id,
+        companyId: company.id,
+        ledgerId: cashLedger.id,
+        lineNumber: 1,
+        debit: new Prisma.Decimal('500.0000'),
+        credit: new Prisma.Decimal('0.0000'),
+      },
+      {
+        journalId: jePosted.id,
+        companyId: company.id,
+        ledgerId: salesLedger.id,
+        lineNumber: 2,
+        debit: new Prisma.Decimal('0.0000'),
+        credit: new Prisma.Decimal('500.0000'),
+      },
+    ],
+  });
+
+  const employee = await db.employee.create({
+    data: {
+      companyId: company.id,
+      employeeCode: 'EMP-001',
+      fullName: 'Jane Doe',
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      ledgerId: empPayableLedger.id,
+    },
+  });
+  await db.accountLedger.update({
+    where: { id: empPayableLedger.id },
+    data: { employeeId: employee.id },
+  });
+
+  const receiptFileName = 'alpha-exp-receipt.pdf';
+  const receiptFileBytes = Buffer.from('%PDF-1.4\nAlpha Expense Receipt Content 11C\n%%EOF');
+  const receiptFileSha = sha256Hex(receiptFileBytes);
+  const receiptsDir = path.join(storageRoot, 'receipts', company.id);
+  const receiptPath = path.join(receiptsDir, receiptFileName);
+  await fs.promises.mkdir(receiptsDir, { recursive: true });
+  await fs.promises.writeFile(receiptPath, receiptFileBytes);
+
+  const claim = await db.expenseClaim.create({
+    data: {
+      companyId: company.id,
+      claimNumber: 'EXP-2026-0001',
+      employeeId: employee.id,
+      title: 'Client travel',
+      originalExpenseDate: new Date('2026-06-12T00:00:00.000Z'),
+      totalAmount: new Prisma.Decimal('180.5000'),
+      payableLedgerId: empPayableLedger.id,
+    },
+  });
+  await db.expenseClaimAttachment.create({
+    data: {
+      claimId: claim.id,
+      companyId: company.id,
+      fileName: receiptFileName,
+      storageKey: `${company.id}/${receiptFileName}`,
+      mimeType: 'application/pdf',
+      fileSizeBytes: receiptFileBytes.length,
+      sha256Hash: receiptFileSha,
+      uploadedByUserId: superAdmin.id,
+    },
+  });
+
+  const brandingLogoId = crypto.randomUUID();
+  const logoBytes = Buffer.from('FAKE-PNG-HEADER-ALPHA-LOGO-11C');
+  const logoSha = sha256Hex(logoBytes);
+  const brandingDir = path.join(storageRoot, 'branding', company.id);
+  await fs.promises.mkdir(brandingDir, { recursive: true });
+  await fs.promises.writeFile(path.join(brandingDir, `${brandingLogoId}.png`), logoBytes);
+  await fs.promises.writeFile(
+    path.join(brandingDir, `${brandingLogoId}.meta.json`),
+    JSON.stringify({ id: brandingLogoId, slot: 'logo', mimeType: 'image/png', sha256Hash: logoSha })
+  );
+  await db.companySetting.create({
+    data: {
+      companyId: company.id,
+      key: BRANDING_ASSETS_SETTING_KEY,
+      value: JSON.stringify({
+        logo: {
+          id: brandingLogoId,
+          status: 'ACTIVE',
+          mimeType: 'image/png',
+          sha256Hash: logoSha,
+        },
+      }),
+    },
+  });
+
+  return {
+    tok,
+    company,
+    superAdmin,
+    cashBankGroup,
+    receiptPath,
+    brandingDir,
+  };
 }
 
 describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fresh Install Recovery', () => {
@@ -891,12 +1094,24 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       return;
     }
 
-    const companyA = await testPrisma.company.findFirstOrThrow();
-    const superAdminA = await testPrisma.user.findFirstOrThrow({
-      where: { companyId: companyA.id, role: 'SUPER_ADMIN' },
-    });
-    const cashGroupA = await testPrisma.accountGroup.findFirstOrThrow({
-      where: { companyId: companyA.id, code: '1100' },
+    const testStorageRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11c-t2-'));
+    const ownedIds: string[] = [];
+    let localGlobalSettingKey = '';
+    try {
+    const fixture = await createIsolatedAlphaFixture(testPrisma, testStorageRoot);
+    const companyA = fixture.company;
+    const superAdminA = fixture.superAdmin;
+    const cashGroupA = fixture.cashBankGroup;
+    ownedIds.push(companyA.id);
+    ownedCompanyIds.push(companyA.id);
+
+    localGlobalSettingKey = `P11C_T2_GLOBAL_${fixture.tok.runToken}`;
+    await testPrisma.systemSetting.create({
+      data: {
+        key: localGlobalSettingKey,
+        value: 'GLOBAL_PLATFORM_INVARIANT',
+        isSecret: false,
+      },
     });
 
     // Take a clean baseline backup of Company A under current KEY_V2
@@ -905,7 +1120,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       passphrase: BACKUP_PASSPHRASE,
       actor: { companyId: companyA.id, userId: superAdminA.id },
       kdfParamsOverride: FAST_TEST_KDF,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: testStorageRoot },
       prismaClient: testPrisma,
     });
 
@@ -919,10 +1134,11 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         timezone: 'UTC',
       },
     });
+    ownedIds.push(companyB.id);
     ownedCompanyIds.push(companyB.id);
 
-    const companyBReceiptDir = path.join(tmpStorageRoot, 'receipts', companyB.id);
-    const setupBrandingDir = path.join(tmpStorageRoot, 'branding', '_setup');
+    const companyBReceiptDir = path.join(testStorageRoot, 'receipts', companyB.id);
+    const setupBrandingDir = path.join(testStorageRoot, 'branding', '_setup');
     await fs.promises.mkdir(companyBReceiptDir, { recursive: true });
     await fs.promises.mkdir(setupBrandingDir, { recursive: true });
     await fs.promises.writeFile(path.join(companyBReceiptDir, 'beta-only.pdf'), 'BETA-SECRET-FILE');
@@ -940,12 +1156,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         currency: 'USD',
       },
     });
-    const companyAReceiptPath = path.join(
-      tmpStorageRoot,
-      'receipts',
-      companyA.id,
-      'alpha-exp-receipt.pdf'
-    );
+    const companyAReceiptPath = fixture.receiptPath;
     const mutatedReceiptBuf = Buffer.from('MUTATED-RECEIPT-CONTENT');
     await fs.promises.writeFile(companyAReceiptPath, mutatedReceiptBuf);
     await testPrisma.expenseClaimAttachment.updateMany({
@@ -989,7 +1200,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
       })
     ).rejects.toMatchObject({ code: 'RESTORE_IN_PROGRESS', statusCode: 409 });
@@ -1008,7 +1219,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
         testHooks: {
           onAfterJournalPreparedBeforeCommit: () => {
@@ -1033,7 +1244,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     expect(stillExtraLedger).not.toBeNull();
     expect(await fs.promises.readFile(companyAReceiptPath, 'utf8')).toBe('MUTATED-RECEIPT-CONTENT');
     const journalsAfterPreCommitAbort = await RestoreJournalService.listJournals({
-      storageRoot: tmpStorageRoot,
+      storageRoot: testStorageRoot,
     });
     expect(journalsAfterPreCommitAbort.journals).toHaveLength(0);
 
@@ -1053,7 +1264,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
         testHooks: {
           onBeforeAccountingVerify: async (tx) => {
@@ -1089,7 +1300,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       confirmCompanyCode: companyA.code,
       actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_TEST_KDF,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: testStorageRoot },
       prismaClient: testPrisma,
     });
 
@@ -1142,7 +1353,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       await fs.promises.readFile(path.join(setupBrandingDir, 'setup-logo.png'), 'utf8')
     ).toBe('SETUP-SENTINEL');
     expect(
-      (await testPrisma.systemSetting.findUnique({ where: { key: globalSettingKey } }))?.value
+      (await testPrisma.systemSetting.findUnique({ where: { key: localGlobalSettingKey } }))?.value
     ).toBe('GLOBAL_PLATFORM_INVARIANT');
 
     // --- TEST E: Cross-company GLOBAL_UNIQUE_CONFLICT (Company.code taken by Company B) ---
@@ -1161,7 +1372,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: tempCodeA,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
       })
     ).rejects.toMatchObject({ code: 'GLOBAL_UNIQUE_CONFLICT', statusCode: 409 });
@@ -1172,9 +1383,20 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       archivedCodeA
     );
 
-    // Restore original codes so subsequent crash/security tests use Company A cleanly
+    // Restore original codes cleanly
     await testPrisma.company.update({ where: { id: companyB.id }, data: { code: tokB.companyCode } });
     await testPrisma.company.update({ where: { id: companyA.id }, data: { code: archivedCodeA } });
+    } finally {
+      for (const cid of ownedIds) {
+        await wipeCompanyRowsInReverseOrder(testPrisma, cid).catch(() => undefined);
+      }
+      if (localGlobalSettingKey) {
+        await testPrisma.systemSetting
+          .deleteMany({ where: { key: localGlobalSettingKey } })
+          .catch(() => undefined);
+      }
+      await fs.promises.rm(testStorageRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   it('enforces live SUPER_ADMIN verification, CompanyStateWatermark drift detection, EBUSY post-commit promotion recovery, and SetupService bootstrap lock mutual exclusion', async () => {
@@ -1183,19 +1405,21 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       return;
     }
 
-    const companyA = await testPrisma.company.findFirstOrThrow({
-      where: { name: 'Phase 11C Alpha Corp' },
-    });
-    const superAdminA = await testPrisma.user.findFirstOrThrow({
-      where: { companyId: companyA.id, role: 'SUPER_ADMIN' },
-    });
+    const testStorageRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11c-t3-'));
+    let ownedCompanyId = '';
+    try {
+    const fixture = await createIsolatedAlphaFixture(testPrisma, testStorageRoot);
+    const companyA = fixture.company;
+    const superAdminA = fixture.superAdmin;
+    ownedCompanyId = companyA.id;
+    ownedCompanyIds.push(companyA.id);
 
     const baselineBackup = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
       actor: { companyId: companyA.id, userId: superAdminA.id },
       kdfParamsOverride: FAST_TEST_KDF,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: testStorageRoot },
       prismaClient: testPrisma,
     });
 
@@ -1210,7 +1434,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
       })
     ).rejects.toMatchObject({ code: 'UNAUTHORIZED_RESTORE', statusCode: 403 });
@@ -1226,7 +1450,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
         testHooks: {
           onAfterSafetyBackupBeforeRestoreTx: async () => {
@@ -1249,7 +1473,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
 
     // 3. Post-commit EBUSY during file promotion -> FILE_PROMOTION_PENDING_RECOVERY,
     //    blocks new backup/restore (409 UNRESOLVED_RESTORE_JOURNAL), then Reconciler rolls forward cleanly!
-    const receiptPath = path.join(tmpStorageRoot, 'receipts', companyA.id, 'alpha-exp-receipt.pdf');
+    const receiptPath = fixture.receiptPath;
     const expectedReceiptBytes = await fs.promises.readFile(receiptPath);
     const expectedReceiptSha = sha256Hex(expectedReceiptBytes);
     const preEbusyReceipt = Buffer.from('PRE-EBUSY-MUTATED-RECEIPT');
@@ -1268,7 +1492,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         confirmCompanyCode: companyA.code,
         actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
         testHooks: {
           onBeforeFilePromote: () => {
@@ -1280,8 +1504,9 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     ).rejects.toMatchObject({ code: 'FILE_PROMOTION_PENDING_RECOVERY', statusCode: 500 });
 
     // Journal MUST be preserved in PROMOTION_PENDING_RECOVERY and block new backups & restores!
-    const pendingListed = await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot });
+    const pendingListed = await RestoreJournalService.listJournals({ storageRoot: testStorageRoot });
     expect(pendingListed.journals).toHaveLength(1);
+    expect(pendingListed.journals[0].companyId).toBe(companyA.id);
     expect(pendingListed.journals[0].state).toBe('PROMOTION_PENDING_RECOVERY');
 
     await expect(
@@ -1290,7 +1515,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         passphrase: BACKUP_PASSPHRASE,
         actor: { companyId: companyA.id, userId: superAdminA.id },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
       })
     ).rejects.toMatchObject({ code: 'UNRESOLVED_RESTORE_JOURNAL', statusCode: 409 });
@@ -1298,13 +1523,19 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Run RestoreReconcilerService -> MUST roll forward cleanly and unblock operations!
     const ebusyReconcileReport = await RestoreReconcilerService.reconcilePendingRestores({
       prismaClient: testPrisma,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: testStorageRoot },
     });
     expect(ebusyReconcileReport.reconciledCount).toBe(1);
     expect(ebusyReconcileReport.failedCount).toBe(0);
     expect(ebusyReconcileReport.outcomes[0].resolution).toBe('ROLLED_FORWARD');
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(expectedReceiptSha);
-    expect((await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot })).journals).toHaveLength(0);
+    expect((await RestoreJournalService.listJournals({ storageRoot: testStorageRoot })).journals).toHaveLength(0);
+    } finally {
+      if (ownedCompanyId) {
+        await wipeCompanyRowsInReverseOrder(testPrisma, ownedCompanyId).catch(() => undefined);
+      }
+      await fs.promises.rm(testStorageRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   it('recovers deterministically from REAL child-process SIGKILL crashes across all 4 restore boundaries', async () => {
@@ -1314,15 +1545,17 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     }
 
     const testDbUrl = process.env.TEST_DATABASE_URL!;
-    const companyA = await testPrisma.company.findFirstOrThrow({
-      where: { name: 'Phase 11C Alpha Corp' },
-    });
-    const superAdminA = await testPrisma.user.findFirstOrThrow({
-      where: { companyId: companyA.id, role: 'SUPER_ADMIN' },
-    });
+    const crashStorageRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'coreerp-p11c-t4-'));
+    let ownedCompanyId = '';
+    try {
+    const fixture = await createIsolatedAlphaFixture(testPrisma, crashStorageRoot);
+    const companyA = fixture.company;
+    const superAdminA = fixture.superAdmin;
+    ownedCompanyId = companyA.id;
+    ownedCompanyIds.push(companyA.id);
 
-    const receiptPath = path.join(tmpStorageRoot, 'receipts', companyA.id, 'alpha-exp-receipt.pdf');
-    const brandingDir = path.join(tmpStorageRoot, 'branding', companyA.id);
+    const receiptPath = fixture.receiptPath;
+    const brandingDir = fixture.brandingDir;
     const originalReceiptBytes = await fs.promises.readFile(receiptPath);
     const originalReceiptSha = sha256Hex(originalReceiptBytes);
     const brandingFiles = (await fs.promises.readdir(brandingDir)).sort();
@@ -1338,7 +1571,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       passphrase: BACKUP_PASSPHRASE,
       actor: { companyId: companyA.id, userId: superAdminA.id },
       kdfParamsOverride: FAST_TEST_KDF,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: crashStorageRoot },
       prismaClient: testPrisma,
     });
 
@@ -1359,7 +1592,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         actorUserId: superAdminA.id,
         archivePath: cleanArchive.archivePath,
         passphrase: BACKUP_PASSPHRASE,
-        storageRoot: tmpStorageRoot,
+        storageRoot: crashStorageRoot,
         bankEncryptionKey: KEY_V2,
         bankActiveKeyId: 'p11ck2',
       });
@@ -1415,14 +1648,14 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Mid-crash state: DB rolled back by PostgreSQL, live files untouched, PREPARED journal on disk
     expect((await testPrisma.company.findUnique({ where: { id: companyA.id } }))?.name).toBe('PRE_CRASH_B1');
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(b1Dirty.dirtyReceiptSha);
-    const b1Journals = await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot });
+    const b1Journals = await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot });
     expect(b1Journals.journals).toHaveLength(1);
     expect(b1Journals.journals[0].state).toBe('PREPARED');
 
     // Reconcile after restart -> CLEANED_UNCOMMITTED; DB & live files stay at pre-crash state; journal & staging gone
     const b1Reconcile = await RestoreReconcilerService.reconcilePendingRestores({
       prismaClient: testPrisma,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: crashStorageRoot },
     });
     expect(b1Reconcile.reconciledCount).toBe(1);
     expect(b1Reconcile.outcomes[0].resolution).toBe('CLEANED_UNCOMMITTED');
@@ -1430,7 +1663,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     expect((await testPrisma.company.findUnique({ where: { id: companyA.id } }))?.name).toBe('PRE_CRASH_B1');
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(b1Dirty.dirtyReceiptSha);
     expect(fs.existsSync(b1Journals.journals[0].stagedDirs.receipts)).toBe(false);
-    expect((await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot })).journals).toHaveLength(0);
+    expect((await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot })).journals).toHaveLength(0);
 
     // --- BOUNDARY 2: SIGKILL AFTER DB COMMIT, BEFORE FILE PROMOTE ---
     const b2Dirty = await mutateCompanyForCrashRun('B2');
@@ -1449,7 +1682,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         passphrase: BACKUP_PASSPHRASE,
         actor: { companyId: companyA.id, userId: superAdminA.id },
         kdfParamsOverride: FAST_TEST_KDF,
-        storageConfig: { storageRoot: tmpStorageRoot },
+        storageConfig: { storageRoot: crashStorageRoot },
         prismaClient: testPrisma,
       })
     ).rejects.toMatchObject({ code: 'UNRESOLVED_RESTORE_JOURNAL', statusCode: 409 });
@@ -1457,14 +1690,14 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Reconcile after restart -> ROLLED_FORWARD; both receipts & branding match restored SHA-256!
     const b2Reconcile = await RestoreReconcilerService.reconcilePendingRestores({
       prismaClient: testPrisma,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: crashStorageRoot },
     });
     expect(b2Reconcile.reconciledCount).toBe(1);
     expect(b2Reconcile.outcomes[0].resolution).toBe('ROLLED_FORWARD');
     expect(b2Reconcile.outcomes[0].dbCommitWitnessFound).toBe(true);
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
     expect(sha256Hex(await fs.promises.readFile(firstBrandingPath))).toBe(originalBrandingSha);
-    expect((await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot })).journals).toHaveLength(0);
+    expect((await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot })).journals).toHaveLength(0);
 
     // --- BOUNDARY 3: SIGKILL MID-PROMOTION (AFTER RECEIPTS PROMOTED, BEFORE BRANDING PROMOTED) ---
     const b3Dirty = await mutateCompanyForCrashRun('B3');
@@ -1474,7 +1707,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Mid-crash state: receipts ALREADY promoted to restored SHA, branding STILL dirty, journal PROMOTING!
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
     expect(sha256Hex(await fs.promises.readFile(firstBrandingPath))).toBe(b3Dirty.dirtyBrandingSha);
-    const b3Journals = await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot });
+    const b3Journals = await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot });
     expect(b3Journals.journals).toHaveLength(1);
     expect(b3Journals.journals[0].state).toBe('PROMOTING');
     expect(b3Journals.journals[0].areaStatus.receipts).toBe('PROMOTED');
@@ -1483,13 +1716,13 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Reconcile after restart -> ROLLED_FORWARD finishes branding & cleans staging/rollback/journal!
     const b3Reconcile = await RestoreReconcilerService.reconcilePendingRestores({
       prismaClient: testPrisma,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: crashStorageRoot },
     });
     expect(b3Reconcile.reconciledCount).toBe(1);
     expect(b3Reconcile.outcomes[0].resolution).toBe('ROLLED_FORWARD');
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
     expect(sha256Hex(await fs.promises.readFile(firstBrandingPath))).toBe(originalBrandingSha);
-    expect((await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot })).journals).toHaveLength(0);
+    expect((await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot })).journals).toHaveLength(0);
 
     // --- BOUNDARY 4: SIGKILL AFTER ALL FILES PROMOTED, BEFORE CLEANUP ---
     await mutateCompanyForCrashRun('B4');
@@ -1499,20 +1732,20 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     // Mid-crash state: DB & both live file areas already restored, COMPLETED journal still on disk
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
     expect(sha256Hex(await fs.promises.readFile(firstBrandingPath))).toBe(originalBrandingSha);
-    const b4Journals = await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot });
+    const b4Journals = await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot });
     expect(b4Journals.journals).toHaveLength(1);
     expect(b4Journals.journals[0].state).toBe('COMPLETED');
 
     // Reconcile after restart -> CLEANED_COMPLETED; removes rollback/staging/journal cleanly
     const b4Reconcile = await RestoreReconcilerService.reconcilePendingRestores({
       prismaClient: testPrisma,
-      storageConfig: { storageRoot: tmpStorageRoot },
+      storageConfig: { storageRoot: crashStorageRoot },
     });
     expect(b4Reconcile.reconciledCount).toBe(1);
     expect(b4Reconcile.outcomes[0].resolution).toBe('CLEANED_COMPLETED');
     expect(sha256Hex(await fs.promises.readFile(receiptPath))).toBe(originalReceiptSha);
     expect(sha256Hex(await fs.promises.readFile(firstBrandingPath))).toBe(originalBrandingSha);
-    expect((await RestoreJournalService.listJournals({ storageRoot: tmpStorageRoot })).journals).toHaveLength(0);
+    expect((await RestoreJournalService.listJournals({ storageRoot: crashStorageRoot })).journals).toHaveLength(0);
     expect(fs.existsSync(b4Journals.journals[0].rollbackDirs.receipts)).toBe(false);
 
     // --- FINAL CHECK: Shared Fresh-Install Bootstrap Advisory Lock blocks BOTH SetupService & RestoreService ---
@@ -1551,7 +1784,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
           archivePath: cleanArchive.archivePath,
           passphrase: BACKUP_PASSPHRASE,
           confirmFreshInstallRecovery: true,
-          storageConfig: { storageRoot: tmpStorageRoot },
+          storageConfig: { storageRoot: crashStorageRoot },
           prismaClient: testPrisma,
         })
       ).rejects.toMatchObject({ code: 'RESTORE_IN_PROGRESS', statusCode: 409 });
@@ -1575,6 +1808,12 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     } finally {
       releaseBootLock();
       await bootLockTask;
+    }
+    } finally {
+      if (ownedCompanyId) {
+        await wipeCompanyRowsInReverseOrder(testPrisma, ownedCompanyId).catch(() => undefined);
+      }
+      await fs.promises.rm(crashStorageRoot, { recursive: true, force: true }).catch(() => undefined);
     }
   }, 120_000);
 

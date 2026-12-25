@@ -13,7 +13,10 @@ import {
   runOwnedCleanupSteps,
   throwIfCleanupErrors,
   validateIntegrationDatabaseTarget,
+  wipeCompanyRecordsAtomically,
 } from '../helpers/integration-fixture-manager.js';
+import { BACKUP_COMPANY_MODELS } from '../../src/server/services/backup-schema-registry.js';
+import { safeLogBackupAudit } from '../../src/server/services/backup.service.js';
 import {
   buildExpectedRestoreAreaPaths,
   RestoreJournalService,
@@ -885,6 +888,195 @@ describe('Integration Fixture & Cleanup Safety Protection', () => {
       );
       expect(p11d).toContain('validateIntegrationDatabaseTarget({');
       expect(p11d).not.toContain("parsed.hostname !== '127.0.0.1'");
+    });
+  });
+
+  describe('9. Atomic company cleanup FK ordering, audit actor lifecycle & Phase 11C/11D isolation', () => {
+    it('executes wipeCompanyRecordsAtomically inside a single transaction with top-down Company lock, self-ref nulling, scoped parent-relation deletes, and AuditLog-before-User/Company ordering', async () => {
+      const companyId = crypto.randomUUID();
+      const ops: string[] = [];
+      let txEntered = false;
+      let txClosed = false;
+
+      const makeDelegate = (name: string) => ({
+        updateMany: async (args: unknown) => {
+          expect(txEntered && !txClosed).toBe(true);
+          ops.push(`${name}.updateMany:${JSON.stringify(args)}`);
+          return { count: 0 };
+        },
+        deleteMany: async (args: unknown) => {
+          expect(txEntered && !txClosed).toBe(true);
+          ops.push(`${name}.deleteMany:${JSON.stringify(args)}`);
+          return { count: 0 };
+        },
+      });
+
+      const txStub: Record<string, any> = {
+        $queryRawUnsafe: async (sql: string, id: string) => {
+          expect(txEntered && !txClosed).toBe(true);
+          ops.push(`LOCK:${id}:${sql}`);
+          return [{ id }];
+        },
+      };
+      for (const m of BACKUP_COMPANY_MODELS) {
+        txStub[m.delegateName] = makeDelegate(m.delegateName);
+      }
+
+      const dbStub = {
+        $transaction: async (fn: (tx: any) => Promise<void>, opts: { timeout?: number }) => {
+          expect(opts.timeout).toBeGreaterThanOrEqual(15_000);
+          txEntered = true;
+          try {
+            await fn(txStub);
+          } finally {
+            txClosed = true;
+          }
+        },
+      } as any;
+
+      await wipeCompanyRecordsAtomically(dbStub, companyId, BACKUP_COMPANY_MODELS);
+
+      // 1. First operation inside transaction is top-down FOR UPDATE lock on target Company
+      expect(ops[0]).toContain(`LOCK:${companyId}:SELECT id FROM "Company" WHERE id = $1::uuid FOR UPDATE`);
+
+      // 2. Self-references nulled before deleting AccountGroup / JournalEntry
+      const agNullIdx = ops.findIndex((o) =>
+        o.startsWith(`accountGroup.updateMany:{"where":{"companyId":"${companyId}"},"data":{"parentGroupId":null}}`)
+      );
+      const agDelIdx = ops.findIndex((o) =>
+        o.startsWith(`accountGroup.deleteMany:{"where":{"companyId":"${companyId}"}}`)
+      );
+      expect(agNullIdx).toBeGreaterThan(-1);
+      expect(agNullIdx).toBeLessThan(agDelIdx);
+
+      const jeNullIdx = ops.findIndex((o) =>
+        o.startsWith(`journalEntry.updateMany:{"where":{"companyId":"${companyId}"},"data":{"reversalOfId":null}}`)
+      );
+      const jeDelIdx = ops.findIndex((o) =>
+        o.startsWith(`journalEntry.deleteMany:{"where":{"companyId":"${companyId}"}}`)
+      );
+      expect(jeNullIdx).toBeGreaterThan(-1);
+      expect(jeNullIdx).toBeLessThan(jeDelIdx);
+
+      // 3. Parent-relation models are strictly scoped to companyId (never unscoped deleteMany({}))
+      expect(ops).toContain(
+        `quotationLine.deleteMany:{"where":{"quotation":{"companyId":"${companyId}"}}}`
+      );
+      expect(ops).toContain(
+        `invoiceLine.deleteMany:{"where":{"invoice":{"companyId":"${companyId}"}}}`
+      );
+      expect(ops.some((o) => o.endsWith('.deleteMany:{}'))).toBe(false);
+
+      // 4. AuditLog is deleted strictly BEFORE User and Company (and guarded before each)
+      const firstAuditDel = ops.findIndex((o) =>
+        o.startsWith(`auditLog.deleteMany:{"where":{"companyId":"${companyId}"}}`)
+      );
+      const userDel = ops.findIndex((o) =>
+        o.startsWith(`user.deleteMany:{"where":{"companyId":"${companyId}"}}`)
+      );
+      const companyDel = ops.findIndex((o) =>
+        o.startsWith(`company.deleteMany:{"where":{"id":"${companyId}"}}`)
+      );
+      expect(firstAuditDel).toBeGreaterThan(-1);
+      expect(firstAuditDel).toBeLessThan(userDel);
+      expect(userDel).toBeLessThan(companyDel);
+      expect(ops[userDel - 1]).toBe(`auditLog.deleteMany:{"where":{"companyId":"${companyId}"}}`);
+      expect(ops[companyDel - 1]).toBe(`auditLog.deleteMany:{"where":{"companyId":"${companyId}"}}`);
+    });
+
+    it('records valid actor userId on BACKUP_VERIFIED audits and logs structured BACKUP_AUDIT_WRITE_FAILED if AuditLog_userId_fkey fires', async () => {
+      const companyId = crypto.randomUUID();
+      const userId = crypto.randomUUID();
+      const backupId = crypto.randomUUID();
+      const createdEntries: Array<Record<string, unknown>> = [];
+
+      const okDb = {
+        auditLog: {
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            createdEntries.push(data);
+            return { id: crypto.randomUUID(), ...data };
+          },
+        },
+      } as any;
+
+      const wrote = await safeLogBackupAudit(
+        {
+          companyId,
+          userId,
+          action: 'BACKUP_VERIFIED',
+          entity: 'CompanyBackup',
+          entityId: backupId,
+          severity: 'INFO',
+        },
+        okDb,
+        { operation: 'verifyBackup.successAudit', companyId, backupId }
+      );
+      expect(wrote).toBe(true);
+      expect(createdEntries[0]).toMatchObject({ companyId, userId, action: 'BACKUP_VERIFIED' });
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const fkErr = Object.assign(new Error('Foreign key constraint failed: AuditLog_userId_fkey'), {
+          code: 'P2003',
+        });
+        const failingDb = {
+          auditLog: {
+            create: async () => {
+              throw fkErr;
+            },
+          },
+        } as any;
+
+        const failedWrite = await safeLogBackupAudit(
+          {
+            companyId,
+            userId,
+            action: 'BACKUP_VERIFIED',
+            entity: 'CompanyBackup',
+            entityId: backupId,
+            severity: 'INFO',
+          },
+          failingDb,
+          { operation: 'verifyBackup.successAudit', companyId, backupId }
+        );
+        expect(failedWrite).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const logged = JSON.parse(String(warnSpy.mock.calls[0][0]));
+        expect(logged).toMatchObject({
+          event: 'BACKUP_AUDIT_WRITE_FAILED',
+          operation: 'verifyBackup.successAudit',
+          companyId,
+          backupId,
+          errorCode: 'P2003',
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('enforces self-contained Phase 11C fixtures, atomic Phase 11D cleanup, and sequential integration runner flags', () => {
+      const p11c = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/phase11c-restore-pg.test.ts'),
+        'utf8'
+      );
+      expect(p11c).toContain('createIsolatedAlphaFixture');
+      expect(p11c).toContain('wipeCompanyRecordsAtomically');
+      expect(p11c).toContain('followupStorageRoot');
+      expect(p11c).toContain('assertHardCrashTermination');
+      expect(p11c).not.toContain('testPrisma.company.findFirstOrThrow(');
+
+      const p11d = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/phase11d-backup-http-pg.test.ts'),
+        'utf8'
+      );
+      expect(p11d).toContain('wipeCompanyRecordsAtomically(db, c.id, BACKUP_COMPANY_MODELS)');
+      expect(p11d).not.toMatch(/delegate\.deleteMany\(\{\s*\}\)/);
+
+      const runner = fs.readFileSync(
+        path.resolve(process.cwd(), 'scripts/run-integration-tests.mjs'),
+        'utf8'
+      );
+      expect(runner).toContain("'--no-file-parallelism'");
     });
   });
 });

@@ -190,6 +190,89 @@ export function assertHardCrashTermination(
   }
 }
 
+export interface WipeModelDescriptor {
+  modelName: string;
+  delegateName: string;
+  scope: 'company_root' | 'direct_company_id' | 'parent_relation';
+  parentRelationName?: string;
+}
+
+/**
+ * Atomically deletes all records belonging to `companyId` in strict reverse FK order
+ * inside a single Prisma transaction.
+ *
+ * Test-only cleanup helper that preserves all production constraints (`AuditLog_companyId_fkey`
+ * `ON DELETE RESTRICT`, `AuditLog_userId_fkey`, self-referencing FKs) by:
+ * 1. Acquiring a top-down `FOR UPDATE` row lock on `"Company"` (matching `RestoreService`
+ *    lock ordering to prevent concurrent `AuditLog` FK inserts during teardown).
+ * 2. Clearing self-referencing FKs (`AccountGroup.parentGroupId`, `JournalEntry.reversalOfId`)
+ *    before deleting rows in those tables.
+ * 3. Scoping `parent_relation` models (`QuotationLine`, `InvoiceLine`) strictly to `companyId`
+ *    rather than performing unscoped global `deleteMany({})`.
+ * 4. Deleting `AuditLog` rows strictly before `User` and `Company` (and repeating a scoped
+ *    `auditLog.deleteMany` guard immediately before `user`/`company` inside the same transaction).
+ */
+export async function wipeCompanyRecordsAtomically(
+  db: PrismaClient,
+  companyId: string,
+  orderedModels: readonly WipeModelDescriptor[],
+  options?: { timeoutMs?: number }
+): Promise<void> {
+  const reverseModels = [...orderedModels].reverse();
+
+  const runDeletes = async (tx: Record<string, any>) => {
+    // Lock target Company row top-down so concurrent FK inserts block cleanly until commit.
+    if (typeof tx.$queryRawUnsafe === 'function') {
+      await tx.$queryRawUnsafe('SELECT id FROM "Company" WHERE id = $1::uuid FOR UPDATE', companyId);
+    }
+
+    const deleteAuditLogsForCompany = async () => {
+      if (tx.auditLog?.deleteMany) {
+        await tx.auditLog.deleteMany({ where: { companyId } });
+      }
+    };
+
+    for (const desc of reverseModels) {
+      const delegate = tx[desc.delegateName];
+      if (!delegate?.deleteMany) continue;
+
+      if (desc.modelName === 'AccountGroup' && delegate.updateMany) {
+        await delegate.updateMany({ where: { companyId }, data: { parentGroupId: null } });
+      } else if (desc.modelName === 'JournalEntry' && delegate.updateMany) {
+        await delegate.updateMany({ where: { companyId }, data: { reversalOfId: null } });
+      }
+
+      if (desc.modelName === 'User' || desc.modelName === 'Company') {
+        await deleteAuditLogsForCompany();
+      }
+
+      if (desc.scope === 'company_root' || desc.modelName === 'Company') {
+        await delegate.deleteMany({ where: { id: companyId } });
+      } else if (desc.scope === 'parent_relation') {
+        if (!desc.parentRelationName) {
+          throw new Error(
+            `[FIXTURE SAFETY VIOLATION] Missing parentRelationName for model "${desc.modelName}".`
+          );
+        }
+        await delegate.deleteMany({ where: { [desc.parentRelationName]: { companyId } } });
+      } else {
+        await delegate.deleteMany({ where: { companyId } });
+      }
+    }
+  };
+
+  if (typeof db.$transaction === 'function') {
+    await db.$transaction(
+      async (tx) => {
+        await runDeletes(tx as unknown as Record<string, any>);
+      },
+      { timeout: options?.timeoutMs ?? 30_000 }
+    );
+  } else {
+    await runDeletes(db as unknown as Record<string, any>);
+  }
+}
+
 /**
  * Probes TCP reachability for the dedicated local integration PostgreSQL endpoint
  * before attempting Prisma `$connect()`.
