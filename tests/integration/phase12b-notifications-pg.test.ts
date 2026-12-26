@@ -30,6 +30,11 @@ import { RestoreService } from '../../src/server/services/restore.service.js';
 import { RestoreValidatorService } from '../../src/server/services/restore-validator.service.js';
 import { AuthUser } from '../../src/shared/types.js';
 import {
+  getExpectedPrismaMigrations,
+  validateAppliedMigrations,
+} from '../../src/server/db/staging-safety.js';
+import {
+  assertIntegrationDbReady,
   assertPgConstraintRejection,
   checkTcpPortReachable,
   createIntegrationFixtureScope,
@@ -133,10 +138,13 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     throwIfCleanupErrors(cleanupErrors, 'phase12b-notifications-pg afterAll');
   });
 
-  it('enforces PG16 audience/target CHECK constraint, composite tenant FK, persistent read/dismiss/read-all state, and backup+restore round-trip', async () => {
-    if (!isDbConnected || !testPrisma) {
-      console.warn(`[BLOCKED / NOT RUN] ${blockedReason}`);
-      return;
+  it('enforces PG16 audience/target CHECK constraint, composite tenant FK, persistent read/dismiss/read-all state, and backup+restore round-trip', async (ctx) => {
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason,
+    });
+    if (!testPrisma) {
+      throw new Error('[INTEGRATION DB SETUP FAILED] Prisma client is not initialized.');
     }
 
     const scopeA = createIntegrationFixtureScope('NFA', 'phase12b-notif-a');
@@ -207,7 +215,29 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     const superAdminAId: string = String(superAdminA.id);
     const empB1Id: string = String(empB1.id);
 
-    // 0. Verify both Phase 12B PostgreSQL 16 constraints exist in pg_constraint catalog
+    // 0a. Dynamically verify ALL repository Prisma migrations (including Phase 12B and any future migrations)
+    // are cleanly applied in _prisma_migrations with zero failed, unfinished, missing, or unexpected entries
+    const expectedMigrations = getExpectedPrismaMigrations();
+    const appliedMigrations = await testPrisma.$queryRaw<
+      Array<{
+        migration_name: string;
+        finished_at: Date | null;
+        rolled_back_at: Date | null;
+        applied_steps_count: number | null;
+      }>
+    >`
+      SELECT migration_name, finished_at, rolled_back_at, applied_steps_count
+      FROM "_prisma_migrations"
+    `;
+    const migrationHistory = validateAppliedMigrations(expectedMigrations, appliedMigrations);
+    if (!migrationHistory.valid) {
+      throw new Error(
+        `[PG16 MIGRATION LIFECYCLE FAILED] ${migrationHistory.error} ` +
+          '(Run via `npm run test:integration:notifications` or `npm run db:migrate:target -- --target integration --execute`.)'
+      );
+    }
+
+    // 0b. Verify both Phase 12B PostgreSQL 16 constraints exist in pg_constraint catalog
     const notificationConstraints = await testPrisma.$queryRaw<
       Array<{ conname: string; contype: string }>
     >`

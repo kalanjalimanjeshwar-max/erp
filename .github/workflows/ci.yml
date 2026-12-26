@@ -84,15 +84,11 @@ jobs:
       - name: Clean install dependencies (triggers postinstall -> prisma generate)
         run: npm ci
 
-      - name: Deploy Prisma migrations to disposable PostgreSQL 16 test database
+      - name: Run PostgreSQL 16 accounting & concurrency integration test suites (auto-applies pending migrations via isolated migrator)
         env:
-          # Disposable CI-only service container credentials; scoped strictly to this step
-          DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
-        run: npx prisma migrate deploy
-
-      - name: Run PostgreSQL 16 accounting & concurrency integration test suites
-        env:
-          # DATABASE_URL intentionally omitted; run-integration-tests.mjs enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
+          # DATABASE_URL intentionally omitted; run-integration-tests.mjs validates TEST_DATABASE_URL,
+          # executes scripts/migrate-target-db.ts --target integration --execute, verifies Prisma Client sync,
+          # and enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
           TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
         run: >-
           node scripts/run-integration-tests.mjs
@@ -142,15 +138,17 @@ jobs:
       - name: Clean install dependencies (triggers postinstall -> prisma generate)
         run: npm ci
 
-      - name: Deploy Prisma migrations to disposable PostgreSQL 16 test database
+      - name: Run Phase 12B notifications PG16 suite on fresh unmigrated database (proves automatic migration lifecycle)
         env:
-          # Disposable CI-only service container credentials; scoped strictly to this step
-          DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
-        run: npx prisma migrate deploy
+          # DATABASE_URL intentionally omitted; npm run test:integration:notifications applies all pending
+          # repository migrations via scripts/migrate-target-db.ts --target integration --execute,
+          # verifies _prisma_migrations & pg_constraint, syncs Prisma Client, and runs Phase 12B tests
+          TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
+        run: npm run test:integration:notifications
 
-      - name: Run PostgreSQL 16 platform, HR/payroll, concurrency, RBAC & key-rotation integration suites
+      - name: Run PostgreSQL 16 platform, HR/payroll, concurrency, RBAC & key-rotation suites (proves idempotent re-run)
         env:
-          # DATABASE_URL intentionally omitted; run-integration-tests.mjs enforces NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
+          # DATABASE_URL intentionally omitted; run-integration-tests.mjs verifies already-applied migrations idempotently
           TEST_DATABASE_URL: postgresql://erp_integration_user:erp_integration_ci_password@localhost:5434/core_erp_integration_test?schema=public
         run: >-
           node scripts/run-integration-tests.mjs

@@ -1,12 +1,16 @@
+import fs from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 import { isPostgresPortReachable } from './health.js';
 import {
+  AppliedMigrationRecord,
   COREERP_DB_ENVIRONMENTS,
+  MigrationValidationResult,
   getExpectedPrismaMigrations,
   normalizeDatabaseUrl,
   sanitizeDatabaseUrl,
+  validateAppliedMigrations,
   validateStagingDatabaseUrl,
 } from './staging-safety.js';
 import {
@@ -17,6 +21,7 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const PRISMA_CLI_PATH = path.resolve(REPO_ROOT, 'node_modules/prisma/build/index.js');
+const GENERATED_PRISMA_CLIENT_ENTRY = path.resolve(REPO_ROOT, 'node_modules/.prisma/client/index.js');
 
 export type IsolatedMigrationTarget = 'dev' | 'test' | 'integration' | 'staging';
 
@@ -28,6 +33,10 @@ export interface IsolatedMigratorDeps {
     env: Record<string, string>,
     timeoutMs?: number
   ) => Promise<CommandExecutionResult>;
+  verifyAppliedMigrationsHistory?: (
+    databaseUrl: string,
+    expectedMigrations: readonly string[]
+  ) => Promise<MigrationValidationResult>;
 }
 
 export interface IsolatedMigrationOptions {
@@ -49,6 +58,30 @@ export interface IsolatedMigrationResult {
   expectedMigrationsCount: number;
   databaseName?: string;
   error?: string;
+}
+
+async function defaultVerifyAppliedMigrationsHistory(
+  databaseUrl: string,
+  expectedMigrations: readonly string[]
+): Promise<MigrationValidationResult> {
+  const { PrismaClient } = await import('@prisma/client');
+  const inspectorClient = new PrismaClient({
+    datasources: {
+      db: {
+        url: databaseUrl,
+      },
+    },
+    log: [],
+  });
+  try {
+    const appliedRows = await inspectorClient.$queryRaw<AppliedMigrationRecord[]>`
+      SELECT migration_name, finished_at, rolled_back_at, applied_steps_count
+      FROM "_prisma_migrations"
+    `;
+    return validateAppliedMigrations(expectedMigrations, appliedRows);
+  } finally {
+    await inspectorClient.$disconnect().catch(() => {});
+  }
 }
 
 async function defaultRunPrisma(
@@ -208,10 +241,12 @@ export async function runIsolatedTargetMigration(
     warn: (m) => console.warn(m),
     error: (m) => console.error(m),
   };
-  const deps: Required<IsolatedMigratorDeps> = {
+  const hasMockedPrismaCommand = Boolean(options.deps?.runPrismaCommand);
+  const deps = {
     checkPortReachable: options.deps?.checkPortReachable ?? isPostgresPortReachable,
     getExpectedMigrations: options.deps?.getExpectedMigrations ?? getExpectedPrismaMigrations,
     runPrismaCommand: options.deps?.runPrismaCommand ?? defaultRunPrisma,
+    verifyAppliedMigrationsHistory: options.deps?.verifyAppliedMigrationsHistory,
   };
 
   const expectedMigrations = deps.getExpectedMigrations();
@@ -286,9 +321,20 @@ export async function runIsolatedTargetMigration(
   }
 
   const statusRes = await deps.runPrismaCommand(['migrate', 'status'], isolatedEnv);
-  if (statusRes.exitCode !== 0 || !/Database schema is up to date!/i.test(`${statusRes.stdout}\n${statusRes.stderr}`)) {
+  const statusOutput = `${statusRes.stdout}\n${statusRes.stderr}`;
+  const hasDriftOrFailureIndicator =
+    /was modified after it was applied|not found locally|have failed|have not yet been applied|failed to apply|drift/i.test(
+      statusOutput
+    );
+  if (
+    statusRes.exitCode !== 0 ||
+    !/Database schema is up to date!/i.test(statusOutput) ||
+    hasDriftOrFailureIndicator
+  ) {
+    const detail = statusOutput.trim();
     const msg = redact(
-      `prisma migrate status did not confirm up-to-date schema for "${resolved.database}".`
+      `prisma migrate status did not confirm a clean up-to-date schema for "${resolved.database}"` +
+        (detail ? `: ${detail}` : '.')
     );
     logger.error(`\n❌ ${msg}\n`);
     return {
@@ -299,6 +345,51 @@ export async function runIsolatedTargetMigration(
       databaseName: resolved.database,
       error: msg,
     };
+  }
+
+  const historyVerifier =
+    deps.verifyAppliedMigrationsHistory ??
+    (!hasMockedPrismaCommand && fs.existsSync(GENERATED_PRISMA_CLIENT_ENTRY)
+      ? defaultVerifyAppliedMigrationsHistory
+      : undefined);
+
+  if (historyVerifier) {
+    let historyCheck: MigrationValidationResult;
+    try {
+      historyCheck = await historyVerifier(resolved.url, expectedMigrations);
+    } catch (err: unknown) {
+      const msg = redact(
+        `Failed to inspect _prisma_migrations history for "${resolved.database}": ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      logger.error(`\n❌ ${msg}\n`);
+      return {
+        exitCode: 1,
+        target: options.target,
+        mode: 'EXECUTE',
+        expectedMigrationsCount: expectedMigrations.length,
+        databaseName: resolved.database,
+        error: msg,
+      };
+    }
+
+    if (!historyCheck.valid) {
+      const msg = redact(
+        `Migration history drift/failure detected in "${resolved.database}": ${
+          historyCheck.error || 'Unknown migration mismatch.'
+        }`
+      );
+      logger.error(`\n❌ ${msg}\n`);
+      return {
+        exitCode: 1,
+        target: options.target,
+        mode: 'EXECUTE',
+        expectedMigrationsCount: expectedMigrations.length,
+        databaseName: resolved.database,
+        error: msg,
+      };
+    }
   }
 
   logger.log(`✅ All ${expectedMigrations.length} migrations verified cleanly against "${resolved.database}".\n`);

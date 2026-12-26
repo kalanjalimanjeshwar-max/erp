@@ -142,6 +142,37 @@ export function validateIntegrationDatabaseTarget(
   };
 }
 
+export interface IntegrationDbReadinessState {
+  isDbConnected: boolean;
+  blockedReason?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Guarantees that a database integration test can NEVER silently return and report
+ * as PASSED when PostgreSQL 16 setup was skipped, blocked, or failed:
+ * - In explicit integration mode (`COREERP_INTEGRATION_TEST_MODE === 'true'`), throws
+ *   a hard failure so CI and `npm run test:integration*` fail closed.
+ * - Outside explicit integration mode, invokes `ctx.skip(...)` so Vitest explicitly
+ *   marks the test SKIPPED rather than PASSED.
+ */
+export function assertIntegrationDbReady(
+  ctx: { skip: (note?: string) => void },
+  state: IntegrationDbReadinessState
+): void {
+  if (state.isDbConnected) {
+    return;
+  }
+  const reason =
+    state.blockedReason?.trim() ||
+    'PostgreSQL 16 integration database is not connected or failed pre-flight validation.';
+  const activeEnv = state.env ?? process.env;
+  if (activeEnv.COREERP_INTEGRATION_TEST_MODE === 'true') {
+    throw new Error(`[INTEGRATION DB SETUP FAILED] ${reason}`);
+  }
+  ctx.skip(`[BLOCKED / NOT RUN] ${reason}`);
+}
+
 export interface CrashWorkerExitResult {
   signal: NodeJS.Signals | null;
   code: number | null;

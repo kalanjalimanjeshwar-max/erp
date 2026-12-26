@@ -98,15 +98,52 @@ export function validateIntegrationTestDatabaseUrl(rawValue) {
 }
 
 /**
+ * Reads ONLY `TEST_DATABASE_URL` from `<projectRoot>/.env.integration-test` when the
+ * caller did not define `TEST_DATABASE_URL` in the shell environment.
+ * NEVER reads `.env`, `prisma/.env`, or `DATABASE_URL`.
+ */
+export function readIntegrationUrlFromDedicatedEnvFile(projectRoot = DEFAULT_PROJECT_ROOT) {
+  const integrationEnvPath = path.resolve(projectRoot, '.env.integration-test');
+  if (!fs.existsSync(integrationEnvPath)) {
+    return undefined;
+  }
+  try {
+    const content = fs.readFileSync(integrationEnvPath, 'utf-8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) {
+        continue;
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) {
+        continue;
+      }
+      const key = trimmed.slice(0, eqIdx).trim();
+      if (key === 'TEST_DATABASE_URL') {
+        return normalizeDatabaseUrl(trimmed.slice(eqIdx + 1));
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
  * Prepares an isolated child environment for integration tests:
- * - Validates TEST_DATABASE_URL upfront
+ * - Validates TEST_DATABASE_URL upfront (strictly localhost/127.0.0.1, port 5434, core_erp_integration_test)
  * - Sets NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
  * - Removes DATABASE_URL completely to prevent split-brain routing
  */
-export function buildIntegrationChildEnv(baseEnv = process.env) {
-  const { normalizedUrl, sanitizedUrl } = validateIntegrationTestDatabaseUrl(
-    baseEnv.TEST_DATABASE_URL
-  );
+export function buildIntegrationChildEnv(baseEnv = process.env, options = {}) {
+  const rawTestUrl =
+    baseEnv.TEST_DATABASE_URL !== undefined
+      ? baseEnv.TEST_DATABASE_URL
+      : options.projectRoot
+        ? readIntegrationUrlFromDedicatedEnvFile(options.projectRoot)
+        : undefined;
+
+  const { normalizedUrl, sanitizedUrl } = validateIntegrationTestDatabaseUrl(rawTestUrl);
 
   const childEnv = { ...baseEnv };
   for (const key of Object.keys(childEnv)) {
@@ -194,6 +231,118 @@ export function resolvePrismaCliPath() {
     );
   }
   return cliPath;
+}
+
+/**
+ * Resolves the locally installed tsx CLI JS entrypoint without npx or shell lookup.
+ */
+export function resolveTsxCliPath() {
+  const require = createRequire(import.meta.url);
+  const tsxPkgPath = require.resolve('tsx/package.json');
+  const tsxDir = path.dirname(tsxPkgPath);
+  const pkg = JSON.parse(fs.readFileSync(tsxPkgPath, 'utf-8'));
+
+  let relBin = 'dist/cli.mjs';
+  if (typeof pkg.bin === 'string') {
+    relBin = pkg.bin;
+  } else if (pkg.bin && typeof pkg.bin.tsx === 'string') {
+    relBin = pkg.bin.tsx;
+  }
+
+  const cliPath = path.resolve(tsxDir, relBin);
+  if (!fs.existsSync(cliPath)) {
+    throw new Error(
+      `[INTEGRATION MIGRATION ERROR] Resolved tsx CLI entrypoint does not exist at "${cliPath}".`
+    );
+  }
+  return cliPath;
+}
+
+/**
+ * Applies and verifies all pending repository Prisma migrations strictly against the
+ * validated isolated integration database (`localhost`/`127.0.0.1`, port `5434`,
+ * database `core_erp_integration_test`) by delegating to the canonical isolated migrator
+ * (`scripts/migrate-target-db.ts --target integration --execute`).
+ *
+ * Safety invariants:
+ * - Validates TEST_DATABASE_URL and strips all DATABASE_URL variants BEFORE spawning.
+ * - Never invokes npx, shell: true, db push, migrate reset, or production targets.
+ * - Fails closed on unreachable PostgreSQL, migration failure, or migration drift.
+ */
+export function ensureIntegrationMigrationsApplied(options = {}) {
+  const {
+    projectRoot = DEFAULT_PROJECT_ROOT,
+    env = process.env,
+    spawnFn = spawnSync,
+    execPath = process.execPath,
+    tsxCliPath,
+    migrateScriptPath,
+    stderr = process.stderr,
+  } = options;
+
+  let childEnv;
+  try {
+    ({ childEnv } = buildIntegrationChildEnv(env, { projectRoot }));
+  } catch (err) {
+    stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return { status: 1 };
+  }
+
+  const resolvedMigrateScript =
+    migrateScriptPath ?? path.resolve(DEFAULT_PROJECT_ROOT, 'scripts', 'migrate-target-db.ts');
+  if (!fs.existsSync(resolvedMigrateScript)) {
+    stderr.write(
+      `[INTEGRATION RUNNER ERROR] Canonical isolated migration runner not found at "${resolvedMigrateScript}".\n`
+    );
+    return { status: 1 };
+  }
+
+  let resolvedTsxCli;
+  try {
+    resolvedTsxCli = tsxCliPath ?? resolveTsxCliPath();
+  } catch (err) {
+    stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return { status: 1 };
+  }
+
+  const migrateResult = spawnFn(
+    execPath,
+    [resolvedTsxCli, resolvedMigrateScript, '--target', 'integration', '--execute'],
+    {
+      stdio: 'inherit',
+      env: childEnv,
+      cwd: projectRoot,
+    }
+  );
+
+  if (migrateResult.error) {
+    const code = migrateResult.error.code ? ` (${migrateResult.error.code})` : '';
+    stderr.write(
+      `[INTEGRATION RUNNER ERROR] Failed to run isolated integration migrations via "${execPath}"${code}: ${migrateResult.error.message}\n`
+    );
+    return { status: 1 };
+  }
+
+  if (migrateResult.signal) {
+    stderr.write(
+      `[INTEGRATION RUNNER ERROR] Isolated integration migration process terminated by signal ${migrateResult.signal}.\n`
+    );
+    return { status: 1 };
+  }
+
+  if (typeof migrateResult.status !== 'number' || migrateResult.status !== 0) {
+    stderr.write(
+      `[INTEGRATION RUNNER ERROR] Integration database migration readiness failed with exit code ${migrateResult.status ?? 'unknown'}. Refusing to run integration tests.\n`
+    );
+    return {
+      status:
+        typeof migrateResult.status === 'number' && migrateResult.status !== 0
+          ? migrateResult.status
+          : 1,
+    };
+  }
+
+  return { status: 0 };
 }
 
 /**
@@ -297,7 +446,13 @@ export function resolveVitestCliPath() {
 }
 
 /**
- * Executes Vitest directly via process.execPath against the local Vitest CLI.
+ * Executes the complete integration test lifecycle directly via process.execPath:
+ * 1. Validates TEST_DATABASE_URL strictly against localhost/127.0.0.1:5434/core_erp_integration_test
+ *    and strips all DATABASE_URL variants.
+ * 2. Applies and verifies all pending repository Prisma migrations via the canonical isolated
+ *    migrator (`scripts/migrate-target-db.ts --target integration --execute`).
+ * 3. Guarantees generated Prisma Client matches canonical `prisma/schema.prisma`.
+ * 4. Runs Vitest against the target integration suite(s) with `--no-file-parallelism`.
  * Never uses npx.cmd, shell: true, or shell interpolation.
  */
 export function runIntegrationTests(targetArgs = [], options = {}) {
@@ -307,6 +462,8 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
     execPath = process.execPath,
     vitestCliPath,
     prismaCliPath,
+    tsxCliPath,
+    migrateScriptPath,
     projectRoot = DEFAULT_PROJECT_ROOT,
     forcePrismaGenerate = false,
     stderr = process.stderr,
@@ -314,10 +471,23 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
 
   let childEnv;
   try {
-    ({ childEnv } = buildIntegrationChildEnv(env));
+    ({ childEnv } = buildIntegrationChildEnv(env, { projectRoot }));
   } catch (err) {
     stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
+  }
+
+  const migrationSync = ensureIntegrationMigrationsApplied({
+    projectRoot,
+    env: childEnv,
+    spawnFn,
+    execPath,
+    tsxCliPath,
+    migrateScriptPath,
+    stderr,
+  });
+  if (migrationSync.status !== 0) {
+    return migrationSync.status;
   }
 
   const prismaSync = ensurePrismaClientGenerated({

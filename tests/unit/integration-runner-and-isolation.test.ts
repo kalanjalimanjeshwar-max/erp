@@ -8,13 +8,22 @@ import {
   normalizeDatabaseUrl as normalizeRunnerUrl,
   redactDatabaseUrl,
   validateIntegrationTestDatabaseUrl,
+  readIntegrationUrlFromDedicatedEnvFile,
   buildIntegrationChildEnv,
   resolveVitestCliPath,
   resolvePrismaCliPath,
+  resolveTsxCliPath,
   isGeneratedPrismaClientSynced,
+  ensureIntegrationMigrationsApplied,
   ensurePrismaClientGenerated,
   runIntegrationTests,
 } from '../../scripts/run-integration-tests.mjs';
+import { runIsolatedTargetMigration } from '../../src/server/db/isolated-migrator.js';
+import {
+  getExpectedPrismaMigrations,
+  validateAppliedMigrations,
+} from '../../src/server/db/staging-safety.js';
+import { assertIntegrationDbReady } from '../helpers/integration-fixture-manager.js';
 import {
   buildUnitChildEnv,
   runUnitTests,
@@ -180,9 +189,11 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       expect(baseEnv.Database_Url).toContain(':5432/core_erp');
     });
 
-    it('resolves local Vitest CLI JS entrypoint and invokes process.execPath directly without npx.cmd or shell: true', () => {
+    it('resolves local tsx & Vitest CLI JS entrypoints and invokes process.execPath directly without npx.cmd or shell: true', () => {
       const cliPath = resolveVitestCliPath();
+      const tsxCli = resolveTsxCliPath();
       expect(fs.existsSync(cliPath)).toBe(true);
+      expect(fs.existsSync(tsxCli)).toBe(true);
       expect(path.basename(cliPath)).toMatch(/vitest\.(mjs|js|cjs)$/);
 
       const mockSpawn = vi.fn().mockReturnValue({
@@ -208,6 +219,7 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
           },
           spawnFn: mockSpawn,
           execPath: '/usr/bin/node',
+          tsxCliPath: tsxCli,
           vitestCliPath: cliPath,
           stderr: mockStderr,
         }
@@ -215,9 +227,26 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
 
       expect(exitCode).toBe(0);
       expect(stderrChunks).toEqual([]);
-      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
 
-      const [cmd, args, spawnOpts] = mockSpawn.mock.calls[0];
+      // 1st spawn: isolated integration migration runner via local tsx CLI (no npx, no shell, no DATABASE_URL)
+      const [migCmd, migArgs, migOpts] = mockSpawn.mock.calls[0];
+      expect(migCmd).toBe('/usr/bin/node');
+      expect(migCmd).not.toContain('npx');
+      expect(migArgs).toEqual([
+        tsxCli,
+        path.resolve(process.cwd(), 'scripts', 'migrate-target-db.ts'),
+        '--target',
+        'integration',
+        '--execute',
+      ]);
+      expect(migOpts.shell).toBeUndefined();
+      expect(migOpts.env.DATABASE_URL).toBeUndefined();
+      expect(migOpts.env.Database_Url).toBeUndefined();
+      expect(migOpts.env.TEST_DATABASE_URL).toBe(validLoopbackUrl);
+
+      // 2nd spawn: Vitest integration run
+      const [cmd, args, spawnOpts] = mockSpawn.mock.calls[1];
       expect(cmd).toBe('/usr/bin/node');
       expect(cmd).not.toContain('npx');
       expect(args).toEqual([
@@ -262,7 +291,10 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       const einvalErr = Object.assign(new Error('spawnSync EINVAL'), { code: 'EINVAL' });
       const errCode = runIntegrationTests([], {
         env: { TEST_DATABASE_URL: validLocalhostUrl },
-        spawnFn: vi.fn().mockReturnValue({ status: null, signal: null, error: einvalErr }),
+        spawnFn: vi
+          .fn()
+          .mockReturnValueOnce({ status: 0, signal: null, error: undefined })
+          .mockReturnValueOnce({ status: null, signal: null, error: einvalErr }),
         vitestCliPath: '/fake/vitest.mjs',
         stderr: mockStderr,
       });
@@ -272,7 +304,10 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       stderrChunks.length = 0;
       const sigCode = runIntegrationTests([], {
         env: { TEST_DATABASE_URL: validLocalhostUrl },
-        spawnFn: vi.fn().mockReturnValue({ status: null, signal: 'SIGTERM', error: undefined }),
+        spawnFn: vi
+          .fn()
+          .mockReturnValueOnce({ status: 0, signal: null, error: undefined })
+          .mockReturnValueOnce({ status: null, signal: 'SIGTERM', error: undefined }),
         vitestCliPath: '/fake/vitest.mjs',
         stderr: mockStderr,
       });
@@ -282,7 +317,10 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       stderrChunks.length = 0;
       const failCode = runIntegrationTests([], {
         env: { TEST_DATABASE_URL: validLocalhostUrl },
-        spawnFn: vi.fn().mockReturnValue({ status: 2, signal: null, error: undefined }),
+        spawnFn: vi
+          .fn()
+          .mockReturnValueOnce({ status: 0, signal: null, error: undefined })
+          .mockReturnValueOnce({ status: 2, signal: null, error: undefined }),
         vitestCliPath: '/fake/vitest.mjs',
         stderr: mockStderr,
       });
@@ -373,6 +411,7 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
           env: { TEST_DATABASE_URL: validLoopbackUrl },
           spawnFn: mockSpawn,
           execPath: '/custom/node',
+          tsxCliPath: '/fake/tsx.mjs',
           prismaCliPath: prismaCli,
           vitestCliPath: '/fake/vitest.mjs',
           projectRoot: tmpRoot,
@@ -380,32 +419,46 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
         });
 
         expect(exitCode).toBe(0);
-        expect(spawnCalls).toHaveLength(2);
-        // 1st spawn: local Prisma CLI generate against canonical schema (no npx, no shell)
+        expect(spawnCalls).toHaveLength(3);
+        // 1st spawn: isolated integration migrations via canonical scripts/migrate-target-db.ts
         expect(spawnCalls[0].cmd).toBe('/custom/node');
         expect(spawnCalls[0].args).toEqual([
+          '/fake/tsx.mjs',
+          path.resolve(process.cwd(), 'scripts', 'migrate-target-db.ts'),
+          '--target',
+          'integration',
+          '--execute',
+        ]);
+        expect(spawnCalls[0].options.shell).toBeUndefined();
+        // 2nd spawn: local Prisma CLI generate against canonical schema AFTER migration readiness
+        expect(spawnCalls[1].cmd).toBe('/custom/node');
+        expect(spawnCalls[1].args).toEqual([
           prismaCli,
           'generate',
           '--schema',
           path.resolve(tmpRoot, 'prisma', 'schema.prisma'),
         ]);
-        expect(spawnCalls[0].options.shell).toBeUndefined();
-        // 2nd spawn: Vitest integration run
-        expect(spawnCalls[1].cmd).toBe('/custom/node');
-        expect(spawnCalls[1].args).toEqual([
+        expect(spawnCalls[1].options.shell).toBeUndefined();
+        // 3rd spawn: Vitest integration run
+        expect(spawnCalls[2].cmd).toBe('/custom/node');
+        expect(spawnCalls[2].args).toEqual([
           '/fake/vitest.mjs',
           'run',
           '--no-file-parallelism',
           'tests/integration/phase12b-notifications-pg.test.ts',
         ]);
 
-        // Fail closed: if Prisma Client regeneration fails, Vitest must NOT be spawned
-        const failSpawn = vi.fn().mockReturnValue({ status: 1, signal: null, error: undefined });
+        // Fail closed: if Prisma Client regeneration fails after migration, Vitest must NOT be spawned
+        const failSpawn = vi
+          .fn()
+          .mockReturnValueOnce({ status: 0, signal: null, error: undefined })
+          .mockReturnValueOnce({ status: 1, signal: null, error: undefined });
         const stderrChunks: string[] = [];
         const failedCode = runIntegrationTests(['tests/integration/phase12b-notifications-pg.test.ts'], {
           env: { TEST_DATABASE_URL: validLoopbackUrl },
           spawnFn: failSpawn,
           execPath: '/custom/node',
+          tsxCliPath: '/fake/tsx.mjs',
           prismaCliPath: prismaCli,
           vitestCliPath: '/fake/vitest.mjs',
           projectRoot: tmpRoot,
@@ -417,7 +470,7 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
           },
         });
         expect(failedCode).toBe(1);
-        expect(failSpawn).toHaveBeenCalledTimes(1);
+        expect(failSpawn).toHaveBeenCalledTimes(2);
         expect(stderrChunks.join('')).toMatch(/Prisma Client generation failed/);
 
         // Unit runner also auto-regenerates stale Prisma Client before spawning Vitest
@@ -1109,6 +1162,354 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
           { NODE_ENV: 'test' }
         )
       ).not.toThrow();
+    });
+  });
+
+  describe('9. Permanent Integration Migration Lifecycle & No-Silent-Skip Safety (Phase 12B)', () => {
+    const createSilentLogger = () => {
+      const logs: string[] = [];
+      return {
+        logs,
+        logger: {
+          log: (m: string) => logs.push(m),
+          warn: (m: string) => logs.push(m),
+          error: (m: string) => logs.push(m),
+        },
+      };
+    };
+
+    it('dynamically discovers all repository migrations (including Phase 12B and any future migration directories) in chronological order without hardcoding', () => {
+      const repoMigrations = getExpectedPrismaMigrations();
+      expect(repoMigrations).toContain('20261226000000_phase12b_unified_in_app_notifications');
+      expect([...repoMigrations].sort((a, b) => a.localeCompare(b))).toEqual(repoMigrations);
+
+      // Simulate adding a future Phase 13 migration directory on disk — automatically discovered in order
+      const tmpMigrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coreerp-future-mig-'));
+      try {
+        for (const dirName of [
+          '20261011000000_init',
+          '20261226000000_phase12b_unified_in_app_notifications',
+          '20270115000000_phase13_future_feature',
+        ]) {
+          const full = path.join(tmpMigrationsDir, dirName);
+          fs.mkdirSync(full, { recursive: true });
+          fs.writeFileSync(path.join(full, 'migration.sql'), '-- additive sql\n', 'utf-8');
+        }
+        // Non-migration files (like migration_lock.toml) are ignored
+        fs.writeFileSync(path.join(tmpMigrationsDir, 'migration_lock.toml'), 'provider = "postgresql"\n');
+
+        const discovered = getExpectedPrismaMigrations(tmpMigrationsDir);
+        expect(discovered).toEqual([
+          '20261011000000_init',
+          '20261226000000_phase12b_unified_in_app_notifications',
+          '20270115000000_phase13_future_feature',
+        ]);
+      } finally {
+        fs.rmSync(tmpMigrationsDir, { recursive: true, force: true });
+      }
+    });
+
+    it('applies pending migrations in order on first run and does NOT reapply already-applied migrations on idempotent re-run', async () => {
+      const expectedList = [
+        '20261011000000_init',
+        '20261226000000_phase12b_unified_in_app_notifications',
+        '20270115000000_phase13_future_feature',
+      ];
+      const appliedInDb: Array<{
+        migration_name: string;
+        finished_at: string;
+        rolled_back_at: null;
+        applied_steps_count: number;
+      }> = [
+        {
+          migration_name: '20261011000000_init',
+          finished_at: '2026-10-11T00:00:00Z',
+          rolled_back_at: null,
+          applied_steps_count: 1,
+        },
+      ];
+      const appliedOrder: string[] = [];
+
+      const simulatedPrismaCommand = vi.fn(async (args: string[], env: Record<string, string>) => {
+        // Must ONLY ever receive the validated integration URL as DATABASE_URL
+        expect(env.DATABASE_URL).toBe(validLoopbackUrl);
+        if (args[0] === 'migrate' && args[1] === 'deploy') {
+          const alreadySet = new Set(appliedInDb.map((r) => r.migration_name));
+          const pending = expectedList.filter((m) => !alreadySet.has(m));
+          for (const m of pending) {
+            appliedOrder.push(m);
+            appliedInDb.push({
+              migration_name: m,
+              finished_at: new Date().toISOString(),
+              rolled_back_at: null,
+              applied_steps_count: 1,
+            });
+          }
+          return {
+            exitCode: 0,
+            stdout:
+              pending.length > 0
+                ? `Applying ${pending.length} migrations: ${pending.join(', ')}`
+                : 'No pending migrations to apply.',
+            stderr: '',
+          };
+        }
+        if (args[0] === 'migrate' && args[1] === 'status') {
+          return { exitCode: 0, stdout: 'Database schema is up to date!', stderr: '' };
+        }
+        return { exitCode: 1, stdout: '', stderr: 'unexpected prisma command' };
+      });
+
+      const verifyHistory = vi.fn(async (_url: string, expected: readonly string[]) =>
+        validateAppliedMigrations(expected, appliedInDb)
+      );
+
+      const { logger } = createSilentLogger();
+
+      // Run 1: applies the 2 pending migrations in chronological order without touching already-applied init
+      const firstRun = await runIsolatedTargetMigration({
+        target: 'integration',
+        execute: true,
+        env: {
+          DATABASE_URL: 'postgresql://prod_user:ProdSecret99@prod.db.internal:5432/core_erp',
+          TEST_DATABASE_URL: validLoopbackUrl,
+        },
+        logger,
+        deps: {
+          checkPortReachable: vi.fn().mockResolvedValue(true),
+          getExpectedMigrations: () => expectedList,
+          runPrismaCommand: simulatedPrismaCommand,
+          verifyAppliedMigrationsHistory: verifyHistory,
+        },
+      });
+      expect(firstRun.exitCode).toBe(0);
+      expect(appliedOrder).toEqual([
+        '20261226000000_phase12b_unified_in_app_notifications',
+        '20270115000000_phase13_future_feature',
+      ]);
+      expect(appliedInDb.map((r) => r.migration_name)).toEqual(expectedList);
+
+      // Run 2 (idempotent): already-applied migrations are NOT reapplied
+      const secondRun = await runIsolatedTargetMigration({
+        target: 'integration',
+        execute: true,
+        env: { TEST_DATABASE_URL: validLoopbackUrl },
+        logger,
+        deps: {
+          checkPortReachable: vi.fn().mockResolvedValue(true),
+          getExpectedMigrations: () => expectedList,
+          runPrismaCommand: simulatedPrismaCommand,
+          verifyAppliedMigrationsHistory: verifyHistory,
+        },
+      });
+      expect(secondRun.exitCode).toBe(0);
+      expect(appliedOrder).toEqual([
+        '20261226000000_phase12b_unified_in_app_notifications',
+        '20270115000000_phase13_future_feature',
+      ]);
+      expect(verifyHistory).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects wrong port, database, or host BEFORE connecting and never uses production DATABASE_URL for integration migrations', async () => {
+      const checkPortReachable = vi.fn();
+      const runPrismaCommand = vi.fn();
+      const { logger } = createSilentLogger();
+
+      // 1. Production DATABASE_URL present while TEST_DATABASE_URL is absent -> rejected before connecting
+      const missingTestUrlRes = await runIsolatedTargetMigration({
+        target: 'integration',
+        execute: true,
+        env: {
+          DATABASE_URL: 'postgresql://prod:ProdSecret123@prod.db.internal:5432/core_erp',
+        },
+        logger,
+        deps: { checkPortReachable, runPrismaCommand },
+      });
+      expect(missingTestUrlRes.exitCode).toBe(1);
+      expect(missingTestUrlRes.error).toMatch(/TEST_DATABASE_URL is required/);
+
+      // 2. Wrong port (5432 / 5433), wrong db (core_erp / core_erp_test), or remote host -> rejected before connecting
+      for (const badUrl of [
+        'postgresql://erp_user:pass@localhost:5432/core_erp_integration_test',
+        'postgresql://erp_user:pass@localhost:5433/core_erp_integration_test',
+        'postgresql://erp_user:pass@localhost:5434/core_erp',
+        'postgresql://erp_user:pass@localhost:5434/core_erp_test',
+        'postgresql://erp_user:pass@prod.db.internal:5434/core_erp_integration_test',
+      ]) {
+        const res = await runIsolatedTargetMigration({
+          target: 'integration',
+          execute: true,
+          env: { TEST_DATABASE_URL: badUrl },
+          logger,
+          deps: { checkPortReachable, runPrismaCommand },
+        });
+        expect(res.exitCode).toBe(1);
+
+        // Runner-level ensureIntegrationMigrationsApplied also rejects before spawning anything
+        const mockSpawn = vi.fn();
+        const runnerRes = ensureIntegrationMigrationsApplied({
+          env: {
+            DATABASE_URL: 'postgresql://prod:ProdSecret123@prod.db.internal:5432/core_erp',
+            TEST_DATABASE_URL: badUrl,
+          },
+          spawnFn: mockSpawn,
+          stderr: { write: () => true },
+        });
+        expect(runnerRes.status).toBe(1);
+        expect(mockSpawn).not.toHaveBeenCalled();
+      }
+
+      expect(checkPortReachable).not.toHaveBeenCalled();
+      expect(runPrismaCommand).not.toHaveBeenCalled();
+    });
+
+    it('fails closed on migration deploy failure, unreachable PG16, migration drift, or unfinished migration and stops integration tests before Prisma generate or Vitest', async () => {
+      const { logger } = createSilentLogger();
+
+      // 1. Existing migration drift reported by prisma migrate status (modified checksum / local mismatch) fails closed safely without leaking credentials
+      const driftRes = await runIsolatedTargetMigration({
+        target: 'integration',
+        execute: true,
+        env: { TEST_DATABASE_URL: validLoopbackUrl },
+        logger,
+        deps: {
+          checkPortReachable: vi.fn().mockResolvedValue(true),
+          runPrismaCommand: vi
+            .fn()
+            .mockResolvedValueOnce({ exitCode: 0, stdout: 'No pending migrations', stderr: '' })
+            .mockResolvedValueOnce({
+              exitCode: 0,
+              stdout:
+                'Database schema is up to date!\nThe migration 20261030000000_persistent_admin_notifications was modified after it was applied.',
+              stderr: '',
+            }),
+        },
+      });
+      expect(driftRes.exitCode).toBe(1);
+      expect(driftRes.error).toMatch(/was modified after it was applied/);
+      expect(driftRes.error).not.toContain('SuperSecretIntegrationPass99!');
+
+      // 2. Unfinished / failed migration or extra unexpected migration in _prisma_migrations fails closed
+      const unfinishedRes = await runIsolatedTargetMigration({
+        target: 'integration',
+        execute: true,
+        env: { TEST_DATABASE_URL: validLoopbackUrl },
+        logger,
+        deps: {
+          checkPortReachable: vi.fn().mockResolvedValue(true),
+          getExpectedMigrations: () => ['20261011000000_init', '20261226000000_phase12b_unified_in_app_notifications'],
+          runPrismaCommand: vi
+            .fn()
+            .mockResolvedValueOnce({ exitCode: 0, stdout: 'No pending migrations', stderr: '' })
+            .mockResolvedValueOnce({ exitCode: 0, stdout: 'Database schema is up to date!', stderr: '' }),
+          verifyAppliedMigrationsHistory: async (_url, expected) =>
+            validateAppliedMigrations(expected, [
+              {
+                migration_name: '20261011000000_init',
+                finished_at: '2026-10-11T00:00:00Z',
+                rolled_back_at: null,
+              },
+              {
+                migration_name: '20261226000000_phase12b_unified_in_app_notifications',
+                finished_at: null,
+                rolled_back_at: null,
+              },
+            ]),
+        },
+      });
+      expect(unfinishedRes.exitCode).toBe(1);
+      expect(unfinishedRes.error).toMatch(/failed\/incomplete migrations.*20261226000000_phase12b/);
+
+      // 3. In scripts/run-integration-tests.mjs, migration failure (exit 1) or unreachable PG16 (exit 2) stops BEFORE Prisma generate and Vitest
+      for (const failureExitCode of [1, 2]) {
+        const mockSpawn = vi.fn().mockReturnValue({
+          status: failureExitCode,
+          signal: null,
+          error: undefined,
+        });
+        const stderrChunks: string[] = [];
+        const code = runIntegrationTests(['tests/integration/phase12b-notifications-pg.test.ts'], {
+          env: { TEST_DATABASE_URL: validLoopbackUrl },
+          spawnFn: mockSpawn,
+          execPath: '/custom/node',
+          tsxCliPath: '/fake/tsx.mjs',
+          vitestCliPath: '/fake/vitest.mjs',
+          forcePrismaGenerate: true,
+          stderr: {
+            write: (chunk: string) => {
+              stderrChunks.push(chunk);
+              return true;
+            },
+          },
+        });
+        expect(code).toBe(failureExitCode);
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+        expect(stderrChunks.join('')).toMatch(/Refusing to run integration tests/);
+      }
+    });
+
+    it('prevents skipped/unconnected database integration tests from silently passing and loads TEST_DATABASE_URL only from .env.integration-test (never .env)', () => {
+      // 1. In explicit integration mode (COREERP_INTEGRATION_TEST_MODE=true), disconnected DB THROWS (fails closed)
+      const skipSpy = vi.fn();
+      expect(() =>
+        assertIntegrationDbReady(
+          { skip: skipSpy },
+          {
+            isDbConnected: false,
+            blockedReason: 'PostgreSQL 16 unreachable on port 5434',
+            env: { COREERP_INTEGRATION_TEST_MODE: 'true' },
+          }
+        )
+      ).toThrow(/\[INTEGRATION DB SETUP FAILED\].*PostgreSQL 16 unreachable on port 5434/);
+      expect(skipSpy).not.toHaveBeenCalled();
+
+      // 2. Outside integration mode, disconnected DB calls ctx.skip(...) — NEVER silently passes
+      assertIntegrationDbReady(
+        { skip: skipSpy },
+        {
+          isDbConnected: false,
+          blockedReason: 'Integration mode not enabled',
+          env: { COREERP_INTEGRATION_TEST_MODE: undefined },
+        }
+      );
+      expect(skipSpy).toHaveBeenCalledWith('[BLOCKED / NOT RUN] Integration mode not enabled');
+
+      // 3. Phase 12B integration test uses assertIntegrationDbReady (never console.warn + bare return)
+      const phase12bSource = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/phase12b-notifications-pg.test.ts'),
+        'utf-8'
+      );
+      expect(phase12bSource).toContain('assertIntegrationDbReady(ctx,');
+      expect(phase12bSource).toContain('getExpectedPrismaMigrations()');
+      expect(phase12bSource).toContain('validateAppliedMigrations(expectedMigrations, appliedMigrations)');
+      expect(phase12bSource).not.toMatch(/if\s*\(!isDbConnected[\s\S]{0,120}\breturn;/);
+
+      // 4. Dedicated .env.integration-test lookup reads ONLY TEST_DATABASE_URL and NEVER .env / DATABASE_URL
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coreerp-env-int-'));
+      try {
+        fs.writeFileSync(
+          path.join(tmpRoot, '.env'),
+          'DATABASE_URL="postgresql://erp_user:dev@localhost:5432/core_erp"\nTEST_DATABASE_URL="postgresql://wrong:wrong@localhost:5434/core_erp_integration_test"\n',
+          'utf-8'
+        );
+        expect(readIntegrationUrlFromDedicatedEnvFile(tmpRoot)).toBeUndefined();
+
+        fs.writeFileSync(
+          path.join(tmpRoot, '.env.integration-test'),
+          `DATABASE_URL="postgresql://prod:secret@prod.db:5432/core_erp"\nTEST_DATABASE_URL="${validLocalhostUrl}"\n`,
+          'utf-8'
+        );
+        expect(readIntegrationUrlFromDedicatedEnvFile(tmpRoot)).toBe(validLocalhostUrl);
+
+        const { childEnv } = buildIntegrationChildEnv(
+          { DATABASE_URL: 'postgresql://prod:secret@prod.db:5432/core_erp' },
+          { projectRoot: tmpRoot }
+        );
+        expect(childEnv.TEST_DATABASE_URL).toBe(validLocalhostUrl);
+        expect(childEnv.DATABASE_URL).toBeUndefined();
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
     });
   });
 });
