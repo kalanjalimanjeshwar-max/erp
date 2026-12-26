@@ -29,6 +29,7 @@ import { FiscalPeriodController } from '../controllers/fiscal-period.controller.
 import { ReportExportController } from '../controllers/report-export.controller.js';
 import { BackupController } from '../controllers/backup.controller.js';
 import { SetupRecoveryController } from '../controllers/setup-recovery.controller.js';
+import { NotificationController } from '../controllers/notification.controller.js';
 import {
   requireAuth,
   requirePermission,
@@ -318,6 +319,12 @@ apiRouter.get('/attendance', requireAuth, requirePermission('ATTENDANCE', 'VIEW'
 apiRouter.get('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.getById);
 apiRouter.post('/attendance', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), AttendanceController.create);
 apiRouter.patch('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), AttendanceController.update);
+
+// 17B. Unified Persistent In-App Notification Endpoints (Phase 12B Batch 1)
+apiRouter.get('/notifications', requireAuth, NotificationController.list);
+apiRouter.post('/notifications/read-all', requireAuth, NotificationController.markAllAsRead);
+apiRouter.post('/notifications/:id/read', requireAuth, NotificationController.markAsRead);
+apiRouter.post('/notifications/:id/dismiss', requireAuth, NotificationController.dismiss);
 
 // 18. Leave Management Endpoints (Phase 7.2)
 // Leave Types

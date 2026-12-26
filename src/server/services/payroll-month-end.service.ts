@@ -412,6 +412,8 @@ export class PayrollMonthEndService {
           dedupeKey,
           type,
           severity,
+          audience: 'ADMIN_ONLY',
+          targetUserId: null,
           title: title.slice(0, 128),
           message,
           actionUrl: '/payroll',
@@ -420,6 +422,8 @@ export class PayrollMonthEndService {
         },
         update: {
           severity,
+          audience: 'ADMIN_ONLY',
+          targetUserId: null,
           title: title.slice(0, 128),
           message,
           actionUrl: '/payroll',

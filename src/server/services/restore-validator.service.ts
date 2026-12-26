@@ -531,7 +531,7 @@ function assertUniqueNonNull(
 /**
  * Validates all PostgreSQL SQL-only constraints that cannot be expressed in Prisma DMMF:
  * - All 10 SQL partial unique indexes
- * - All 19 SQL CHECK constraints
+ * - All 20 SQL CHECK constraints (including Notification_audience_target_chk)
  * - `EmployeeWorkPolicyRevision` non-overlapping date-range trigger invariant
  */
 function validatePostgreSqlConstraints(
@@ -617,7 +617,7 @@ function validatePostgreSqlConstraints(
     (r) => (typeof r.convertedToInvoiceId === 'string' ? r.convertedToInvoiceId : null)
   );
 
-  // === 2. All 19 PostgreSQL CHECK Constraints ===
+  // === 2. All 20 PostgreSQL CHECK Constraints ===
   // 1 & 2: Attendance
   for (const row of hydratedRowsByModel.get('Attendance') ?? []) {
     const worked = asOptionalNumber(row.actualWorkedMinutes);
@@ -839,6 +839,26 @@ function validatePostgreSqlConstraints(
       throw new RestoreValidationError(
         'INVALID_FIELD_VALUE',
         `PaymentVoucherLine("${String(row.id)}") settlementAmount + excessAdvanceAmount must equal amount.`,
+        422
+      );
+    }
+  }
+
+  // 20: Notification_audience_target_chk
+  for (const row of hydratedRowsByModel.get('Notification') ?? []) {
+    const audience = row.audience ?? 'ADMIN_ONLY';
+    const hasTargetUserId = row.targetUserId !== null && row.targetUserId !== undefined;
+    if (audience === 'ADMIN_ONLY' && hasTargetUserId) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Notification("${String(row.id)}") with audience ADMIN_ONLY must have null targetUserId (Notification_audience_target_chk).`,
+        422
+      );
+    }
+    if (audience === 'TARGET_USER' && !hasTargetUserId) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Notification("${String(row.id)}") with audience TARGET_USER must specify a non-null targetUserId (Notification_audience_target_chk).`,
         422
       );
     }
@@ -1337,7 +1357,7 @@ export class RestoreValidatorService {
         }
       }
 
-      // 6b. Validate all 10 PostgreSQL partial unique indexes, 19 CHECK constraints, and overlap trigger
+      // 6b. Validate all 10 PostgreSQL partial unique indexes, 20 CHECK constraints, and overlap trigger
       validatePostgreSqlConstraints(hydratedRowsByModel);
 
       // 7. Validate all bundled receipt & branding files, paths, DB SHA-256 bindings & 1:1 completeness

@@ -903,6 +903,121 @@ describe('Phase 11C Sub-phase A — RestoreValidatorService', () => {
       RestoreValidatorService.validateAndParseArchive({ archivePath: badBrandingPath, passphrase: PASSPHRASE })
     ).rejects.toMatchObject({ code: 'INVALID_FILE_REFERENCE', statusCode: 422 });
   });
+
+  it('rejects tampered Notification_audience_target_chk rows during archive preview validation (Phase 12B)', async () => {
+    // 1. Tampered archive: ADMIN_ONLY with non-null targetUserId must fail preview validation before restore
+    const badAdminTargetArchive = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Notification: [
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            dedupeKey: 'TAMPERED_ADMIN_WITH_TARGET',
+            type: 'PAYROLL_MONTH_END_REMINDER',
+            severity: 'WARN',
+            audience: 'ADMIN_ONLY',
+            targetUserId: SUPER_ADMIN_ID,
+            title: 'Tampered Admin Notification',
+            message: 'ADMIN_ONLY must never specify targetUserId.',
+            actionUrl: '/payroll',
+            status: 'ACTIVE',
+            resolvedAt: null,
+            metadata: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: badAdminTargetArchive,
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_ID,
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_FIELD_VALUE', statusCode: 422 });
+
+    // 2. Tampered archive: TARGET_USER with null targetUserId must fail preview validation before restore
+    const badTargetNullArchive = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Notification: [
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            dedupeKey: 'TAMPERED_TARGET_NULL',
+            type: 'EMPLOYEE_UPDATE',
+            severity: 'INFO',
+            audience: 'TARGET_USER',
+            targetUserId: null,
+            title: 'Tampered Target Notification',
+            message: 'TARGET_USER must always specify targetUserId.',
+            actionUrl: '/self-service',
+            status: 'ACTIVE',
+            resolvedAt: null,
+            metadata: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: badTargetNullArchive,
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_ID,
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_FIELD_VALUE', statusCode: 422 });
+
+    // 3. Valid archive with both ADMIN_ONLY (null targetUserId) and TARGET_USER (valid User.id) passes preview
+    const validNotificationsArchive = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Notification: [
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            dedupeKey: 'VALID_ADMIN_ONLY',
+            type: 'PAYROLL_MONTH_END_REMINDER',
+            severity: 'WARN',
+            audience: 'ADMIN_ONLY',
+            targetUserId: null,
+            title: 'Valid Admin Notification',
+            message: 'Admins only.',
+            actionUrl: '/payroll',
+            status: 'ACTIVE',
+            resolvedAt: null,
+            metadata: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            dedupeKey: 'VALID_TARGET_USER',
+            type: 'EMPLOYEE_UPDATE',
+            severity: 'INFO',
+            audience: 'TARGET_USER',
+            targetUserId: SUPER_ADMIN_ID,
+            title: 'Valid Targeted Notification',
+            message: 'Targeted to user.',
+            actionUrl: '/self-service',
+            status: 'ACTIVE',
+            resolvedAt: null,
+            metadata: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    const validSummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+      archivePath: validNotificationsArchive,
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_ID,
+    });
+    expect(validSummary.valid).toBe(true);
+    expect(validSummary.tableCounts.Notification).toBe(2);
+  });
 });
 
 describe('Phase 11C Sub-phase C — StagedCompanyFileRestore', () => {

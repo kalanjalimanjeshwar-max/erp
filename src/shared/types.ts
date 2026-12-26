@@ -2756,6 +2756,57 @@ export interface AdminNotificationItem {
 }
 
 // ============================================================================
+// Phase 12B Batch 1: Unified Persistent In-App Notifications
+// ============================================================================
+
+export type NotificationAudience = 'ADMIN_ONLY' | 'TARGET_USER';
+
+export type NotificationSeverity = 'INFO' | 'WARN' | 'ERROR';
+
+export type NotificationEventStatus = 'ACTIVE' | 'RESOLVED' | 'CANCELLED';
+
+export interface PersistentNotificationItem {
+  id: string;
+  companyId: string;
+  type: string;
+  severity: NotificationSeverity;
+  audience: NotificationAudience;
+  title: string;
+  message: string;
+  actionUrl: string | null;
+  status: NotificationEventStatus;
+  isRead: boolean;
+  readAt: string | null;
+  isDismissed: boolean;
+  dismissedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationListResponse {
+  items: PersistentNotificationItem[];
+  total: number;
+  unreadCount: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+export interface NotificationMutationResponse {
+  id: string;
+  isRead: boolean;
+  readAt: string | null;
+  isDismissed: boolean;
+  dismissedAt: string | null;
+  unreadCount: number;
+}
+
+export interface NotificationReadAllResponse {
+  markedReadCount: number;
+  unreadCount: number;
+}
+
+// ============================================================================
 // Phase 2.3: Company Bank Accounts (Masked at API Boundary)
 // ============================================================================
 

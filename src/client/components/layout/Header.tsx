@@ -1,7 +1,7 @@
 import React, { useState, lazy, Suspense } from 'react';
 import { Building2, Database, Shield, LogOut, User, LogIn } from 'lucide-react';
 import { DatabaseReadiness, AuthUser, CompanyProfile } from '../../../shared/types.ts';
-import { AdminNotificationsDropdown } from '../notifications/AdminNotificationsDropdown.tsx';
+import { NotificationsDropdown } from '../notifications/NotificationsDropdown.tsx';
 import { LoadingSpinner } from '../common/LoadingSpinner.tsx';
 
 const WorkingHoursLogoutModal = lazy(() =>
@@ -89,9 +89,9 @@ export const Header: React.FC<HeaderProps> = ({
           />
         </div>
 
-        {/* Admin Notifications Bell (for ADMIN, SUPER_ADMIN, VICE_ADMIN) */}
-        {currentUser && ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN'].includes(currentUser.role) && (
-          <AdminNotificationsDropdown
+        {/* Unified Notifications Bell (SUPER_ADMIN, ADMIN, VICE_ADMIN, EMPLOYEE) */}
+        {currentUser && (
+          <NotificationsDropdown
             currentUser={currentUser}
             onNavigate={onNavigate}
           />

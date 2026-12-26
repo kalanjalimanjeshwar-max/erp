@@ -37,6 +37,12 @@ enum NotificationEventStatus {
   CANCELLED
 }
 
+/// Target audience scope for persistent in-app notifications (Phase 12B Batch 1)
+enum NotificationAudience {
+  ADMIN_ONLY
+  TARGET_USER
+}
+
 /// Lifecycle status for fiscal financial periods
 enum FiscalPeriodStatus {
   OPEN
@@ -215,8 +221,9 @@ model User {
   // Phase 8 Biometric relations
   terminalsRegistered   BiometricTerminal[] @relation("TerminalRegisteredByUser")
 
-  // Stage 2.1: Persistent Admin Notifications Relations
+  // Stage 2.1 & Phase 12B: Persistent In-App Notifications Relations
   notificationStates    NotificationUserState[]
+  targetedNotifications Notification[]          @relation("NotificationTargetUser")
 
   // Phase 2.1: Settings Change Request Relations (Maker-Checker)
   settingsChangeRequestsCreated  CompanySettingsChangeRequest[] @relation("SettingsChangeRequestCreatedByUser")
@@ -1447,32 +1454,41 @@ model RawPunchLog {
 // STAGE 2.1: PERSISTENT ADMIN NOTIFICATIONS DATABASE FOUNDATION
 // ============================================================================
 
-/// Company-scoped operational event alert (1 row per system event)
+/// Company-scoped operational or user-targeted persistent in-app notification
+///
+/// SQL-ONLY CONSTRAINTS (enforced in migration 20261226000000_phase12b_unified_in_app_notifications — do not drop):
+/// - CHECK "Notification_audience_target_chk":
+///   (("audience" = 'ADMIN_ONLY' AND "targetUserId" IS NULL) OR ("audience" = 'TARGET_USER' AND "targetUserId" IS NOT NULL))
 model Notification {
-  id          String                  @id @default(uuid()) @db.Uuid
-  companyId   String                  @db.Uuid
-  company     Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  dedupeKey   String                  @db.VarChar(128)
-  type        String                  @db.VarChar(64)
-  severity    NotificationSeverity    @default(WARN)
-  title       String                  @db.VarChar(128)
-  message     String                  @db.Text
-  actionUrl   String                  @db.VarChar(255)
-  status      NotificationEventStatus @default(ACTIVE)
-  employeeId  String?                 @db.Uuid
-  employee    Employee?               @relation(fields: [employeeId], references: [id], onDelete: SetNull)
-  workDate    DateTime?               @db.Date
-  metadata    Json?
-  resolvedAt  DateTime?               @db.Timestamptz(6)
-  createdAt   DateTime                @default(now()) @db.Timestamptz(6)
-  updatedAt   DateTime                @updatedAt @db.Timestamptz(6)
+  id           String                  @id @default(uuid()) @db.Uuid
+  companyId    String                  @db.Uuid
+  company      Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  dedupeKey    String                  @db.VarChar(128)
+  type         String                  @db.VarChar(64)
+  severity     NotificationSeverity    @default(WARN)
+  audience     NotificationAudience    @default(ADMIN_ONLY)
+  targetUserId String?                 @db.Uuid
+  targetUser   User?                   @relation("NotificationTargetUser", fields: [targetUserId, companyId], references: [id, companyId], onDelete: Cascade)
+  title        String                  @db.VarChar(128)
+  message      String                  @db.Text
+  actionUrl    String                  @db.VarChar(255)
+  status       NotificationEventStatus @default(ACTIVE)
+  employeeId   String?                 @db.Uuid
+  employee     Employee?               @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  workDate     DateTime?               @db.Date
+  metadata     Json?
+  resolvedAt   DateTime?               @db.Timestamptz(6)
+  createdAt    DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime                @updatedAt @db.Timestamptz(6)
 
-  userStates  NotificationUserState[]
+  userStates   NotificationUserState[]
 
   @@unique([companyId, dedupeKey])
   @@unique([id, companyId])
   @@index([companyId, status])
   @@index([companyId, createdAt])
+  @@index([companyId, audience, status, createdAt])
+  @@index([companyId, targetUserId, status, createdAt])
   @@index([employeeId])
 }
 

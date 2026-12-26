@@ -270,6 +270,7 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261217000000_batch7_quotation_hardening',
       '20261221000000_phase5_receipt_payment_multi_ledger',
       '20261222000000_phase6_payment_voucher_cash_source',
+      '20261226000000_phase12b_unified_in_app_notifications',
     ]);
   });
 
@@ -598,6 +599,34 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('PaymentVoucher_amount_positive_chk');
     expect(schemaContent).toContain('PaymentVoucher_settlement_nonneg_chk');
     expect(schemaContent).toContain('PaymentVoucher_excess_nonneg_chk');
+  });
+
+  it('should include additive Phase 12B Batch 1 unified in-app notifications migration (20261226000000_phase12b_unified_in_app_notifications)', () => {
+    const dir = path.join(migrationsDir, '20261226000000_phase12b_unified_in_app_notifications');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).toContain('CREATE TYPE "NotificationAudience" AS ENUM (\'ADMIN_ONLY\', \'TARGET_USER\')');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "audience" "NotificationAudience" NOT NULL DEFAULT \'ADMIN_ONLY\'');
+    expect(content).toContain('ADD COLUMN IF NOT EXISTS "targetUserId" UUID');
+    expect(content).toContain('Notification_targetUserId_companyId_fkey');
+    expect(content).toContain('FOREIGN KEY ("targetUserId", "companyId")');
+    expect(content).toContain('REFERENCES "User"("id", "companyId")');
+    expect(content).toContain('Notification_audience_target_chk');
+    expect(content).toContain('Notification_companyId_audience_status_createdAt_idx');
+    expect(content).toContain('Notification_companyId_targetUserId_status_createdAt_idx');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('enum NotificationAudience');
+    expect(schemaContent).toContain('Notification_audience_target_chk');
   });
 });
 

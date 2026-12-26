@@ -97,6 +97,9 @@ import {
   UpdateAttendanceRequest,
   WorkingHoursSummary,
   AdminNotificationItem,
+  NotificationListResponse,
+  NotificationMutationResponse,
+  NotificationReadAllResponse,
   LeaveTypeItem,
   CreateLeaveTypeRequest,
   UpdateLeaveTypeRequest,
@@ -1513,6 +1516,40 @@ export const api = {
     request<WorkingHoursSummary>(`/api/attendance/logout-summary${employeeId ? `?employeeId=${employeeId}` : ''}`),
   getAdminNotifications: () =>
     request<{ items: AdminNotificationItem[]; total: number }>('/api/attendance/admin-notifications'),
+
+  // ==========================================
+  // Phase 12B Batch 1: Unified Persistent In-App Notifications
+  // ==========================================
+  getNotifications: (params?: {
+    limit?: number;
+    offset?: number;
+    includeDismissed?: boolean;
+    unreadOnly?: boolean;
+  }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.limit !== undefined) searchParams.append('limit', String(params.limit));
+    if (params?.offset !== undefined) searchParams.append('offset', String(params.offset));
+    if (params?.includeDismissed !== undefined) {
+      searchParams.append('includeDismissed', String(params.includeDismissed));
+    }
+    if (params?.unreadOnly !== undefined) {
+      searchParams.append('unreadOnly', String(params.unreadOnly));
+    }
+    const qs = searchParams.toString();
+    return request<NotificationListResponse>(`/api/notifications${qs ? `?${qs}` : ''}`);
+  },
+  markNotificationRead: (id: string) =>
+    request<NotificationMutationResponse>(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+    }),
+  markAllNotificationsRead: () =>
+    request<NotificationReadAllResponse>('/api/notifications/read-all', {
+      method: 'POST',
+    }),
+  dismissNotification: (id: string) =>
+    request<NotificationMutationResponse>(`/api/notifications/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+    }),
 
   // ==========================================
   // Phase 7.2 Leave Management
