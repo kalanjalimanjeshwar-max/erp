@@ -49,6 +49,7 @@ export function buildContentSecurityPolicy(options?: {
     "font-src 'self' data:",
     "connect-src 'self'",
     "worker-src 'self' blob:",
+    "manifest-src 'self'",
     "form-action 'self'",
     `frame-ancestors ${ancestors}`,
   ].join('; ');

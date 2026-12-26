@@ -1,8 +1,9 @@
 // 1. Initialize and validate environment configuration first
 import { validateEnv, sanitizeDatabaseUrl } from './src/server/config/env.js';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import express from 'express';
+import express, { Express, NextFunction, Request, Response } from 'express';
 import { createApp } from './src/server/app.js';
 import { checkPostgresHealth } from './src/server/db/health.js';
 import { getPrismaClient, verifyDatabaseUrlConsistency } from './src/server/db/client.js';
@@ -71,6 +72,7 @@ async function startServer() {
   const isProduction = config.NODE_ENV === 'production';
   let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProduction) {
+    mountDevPwaHeaderGuards(app, path.resolve(APP_ROOT, 'public'));
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       configFile: path.resolve(APP_ROOT, 'vite.config.ts'),
@@ -81,10 +83,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(APP_ROOT, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
-    });
+    mountProductionStaticAssets(app, distPath);
   }
 
   // 4. Initialize fail-closed startup restore reconciliation lifecycle BEFORE opening business traffic.
@@ -229,7 +228,143 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  logEvent('error', `Fatal server startup failure: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+if (process.env.VITEST !== 'true') {
+  startServer().catch((err) => {
+    logEvent('error', `Fatal server startup failure: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
+
+function sendAssetOr404(
+  res: Response,
+  filePath: string,
+  headers: Record<string, string>,
+  notFoundMessage: string
+): void {
+  if (!fs.existsSync(filePath)) {
+    res.status(404).type('text/plain; charset=utf-8').send(notFoundMessage);
+    return;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    res.setHeader(key, value);
+  }
+  res.sendFile(filePath);
+}
+
+/**
+ * Sets required non-caching & MIME headers on dev PWA static assets before Vite serves `public/`.
+ */
+export function mountDevPwaHeaderGuards(app: Express, publicDir: string): void {
+  app.get('/sw.js', (_req: Request, res: Response) => {
+    sendAssetOr404(
+      res,
+      path.resolve(publicDir, 'sw.js'),
+      {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+        'Service-Worker-Allowed': '/',
+        'X-Content-Type-Options': 'nosniff',
+      },
+      'Service worker not found.'
+    );
+  });
+
+  app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
+    sendAssetOr404(
+      res,
+      path.resolve(publicDir, 'manifest.webmanifest'),
+      {
+        'Content-Type': 'application/manifest+json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      },
+      'Web app manifest not found.'
+    );
+  });
+}
+
+/**
+ * Mounts production static asset & PWA delivery with strict safeguards:
+ * - `/sw.js`: always uncached (`no-cache, no-store, must-revalidate`) + `application/javascript`
+ * - `/manifest.webmanifest`: `application/manifest+json; charset=utf-8`
+ * - `/assets/*`: immutable cache for existing hashed bundles, genuine 404 for missing chunks
+ * - Missing `.js/.css/.png/.svg/.webmanifest/...` or `/api/*` paths return genuine 404 instead of SPA `index.html`
+ * - SPA `index.html` fallback served with `Cache-Control: no-cache`
+ */
+export function mountProductionStaticAssets(app: Express, distPath: string): void {
+  const resolvedDist = path.resolve(distPath);
+
+  app.get('/sw.js', (_req: Request, res: Response) => {
+    sendAssetOr404(
+      res,
+      path.resolve(resolvedDist, 'sw.js'),
+      {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+        'Service-Worker-Allowed': '/',
+        'X-Content-Type-Options': 'nosniff',
+      },
+      'Service worker not found.'
+    );
+  });
+
+  app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
+    sendAssetOr404(
+      res,
+      path.resolve(resolvedDist, 'manifest.webmanifest'),
+      {
+        'Content-Type': 'application/manifest+json; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      },
+      'Web app manifest not found.'
+    );
+  });
+
+  app.use(
+    '/assets',
+    express.static(path.resolve(resolvedDist, 'assets'), {
+      fallthrough: true,
+      maxAge: '1y',
+      immutable: true,
+    })
+  );
+  app.use('/assets', (_req: Request, res: Response) => {
+    res.status(404).type('text/plain; charset=utf-8').send('Static asset not found.');
+  });
+
+  app.use(
+    express.static(resolvedDist, {
+      index: false,
+      setHeaders: (res, servedPath) => {
+        const base = path.basename(servedPath);
+        if (base === 'index.html' || base === 'offline.html') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+
+  app.get('*', (req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+
+    // Never return SPA HTML for missing asset, worker, manifest, or static file URLs
+    if (/\.[a-zA-Z0-9]{1,16}$/.test(req.path)) {
+      res.status(404).type('text/plain; charset=utf-8').send('Static asset not found.');
+      return;
+    }
+
+    const indexPath = path.resolve(resolvedDist, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      res.status(404).type('text/plain; charset=utf-8').send('Application entry not found.');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexPath);
+  });
+}

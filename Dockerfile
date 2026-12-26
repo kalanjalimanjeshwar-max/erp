@@ -23,8 +23,9 @@ RUN npm ci
 # Explicit idempotent Prisma Client generation
 RUN npx prisma generate
 
-# Copy application source
+# Copy application source and public PWA assets
 COPY index.html ./
+COPY public ./public/
 COPY src ./src/
 COPY server.ts ./
 

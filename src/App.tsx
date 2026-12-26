@@ -87,6 +87,8 @@ const ExpenseModuleView = lazy(() =>
 import { AccessDenied } from './client/components/common/AccessDenied.tsx';
 import { DatabaseDisconnectedNotice } from './client/components/common/DatabaseDisconnectedNotice.tsx';
 import { LoadingSpinner } from './client/components/common/LoadingSpinner.tsx';
+import { OfflineIndicator } from './client/pwa/OfflineIndicator.tsx';
+import { purgeServiceWorkerCaches } from './client/pwa/registerSw.ts';
 import { api, ApiError } from './client/services/api.ts';
 import {
   formatHashForTab,
@@ -410,6 +412,12 @@ export default function App() {
 
   const handleLoginSuccess = (data: LoginResponse) => {
     isLoggingOutRef.current = false;
+    if (
+      currentUser &&
+      (currentUser.id !== data.user.id || currentUser.companyId !== data.user.companyId)
+    ) {
+      void purgeServiceWorkerCaches();
+    }
     advanceSessionEpoch();
     setIsInitializing(false);
     const resolved = resolvePostLoginState({
@@ -431,6 +439,7 @@ export default function App() {
   const handleSwitchPreviewUser = useCallback(
     (nextPreviewUser: AuthUser) => {
       isLoggingOutRef.current = false;
+      void purgeServiceWorkerCaches();
       advanceSessionEpoch();
       setIsInitializing(false);
       setCurrentUser(nextPreviewUser);
@@ -449,6 +458,7 @@ export default function App() {
     } catch {
       // Safe exit — always clear local state even if session already expired
     } finally {
+      void purgeServiceWorkerCaches();
       if (!isMountedRef.current || logoutEpoch !== sessionEpochRef.current) {
         return;
       }
@@ -497,6 +507,7 @@ export default function App() {
           onNavigateToLogin={() => setCurrentTab('login')}
           onNavigateToSetup={() => setCurrentTab('setup')}
         />
+        <OfflineIndicator />
       </ErrorBoundary>
     );
   }
@@ -526,6 +537,7 @@ export default function App() {
             />
           </Suspense>
         </div>
+        <OfflineIndicator />
       </ErrorBoundary>
     );
   }
@@ -543,6 +555,7 @@ export default function App() {
           readiness={dbReadiness}
           sessionExpiredMessage={sessionExpiredMessage}
         />
+        <OfflineIndicator />
       </ErrorBoundary>
     );
   }
@@ -1083,6 +1096,7 @@ export default function App() {
         {currentTab === 'modules' && <ModulesOverviewPage />}
         </Suspense>
       </AppLayout>
+      <OfflineIndicator />
     </ErrorBoundary>
   );
 }

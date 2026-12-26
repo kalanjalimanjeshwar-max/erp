@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -47,6 +48,37 @@ if (viteResult.signal) {
 if ((viteResult.status ?? 0) !== 0) {
   process.exit(viteResult.status ?? 1);
 }
+
+// 1b. Verify PWA static assets copied into dist/ and stamp a unique Service Worker cache version
+const distDir = path.resolve(projectRoot, 'dist');
+const requiredPwaDistAssets = [
+  'manifest.webmanifest',
+  'sw.js',
+  'offline.html',
+  'icon.svg',
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'pwa-maskable-512x512.png',
+  'apple-touch-icon.png',
+];
+for (const assetName of requiredPwaDistAssets) {
+  const assetPath = path.resolve(distDir, assetName);
+  if (!fs.existsSync(assetPath)) {
+    console.error(`[build-production] Missing required PWA asset in dist/: ${assetName}`);
+    process.exit(1);
+  }
+}
+
+const distSwPath = path.resolve(distDir, 'sw.js');
+const swTemplate = fs.readFileSync(distSwPath, 'utf8');
+const SW_VERSION_PLACEHOLDER = '__COREERP_SW_VERSION__';
+if (!swTemplate.includes(SW_VERSION_PLACEHOLDER)) {
+  console.error('[build-production] dist/sw.js is missing SW version placeholder.');
+  process.exit(1);
+}
+const swBuildVersion = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+fs.writeFileSync(distSwPath, swTemplate.replaceAll(SW_VERSION_PLACEHOLDER, swBuildVersion), 'utf8');
+console.log(`[build-production] Stamped dist/sw.js cache version: ${swBuildVersion}`);
 
 // 2. Build production Node.js server bundle -> dist-server/server.js (no tsx required at runtime)
 const distServerDir = path.resolve(projectRoot, 'dist-server');

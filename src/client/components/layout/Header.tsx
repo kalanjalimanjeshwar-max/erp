@@ -3,6 +3,7 @@ import { Building2, Database, Shield, LogOut, User, LogIn } from 'lucide-react';
 import { DatabaseReadiness, AuthUser, CompanyProfile } from '../../../shared/types.ts';
 import { NotificationsDropdown } from '../notifications/NotificationsDropdown.tsx';
 import { LoadingSpinner } from '../common/LoadingSpinner.tsx';
+import { PWAInstallButton } from '../../pwa/PWAInstallButton.tsx';
 
 const WorkingHoursLogoutModal = lazy(() =>
   import('../attendance/WorkingHoursLogoutModal.tsx').then((m) => ({
@@ -88,6 +89,9 @@ export const Header: React.FC<HeaderProps> = ({
             }`}
           />
         </div>
+
+        {/* In-App PWA Install Button (hidden when running standalone) */}
+        <PWAInstallButton />
 
         {/* Unified Notifications Bell (SUPER_ADMIN, ADMIN, VICE_ADMIN, EMPLOYEE) */}
         {currentUser && (
