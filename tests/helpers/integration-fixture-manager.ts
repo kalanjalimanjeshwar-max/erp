@@ -951,3 +951,214 @@ export function createIntegrationFixtureScope(
 ): IntegrationFixtureScope {
   return new IntegrationFixtureScope(prefix, label);
 }
+
+export interface PgConstraintErrorDetails {
+  errName: string;
+  prismaCode: string;
+  pgSqlState: string;
+  constraintName: string;
+  errMessage: string;
+  combinedText: string;
+  metaJson: string;
+}
+
+export interface PgConstraintAssertionOptions {
+  label: string;
+  expectedConstraintName: string;
+  expectedPgSqlState: string;
+  expectedPrismaCode?: string;
+  expectedPattern: RegExp;
+}
+
+function safeSerializeErrorMeta(meta: unknown): string {
+  if (meta === undefined) {
+    return 'undefined';
+  }
+  try {
+    return JSON.stringify(meta, (_key, value) =>
+      typeof value === 'bigint' ? value.toString() : value
+    );
+  } catch {
+    return String(meta);
+  }
+}
+
+/**
+ * Extracts structured PostgreSQL / Prisma error fields across native Rust query-engine
+ * errors (PrismaClientKnownRequestError / PrismaClientUnknownRequestError), raw SQL P2010
+ * wrappers, and driverAdapterError structures without losing diagnostic context.
+ */
+export function inspectPgConstraintError(err: unknown): PgConstraintErrorDetails {
+  const anyErr = err as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    meta?: {
+      code?: unknown;
+      constraint?: unknown;
+      field_name?: unknown;
+      message?: unknown;
+      modelName?: unknown;
+      driverAdapterError?: {
+        cause?: {
+          originalCode?: unknown;
+          originalMessage?: unknown;
+          constraint?: unknown;
+        };
+      };
+    };
+  };
+
+  const errName =
+    err instanceof Error ? err.name : typeof anyErr?.name === 'string' ? anyErr.name : '';
+  const prismaCode = typeof anyErr?.code === 'string' ? anyErr.code : '';
+  const errMessage = err instanceof Error ? err.message : String(err ?? '');
+
+  const meta = anyErr?.meta;
+  const metaCode = typeof meta?.code === 'string' ? meta.code : '';
+  const adapterCode =
+    typeof meta?.driverAdapterError?.cause?.originalCode === 'string'
+      ? meta.driverAdapterError.cause.originalCode
+      : '';
+  const metaMessage = typeof meta?.message === 'string' ? meta.message : '';
+  const adapterMessage =
+    typeof meta?.driverAdapterError?.cause?.originalMessage === 'string'
+      ? meta.driverAdapterError.cause.originalMessage
+      : '';
+
+  const rawConstraint =
+    typeof meta?.constraint === 'string'
+      ? meta.constraint
+      : typeof meta?.field_name === 'string'
+        ? meta.field_name
+        : typeof meta?.driverAdapterError?.cause?.constraint === 'string'
+          ? meta.driverAdapterError.cause.constraint
+          : '';
+
+  const combinedText = [errMessage, metaMessage, adapterMessage, rawConstraint]
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .join('\n');
+
+  const pgCodeFromText =
+    combinedText.match(/PostgresError\s*\{[^}]*code:\s*"([0-9A-Z]{5})"/i)?.[1] ??
+    combinedText.match(/\bSQLSTATE\s*[:=]?\s*([0-9A-Z]{5})\b/i)?.[1] ??
+    '';
+
+  const pgSqlState =
+    metaCode ||
+    adapterCode ||
+    (/^[0-9A-Z]{5}$/.test(prismaCode) && !prismaCode.startsWith('P') ? prismaCode : '') ||
+    pgCodeFromText;
+
+  const constraintFromText =
+    combinedText.match(
+      /violates\s+(?:check|foreign key|unique)\s+constraint\s+\\?"([^"\\]+)\\?"/i
+    )?.[1] ??
+    combinedText.match(/constraint:\s*`([^`]+)`/i)?.[1] ??
+    '';
+
+  const constraintName = rawConstraint || constraintFromText;
+
+  return {
+    errName,
+    prismaCode,
+    pgSqlState,
+    constraintName,
+    errMessage,
+    combinedText,
+    metaJson: safeSerializeErrorMeta(meta),
+  };
+}
+
+const RECOGNIZED_PRISMA_CONSTRAINT_ERROR_NAMES = new Set([
+  'PrismaClientKnownRequestError',
+  'PrismaClientUnknownRequestError',
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesExpectedConstraintName(
+  actualConstraintName: string,
+  expectedConstraintName: string
+): boolean {
+  const trimmedActual = actualConstraintName.trim();
+  if (trimmedActual === '') {
+    return true;
+  }
+  const anchoredPattern = new RegExp(
+    `^${escapeRegExp(expectedConstraintName)}(?:\\s+\\(index\\))?$`,
+    'i'
+  );
+  return anchoredPattern.test(trimmedActual);
+}
+
+/**
+ * Strictly verifies that a database operation rejected due to the expected PostgreSQL
+ * constraint (CHECK or FK). Never allows resolved promises, stale-client
+ * PrismaClientValidationError, plain generic JS Errors, wrong/superstring constraint names,
+ * or generic errors to pass.
+ * Always emits full error diagnostics on failure instead of an opaque boolean mismatch.
+ */
+export async function assertPgConstraintRejection(
+  promise: Promise<unknown>,
+  options: PgConstraintAssertionOptions
+): Promise<PgConstraintErrorDetails> {
+  let caughtError: unknown;
+  let didReject = false;
+  try {
+    await promise;
+  } catch (err) {
+    caughtError = err;
+    didReject = true;
+  }
+
+  if (!didReject) {
+    throw new Error(
+      `[PG16 CONSTRAINT NOT ENFORCED] ${options.label}: expected PostgreSQL rejection for ` +
+        `constraint "${options.expectedConstraintName}" (SQLSTATE ${options.expectedPgSqlState}), ` +
+        'but the operation resolved without throwing.'
+    );
+  }
+
+  const info = inspectPgConstraintError(caughtError);
+
+  if (info.errName === 'PrismaClientValidationError') {
+    throw new Error(
+      `[PG16 CONSTRAINT STALE CLIENT / VALIDATION ERROR] ${options.label}: ` +
+        'received PrismaClientValidationError instead of a real PostgreSQL constraint rejection.\n' +
+        `Actual message: ${info.errMessage}`
+    );
+  }
+
+  const matchesPrismaCode =
+    options.expectedPrismaCode !== undefined && info.prismaCode === options.expectedPrismaCode;
+  const matchesPgSqlState = info.pgSqlState === options.expectedPgSqlState;
+  const hasRecognizedDbOrigin =
+    RECOGNIZED_PRISMA_CONSTRAINT_ERROR_NAMES.has(info.errName) || info.pgSqlState !== '';
+  const matchesPattern = hasRecognizedDbOrigin && options.expectedPattern.test(info.combinedText);
+
+  // If Prisma/PostgreSQL reported a concrete constraint name, require an anchored exact match
+  // (allowing only Prisma's documented optional " (index)" suffix) so unrelated or superstring
+  // FK/CHECK constraint names can never falsely satisfy the assertion.
+  const constraintMatchesWhenReported = matchesExpectedConstraintName(
+    info.constraintName,
+    options.expectedConstraintName
+  );
+
+  if ((!matchesPrismaCode && !matchesPgSqlState && !matchesPattern) || !constraintMatchesWhenReported) {
+    throw new Error(
+      `[PG16 CONSTRAINT ASSERTION FAILED] ${options.label}\n` +
+        `Expected: constraint="${options.expectedConstraintName}", pgSqlState="${options.expectedPgSqlState}", ` +
+        `prismaCode="${options.expectedPrismaCode ?? 'none'}", pattern=${String(options.expectedPattern)}\n` +
+        `Actual: name="${info.errName || 'unknown'}", prismaCode="${info.prismaCode || 'none'}", ` +
+        `pgSqlState="${info.pgSqlState || 'none'}", constraint="${info.constraintName || 'none'}", ` +
+        `meta=${info.metaJson}\n` +
+        `Message: ${info.errMessage}`
+    );
+  }
+
+  return info;
+}
+

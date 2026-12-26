@@ -6,10 +6,12 @@ import os from 'node:os';
 import path from 'path';
 import {
   assertHardCrashTermination,
+  assertPgConstraintRejection,
   createIntegrationFixtureScope,
   disconnectIntegrationClients,
   FixturePrismaSubset,
   generateUniqueFixtureIdentifiers,
+  inspectPgConstraintError,
   runOwnedCleanupSteps,
   throwIfCleanupErrors,
   validateIntegrationDatabaseTarget,
@@ -1077,6 +1079,237 @@ describe('Integration Fixture & Cleanup Safety Protection', () => {
         'utf8'
       );
       expect(runner).toContain("'--no-file-parallelism'");
+    });
+  });
+
+  describe('PostgreSQL 16 Constraint Rejection Helper (Phase 12B)', () => {
+    const fkOptions = {
+      label: 'Step 3: Composite FK rejects cross-company targetUserId',
+      expectedConstraintName: 'Notification_targetUserId_companyId_fkey',
+      expectedPgSqlState: '23503',
+      expectedPrismaCode: 'P2003',
+      expectedPattern: /Notification_targetUserId_companyId_fkey|23503|foreign key constraint/i,
+    };
+
+    const chkOptions = {
+      label: 'Step 1: CHECK rejects ADMIN_ONLY with targetUserId',
+      expectedConstraintName: 'Notification_audience_target_chk',
+      expectedPgSqlState: '23514',
+      expectedPattern: /Notification_audience_target_chk|23514|check constraint/i,
+    };
+
+    it('accepts genuine Prisma 6.19.3 P2003 composite FK rejection (meta.constraint, meta.field_name, and localized null constraint)', async () => {
+      const englishFkErr = Object.assign(
+        new Error(
+          'Foreign key constraint violated on the constraint: `Notification_targetUserId_companyId_fkey`'
+        ),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: {
+            modelName: 'Notification',
+            constraint: 'Notification_targetUserId_companyId_fkey',
+          },
+        }
+      );
+      const info1 = await assertPgConstraintRejection(Promise.reject(englishFkErr), fkOptions);
+      expect(info1.prismaCode).toBe('P2003');
+      expect(info1.constraintName).toBe('Notification_targetUserId_companyId_fkey');
+
+      const fieldNameFkErr = Object.assign(
+        new Error('Foreign key constraint failed on the field: `Notification_targetUserId_companyId_fkey (index)`'),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: {
+            field_name: 'Notification_targetUserId_companyId_fkey (index)',
+          },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(fieldNameFkErr), fkOptions)
+      ).resolves.toMatchObject({ prismaCode: 'P2003' });
+
+      const localizedFkErr = Object.assign(
+        new Error('Foreign key constraint violated on the (not available)'),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: { modelName: 'Notification', constraint: null },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(localizedFkErr), fkOptions)
+      ).resolves.toMatchObject({ prismaCode: 'P2003', constraintName: '' });
+    });
+
+    it('accepts genuine PostgreSQL 23514 CHECK constraint error wrapped as PrismaClientUnknownRequestError and P2010 meta.code 23503', async () => {
+      const checkErr = Object.assign(
+        new Error(
+          'Error occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: QueryError(PostgresError { code: "23514", message: "new row for relation \\"Notification\\" violates check constraint \\"Notification_audience_target_chk\\"", severity: "ERROR" }) })'
+        ),
+        { name: 'PrismaClientUnknownRequestError' }
+      );
+      const checkInfo = await assertPgConstraintRejection(Promise.reject(checkErr), chkOptions);
+      expect(checkInfo.pgSqlState).toBe('23514');
+      expect(checkInfo.constraintName).toBe('Notification_audience_target_chk');
+
+      const rawSqlFkErr = Object.assign(new Error('Raw query failed'), {
+        name: 'PrismaClientKnownRequestError',
+        code: 'P2010',
+        meta: {
+          code: '23503',
+          message:
+            'ERROR: insert or update on table "Notification" violates foreign key constraint "Notification_targetUserId_companyId_fkey"',
+        },
+      });
+      const rawInfo = await assertPgConstraintRejection(Promise.reject(rawSqlFkErr), fkOptions);
+      expect(rawInfo.pgSqlState).toBe('23503');
+      expect(rawInfo.constraintName).toBe('Notification_targetUserId_companyId_fkey');
+    });
+
+    it('strictly rejects P2003 for a DIFFERENT foreign key constraint, PrismaClientValidationError, generic errors, and resolved promises with full diagnostic output', async () => {
+      const wrongFkErr = Object.assign(
+        new Error('Foreign key constraint violated on the constraint: `Notification_companyId_fkey`'),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: { modelName: 'Notification', constraint: 'Notification_companyId_fkey' },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(wrongFkErr), fkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*constraint="Notification_companyId_fkey"/
+      );
+
+      const staleClientErr = Object.assign(
+        new Error('Unknown argument `audience`. Available options are marked with ?.'),
+        { name: 'PrismaClientValidationError' }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(staleClientErr), fkOptions)
+      ).rejects.toThrow(/\[PG16 CONSTRAINT STALE CLIENT \/ VALIDATION ERROR\]/);
+
+      const genericErr = Object.assign(new Error('Unexpected database timeout'), {
+        name: 'PrismaClientKnownRequestError',
+        code: 'P2024',
+        meta: { connection_limit: 5 },
+      });
+      await expect(
+        assertPgConstraintRejection(Promise.reject(genericErr), fkOptions)
+      ).rejects.toThrow(
+        /prismaCode="P2024"[\s\S]*connection_limit[\s\S]*Unexpected database timeout/
+      );
+
+      await expect(
+        assertPgConstraintRejection(Promise.resolve({ id: 'unexpected-insert' }), fkOptions)
+      ).rejects.toThrow(/\[PG16 CONSTRAINT NOT ENFORCED\]/);
+
+      const inspected = inspectPgConstraintError(genericErr);
+      expect(inspected.prismaCode).toBe('P2024');
+      expect(inspected.metaJson).toContain('connection_limit');
+    });
+
+    it('rejects plain generic JS Errors even when message matches expectedPattern (requires recognized Prisma error class or non-empty PG SQLSTATE)', async () => {
+      const plainFkMessageErr = new Error(
+        'Mocked failure mentioning foreign key constraint Notification_targetUserId_companyId_fkey (23503)'
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(plainFkMessageErr), fkOptions)
+      ).rejects.toThrow(/\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*name="Error"[\s\S]*pgSqlState="none"/);
+
+      const plainCheckMessageErr = new TypeError(
+        'Synthetic check constraint message mentioning Notification_audience_target_chk'
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(plainCheckMessageErr), chkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*name="TypeError"[\s\S]*pgSqlState="none"/
+      );
+
+      // A genuine native pg driver error (non-Prisma class) WITH a real PostgreSQL SQLSTATE still passes
+      const nativePgCheckErr = Object.assign(
+        new Error('new row for relation "Notification" violates check constraint "Notification_audience_target_chk"'),
+        { name: 'DatabaseError', code: '23514' }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(nativePgCheckErr), chkOptions)
+      ).resolves.toMatchObject({
+        pgSqlState: '23514',
+        constraintName: 'Notification_audience_target_chk',
+      });
+    });
+
+    it('enforces anchored exact constraint-name matching (rejects superstring/prefix/other-suffix names while allowing optional " (index)" suffix)', async () => {
+      const superstringFkErr = Object.assign(
+        new Error(
+          'Foreign key constraint violated on the constraint: `Notification_targetUserId_companyId_fkey_v2`'
+        ),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: {
+            modelName: 'Notification',
+            constraint: 'Notification_targetUserId_companyId_fkey_v2',
+          },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(superstringFkErr), fkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*constraint="Notification_targetUserId_companyId_fkey_v2"/
+      );
+
+      const prefixedFkErr = Object.assign(
+        new Error(
+          'Foreign key constraint violated on the constraint: `legacy_Notification_targetUserId_companyId_fkey`'
+        ),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: {
+            modelName: 'Notification',
+            constraint: 'legacy_Notification_targetUserId_companyId_fkey',
+          },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(prefixedFkErr), fkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*constraint="legacy_Notification_targetUserId_companyId_fkey"/
+      );
+
+      const badSuffixFkErr = Object.assign(
+        new Error(
+          'Foreign key constraint violated on the constraint: `Notification_targetUserId_companyId_fkey (other)`'
+        ),
+        {
+          name: 'PrismaClientKnownRequestError',
+          code: 'P2003',
+          meta: {
+            modelName: 'Notification',
+            constraint: 'Notification_targetUserId_companyId_fkey (other)',
+          },
+        }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(badSuffixFkErr), fkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*constraint="Notification_targetUserId_companyId_fkey \(other\)"/
+      );
+
+      const superstringCheckErr = Object.assign(
+        new Error(
+          'ConnectorError(ConnectorError { kind: QueryError(PostgresError { code: "23514", message: "new row for relation \\"Notification\\" violates check constraint \\"Notification_audience_target_chk_extra\\"" }) })'
+        ),
+        { name: 'PrismaClientUnknownRequestError' }
+      );
+      await expect(
+        assertPgConstraintRejection(Promise.reject(superstringCheckErr), chkOptions)
+      ).rejects.toThrow(
+        /\[PG16 CONSTRAINT ASSERTION FAILED\][\s\S]*constraint="Notification_audience_target_chk_extra"/
+      );
     });
   });
 });

@@ -30,6 +30,7 @@ import { RestoreService } from '../../src/server/services/restore.service.js';
 import { RestoreValidatorService } from '../../src/server/services/restore-validator.service.js';
 import { AuthUser } from '../../src/shared/types.js';
 import {
+  assertPgConstraintRejection,
   checkTcpPortReachable,
   createIntegrationFixtureScope,
   disconnectIntegrationClients,
@@ -206,33 +207,26 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     const superAdminAId: string = String(superAdminA.id);
     const empB1Id: string = String(empB1.id);
 
-    const expectPgConstraintRejection = async (
-      promise: Promise<unknown>,
-      expectedPattern: RegExp,
-      expectedPrismaCode?: string
-    ) => {
-      let caughtError: unknown;
-      try {
-        await promise;
-      } catch (err) {
-        caughtError = err;
-      }
-      expect(caughtError).toBeDefined();
-      const errName =
-        caughtError instanceof Error ? caughtError.name : String((caughtError as { name?: unknown })?.name || '');
-      const errCode = String((caughtError as { code?: unknown })?.code || '');
-      const errMessage =
-        caughtError instanceof Error ? caughtError.message : String(caughtError);
-      // Never allow stale-client PrismaClientValidationError to falsely satisfy a PostgreSQL constraint check
-      expect(errName).not.toBe('PrismaClientValidationError');
-      expect(
-        (expectedPrismaCode !== undefined && errCode === expectedPrismaCode) ||
-          expectedPattern.test(errMessage)
-      ).toBe(true);
-    };
+    // 0. Verify both Phase 12B PostgreSQL 16 constraints exist in pg_constraint catalog
+    const notificationConstraints = await testPrisma.$queryRaw<
+      Array<{ conname: string; contype: string }>
+    >`
+      SELECT conname, contype::text AS contype
+      FROM pg_constraint
+      WHERE conrelid = '"Notification"'::regclass
+        AND conname IN (
+          'Notification_audience_target_chk',
+          'Notification_targetUserId_companyId_fkey'
+        )
+      ORDER BY conname ASC
+    `;
+    expect(notificationConstraints).toEqual([
+      { conname: 'Notification_audience_target_chk', contype: 'c' },
+      { conname: 'Notification_targetUserId_companyId_fkey', contype: 'f' },
+    ]);
 
     // 1. DB CHECK constraint rejects ADMIN_ONLY with targetUserId
-    await expectPgConstraintRejection(
+    await assertPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -246,11 +240,16 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           actionUrl: '/payroll',
         },
       }),
-      /Notification_audience_target_chk|23514|check constraint/i
+      {
+        label: 'Step 1: Notification_audience_target_chk rejects ADMIN_ONLY with non-null targetUserId',
+        expectedConstraintName: 'Notification_audience_target_chk',
+        expectedPgSqlState: '23514',
+        expectedPattern: /Notification_audience_target_chk|23514|check constraint/i,
+      }
     );
 
     // 2. DB CHECK constraint rejects TARGET_USER with null targetUserId
-    await expectPgConstraintRejection(
+    await assertPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -264,11 +263,16 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           actionUrl: '/self-service',
         },
       }),
-      /Notification_audience_target_chk|23514|check constraint/i
+      {
+        label: 'Step 2: Notification_audience_target_chk rejects TARGET_USER with null targetUserId',
+        expectedConstraintName: 'Notification_audience_target_chk',
+        expectedPgSqlState: '23514',
+        expectedPattern: /Notification_audience_target_chk|23514|check constraint/i,
+      }
     );
 
     // 3. DB composite FK rejects cross-company (targetUserId, companyId)
-    await expectPgConstraintRejection(
+    await assertPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -282,8 +286,13 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           actionUrl: '/self-service',
         },
       }),
-      /Notification_targetUserId_companyId_fkey|23503|foreign key constraint/i,
-      'P2003'
+      {
+        label: 'Step 3: Notification_targetUserId_companyId_fkey rejects cross-company targetUserId',
+        expectedConstraintName: 'Notification_targetUserId_companyId_fkey',
+        expectedPgSqlState: '23503',
+        expectedPrismaCode: 'P2003',
+        expectedPattern: /Notification_targetUserId_companyId_fkey|23503|foreign key constraint/i,
+      }
     );
 
     // 4. Service creates deduplicated ADMIN_ONLY and TARGET_USER notifications
