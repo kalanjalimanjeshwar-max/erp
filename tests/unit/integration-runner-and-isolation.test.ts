@@ -10,6 +10,9 @@ import {
   validateIntegrationTestDatabaseUrl,
   buildIntegrationChildEnv,
   resolveVitestCliPath,
+  resolvePrismaCliPath,
+  isGeneratedPrismaClientSynced,
+  ensurePrismaClientGenerated,
   runIntegrationTests,
 } from '../../scripts/run-integration-tests.mjs';
 import {
@@ -27,6 +30,8 @@ import {
   getUnexpectedUnitDbCalls,
   consumeUnexpectedUnitDbCalls,
   assertUnitFileNotInIntegrationMode,
+  isPrismaClientSyncedWithSchema,
+  assertPrismaClientSyncedWithSchema,
 } from '../setup.js';
 import {
   validateIsolatedUnitDbEnv,
@@ -298,13 +303,176 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
         'node scripts/run-integration-tests.mjs tests/integration/key-rotation-reencryption.test.ts'
       );
 
+      expect(pkg.scripts['test:integration:branding']).toBe(
+        'node scripts/run-integration-tests.mjs tests/integration/phase11d-branding-pg.test.ts'
+      );
+      expect(pkg.scripts['test:integration:notifications']).toBe(
+        'node scripts/run-integration-tests.mjs tests/integration/phase12b-notifications-pg.test.ts'
+      );
+
       for (const key of [
         'test:integration',
         'test:integration:concurrency',
         'test:integration:key-rotation',
+        'test:integration:branding',
+        'test:integration:notifications',
       ]) {
         expect(pkg.scripts[key]).not.toContain('npx.cmd');
         expect(pkg.scripts[key]).not.toContain('node -e');
+        expect(pkg.scripts[`pre${key}`]).toBe('prisma generate');
+      }
+    });
+
+    it('detects stale Prisma Client schema drift and regenerates via local Prisma CLI before spawning Vitest', () => {
+      const prismaCli = resolvePrismaCliPath();
+      expect(fs.existsSync(prismaCli)).toBe(true);
+      expect(isGeneratedPrismaClientSynced(process.cwd())).toBe(true);
+
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'coreerp-prisma-sync-'));
+      try {
+        const canonicalDir = path.join(tmpRoot, 'prisma');
+        const generatedDir = path.join(tmpRoot, 'node_modules', '.prisma', 'client');
+        fs.mkdirSync(canonicalDir, { recursive: true });
+        fs.mkdirSync(generatedDir, { recursive: true });
+
+        const canonicalSchema = [
+          'model Notification {',
+          '  id           String  @id @db.Uuid',
+          '  audience     NotificationAudience @default(ADMIN_ONLY)',
+          '  targetUserId String? @db.Uuid',
+          '}',
+        ].join('\n');
+        const staleSchema = [
+          'model Notification {',
+          '  id String @id @db.Uuid',
+          '}',
+        ].join('\n');
+
+        fs.writeFileSync(path.join(canonicalDir, 'schema.prisma'), canonicalSchema, 'utf-8');
+        fs.writeFileSync(path.join(generatedDir, 'schema.prisma'), staleSchema, 'utf-8');
+        fs.writeFileSync(path.join(generatedDir, 'index.js'), 'module.exports = {};\n', 'utf-8');
+        fs.writeFileSync(path.join(generatedDir, 'index.d.ts'), 'export {};\n', 'utf-8');
+
+        expect(isGeneratedPrismaClientSynced(tmpRoot)).toBe(false);
+        expect(isPrismaClientSyncedWithSchema(tmpRoot)).toBe(false);
+        expect(() =>
+          assertPrismaClientSyncedWithSchema(tmpRoot, {
+            NODE_ENV: 'test',
+            COREERP_INTEGRATION_TEST_MODE: 'true',
+          })
+        ).toThrow(/\[PRISMA CLIENT STALE\]/);
+
+        const spawnCalls: Array<{ cmd: string; args: string[]; options: Record<string, unknown> }> =
+          [];
+        const mockSpawn = ((cmd: string, args: string[], options: Record<string, unknown>) => {
+          spawnCalls.push({ cmd, args, options });
+          return { status: 0, signal: null, error: undefined };
+        }) as any;
+
+        const exitCode = runIntegrationTests(['tests/integration/phase12b-notifications-pg.test.ts'], {
+          env: { TEST_DATABASE_URL: validLoopbackUrl },
+          spawnFn: mockSpawn,
+          execPath: '/custom/node',
+          prismaCliPath: prismaCli,
+          vitestCliPath: '/fake/vitest.mjs',
+          projectRoot: tmpRoot,
+          stderr: { write: () => true },
+        });
+
+        expect(exitCode).toBe(0);
+        expect(spawnCalls).toHaveLength(2);
+        // 1st spawn: local Prisma CLI generate against canonical schema (no npx, no shell)
+        expect(spawnCalls[0].cmd).toBe('/custom/node');
+        expect(spawnCalls[0].args).toEqual([
+          prismaCli,
+          'generate',
+          '--schema',
+          path.resolve(tmpRoot, 'prisma', 'schema.prisma'),
+        ]);
+        expect(spawnCalls[0].options.shell).toBeUndefined();
+        // 2nd spawn: Vitest integration run
+        expect(spawnCalls[1].cmd).toBe('/custom/node');
+        expect(spawnCalls[1].args).toEqual([
+          '/fake/vitest.mjs',
+          'run',
+          '--no-file-parallelism',
+          'tests/integration/phase12b-notifications-pg.test.ts',
+        ]);
+
+        // Fail closed: if Prisma Client regeneration fails, Vitest must NOT be spawned
+        const failSpawn = vi.fn().mockReturnValue({ status: 1, signal: null, error: undefined });
+        const stderrChunks: string[] = [];
+        const failedCode = runIntegrationTests(['tests/integration/phase12b-notifications-pg.test.ts'], {
+          env: { TEST_DATABASE_URL: validLoopbackUrl },
+          spawnFn: failSpawn,
+          execPath: '/custom/node',
+          prismaCliPath: prismaCli,
+          vitestCliPath: '/fake/vitest.mjs',
+          projectRoot: tmpRoot,
+          stderr: {
+            write: (chunk: string) => {
+              stderrChunks.push(chunk);
+              return true;
+            },
+          },
+        });
+        expect(failedCode).toBe(1);
+        expect(failSpawn).toHaveBeenCalledTimes(1);
+        expect(stderrChunks.join('')).toMatch(/Prisma Client generation failed/);
+
+        // Unit runner also auto-regenerates stale Prisma Client before spawning Vitest
+        const unitSpawnCalls: Array<{ cmd: string; args: string[] }> = [];
+        const unitExit = runUnitTests(['tests/unit/phase12b-notifications.test.ts'], {
+          env: { PATH: '/usr/bin' },
+          spawnFn: ((cmd: string, args: string[]) => {
+            unitSpawnCalls.push({ cmd, args });
+            return { status: 0, signal: null, error: undefined };
+          }) as any,
+          execPath: '/custom/node',
+          prismaCliPath: prismaCli,
+          vitestCliPath: '/fake/vitest.mjs',
+          projectRoot: tmpRoot,
+          stderr: { write: () => true },
+        });
+        expect(unitExit).toBe(0);
+        expect(unitSpawnCalls).toHaveLength(2);
+        expect(unitSpawnCalls[0].args).toEqual([
+          prismaCli,
+          'generate',
+          '--schema',
+          path.resolve(tmpRoot, 'prisma', 'schema.prisma'),
+        ]);
+        expect(unitSpawnCalls[1].args).toEqual([
+          '/fake/vitest.mjs',
+          'run',
+          'tests/unit/phase12b-notifications.test.ts',
+        ]);
+
+        // After syncing generated schema (even with Prisma whitespace formatting), sync check passes
+        const formattedGeneratedSchema = [
+          'model Notification {',
+          '  id String @id @db.Uuid',
+          '  audience NotificationAudience @default(ADMIN_ONLY)',
+          '  targetUserId String? @db.Uuid',
+          '}',
+          '',
+        ].join('\r\n');
+        fs.writeFileSync(path.join(generatedDir, 'schema.prisma'), formattedGeneratedSchema, 'utf-8');
+        expect(isGeneratedPrismaClientSynced(tmpRoot)).toBe(true);
+        expect(
+          ensurePrismaClientGenerated({
+            projectRoot: tmpRoot,
+            spawnFn: failSpawn,
+          })
+        ).toEqual({ status: 0, regenerated: false });
+        expect(() =>
+          assertPrismaClientSyncedWithSchema(tmpRoot, {
+            NODE_ENV: 'test',
+            COREERP_INTEGRATION_TEST_MODE: 'true',
+          })
+        ).not.toThrow();
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
     });
   });

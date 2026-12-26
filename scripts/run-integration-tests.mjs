@@ -124,6 +124,153 @@ export function buildIntegrationChildEnv(baseEnv = process.env) {
   };
 }
 
+export const DEFAULT_PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/**
+ * Normalizes line endings and horizontal whitespace so canonical `prisma/schema.prisma`
+ * can be accurately compared against Prisma's formatted `node_modules/.prisma/client/schema.prisma`.
+ */
+export function normalizePrismaSchemaForComparison(schemaText) {
+  return String(schemaText)
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim().replace(/[ \t]+/g, ' '))
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Returns true only when the generated Prisma Client artifacts exist AND their
+ * embedded `schema.prisma` matches the canonical `prisma/schema.prisma`.
+ */
+export function isGeneratedPrismaClientSynced(projectRoot = DEFAULT_PROJECT_ROOT) {
+  const canonicalSchemaPath = path.resolve(projectRoot, 'prisma', 'schema.prisma');
+  const generatedClientDir = path.resolve(projectRoot, 'node_modules', '.prisma', 'client');
+  const generatedSchemaPath = path.join(generatedClientDir, 'schema.prisma');
+  const generatedIndexPath = path.join(generatedClientDir, 'index.js');
+  const generatedTypesPath = path.join(generatedClientDir, 'index.d.ts');
+
+  if (
+    !fs.existsSync(canonicalSchemaPath) ||
+    !fs.existsSync(generatedSchemaPath) ||
+    !fs.existsSync(generatedIndexPath) ||
+    !fs.existsSync(generatedTypesPath)
+  ) {
+    return false;
+  }
+
+  try {
+    const canonical = fs.readFileSync(canonicalSchemaPath, 'utf-8');
+    const generated = fs.readFileSync(generatedSchemaPath, 'utf-8');
+    return (
+      normalizePrismaSchemaForComparison(canonical) ===
+      normalizePrismaSchemaForComparison(generated)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the locally installed Prisma CLI JS entrypoint without npx or shell lookup.
+ */
+export function resolvePrismaCliPath() {
+  const require = createRequire(import.meta.url);
+  const prismaPkgPath = require.resolve('prisma/package.json');
+  const prismaDir = path.dirname(prismaPkgPath);
+  const pkg = JSON.parse(fs.readFileSync(prismaPkgPath, 'utf-8'));
+
+  let relBin = 'build/index.js';
+  if (typeof pkg.bin === 'string') {
+    relBin = pkg.bin;
+  } else if (pkg.bin && typeof pkg.bin.prisma === 'string') {
+    relBin = pkg.bin.prisma;
+  }
+
+  const cliPath = path.resolve(prismaDir, relBin);
+  if (!fs.existsSync(cliPath)) {
+    throw new Error(
+      `[PRISMA CLIENT SYNC ERROR] Resolved Prisma CLI entrypoint does not exist at "${cliPath}".`
+    );
+  }
+  return cliPath;
+}
+
+/**
+ * Ensures the generated Prisma Client in `node_modules/.prisma/client` matches
+ * the canonical `prisma/schema.prisma`. When stale or missing (or when `force` is true),
+ * invokes the local Prisma CLI via `process.execPath` without `npx` or `shell: true`.
+ */
+export function ensurePrismaClientGenerated(options = {}) {
+  const {
+    projectRoot = DEFAULT_PROJECT_ROOT,
+    env = process.env,
+    spawnFn = spawnSync,
+    execPath = process.execPath,
+    prismaCliPath,
+    stderr = process.stderr,
+    force = false,
+    runnerLabel = 'INTEGRATION RUNNER',
+  } = options;
+
+  if (!force && isGeneratedPrismaClientSynced(projectRoot)) {
+    return { status: 0, regenerated: false };
+  }
+
+  const canonicalSchemaPath = path.resolve(projectRoot, 'prisma', 'schema.prisma');
+  if (!fs.existsSync(canonicalSchemaPath)) {
+    stderr.write(
+      `[${runnerLabel} ERROR] Canonical Prisma schema not found at "${canonicalSchemaPath}".\n`
+    );
+    return { status: 1, regenerated: false };
+  }
+
+  let resolvedPrismaCli;
+  try {
+    resolvedPrismaCli = prismaCliPath ?? resolvePrismaCliPath();
+  } catch (err) {
+    stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return { status: 1, regenerated: false };
+  }
+
+  const genResult = spawnFn(
+    execPath,
+    [resolvedPrismaCli, 'generate', '--schema', canonicalSchemaPath],
+    {
+      stdio: 'inherit',
+      env,
+      cwd: projectRoot,
+    }
+  );
+
+  if (genResult.error) {
+    const code = genResult.error.code ? ` (${genResult.error.code})` : '';
+    stderr.write(
+      `[${runnerLabel} ERROR] Failed to regenerate Prisma Client via "${execPath}"${code}: ${genResult.error.message}\n`
+    );
+    return { status: 1, regenerated: false };
+  }
+
+  if (genResult.signal) {
+    stderr.write(
+      `[${runnerLabel} ERROR] Prisma Client generation terminated by signal ${genResult.signal}.\n`
+    );
+    return { status: 1, regenerated: false };
+  }
+
+  if (typeof genResult.status !== 'number' || genResult.status !== 0) {
+    stderr.write(
+      `[${runnerLabel} ERROR] Prisma Client generation failed with exit code ${genResult.status ?? 'unknown'}.\n`
+    );
+    return {
+      status: typeof genResult.status === 'number' && genResult.status !== 0 ? genResult.status : 1,
+      regenerated: false,
+    };
+  }
+
+  return { status: 0, regenerated: true };
+}
+
 /**
  * Resolves the locally installed Vitest CLI entrypoint JS file without npx or shell lookup.
  */
@@ -159,6 +306,9 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
     spawnFn = spawnSync,
     execPath = process.execPath,
     vitestCliPath,
+    prismaCliPath,
+    projectRoot = DEFAULT_PROJECT_ROOT,
+    forcePrismaGenerate = false,
     stderr = process.stderr,
   } = options;
 
@@ -168,6 +318,20 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
   } catch (err) {
     stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
+  }
+
+  const prismaSync = ensurePrismaClientGenerated({
+    projectRoot,
+    env: childEnv,
+    spawnFn,
+    execPath,
+    prismaCliPath,
+    stderr,
+    force: forcePrismaGenerate,
+    runnerLabel: 'INTEGRATION RUNNER',
+  });
+  if (prismaSync.status !== 0) {
+    return prismaSync.status;
   }
 
   let resolvedVitestCli;

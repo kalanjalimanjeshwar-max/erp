@@ -35,10 +35,16 @@
     "db:clean-reset:dry-run": "tsx scripts/clean-reset-db.ts",
     "maintenance:backfill-bank-accounts": "tsx scripts/backfill-bank-accounts.ts",
     "maintenance:key-inventory": "tsx scripts/backfill-bank-accounts.ts --inventory",
+    "pretest:integration": "prisma generate",
     "test:integration": "node scripts/run-integration-tests.mjs tests/integration",
+    "pretest:integration:concurrency": "prisma generate",
     "test:integration:concurrency": "node scripts/run-integration-tests.mjs tests/integration/concurrent-bank-account-default.test.ts",
+    "pretest:integration:key-rotation": "prisma generate",
     "test:integration:key-rotation": "node scripts/run-integration-tests.mjs tests/integration/key-rotation-reencryption.test.ts",
-    "test:integration:branding": "node scripts/run-integration-tests.mjs tests/integration/phase11d-branding-pg.test.ts"
+    "pretest:integration:branding": "prisma generate",
+    "test:integration:branding": "node scripts/run-integration-tests.mjs tests/integration/phase11d-branding-pg.test.ts",
+    "pretest:integration:notifications": "prisma generate",
+    "test:integration:notifications": "node scripts/run-integration-tests.mjs tests/integration/phase12b-notifications-pg.test.ts"
   },
   "dependencies": {
     "@fontsource/noto-sans-kannada": "^5.3.0",

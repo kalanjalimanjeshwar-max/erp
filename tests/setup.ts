@@ -604,9 +604,9 @@ function configureTestEnvironment(
   return { isIntegrationMode };
 }
 
-export function isPrismaClientInitialized(): boolean {
+export function isPrismaClientInitialized(repoRoot: string = process.cwd()): boolean {
   try {
-    const prismaClientDir = path.resolve(process.cwd(), 'node_modules/.prisma/client');
+    const prismaClientDir = path.resolve(repoRoot, 'node_modules/.prisma/client');
     return (
       fs.existsSync(path.join(prismaClientDir, 'schema.prisma')) ||
       fs.existsSync(path.join(prismaClientDir, 'index.js'))
@@ -616,7 +616,63 @@ export function isPrismaClientInitialized(): boolean {
   }
 }
 
+function normalizeSchemaForSyncCheck(schemaText: string): string {
+  return schemaText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim().replace(/[ \t]+/g, ' '))
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function isPrismaClientSyncedWithSchema(repoRoot: string = process.cwd()): boolean {
+  try {
+    const canonicalSchemaPath = path.resolve(repoRoot, 'prisma', 'schema.prisma');
+    const generatedSchemaPath = path.resolve(repoRoot, 'node_modules/.prisma/client/schema.prisma');
+    const generatedIndexPath = path.resolve(repoRoot, 'node_modules/.prisma/client/index.js');
+
+    if (
+      !fs.existsSync(canonicalSchemaPath) ||
+      !fs.existsSync(generatedSchemaPath) ||
+      !fs.existsSync(generatedIndexPath)
+    ) {
+      return false;
+    }
+
+    const canonical = fs.readFileSync(canonicalSchemaPath, 'utf-8');
+    const generated = fs.readFileSync(generatedSchemaPath, 'utf-8');
+    return normalizeSchemaForSyncCheck(canonical) === normalizeSchemaForSyncCheck(generated);
+  } catch {
+    return false;
+  }
+}
+
+export function assertPrismaClientSyncedWithSchema(
+  repoRoot: string = process.cwd(),
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  const canonicalSchemaPath = path.resolve(repoRoot, 'prisma', 'schema.prisma');
+  if (!fs.existsSync(canonicalSchemaPath)) {
+    return;
+  }
+
+  const isIntegrationMode = env.COREERP_INTEGRATION_TEST_MODE === 'true';
+  if (!isIntegrationMode && !isPrismaClientInitialized(repoRoot)) {
+    return;
+  }
+
+  if (!isPrismaClientSyncedWithSchema(repoRoot)) {
+    throw new Error(
+      '[PRISMA CLIENT STALE] Generated Prisma Client in node_modules/.prisma/client is out of sync with canonical prisma/schema.prisma. ' +
+        'Run `npm run db:generate` (or run tests via `npm run test:integration` / `npm test`) to regenerate Prisma Client before running tests.'
+    );
+  }
+}
+
 configureTestEnvironment(process.env, dotenv, process.cwd());
+
+// Fail fast if generated Prisma Client is stale compared to canonical prisma/schema.prisma
+assertPrismaClientSyncedWithSchema(process.cwd(), process.env);
 
 // Pre-initialize Prisma under a temporary, immediately restored repo `.env` guard
 // BEFORE any test file imports `@prisma/client`.

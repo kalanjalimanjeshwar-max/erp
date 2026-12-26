@@ -87,6 +87,11 @@ describe('Dependency & Lockfile Integrity Validation', () => {
       expect(packageJson.scripts.pretest).toBe('prisma generate');
       expect(packageJson.scripts.prebuild).toBe('prisma generate');
       expect(packageJson.scripts.predev).toBe('prisma generate');
+      expect(packageJson.scripts['pretest:integration']).toBe('prisma generate');
+      expect(packageJson.scripts['pretest:integration:concurrency']).toBe('prisma generate');
+      expect(packageJson.scripts['pretest:integration:key-rotation']).toBe('prisma generate');
+      expect(packageJson.scripts['pretest:integration:branding']).toBe('prisma generate');
+      expect(packageJson.scripts['pretest:integration:notifications']).toBe('prisma generate');
     });
 
     it('should pin prisma and @prisma/client to identical exact compatible versions across package.json and lockfiles', () => {
@@ -110,16 +115,22 @@ describe('Dependency & Lockfile Integrity Validation', () => {
       }
     });
 
-    it('should confirm Prisma Client is generated and initialized in the node runtime', async () => {
+    it('should confirm Prisma Client is generated, synced with canonical schema, and exposes Phase 12B Notification fields', async () => {
       // Verify generated client schema/artifacts exist on filesystem
       const prismaClientDir = path.resolve(rootDir, 'node_modules/.prisma/client');
       const hasSchema = fs.existsSync(path.join(prismaClientDir, 'schema.prisma'));
       const hasIndex = fs.existsSync(path.join(prismaClientDir, 'index.js'));
-      expect(hasSchema || hasIndex).toBe(true);
+      expect(hasSchema && hasIndex).toBe(true);
 
-      // Verify that PrismaClient can be instantiated without throwing initialization errors
-      const { PrismaClient } = await import('@prisma/client');
+      // Verify that PrismaClient and DMMF match canonical schema including Notification.audience & targetUserId
+      const { Prisma, PrismaClient } = await import('@prisma/client');
       expect(PrismaClient).toBeDefined();
+      const notifModel = Prisma.dmmf.datamodel.models.find((m) => m.name === 'Notification');
+      expect(notifModel).toBeDefined();
+      expect(notifModel?.fields.some((f) => f.name === 'audience' && f.type === 'NotificationAudience')).toBe(true);
+      expect(notifModel?.fields.some((f) => f.name === 'targetUserId' && f.type === 'String')).toBe(true);
+      const audienceEnum = Prisma.dmmf.datamodel.enums.find((e) => e.name === 'NotificationAudience');
+      expect(audienceEnum?.values.map((v) => v.name)).toEqual(['ADMIN_ONLY', 'TARGET_USER']);
 
       expect(() => {
         const client = new PrismaClient({
@@ -133,10 +144,12 @@ describe('Dependency & Lockfile Integrity Validation', () => {
       }).not.toThrowError(/did not initialize yet/);
     });
 
-    it('should verify tests/setup.ts safely exports isPrismaClientInitialized guard', async () => {
-      const { isPrismaClientInitialized } = await import('../setup.js');
+    it('should verify tests/setup.ts safely exports isPrismaClientInitialized and schema sync guards', async () => {
+      const { isPrismaClientInitialized, isPrismaClientSyncedWithSchema } = await import('../setup.js');
       expect(typeof isPrismaClientInitialized).toBe('function');
       expect(isPrismaClientInitialized()).toBe(true);
+      expect(typeof isPrismaClientSyncedWithSchema).toBe('function');
+      expect(isPrismaClientSyncedWithSchema()).toBe(true);
     });
 
     it('should verify Dockerfile build lifecycle runs npm ci and explicit prisma generate', () => {

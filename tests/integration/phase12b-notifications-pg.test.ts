@@ -206,8 +206,33 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     const superAdminAId: string = String(superAdminA.id);
     const empB1Id: string = String(empB1.id);
 
+    const expectPgConstraintRejection = async (
+      promise: Promise<unknown>,
+      expectedPattern: RegExp,
+      expectedPrismaCode?: string
+    ) => {
+      let caughtError: unknown;
+      try {
+        await promise;
+      } catch (err) {
+        caughtError = err;
+      }
+      expect(caughtError).toBeDefined();
+      const errName =
+        caughtError instanceof Error ? caughtError.name : String((caughtError as { name?: unknown })?.name || '');
+      const errCode = String((caughtError as { code?: unknown })?.code || '');
+      const errMessage =
+        caughtError instanceof Error ? caughtError.message : String(caughtError);
+      // Never allow stale-client PrismaClientValidationError to falsely satisfy a PostgreSQL constraint check
+      expect(errName).not.toBe('PrismaClientValidationError');
+      expect(
+        (expectedPrismaCode !== undefined && errCode === expectedPrismaCode) ||
+          expectedPattern.test(errMessage)
+      ).toBe(true);
+    };
+
     // 1. DB CHECK constraint rejects ADMIN_ONLY with targetUserId
-    await expect(
+    await expectPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -220,11 +245,12 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           message: 'Must fail CHECK constraint.',
           actionUrl: '/payroll',
         },
-      })
-    ).rejects.toThrow();
+      }),
+      /Notification_audience_target_chk|23514|check constraint/i
+    );
 
     // 2. DB CHECK constraint rejects TARGET_USER with null targetUserId
-    await expect(
+    await expectPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -237,11 +263,12 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           message: 'Must fail CHECK constraint.',
           actionUrl: '/self-service',
         },
-      })
-    ).rejects.toThrow();
+      }),
+      /Notification_audience_target_chk|23514|check constraint/i
+    );
 
     // 3. DB composite FK rejects cross-company (targetUserId, companyId)
-    await expect(
+    await expectPgConstraintRejection(
       testPrisma.notification.create({
         data: {
           companyId: companyAId,
@@ -254,8 +281,10 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
           message: 'Must fail composite FK constraint.',
           actionUrl: '/self-service',
         },
-      })
-    ).rejects.toThrow();
+      }),
+      /Notification_targetUserId_companyId_fkey|23503|foreign key constraint/i,
+      'P2003'
+    );
 
     // 4. Service creates deduplicated ADMIN_ONLY and TARGET_USER notifications
     const adminNotif = await NotificationService.upsertNotification({

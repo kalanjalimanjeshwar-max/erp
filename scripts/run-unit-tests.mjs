@@ -2,7 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveVitestCliPath } from './run-integration-tests.mjs';
+import {
+  DEFAULT_PROJECT_ROOT,
+  ensurePrismaClientGenerated,
+  resolveVitestCliPath,
+} from './run-integration-tests.mjs';
 
 /**
  * Prepares an isolated child environment for DB-free unit tests without mutating
@@ -80,8 +84,27 @@ export function runUnitTests(targetArgs = [], options = {}) {
     spawnFn = spawnSync,
     execPath = process.execPath,
     vitestCliPath,
+    prismaCliPath,
+    projectRoot = DEFAULT_PROJECT_ROOT,
+    forcePrismaGenerate = false,
     stderr = process.stderr,
   } = options;
+
+  const childEnv = buildUnitChildEnv(env);
+
+  const prismaSync = ensurePrismaClientGenerated({
+    projectRoot,
+    env: childEnv,
+    spawnFn,
+    execPath,
+    prismaCliPath,
+    stderr,
+    force: forcePrismaGenerate,
+    runnerLabel: 'UNIT RUNNER',
+  });
+  if (prismaSync.status !== 0) {
+    return prismaSync.status;
+  }
 
   let resolvedVitestCli;
   try {
@@ -91,7 +114,6 @@ export function runUnitTests(targetArgs = [], options = {}) {
     return 1;
   }
 
-  const childEnv = buildUnitChildEnv(env);
   const targets = resolveUnitVitestTargets(targetArgs);
   const args = [resolvedVitestCli, 'run', ...targets];
 
