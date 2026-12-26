@@ -10,6 +10,7 @@ import {
   MonthlyLeaveSummary,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
+import { NotificationService } from './notification.service.js';
 import { Decimal, AccountingMath } from '../accounting/decimal-math.js';
 import {
   WorkPolicyService,
@@ -770,6 +771,27 @@ export class LeaveService {
         status: targetStatus,
         rejectionReason: trimmedRejectionReason,
       },
+    });
+
+    const startDateStr = updated.startDate.toISOString().split('T')[0];
+    const endDateStr = updated.endDate.toISOString().split('T')[0];
+    const isApproved = action === 'APPROVE';
+    await NotificationService.emitEmployeeNotificationSafely({
+      companyId: actor.companyId,
+      targetUserId: existing.employee.userId,
+      dedupeKey: `LEAVE_REQUEST_REVIEW:${updated.id}:${targetStatus}`,
+      type: isApproved ? 'LEAVE_REQUEST_APPROVED' : 'LEAVE_REQUEST_REJECTED',
+      severity: isApproved ? 'INFO' : 'WARN',
+      title: isApproved ? 'Leave Request Approved' : 'Leave Request Rejected',
+      message: isApproved
+        ? `Your ${updated.leaveType.name} request (${startDateStr} to ${endDateStr}) has been approved.`
+        : `Your ${updated.leaveType.name} request (${startDateStr} to ${endDateStr}) was rejected. Open Leave Applications to view details.`,
+      actionUrl: '/leave',
+      metadata: {
+        leaveRequestId: updated.id,
+        status: targetStatus,
+      },
+      contextLabel: 'LeaveService.reviewLeaveRequest',
     });
 
     return {

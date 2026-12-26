@@ -406,6 +406,88 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     );
     expect(afterReadAll.items.every((i) => i.isRead)).toBe(true);
 
+    // 4c. PG16 Batch 1: emitEmployeeNotificationSafely, pagination, unreadOnly, getUnreadCount & tenant isolation
+    const skippedNoUser = await NotificationService.emitEmployeeNotificationSafely({
+      companyId: companyA.id,
+      targetUserId: null,
+      dedupeKey: 'PG_SKIP_NO_USER',
+      type: 'LEAVE_REQUEST_APPROVED',
+      title: 'Should Skip',
+      message: 'Should never be inserted.',
+      actionUrl: '/leave',
+    });
+    expect(skippedNoUser).toEqual({
+      delivered: false,
+      skippedReason: 'MISSING_TARGET_USER_ID',
+    });
+
+    const emp1Leave = await NotificationService.emitEmployeeNotificationSafely({
+      companyId: companyA.id,
+      targetUserId: empA1.id,
+      dedupeKey: 'PG_EMP1_LEAVE_APPROVED',
+      type: 'LEAVE_REQUEST_APPROVED',
+      severity: 'INFO',
+      title: 'Leave Request Approved',
+      message: 'Your Annual Leave request has been approved.',
+      actionUrl: '/leave',
+    });
+    const emp1Expense = await NotificationService.emitEmployeeNotificationSafely({
+      companyId: companyA.id,
+      targetUserId: empA1.id,
+      dedupeKey: 'PG_EMP1_EXPENSE_PAID',
+      type: 'EXPENSE_CLAIM_PAID',
+      severity: 'INFO',
+      title: 'Expense Reimbursement Paid',
+      message: 'Your expense claim payment has been completed.',
+      actionUrl: '/expenses',
+    });
+    expect(emp1Leave.delivered).toBe(true);
+    expect(emp1Expense.delivered).toBe(true);
+
+    // Retry with the same dedupeKey updates in place without duplicating rows
+    const emp1LeaveRetry = await NotificationService.emitEmployeeNotificationSafely({
+      companyId: companyA.id,
+      targetUserId: empA1.id,
+      dedupeKey: 'PG_EMP1_LEAVE_APPROVED',
+      type: 'LEAVE_REQUEST_APPROVED',
+      severity: 'INFO',
+      title: 'Leave Request Approved',
+      message: 'Your Annual Leave request has been approved.',
+      actionUrl: '/leave',
+    });
+    expect(emp1LeaveRetry.delivered).toBe(true);
+    expect(emp1LeaveRetry.id).toBe(emp1Leave.id);
+    expect(emp1LeaveRetry.created).toBe(false);
+
+    // empA1 now has 3 active notifications (emp1Notif [read], emp1Leave [unread], emp1Expense [unread])
+    expect(await NotificationService.getUnreadCount(actorEmpA1)).toBe(2);
+    expect(await NotificationService.getUnreadCount(actorEmpA2)).toBe(0);
+    expect(await NotificationService.getUnreadCount(actorEmpB1)).toBe(0);
+
+    const emp1Page1 = await NotificationService.listNotifications(actorEmpA1, {
+      limit: 2,
+      offset: 0,
+    });
+    expect(emp1Page1.items).toHaveLength(2);
+    expect(emp1Page1.total).toBe(3);
+    expect(emp1Page1.unreadCount).toBe(2);
+    expect(emp1Page1.hasMore).toBe(true);
+
+    const emp1Page2 = await NotificationService.listNotifications(actorEmpA1, {
+      limit: 2,
+      offset: 2,
+    });
+    expect(emp1Page2.items).toHaveLength(1);
+    expect(emp1Page2.total).toBe(3);
+    expect(emp1Page2.hasMore).toBe(false);
+
+    const emp1UnreadOnly = await NotificationService.listNotifications(actorEmpA1, {
+      unreadOnly: true,
+    });
+    expect(emp1UnreadOnly.items).toHaveLength(2);
+    expect(emp1UnreadOnly.items.every((item) => !item.isRead)).toBe(true);
+    expect(emp1UnreadOnly.total).toBe(2);
+
     // 5. Backup + Archive Validation + Full RestoreService.restoreExistingCompany round-trip
     const backupResult = await BackupService.createBackup({
       companyId: companyA.id,
@@ -424,7 +506,7 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     });
 
     expect(bundle.summary.valid).toBe(true);
-    expect(bundle.summary.tableCounts.Notification).toBe(4);
+    expect(bundle.summary.tableCounts.Notification).toBe(6);
     expect(bundle.summary.tableCounts.NotificationUserState).toBe(4);
     bundle.dispose();
 

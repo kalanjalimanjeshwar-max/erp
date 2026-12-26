@@ -100,6 +100,7 @@ import {
   NotificationListResponse,
   NotificationMutationResponse,
   NotificationReadAllResponse,
+  NotificationUnreadCountResponse,
   LeaveTypeItem,
   CreateLeaveTypeRequest,
   UpdateLeaveTypeRequest,
@@ -1538,6 +1539,8 @@ export const api = {
     const qs = searchParams.toString();
     return request<NotificationListResponse>(`/api/notifications${qs ? `?${qs}` : ''}`);
   },
+  getUnreadNotificationCount: () =>
+    request<NotificationUnreadCountResponse>('/api/notifications/unread-count'),
   markNotificationRead: (id: string) =>
     request<NotificationMutationResponse>(`/api/notifications/${encodeURIComponent(id)}/read`, {
       method: 'POST',

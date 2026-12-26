@@ -15,6 +15,7 @@ import {
 import { prisma } from '../db/client.js';
 import { AccountingMath } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
+import { NotificationService } from './notification.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import {
   JournalService,
@@ -2019,6 +2020,48 @@ export class ExpenseClaimService {
       throw err;
     }
 
+    const managerStageMeta =
+      input.decision === 'APPROVE'
+        ? {
+            stage: 'MANAGER_APPROVED',
+            type: 'EXPENSE_CLAIM_MANAGER_APPROVED',
+            severity: 'INFO' as const,
+            title: 'Expense Claim Manager Approved',
+            message: `Your expense claim ${existing.claimNumber} was approved by your manager and forwarded to Accounts for review.`,
+          }
+        : input.decision === 'REJECT'
+          ? {
+              stage: 'MANAGER_REJECTED',
+              type: 'EXPENSE_CLAIM_MANAGER_REJECTED',
+              severity: 'WARN' as const,
+              title: 'Expense Claim Rejected',
+              message: `Your expense claim ${existing.claimNumber} was rejected during manager review. Open Expense Claims to view details.`,
+            }
+          : {
+              stage: 'MANAGER_RETURNED',
+              type: 'EXPENSE_CLAIM_MANAGER_RETURNED',
+              severity: 'WARN' as const,
+              title: 'Expense Claim Returned for Correction',
+              message: `Your expense claim ${existing.claimNumber} was returned during manager review for correction.`,
+            };
+
+    await NotificationService.emitEmployeeNotificationSafely({
+      companyId: actor.companyId,
+      targetUserId: existing.employee?.userId,
+      dedupeKey: `EXPENSE_CLAIM:${claimId}:${managerStageMeta.stage}`,
+      type: managerStageMeta.type,
+      severity: managerStageMeta.severity,
+      title: managerStageMeta.title,
+      message: managerStageMeta.message,
+      actionUrl: '/expenses',
+      metadata: {
+        claimId,
+        claimNumber: existing.claimNumber,
+        stage: managerStageMeta.stage,
+      },
+      contextLabel: 'ExpenseClaimService.reviewAsManager',
+    });
+
     return this.getClaimById(actor, claimId);
   }
 
@@ -2658,6 +2701,48 @@ export class ExpenseClaimService {
       throw err;
     }
 
+    const accountsStageMeta =
+      input.decision === 'APPROVE'
+        ? {
+            stage: 'ACCOUNTS_APPROVED',
+            type: 'EXPENSE_CLAIM_ACCOUNTS_APPROVED',
+            severity: 'INFO' as const,
+            title: 'Expense Claim Approved & Credited',
+            message: `Your expense claim ${existing.claimNumber} was approved by Accounts and credited to your employee ledger for settlement.`,
+          }
+        : input.decision === 'REJECT'
+          ? {
+              stage: 'ACCOUNTS_REJECTED',
+              type: 'EXPENSE_CLAIM_ACCOUNTS_REJECTED',
+              severity: 'WARN' as const,
+              title: 'Expense Claim Rejected by Accounts',
+              message: `Your expense claim ${existing.claimNumber} was rejected during Accounts review. Open Expense Claims to view details.`,
+            }
+          : {
+              stage: 'ACCOUNTS_RETURNED',
+              type: 'EXPENSE_CLAIM_ACCOUNTS_RETURNED',
+              severity: 'WARN' as const,
+              title: 'Expense Claim Returned by Accounts',
+              message: `Your expense claim ${existing.claimNumber} was returned by Accounts for correction.`,
+            };
+
+    await NotificationService.emitEmployeeNotificationSafely({
+      companyId: actor.companyId,
+      targetUserId: existing.employee?.userId,
+      dedupeKey: `EXPENSE_CLAIM:${claimId}:${accountsStageMeta.stage}`,
+      type: accountsStageMeta.type,
+      severity: accountsStageMeta.severity,
+      title: accountsStageMeta.title,
+      message: accountsStageMeta.message,
+      actionUrl: '/expenses',
+      metadata: {
+        claimId,
+        claimNumber: existing.claimNumber,
+        stage: accountsStageMeta.stage,
+      },
+      contextLabel: 'ExpenseClaimService.reviewAsAccounts',
+    });
+
     return this.getClaimById(actor, claimId);
   }
 
@@ -3157,6 +3242,23 @@ export class ExpenseClaimService {
         );
       })
     );
+
+    await NotificationService.emitEmployeeNotificationSafely({
+      companyId: actor.companyId,
+      targetUserId: existing.employee?.userId,
+      dedupeKey: `EXPENSE_CLAIM:${claimId}:PAID`,
+      type: 'EXPENSE_CLAIM_PAID',
+      severity: 'INFO',
+      title: 'Expense Reimbursement Paid',
+      message: `Reimbursement payment for your expense claim ${existing.claimNumber} has been completed. Open Expense Claims for details.`,
+      actionUrl: '/expenses',
+      metadata: {
+        claimId,
+        claimNumber: existing.claimNumber,
+        stage: 'PAID',
+      },
+      contextLabel: 'ExpenseClaimService.recordPayment',
+    });
 
     return this.getClaimById(actor, claimId);
   }

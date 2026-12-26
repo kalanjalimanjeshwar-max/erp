@@ -58,6 +58,17 @@ export class NotificationController {
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (actor.isPreview) {
+        res.status(403).json({
+          error: {
+            code: 'PREVIEW_MODE_READ_ONLY',
+            message: 'Preview sessions cannot access live notifications.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
       const parsed = listNotificationsQuerySchema.safeParse(req.query);
       if (!parsed.success) {
         res.status(400).json({
@@ -74,6 +85,27 @@ export class NotificationController {
       res.json(result);
     } catch (err: unknown) {
       sendNotificationError(res, err, 'NOTIFICATIONS_LIST_FAILED');
+    }
+  }
+
+  static async getUnreadCount(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      if (actor.isPreview) {
+        res.status(403).json({
+          error: {
+            code: 'PREVIEW_MODE_READ_ONLY',
+            message: 'Preview sessions cannot access live notifications.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const unreadCount = await NotificationService.getUnreadCount(actor);
+      res.json({ unreadCount });
+    } catch (err: unknown) {
+      sendNotificationError(res, err, 'NOTIFICATIONS_UNREAD_COUNT_FAILED');
     }
   }
 

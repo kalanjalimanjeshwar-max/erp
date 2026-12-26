@@ -322,6 +322,7 @@ apiRouter.patch('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 
 
 // 17B. Unified Persistent In-App Notification Endpoints (Phase 12B Batch 1)
 apiRouter.get('/notifications', requireAuth, NotificationController.list);
+apiRouter.get('/notifications/unread-count', requireAuth, NotificationController.getUnreadCount);
 apiRouter.post('/notifications/read-all', requireAuth, NotificationController.markAllAsRead);
 apiRouter.post('/notifications/:id/read', requireAuth, NotificationController.markAsRead);
 apiRouter.post('/notifications/:id/dismiss', requireAuth, NotificationController.dismiss);

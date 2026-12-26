@@ -19,6 +19,7 @@ import {
   createTrustedInternalJournalContext,
 } from './journal.service.js';
 import { AuditService } from './audit.service.js';
+import { NotificationService } from './notification.service.js';
 import { PermissionService } from './permission.service.js';
 import { CompanyService } from './company.service.js';
 import {
@@ -1681,7 +1682,9 @@ export class PayrollService {
       include: {
         payslips: {
           include: {
-            employee: { select: { id: true, fullName: true, employeeCode: true, ledgerId: true } },
+            employee: {
+              select: { id: true, fullName: true, employeeCode: true, ledgerId: true, userId: true },
+            },
           },
         },
       },
@@ -1789,11 +1792,16 @@ export class PayrollService {
 
     let createdJournalId = '';
     let createdVoucherNumber = '';
+    let committedPayslipNotificationBatch: {
+      periodLabel: string;
+      recipients: Array<{ employeeId: string; userId: string | null }>;
+    } | null = null;
 
     // ATOMIC DATABASE TRANSACTION:
     // Row lock, journal creation, period status transition, and audit log execute in a SINGLE database transaction
     await runWithPgTransactionRetry(() =>
       prisma.$transaction(async (tx) => {
+      committedPayslipNotificationBatch = null;
       // Canonical company-scoped row lock on PayrollPeriod first (AUDIT-LOW-2)
       await lockAccountingRowForUpdate(tx, 'PayrollPeriod', actor.companyId, period.id);
 
@@ -1804,7 +1812,9 @@ export class PayrollService {
             include: {
               payslips: {
                 include: {
-                  employee: { select: { id: true, fullName: true, employeeCode: true, ledgerId: true } },
+                  employee: {
+                    select: { id: true, fullName: true, employeeCode: true, ledgerId: true, userId: true },
+                  },
                 },
               },
             },
@@ -2264,8 +2274,55 @@ export class PayrollService {
           evaluatedLocalDate: txEligibility.asOfDate,
         },
       }, tx);
+
+      const formattedMonth = String(txPeriodMonth).padStart(2, '0');
+      const periodLabel = txPeriodName?.trim() || `${txPeriodYear}-${formattedMonth}`;
+      const seenEmployeeIds = new Set<string>();
+      const recipients: Array<{ employeeId: string; userId: string | null }> = [];
+      for (const ps of txPayslips) {
+        const empId = ps.employeeId || ps.employee?.id;
+        if (!empId || seenEmployeeIds.has(empId)) continue;
+        seenEmployeeIds.add(empId);
+        recipients.push({
+          employeeId: empId,
+          userId: (ps.employee as { userId?: string | null } | undefined)?.userId ?? null,
+        });
+      }
+      committedPayslipNotificationBatch = {
+        periodLabel,
+        recipients,
+      };
       })
     );
+
+    // Post-commit employee payslip notifications (fail-safe: never rolls back committed payroll posting
+    // and never exposes salary amounts, deductions, or other employees' data).
+    const notificationBatch = committedPayslipNotificationBatch as {
+      periodLabel: string;
+      recipients: Array<{ employeeId: string; userId: string | null }>;
+    } | null;
+
+    if (notificationBatch && notificationBatch.recipients.length > 0) {
+      await Promise.all(
+        notificationBatch.recipients.map((recipient) =>
+          NotificationService.emitEmployeeNotificationSafely({
+            companyId: actor.companyId,
+            targetUserId: recipient.userId,
+            dedupeKey: `PAYSLIP_POSTED:${period.id}:${recipient.employeeId}`,
+            type: 'PAYSLIP_PUBLISHED',
+            severity: 'INFO',
+            title: 'Payslip Published',
+            message: `Your payslip for ${notificationBatch.periodLabel} has been posted and is ready to view.`,
+            actionUrl: '/payroll',
+            metadata: {
+              payrollPeriodId: period.id,
+              employeeId: recipient.employeeId,
+            },
+            contextLabel: 'PayrollService.postPeriod',
+          })
+        )
+      );
+    }
 
     return this.getPeriodById(actor, period.id);
   }

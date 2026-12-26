@@ -3,8 +3,14 @@ import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/server/app.js';
 import { prisma } from '../../src/server/db/client.js';
-import { AuthService } from '../../src/server/services/auth.service.js';
+import { AuthService, SESSION_COOKIE_NAME } from '../../src/server/services/auth.service.js';
 import { AttendanceService } from '../../src/server/services/attendance.service.js';
+import { AuditService } from '../../src/server/services/audit.service.js';
+import { LeaveService } from '../../src/server/services/leave.service.js';
+import { ExpenseClaimService } from '../../src/server/services/expense-claim.service.js';
+import { PayrollService } from '../../src/server/services/payroll.service.js';
+import { JournalService } from '../../src/server/services/journal.service.js';
+import { PermissionService } from '../../src/server/services/permission.service.js';
 import { NotificationService, NotificationServiceError } from '../../src/server/services/notification.service.js';
 import { AuthUser, NotificationAudience, Role } from '../../src/shared/types.js';
 
@@ -106,13 +112,13 @@ function matchesWhere(
 }
 
 function installInMemoryNotificationPrismaMocks() {
-  const users = [
-    { id: ADMIN_A_ID, companyId: COMPANY_A_ID },
-    { id: VICE_ADMIN_A_ID, companyId: COMPANY_A_ID },
-    { id: EMPLOYEE_A1_ID, companyId: COMPANY_A_ID },
-    { id: EMPLOYEE_A2_ID, companyId: COMPANY_A_ID },
-    { id: ADMIN_B_ID, companyId: COMPANY_B_ID },
-    { id: EMPLOYEE_B1_ID, companyId: COMPANY_B_ID },
+  const users: Array<{ id: string; companyId: string; isActive: boolean }> = [
+    { id: ADMIN_A_ID, companyId: COMPANY_A_ID, isActive: true },
+    { id: VICE_ADMIN_A_ID, companyId: COMPANY_A_ID, isActive: true },
+    { id: EMPLOYEE_A1_ID, companyId: COMPANY_A_ID, isActive: true },
+    { id: EMPLOYEE_A2_ID, companyId: COMPANY_A_ID, isActive: true },
+    { id: ADMIN_B_ID, companyId: COMPANY_B_ID, isActive: true },
+    { id: EMPLOYEE_B1_ID, companyId: COMPANY_B_ID, isActive: true },
   ];
   const notifications: InMemoryNotificationRow[] = [];
   const states: InMemoryUserStateRow[] = [];
@@ -124,7 +130,8 @@ function installInMemoryNotificationPrismaMocks() {
       const found = users.find(
         (u) =>
           (args?.where?.id === undefined || u.id === args.where.id) &&
-          (args?.where?.companyId === undefined || u.companyId === args.where.companyId)
+          (args?.where?.companyId === undefined || u.companyId === args.where.companyId) &&
+          (args?.where?.isActive === undefined || u.isActive === args.where.isActive)
       );
       return found ?? null;
     }) as any);
@@ -342,9 +349,11 @@ function installInMemoryNotificationPrismaMocks() {
   });
 
   return {
+    users,
     notifications,
     states,
     notifFindUnique,
+    notifCreate,
     stateFindUnique,
     spies: [
       userFindFirst,
@@ -1029,5 +1038,594 @@ describe('Phase 12B Batch 1 — Unified Persistent In-App Notifications (Securit
     const feed = await NotificationService.listNotifications(ADMIN_A);
     expect(feed.items.map((i) => i.id)).not.toContain(created.id);
     expect(feed.unreadCount).toBe(0);
+  });
+
+  it('14. Supports pagination, unreadOnly filtering, GET /api/notifications/unread-count, preview-mode GET blocking, and cookie CSRF protection', async () => {
+    const app = createApp();
+
+    // Seed 3 employee notifications and 1 admin notification
+    const e1 = await NotificationService.upsertNotification({
+      companyId: COMPANY_A_ID,
+      dedupeKey: 'PAGE_EMP_1',
+      type: 'LEAVE_REQUEST_APPROVED',
+      severity: 'INFO',
+      audience: 'TARGET_USER',
+      targetUserId: EMPLOYEE_A1_ID,
+      title: 'Notice 1',
+      message: 'First employee notice.',
+      actionUrl: '/leave',
+    });
+    const e2 = await NotificationService.upsertNotification({
+      companyId: COMPANY_A_ID,
+      dedupeKey: 'PAGE_EMP_2',
+      type: 'EXPENSE_CLAIM_MANAGER_APPROVED',
+      severity: 'INFO',
+      audience: 'TARGET_USER',
+      targetUserId: EMPLOYEE_A1_ID,
+      title: 'Notice 2',
+      message: 'Second employee notice.',
+      actionUrl: '/expenses',
+    });
+    const e3 = await NotificationService.upsertNotification({
+      companyId: COMPANY_A_ID,
+      dedupeKey: 'PAGE_EMP_3',
+      type: 'PAYSLIP_PUBLISHED',
+      severity: 'INFO',
+      audience: 'TARGET_USER',
+      targetUserId: EMPLOYEE_A1_ID,
+      title: 'Notice 3',
+      message: 'Third employee notice.',
+      actionUrl: '/payroll',
+    });
+    await NotificationService.upsertNotification({
+      companyId: COMPANY_A_ID,
+      dedupeKey: 'PAGE_ADMIN_1',
+      type: 'PAYROLL_MONTH_END_REMINDER',
+      severity: 'WARN',
+      audience: 'ADMIN_ONLY',
+      title: 'Admin Alert',
+      message: 'Admin-only alert.',
+      actionUrl: '/payroll',
+    });
+
+    // Mark e2 read so employee has 2 unread and 3 total
+    await NotificationService.markAsRead(EMPLOYEE_A1, e2.id);
+
+    // Unauthenticated unread-count fails closed with 401
+    const unauthUnread = await request(app).get('/api/notifications/unread-count');
+    expect(unauthUnread.status).toBe(401);
+
+    let currentUser: AuthUser = EMPLOYEE_A1;
+    vi.spyOn(AuthService, 'verifySessionToken').mockImplementation(
+      () =>
+        ({
+          userId: currentUser.userId,
+          companyId: currentUser.companyId,
+          role: currentUser.role,
+          tokenVersion: currentUser.tokenVersion,
+        }) as any
+    );
+    vi.spyOn(AuthService, 'validateSessionUser').mockImplementation(async () => currentUser);
+
+    // Employee unread-count returns 2 (never includes ADMIN_ONLY)
+    const empUnreadRes = await request(app)
+      .get('/api/notifications/unread-count')
+      .set('Authorization', 'Bearer test-token');
+    expect(empUnreadRes.status).toBe(200);
+    expect(empUnreadRes.body).toEqual({ unreadCount: 2 });
+
+    // Admin unread-count returns 1 (ADMIN_ONLY, never EMPLOYEE_A1's TARGET_USER)
+    currentUser = ADMIN_A;
+    const adminUnreadRes = await request(app)
+      .get('/api/notifications/unread-count')
+      .set('Authorization', 'Bearer test-token');
+    expect(adminUnreadRes.status).toBe(200);
+    expect(adminUnreadRes.body).toEqual({ unreadCount: 1 });
+
+    // Pagination page 1 (limit=2, offset=0) -> e3, e2 (newest first), hasMore=true
+    currentUser = EMPLOYEE_A1;
+    const page1 = await request(app)
+      .get('/api/notifications?limit=2&offset=0')
+      .set('Authorization', 'Bearer test-token');
+    expect(page1.status).toBe(200);
+    expect(page1.body.items.map((i: any) => i.id)).toEqual([e3.id, e2.id]);
+    expect(page1.body.total).toBe(3);
+    expect(page1.body.unreadCount).toBe(2);
+    expect(page1.body.hasMore).toBe(true);
+
+    // Pagination page 2 (limit=2, offset=2) -> e1, hasMore=false
+    const page2 = await request(app)
+      .get('/api/notifications?limit=2&offset=2')
+      .set('Authorization', 'Bearer test-token');
+    expect(page2.status).toBe(200);
+    expect(page2.body.items.map((i: any) => i.id)).toEqual([e1.id]);
+    expect(page2.body.total).toBe(3);
+    expect(page2.body.hasMore).toBe(false);
+
+    // unreadOnly=true returns only e3 and e1
+    const unreadOnlyRes = await request(app)
+      .get('/api/notifications?unreadOnly=true&limit=25&offset=0')
+      .set('Authorization', 'Bearer test-token');
+    expect(unreadOnlyRes.status).toBe(200);
+    expect(unreadOnlyRes.body.items.map((i: any) => i.id)).toEqual([e3.id, e1.id]);
+    expect(unreadOnlyRes.body.total).toBe(2);
+    expect(unreadOnlyRes.body.unreadCount).toBe(2);
+
+    // Preview sessions fail closed with 403 on GET /notifications and GET /notifications/unread-count
+    currentUser = PREVIEW_ADMIN;
+    const previewList = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', 'Bearer test-token');
+    expect(previewList.status).toBe(403);
+    expect(previewList.body.error.code).toBe('PREVIEW_MODE_READ_ONLY');
+
+    const previewUnread = await request(app)
+      .get('/api/notifications/unread-count')
+      .set('Authorization', 'Bearer test-token');
+    expect(previewUnread.status).toBe(403);
+    expect(previewUnread.body.error.code).toBe('PREVIEW_MODE_READ_ONLY');
+
+    // Cookie CSRF protection on POST /notifications/:id/read, /dismiss, /read-all
+    currentUser = EMPLOYEE_A1;
+    const cookieHeader = `${SESSION_COOKIE_NAME}=signed-cookie-session`;
+
+    // Missing Origin/Referer & X-Requested-With -> 403 CSRF rejected
+    const csrfMissingOrigin = await request(app)
+      .post(`/api/notifications/${e1.id}/read`)
+      .set('Cookie', cookieHeader);
+    expect(csrfMissingOrigin.status).toBe(403);
+    expect(csrfMissingOrigin.body.error.code).toBe('CSRF_ORIGIN_MISSING');
+
+    // Valid Host/Origin but missing X-Requested-With: CoreERP -> 403 CSRF_HEADER_REQUIRED
+    const csrfMissingHeader = await request(app)
+      .post(`/api/notifications/${e1.id}/dismiss`)
+      .set('Host', 'localhost:3000')
+      .set('Origin', 'http://localhost:3000')
+      .set('Cookie', cookieHeader);
+    expect(csrfMissingHeader.status).toBe(403);
+    expect(csrfMissingHeader.body.error.code).toBe('CSRF_HEADER_REQUIRED');
+
+    // Cross-origin -> 403 CSRF_ORIGIN_MISMATCH
+    const csrfCrossOrigin = await request(app)
+      .post('/api/notifications/read-all')
+      .set('Host', 'localhost:3000')
+      .set('Origin', 'https://evil.example')
+      .set('X-Requested-With', 'CoreERP')
+      .set('Cookie', cookieHeader);
+    expect(csrfCrossOrigin.status).toBe(403);
+    expect(csrfCrossOrigin.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+    // Valid same-origin + X-Requested-With: CoreERP -> 200 OK
+    const csrfValidRead = await request(app)
+      .post(`/api/notifications/${e1.id}/read`)
+      .set('Host', 'localhost:3000')
+      .set('Origin', 'http://localhost:3000')
+      .set('X-Requested-With', 'CoreERP')
+      .set('Cookie', cookieHeader);
+    expect(csrfValidRead.status).toBe(200);
+    expect(csrfValidRead.body.isRead).toBe(true);
+    expect(csrfValidRead.body.unreadCount).toBe(1);
+  });
+
+  it('15. Leave workflow emits TARGET_USER notifications for approval/rejection, skips null userId, enforces tenant isolation, and never rolls back on delivery error', async () => {
+    vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+    const leaveIdApprove = crypto.randomUUID();
+    const leaveIdReject = crypto.randomUUID();
+    const leaveIdNoUser = crypto.randomUUID();
+
+    const makeLeaveRow = (id: string, userId: string | null) => ({
+      id,
+      companyId: COMPANY_A_ID,
+      employeeId: crypto.randomUUID(),
+      leaveTypeId: crypto.randomUUID(),
+      status: 'PENDING',
+      startDate: new Date('2026-12-28T00:00:00.000Z'),
+      endDate: new Date('2026-12-29T00:00:00.000Z'),
+      daysCount: 2,
+      reason: 'Family event',
+      rejectionReason: null,
+      reviewedByUserId: null,
+      reviewedAt: null,
+      createdAt: new Date('2026-12-26T08:00:00.000Z'),
+      updatedAt: new Date('2026-12-26T08:00:00.000Z'),
+      employee: { employeeCode: 'EMP-001', fullName: 'Employee A1', userId },
+      leaveType: { code: 'AL', name: 'Annual Leave' },
+      reviewedByUser: { fullName: 'Admin User' },
+    });
+
+    const leaveRows = new Map<string, any>([
+      [leaveIdApprove, makeLeaveRow(leaveIdApprove, EMPLOYEE_A1_ID)],
+      [leaveIdReject, makeLeaveRow(leaveIdReject, EMPLOYEE_A1_ID)],
+      [leaveIdNoUser, makeLeaveRow(leaveIdNoUser, null)],
+    ]);
+
+    vi.spyOn(prisma.leaveRequest, 'findUnique').mockImplementation((async (args: any) => {
+      return leaveRows.get(args?.where?.id) ?? null;
+    }) as any);
+
+    vi.spyOn(prisma.leaveRequest, 'update').mockImplementation((async (args: any) => {
+      const existing = leaveRows.get(args.where.id);
+      const next = { ...existing, ...args.data, updatedAt: new Date('2026-12-26T09:00:00.000Z') };
+      leaveRows.set(args.where.id, next);
+      return next;
+    }) as any);
+
+    // 1. Leave Approved -> Employee A1 receives INFO TARGET_USER notification with /leave
+    const approved = await LeaveService.reviewLeaveRequest(ADMIN_A, leaveIdApprove, 'APPROVE');
+    expect(approved.status).toBe('APPROVED');
+
+    // 2. Leave Rejected -> Employee A1 receives WARN TARGET_USER notification with /leave
+    const rejected = await LeaveService.reviewLeaveRequest(
+      ADMIN_A,
+      leaveIdReject,
+      'REJECT',
+      'Team coverage required'
+    );
+    expect(rejected.status).toBe('REJECTED');
+
+    // 3. Employee without linked User (userId: null) -> skips cleanly, no notification created
+    const noUserApproved = await LeaveService.reviewLeaveRequest(ADMIN_A, leaveIdNoUser, 'APPROVE');
+    expect(noUserApproved.status).toBe('APPROVED');
+
+    const emp1Feed = await NotificationService.listNotifications(EMPLOYEE_A1);
+    expect(emp1Feed.items).toHaveLength(2);
+    expect(emp1Feed.items.map((i) => i.type).sort()).toEqual([
+      'LEAVE_REQUEST_APPROVED',
+      'LEAVE_REQUEST_REJECTED',
+    ]);
+    expect(emp1Feed.items.every((i) => i.actionUrl === '/leave' && i.audience === 'TARGET_USER')).toBe(
+      true
+    );
+
+    // Tenant & peer isolation: Employee A2 and Employee B1 see nothing
+    expect((await NotificationService.listNotifications(EMPLOYEE_A2)).items).toEqual([]);
+    expect((await NotificationService.listNotifications(EMPLOYEE_B1)).items).toEqual([]);
+
+    // 4. Transaction safety: notification DB error after commit MUST NOT fail reviewLeaveRequest
+    const leaveIdFailNotif = crypto.randomUUID();
+    leaveRows.set(leaveIdFailNotif, makeLeaveRow(leaveIdFailNotif, EMPLOYEE_A1_ID));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    store.notifCreate.mockRejectedValueOnce(new Error('Simulated notification write failure'));
+
+    const resilientApprove = await LeaveService.reviewLeaveRequest(
+      ADMIN_A,
+      leaveIdFailNotif,
+      'APPROVE'
+    );
+    expect(resilientApprove.status).toBe('APPROVED');
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warnSpy.mock.calls[0])).not.toContain('Family event');
+  });
+
+  it('16. Expense Claim workflow emits stage-deduplicated TARGET_USER notifications for Manager, Accounts, and Payment without rolling back on failure', async () => {
+    vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+    vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+    vi.spyOn(ExpenseClaimService, 'getEmployeeForUser').mockResolvedValue(null);
+    vi.spyOn(ExpenseClaimService, 'verifyFiscalPeriodOpen').mockResolvedValue({ id: 'fp-1' } as any);
+    vi.spyOn(JournalService, 'createJournal').mockResolvedValue({
+      id: crypto.randomUUID(),
+      voucherNumber: 'JV-2026-001',
+    } as any);
+
+    const claimId = crypto.randomUUID();
+    const claimNoUserId = crypto.randomUUID();
+    const employeeId = crypto.randomUUID();
+    const payableLedgerId = crypto.randomUUID();
+    const bankLedgerId = crypto.randomUUID();
+    const expenseLedgerId = crypto.randomUUID();
+
+    const baseClaim = (id: string, status: string, userId: string | null) => ({
+      id,
+      companyId: COMPANY_A_ID,
+      claimNumber: id === claimId ? 'EXP-2026-0042' : 'EXP-2026-0043',
+      title: 'Client travel',
+      expenseDate: new Date('2026-12-20T00:00:00.000Z'),
+      totalAmount: '450.00',
+      status,
+      employeeId,
+      managerId: null,
+      managerApprovedById: status === 'MANAGER_APPROVED' ? VICE_ADMIN_A_ID : null,
+      payableLedgerId,
+      employee: {
+        id: employeeId,
+        companyId: COMPANY_A_ID,
+        fullName: 'Employee A1',
+        employeeCode: 'EMP-001',
+        userId,
+        ledgerId: payableLedgerId,
+      },
+      lines: [
+        {
+          id: crypto.randomUUID(),
+          expenseLedgerId,
+          amount: '450.00',
+          description: 'Flight',
+          expenseLedger: {
+            id: expenseLedgerId,
+            companyId: COMPANY_A_ID,
+            name: 'Travel Expense',
+            isActive: true,
+            group: { rootType: 'EXPENSE' },
+          },
+        },
+      ],
+    });
+
+    const claims = new Map<string, any>([
+      [claimId, baseClaim(claimId, 'SUBMITTED', EMPLOYEE_A1_ID)],
+      [claimNoUserId, baseClaim(claimNoUserId, 'SUBMITTED', null)],
+    ]);
+
+    vi.spyOn(prisma.expenseClaim, 'findUnique').mockImplementation((async (args: any) => {
+      return claims.get(args?.where?.id) ?? null;
+    }) as any);
+    vi.spyOn(prisma.expenseClaim, 'updateMany').mockImplementation((async (args: any) => {
+      const c = claims.get(args?.where?.id);
+      if (!c) return { count: 0 };
+      Object.assign(c, args.data);
+      return { count: 1 };
+    }) as any);
+    vi.spyOn(prisma.expenseClaim, 'update').mockImplementation((async (args: any) => {
+      const c = claims.get(args?.where?.id);
+      Object.assign(c, args.data);
+      return c;
+    }) as any);
+    vi.spyOn(prisma.expenseClaimEvent, 'create').mockResolvedValue({ id: crypto.randomUUID() } as any);
+    vi.spyOn(prisma.accountLedger, 'findFirst').mockImplementation((async (args: any) => {
+      const id = args?.where?.id;
+      if (id === bankLedgerId) {
+        return {
+          id: bankLedgerId,
+          companyId: COMPANY_A_ID,
+          name: 'Operating Bank',
+          isActive: true,
+          openingBalance: '100000.00',
+          openingBalanceType: 'DEBIT',
+          group: { rootType: 'ASSET' },
+        };
+      }
+      if (id === payableLedgerId) {
+        return {
+          id: payableLedgerId,
+          companyId: COMPANY_A_ID,
+          name: 'Employee A1 Main Ledger',
+          isActive: true,
+          openingBalance: '10000.00',
+          openingBalanceType: 'CREDIT',
+          group: { rootType: 'LIABILITY' },
+        };
+      }
+      return {
+        id: expenseLedgerId,
+        companyId: COMPANY_A_ID,
+        name: 'Travel Expense',
+        isActive: true,
+        group: { rootType: 'EXPENSE' },
+      };
+    }) as any);
+    vi.spyOn(prisma.journalLine, 'aggregate').mockResolvedValue({
+      _sum: { debit: '0', credit: '5000.00' },
+    } as any);
+    vi.spyOn(prisma, '$queryRaw').mockResolvedValue([] as any);
+    vi.spyOn(ExpenseClaimService, 'getClaimById').mockImplementation((async (_actor: any, id: string) => {
+      const c = claims.get(id);
+      return { id, status: c.status, claimNumber: c.claimNumber } as any;
+    }) as any);
+    vi.spyOn(prisma, '$transaction').mockImplementation((async (fn: any) =>
+      fn({
+        $queryRaw: prisma.$queryRaw,
+        expenseClaim: prisma.expenseClaim,
+        expenseClaimEvent: prisma.expenseClaimEvent,
+        accountLedger: prisma.accountLedger,
+        journalLine: prisma.journalLine,
+        company: prisma.company,
+        fiscalPeriod: prisma.fiscalPeriod,
+        employee: prisma.employee,
+      })) as any);
+
+    // 1. Manager Approve
+    await ExpenseClaimService.reviewAsManager(VICE_ADMIN_A, claimId, { decision: 'APPROVE' });
+    // 2. Accounts Reject (test Accounts decision)
+    claims.get(claimId).status = 'MANAGER_APPROVED';
+    claims.get(claimId).managerApprovedById = VICE_ADMIN_A_ID;
+    await ExpenseClaimService.reviewAsAccounts(ADMIN_A, claimId, {
+      decision: 'REJECT',
+      reason: 'Missing receipt',
+    });
+    // 3. Payment Completed (test legacy ACCOUNTS_APPROVED -> PAID)
+    claims.get(claimId).status = 'ACCOUNTS_APPROVED';
+    await ExpenseClaimService.recordPayment(ADMIN_A, claimId, {
+      paymentMethod: 'BANK_TRANSFER',
+      bankLedgerId,
+      paymentReference: 'UTR-SECRET-9988',
+    });
+    // 4. Missing claimant userId -> skips notification cleanly
+    await ExpenseClaimService.reviewAsManager(VICE_ADMIN_A, claimNoUserId, {
+      decision: 'REJECT',
+      reason: 'Invalid claim',
+    });
+
+    const emp1Feed = await NotificationService.listNotifications(EMPLOYEE_A1);
+    expect(emp1Feed.items).toHaveLength(3);
+    expect(emp1Feed.items.map((i) => i.type).sort()).toEqual([
+      'EXPENSE_CLAIM_ACCOUNTS_REJECTED',
+      'EXPENSE_CLAIM_MANAGER_APPROVED',
+      'EXPENSE_CLAIM_PAID',
+    ]);
+    expect(emp1Feed.items.every((i) => i.actionUrl === '/expenses')).toBe(true);
+    // Must not leak sensitive payout reference or amount in notification message
+    const paidNotif = emp1Feed.items.find((i) => i.type === 'EXPENSE_CLAIM_PAID')!;
+    expect(paidNotif.message).not.toContain('450');
+    expect(paidNotif.message).not.toContain('UTR-SECRET-9988');
+
+    // 5. Deduplication on retry with same stage dedupeKey
+    const retryRes = await NotificationService.emitEmployeeNotificationSafely({
+      companyId: COMPANY_A_ID,
+      targetUserId: EMPLOYEE_A1_ID,
+      dedupeKey: `EXPENSE_CLAIM:${claimId}:PAID`,
+      type: 'EXPENSE_CLAIM_PAID',
+      severity: 'INFO',
+      title: 'Expense Reimbursement Paid',
+      message: 'Reimbursement payment for your expense claim EXP-2026-0042 has been completed.',
+      actionUrl: '/expenses',
+    });
+    expect(retryRes.delivered).toBe(true);
+    expect(retryRes.created).toBe(false);
+    expect((await NotificationService.listNotifications(EMPLOYEE_A1)).items).toHaveLength(3);
+  });
+
+  it('17. Payroll postPeriod emits per-employee payslip notifications without salary leakage, respects company isolation & inactive users, and handles retries safely', async () => {
+    vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+    vi.spyOn(PayrollService, 'assertMonthEndedForPayroll').mockResolvedValue({
+      eligible: true,
+      companyTimezone: 'UTC',
+      asOfDate: '2027-01-02',
+    } as any);
+    vi.spyOn(JournalService, 'createJournal').mockResolvedValue({
+      id: crypto.randomUUID(),
+      voucherNumber: 'JV-PAY-001',
+    } as any);
+
+    const periodId = crypto.randomUUID();
+    const expenseLedgerId = crypto.randomUUID();
+    const payableLedgerId = crypto.randomUUID();
+    const empA1RecordId = crypto.randomUUID();
+    const empA2RecordId = crypto.randomUUID();
+    const empNoLoginId = crypto.randomUUID();
+    const empInactiveId = crypto.randomUUID();
+    const inactiveUserId = crypto.randomUUID();
+
+    store.users.push({ id: inactiveUserId, companyId: COMPANY_A_ID, isActive: false });
+
+    vi.spyOn(PayrollService as any, 'resolveAccountMappings').mockResolvedValue({
+      expenseLedgerId,
+      payableLedgerId,
+      deductionsLedgerId: null,
+      settingSnapshot: { expenseLedgerId, payableLedgerId, deductionsLedgerId: null },
+    });
+
+    const periodState: any = {
+      id: periodId,
+      companyId: COMPANY_A_ID,
+      name: 'December 2026',
+      year: 2026,
+      month: 12,
+      startDate: new Date('2026-12-01T00:00:00.000Z'),
+      endDate: new Date('2026-12-31T00:00:00.000Z'),
+      status: 'ACCOUNTS_APPROVED',
+      accountsApprovedByUserId: VICE_ADMIN_A_ID,
+      payslips: [
+        {
+          id: crypto.randomUUID(),
+          employeeId: empA1RecordId,
+          grossSalary: '85000.00',
+          deductions: '5000.00',
+          netSalary: '80000.00',
+          employee: {
+            id: empA1RecordId,
+            fullName: 'Employee A1',
+            employeeCode: 'EMP-001',
+            ledgerId: null,
+            userId: EMPLOYEE_A1_ID,
+          },
+        },
+        {
+          id: crypto.randomUUID(),
+          employeeId: empA2RecordId,
+          grossSalary: '62500.00',
+          deductions: '2500.00',
+          netSalary: '60000.00',
+          employee: {
+            id: empA2RecordId,
+            fullName: 'Employee A2',
+            employeeCode: 'EMP-002',
+            ledgerId: null,
+            userId: EMPLOYEE_A2_ID,
+          },
+        },
+        {
+          id: crypto.randomUUID(),
+          employeeId: empNoLoginId,
+          grossSalary: '40000.00',
+          deductions: '0.00',
+          netSalary: '40000.00',
+          employee: {
+            id: empNoLoginId,
+            fullName: 'No Login Worker',
+            employeeCode: 'EMP-003',
+            ledgerId: null,
+            userId: null,
+          },
+        },
+        {
+          id: crypto.randomUUID(),
+          employeeId: empInactiveId,
+          grossSalary: '35000.00',
+          deductions: '0.00',
+          netSalary: '35000.00',
+          employee: {
+            id: empInactiveId,
+            fullName: 'Inactive User Employee',
+            employeeCode: 'EMP-004',
+            ledgerId: null,
+            userId: inactiveUserId,
+          },
+        },
+      ],
+    };
+
+    vi.spyOn(prisma.payrollPeriod, 'findUnique').mockImplementation((async () => periodState) as any);
+    vi.spyOn(prisma.payrollPeriod, 'update').mockImplementation((async (args: any) => {
+      Object.assign(periodState, args.data);
+      return periodState;
+    }) as any);
+    vi.spyOn(prisma.payslip, 'updateMany').mockResolvedValue({ count: 4 } as any);
+    vi.spyOn(prisma, '$queryRaw').mockResolvedValue([] as any);
+    vi.spyOn(PayrollService, 'getPeriodById').mockImplementation((async () => ({
+      id: periodId,
+      status: periodState.status,
+      name: periodState.name,
+    })) as any);
+    vi.spyOn(prisma, '$transaction').mockImplementation((async (fn: any) =>
+      fn({
+        $queryRaw: prisma.$queryRaw,
+        payrollPeriod: prisma.payrollPeriod,
+        payslip: prisma.payslip,
+      })) as any);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // 1. Post period -> commits and notifies active employees A1 & A2 only
+    const posted = await PayrollService.postPeriod(ADMIN_A, periodId);
+    expect(posted.status).toBe('POSTED');
+
+    const emp1Feed = await NotificationService.listNotifications(EMPLOYEE_A1);
+    const emp2Feed = await NotificationService.listNotifications(EMPLOYEE_A2);
+    const empBFeed = await NotificationService.listNotifications(EMPLOYEE_B1);
+
+    expect(emp1Feed.items).toHaveLength(1);
+    expect(emp2Feed.items).toHaveLength(1);
+    expect(empBFeed.items).toHaveLength(0);
+
+    // Verify safe /payroll URL and strict exclusion of salary/gross/net/deduction figures
+    for (const item of [...emp1Feed.items, ...emp2Feed.items]) {
+      expect(item.type).toBe('PAYSLIP_PUBLISHED');
+      expect(item.audience).toBe('TARGET_USER');
+      expect(item.actionUrl).toBe('/payroll');
+      expect(item.title).toBe('Payslip Published');
+      expect(item.message).toContain('December 2026');
+      expect(item.message).not.toMatch(/85000|80000|62500|60000|5000|2500/);
+    }
+
+    // Inactive user skipped safely without failing postPeriod (logged non-fatally)
+    expect(store.notifications).toHaveLength(2);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Duplicate/idempotent postPeriod call on already-POSTED period emits zero additional notifications
+    const createCountBeforeRetry = store.notifCreate.mock.calls.length;
+    const retryPosted = await PayrollService.postPeriod(ADMIN_A, periodId);
+    expect(retryPosted.status).toBe('POSTED');
+    expect(store.notifCreate.mock.calls.length).toBe(createCountBeforeRetry);
+    expect(store.notifications).toHaveLength(2);
   });
 });

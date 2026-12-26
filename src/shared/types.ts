@@ -2806,6 +2806,10 @@ export interface NotificationReadAllResponse {
   unreadCount: number;
 }
 
+export interface NotificationUnreadCountResponse {
+  unreadCount: number;
+}
+
 // ============================================================================
 // Phase 2.3: Company Bank Accounts (Masked at API Boundary)
 // ============================================================================

@@ -31,15 +31,67 @@ const ADMIN_ROLES = new Set(['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN']);
 
 const ALLOWED_MODULE_TABS: ReadonlySet<string> = OPERATIONAL_TABS;
 
-function resolveInternalTabFromActionUrl(actionUrl?: string | null): string | null {
-  if (!actionUrl || !actionUrl.startsWith('/') || actionUrl.startsWith('//')) {
+const EMPLOYEE_BASE_TABS: ReadonlySet<string> = new Set([
+  'dashboard',
+  'self-service',
+  'my-profile',
+  'attendance',
+  'leave',
+  'expenses',
+  'payroll',
+]);
+
+export const NOTIFICATIONS_PAGE_SIZE = 25;
+export const UNREAD_REFRESH_THROTTLE_MS = 15_000;
+
+type NotificationFilterMode = 'ALL' | 'UNREAD';
+
+export function resolveInternalTabFromActionUrl(
+  actionUrl?: string | null,
+  currentUser?: Pick<AuthUser, 'role' | 'effectivePermissions'> | null
+): string | null {
+  if (!actionUrl || !actionUrl.startsWith('/') || actionUrl.startsWith('//') || /[\r\n\0]/.test(actionUrl)) {
     return null;
   }
   const firstSegment = actionUrl.slice(1).split(/[/?#]/)[0]?.toLowerCase() || '';
-  if (ALLOWED_MODULE_TABS.has(firstSegment)) {
+  if (!ALLOWED_MODULE_TABS.has(firstSegment)) {
+    return null;
+  }
+
+  if (!currentUser || ADMIN_ROLES.has(currentUser.role)) {
+    return firstSegment;
+  }
+
+  // Strictly restrict EMPLOYEE navigation to employee-accessible tabs (and explicitly permitted optional tabs)
+  if (EMPLOYEE_BASE_TABS.has(firstSegment)) {
+    return firstSegment;
+  }
+  if (firstSegment === 'quotations' && currentUser.effectivePermissions?.QUOTATION?.VIEW === true) {
+    return firstSegment;
+  }
+  if (
+    firstSegment === 'payments' &&
+    currentUser.effectivePermissions?.PAYMENT_VOUCHER?.VIEW === true
+  ) {
     return firstSegment;
   }
   return null;
+}
+
+function mergeUniqueNotifications(
+  existing: PersistentNotificationItem[],
+  incoming: PersistentNotificationItem[]
+): PersistentNotificationItem[] {
+  if (incoming.length === 0) return existing;
+  const seenIds = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
 }
 
 function formatNotificationTimestamp(isoString: string): string {
@@ -180,10 +232,14 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
   onNavigate,
 }) => {
   const [isOpen, setIsOpen] = useState<boolean>(false);
+  const [filterMode, setFilterMode] = useState<NotificationFilterMode>('ALL');
   const [persistentItems, setPersistentItems] = useState<PersistentNotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [hasMore, setHasMore] = useState<boolean>(false);
+  const [nextOffset, setNextOffset] = useState<number>(0);
   const [attendanceAlerts, setAttendanceAlerts] = useState<AdminNotificationItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
   const [isMarkingAll, setIsMarkingAll] = useState<boolean>(false);
   const [pendingItemIds, setPendingItemIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
@@ -191,9 +247,13 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
   const isMountedRef = useRef<boolean>(true);
   const fetchSeqRef = useRef<number>(0);
   const previewSeedKeyRef = useRef<string | null>(null);
+  const lastUnreadRefreshAtRef = useRef<number>(0);
 
   const isAdminRole = ADMIN_ROLES.has(currentUser.role);
   const userIdentityKey = `${currentUser.companyId}:${currentUser.userId || currentUser.id}:${currentUser.role}:${currentUser.isPreview ? 'preview' : 'live'}`;
+  const latestIdentityRef = useRef<string>(userIdentityKey);
+  latestIdentityRef.current = userIdentityKey;
+
   const totalBadgeCount = unreadCount + (isAdminRole ? attendanceAlerts.length : 0);
 
   useEffect(() => {
@@ -204,78 +264,98 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
     };
   }, []);
 
-  const fetchNotifications = useCallback(async () => {
-    const requestSeq = ++fetchSeqRef.current;
+  const fetchNotifications = useCallback(
+    async (overrideFilter?: NotificationFilterMode) => {
+      const activeFilter = overrideFilter ?? filterMode;
+      const requestSeq = ++fetchSeqRef.current;
+      lastUnreadRefreshAtRef.current = Date.now();
 
-    if (currentUser.isPreview) {
-      // Seed preview notifications once per preview identity; preserve read/dismiss state across reopenings
-      if (previewSeedKeyRef.current !== userIdentityKey) {
-        previewSeedKeyRef.current = userIdentityKey;
-        const previewPersistent = buildPreviewPersistentNotifications(currentUser);
-        setPersistentItems(previewPersistent);
-        setUnreadCount(previewPersistent.filter((item) => !item.isRead && !item.isDismissed).length);
-        setAttendanceAlerts(buildPreviewAdminAttendanceAlerts(currentUser));
-      }
-      setError(null);
-      setIsLoading(false);
-      return;
-    }
-
-    previewSeedKeyRef.current = null;
-    setIsLoading(true);
-    setError(null);
-    try {
-      if (isAdminRole) {
-        const [persistentResult, attendanceResult] = await Promise.allSettled([
-          api.getNotifications({ limit: 25 }),
-          api.getAdminNotifications(),
-        ]);
-
-        if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
-          return;
+      if (currentUser.isPreview) {
+        // Seed preview notifications once per preview identity; preserve read/dismiss state across reopenings
+        if (previewSeedKeyRef.current !== userIdentityKey) {
+          previewSeedKeyRef.current = userIdentityKey;
+          const previewPersistent = buildPreviewPersistentNotifications(currentUser);
+          setPersistentItems(previewPersistent);
+          setUnreadCount(previewPersistent.filter((item) => !item.isRead && !item.isDismissed).length);
+          setAttendanceAlerts(buildPreviewAdminAttendanceAlerts(currentUser));
         }
-
-        const errors: string[] = [];
-
-        if (persistentResult.status === 'fulfilled') {
-          setPersistentItems(persistentResult.value.items || []);
-          setUnreadCount(persistentResult.value.unreadCount ?? 0);
-        } else {
-          const apiErr = persistentResult.reason as ApiError;
-          errors.push(apiErr?.message || 'Failed to load persistent notifications.');
-        }
-
-        if (attendanceResult.status === 'fulfilled') {
-          setAttendanceAlerts(attendanceResult.value.items || []);
-        } else {
-          const apiErr = attendanceResult.reason as ApiError;
-          errors.push(apiErr?.message || 'Failed to load shift & attendance alerts.');
-        }
-
-        if (errors.length > 0) {
-          setError(errors.join(' '));
-        }
-      } else {
-        const persistentRes = await api.getNotifications({ limit: 25 });
-        if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
-          return;
-        }
-        setPersistentItems(persistentRes.items || []);
-        setUnreadCount(persistentRes.unreadCount ?? 0);
-        setAttendanceAlerts([]);
-      }
-    } catch (err: unknown) {
-      if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+        setHasMore(false);
+        setNextOffset(0);
+        setError(null);
+        setIsLoading(false);
         return;
       }
-      const apiErr = err as ApiError;
-      setError(apiErr?.message || 'Failed to load notifications.');
-    } finally {
-      if (isMountedRef.current && requestSeq === fetchSeqRef.current) {
-        setIsLoading(false);
+
+      previewSeedKeyRef.current = null;
+      setIsLoading(true);
+      setIsLoadingMore(false);
+      setError(null);
+      const listParams = {
+        limit: NOTIFICATIONS_PAGE_SIZE,
+        offset: 0,
+        ...(activeFilter === 'UNREAD' ? { unreadOnly: true } : {}),
+      };
+
+      try {
+        if (isAdminRole) {
+          const [persistentResult, attendanceResult] = await Promise.allSettled([
+            api.getNotifications(listParams),
+            api.getAdminNotifications(),
+          ]);
+
+          if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+            return;
+          }
+
+          const errors: string[] = [];
+
+          if (persistentResult.status === 'fulfilled') {
+            const loadedItems = persistentResult.value.items || [];
+            setPersistentItems(loadedItems);
+            setUnreadCount(persistentResult.value.unreadCount ?? 0);
+            setHasMore(Boolean(persistentResult.value.hasMore));
+            setNextOffset((persistentResult.value.offset ?? 0) + loadedItems.length);
+          } else {
+            const apiErr = persistentResult.reason as ApiError;
+            errors.push(apiErr?.message || 'Failed to load persistent notifications.');
+          }
+
+          if (attendanceResult.status === 'fulfilled') {
+            setAttendanceAlerts(attendanceResult.value.items || []);
+          } else {
+            const apiErr = attendanceResult.reason as ApiError;
+            errors.push(apiErr?.message || 'Failed to load shift & attendance alerts.');
+          }
+
+          if (errors.length > 0) {
+            setError(errors.join(' '));
+          }
+        } else {
+          const persistentRes = await api.getNotifications(listParams);
+          if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+            return;
+          }
+          const loadedItems = persistentRes.items || [];
+          setPersistentItems(loadedItems);
+          setUnreadCount(persistentRes.unreadCount ?? 0);
+          setHasMore(Boolean(persistentRes.hasMore));
+          setNextOffset((persistentRes.offset ?? 0) + loadedItems.length);
+          setAttendanceAlerts([]);
+        }
+      } catch (err: unknown) {
+        if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+          return;
+        }
+        const apiErr = err as ApiError;
+        setError(apiErr?.message || 'Failed to load notifications.');
+      } finally {
+        if (isMountedRef.current && requestSeq === fetchSeqRef.current) {
+          setIsLoading(false);
+        }
       }
-    }
-  }, [currentUser, isAdminRole, userIdentityKey]);
+    },
+    [currentUser, filterMode, isAdminRole, userIdentityKey]
+  );
 
   useEffect(() => {
     fetchNotifications();
@@ -283,6 +363,55 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
       fetchSeqRef.current += 1;
     };
   }, [fetchNotifications]);
+
+  // Throttled lightweight unread-count refresh on window focus / tab visibility return (skipped in preview mode)
+  const refreshUnreadCountThrottled = useCallback(async () => {
+    if (currentUser.isPreview) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastUnreadRefreshAtRef.current < UNREAD_REFRESH_THROTTLE_MS) {
+      return;
+    }
+    lastUnreadRefreshAtRef.current = now;
+    const identityAtRequest = latestIdentityRef.current;
+
+    try {
+      const res = await api.getUnreadNotificationCount();
+      if (
+        isMountedRef.current &&
+        latestIdentityRef.current === identityAtRequest &&
+        typeof res?.unreadCount === 'number'
+      ) {
+        setUnreadCount(res.unreadCount);
+      }
+    } catch {
+      // Best-effort background refresh must never disrupt active UI workflows
+    }
+  }, [currentUser.isPreview]);
+
+  useEffect(() => {
+    if (currentUser.isPreview || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    const handleWindowFocus = () => {
+      void refreshUnreadCountThrottled();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshUnreadCountThrottled();
+      }
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [currentUser.isPreview, refreshUnreadCountThrottled]);
 
   // Close dropdown on outside click or Escape key
   useEffect(() => {
@@ -306,9 +435,52 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
     };
   }, [isOpen]);
 
-  const handleMarkAsRead = async (id: string) => {
-    if (pendingItemIds[id]) return;
+  const handleFilterChange = (nextFilter: NotificationFilterMode) => {
+    if (nextFilter === filterMode) return;
+    setFilterMode(nextFilter);
+  };
+
+  const handleLoadMore = async () => {
+    if (currentUser.isPreview || isLoading || isLoadingMore || !hasMore) {
+      return;
+    }
+
+    const requestSeq = fetchSeqRef.current;
+    const offsetToFetch = nextOffset;
+    setIsLoadingMore(true);
     setError(null);
+    try {
+      const res = await api.getNotifications({
+        limit: NOTIFICATIONS_PAGE_SIZE,
+        offset: offsetToFetch,
+        ...(filterMode === 'UNREAD' ? { unreadOnly: true } : {}),
+      });
+      if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+        return;
+      }
+      const incoming = res.items || [];
+      setPersistentItems((prev) => mergeUniqueNotifications(prev, incoming));
+      setUnreadCount(res.unreadCount ?? unreadCount);
+      setHasMore(Boolean(res.hasMore));
+      setNextOffset(offsetToFetch + incoming.length);
+    } catch (err: unknown) {
+      if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
+        return;
+      }
+      const apiErr = err as ApiError;
+      setError(apiErr?.message || 'Failed to load more notifications.');
+    } finally {
+      if (isMountedRef.current && requestSeq === fetchSeqRef.current) {
+        setIsLoadingMore(false);
+      }
+    }
+  };
+
+  const handleMarkAsRead = async (id: string, options?: { silent?: boolean }) => {
+    if (pendingItemIds[id]) return;
+    if (!options?.silent) {
+      setError(null);
+    }
 
     if (currentUser.isPreview) {
       const nowIso = new Date().toISOString();
@@ -329,8 +501,11 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
       if (!isMountedRef.current || requestSeq !== fetchSeqRef.current) {
         return;
       }
-      setPersistentItems((prev) =>
-        prev.map((item) =>
+      setPersistentItems((prev) => {
+        if (filterMode === 'UNREAD') {
+          return prev.filter((item) => item.id !== id);
+        }
+        return prev.map((item) =>
           item.id === id
             ? {
                 ...item,
@@ -338,11 +513,14 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
                 readAt: updated.readAt,
               }
             : item
-        )
-      );
+        );
+      });
+      if (filterMode === 'UNREAD') {
+        setNextOffset((prev) => Math.max(0, prev - 1));
+      }
       setUnreadCount(updated.unreadCount);
     } catch (err: unknown) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || options?.silent) return;
       const apiErr = err as ApiError;
       setError(apiErr?.message || 'Failed to mark notification as read.');
     } finally {
@@ -377,6 +555,7 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
         return;
       }
       setPersistentItems((prev) => prev.filter((item) => item.id !== id));
+      setNextOffset((prev) => Math.max(0, prev - 1));
       setUnreadCount(updated.unreadCount);
     } catch (err: unknown) {
       if (!isMountedRef.current) return;
@@ -414,13 +593,19 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
         return;
       }
       const nowIso = new Date().toISOString();
-      setPersistentItems((prev) =>
-        prev.map((item) => ({
-          ...item,
-          isRead: true,
-          readAt: item.readAt || nowIso,
-        }))
-      );
+      if (filterMode === 'UNREAD') {
+        setPersistentItems([]);
+        setHasMore(false);
+        setNextOffset(0);
+      } else {
+        setPersistentItems((prev) =>
+          prev.map((item) => ({
+            ...item,
+            isRead: true,
+            readAt: item.readAt || nowIso,
+          }))
+        );
+      }
       setUnreadCount(result.unreadCount);
     } catch (err: unknown) {
       if (!isMountedRef.current) return;
@@ -434,14 +619,31 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
   };
 
   const handleActionClick = (actionUrl?: string | null) => {
-    const tab = resolveInternalTabFromActionUrl(actionUrl);
+    const tab = resolveInternalTabFromActionUrl(actionUrl, currentUser);
     setIsOpen(false);
     if (tab && onNavigate) {
       onNavigate(tab);
     }
   };
 
-  const hasAnyItems = persistentItems.length > 0 || (isAdminRole && attendanceAlerts.length > 0);
+  const handlePersistentActionClick = (item: PersistentNotificationItem) => {
+    const tab = resolveInternalTabFromActionUrl(item.actionUrl, currentUser);
+    if (!item.isRead) {
+      // Best-effort, non-blocking auto mark-as-read when opening a notification
+      void handleMarkAsRead(item.id, { silent: true });
+    }
+    setIsOpen(false);
+    if (tab && onNavigate) {
+      onNavigate(tab);
+    }
+  };
+
+  const displayedPersistentItems = currentUser.isPreview && filterMode === 'UNREAD'
+    ? persistentItems.filter((item) => !item.isRead && !item.isDismissed)
+    : persistentItems;
+
+  const hasAnyItems =
+    displayedPersistentItems.length > 0 || (isAdminRole && attendanceAlerts.length > 0);
 
   return (
     <div className="relative" ref={dropdownRef}>
@@ -509,7 +711,7 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
               )}
               <button
                 type="button"
-                onClick={fetchNotifications}
+                onClick={() => fetchNotifications()}
                 disabled={isLoading}
                 className="text-slate-400 hover:text-slate-200 transition-colors p-1 rounded hover:bg-slate-800 cursor-pointer"
                 title="Refresh notifications"
@@ -518,6 +720,40 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
               </button>
             </div>
+          </div>
+
+          {/* All / Unread Filter Bar */}
+          <div
+            role="tablist"
+            aria-label="Filter notifications"
+            className="flex items-center gap-1 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filterMode === 'ALL'}
+              onClick={() => handleFilterChange('ALL')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                filterMode === 'ALL'
+                  ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filterMode === 'UNREAD'}
+              onClick={() => handleFilterChange('UNREAD')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                filterMode === 'UNREAD'
+                  ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+            >
+              Unread
+            </button>
           </div>
 
           {/* Error banner */}
@@ -536,25 +772,27 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
                 <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto" />
                 <div className="font-semibold text-slate-300">You&apos;re all caught up</div>
                 <div className="text-[11px] text-slate-500">
-                  {isAdminRole
-                    ? 'No active notifications or attendance alerts.'
-                    : 'No active notifications right now.'}
+                  {filterMode === 'UNREAD'
+                    ? 'No unread notifications right now.'
+                    : isAdminRole
+                      ? 'No active notifications or attendance alerts.'
+                      : 'No active notifications right now.'}
                 </div>
               </div>
             ) : (
               <>
                 {/* Persistent Notifications Section */}
-                {persistentItems.length > 0 && (
+                {displayedPersistentItems.length > 0 && (
                   <div>
                     {isAdminRole && attendanceAlerts.length > 0 && (
                       <div className="px-4 py-1.5 bg-slate-950/50 text-[10px] font-semibold uppercase tracking-wider text-slate-400 border-b border-slate-800/60">
-                        Inbox ({persistentItems.length})
+                        Inbox ({displayedPersistentItems.length})
                       </div>
                     )}
                     <div className="divide-y divide-slate-800/60">
-                      {persistentItems.map((item) => {
+                      {displayedPersistentItems.map((item) => {
                         const isPending = Boolean(pendingItemIds[item.id]);
-                        const navTab = resolveInternalTabFromActionUrl(item.actionUrl);
+                        const navTab = resolveInternalTabFromActionUrl(item.actionUrl, currentUser);
 
                         return (
                           <div
@@ -609,7 +847,7 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
                                   {navTab && onNavigate && (
                                     <button
                                       type="button"
-                                      onClick={() => handleActionClick(item.actionUrl)}
+                                      onClick={() => handlePersistentActionClick(item)}
                                       className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
                                     >
                                       <span>Open</span>
@@ -645,6 +883,20 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
                         );
                       })}
                     </div>
+
+                    {/* Pagination Load More */}
+                    {hasMore && !currentUser.isPreview && (
+                      <div className="p-2.5 text-center border-t border-slate-800/60 bg-slate-950/30">
+                        <button
+                          type="button"
+                          onClick={handleLoadMore}
+                          disabled={isLoadingMore}
+                          className="w-full py-1.5 px-3 rounded-lg text-[11px] font-medium text-indigo-300 hover:text-indigo-200 hover:bg-slate-800/70 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          {isLoadingMore ? 'Loading more...' : 'Load more'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

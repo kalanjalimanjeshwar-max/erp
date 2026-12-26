@@ -480,4 +480,292 @@ describe('Phase 12B Batch 1 — Unified NotificationsDropdown & Header UI', () =
     expect(markReadSpy).not.toHaveBeenCalled();
     expect(dismissSpy).not.toHaveBeenCalled();
   });
+
+  it('supports Load More pagination without duplicating overlapping notification IDs', async () => {
+    const page1Items = SAMPLE_EMPLOYEE_NOTIFICATIONS;
+    const page2Items: PersistentNotificationItem[] = [
+      // Overlapping duplicate ID from page 1 + one genuinely new item
+      SAMPLE_EMPLOYEE_NOTIFICATIONS[1],
+      {
+        id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        companyId: COMPANY_ID,
+        type: 'EXPENSE_CLAIM_PAID',
+        severity: 'INFO',
+        audience: 'TARGET_USER',
+        title: 'Expense Reimbursement Paid',
+        message: 'Reimbursement payment for EXP-2026-0042 has been completed.',
+        actionUrl: '/expenses',
+        status: 'ACTIVE',
+        isRead: true,
+        readAt: '2026-12-26T07:30:00.000Z',
+        isDismissed: false,
+        dismissedAt: null,
+        createdAt: '2026-12-26T07:00:00.000Z',
+        updatedAt: '2026-12-26T07:00:00.000Z',
+      },
+    ];
+
+    const getNotificationsSpy = vi
+      .spyOn(api, 'getNotifications')
+      .mockResolvedValueOnce({
+        items: page1Items,
+        total: 3,
+        unreadCount: 2,
+        limit: 25,
+        offset: 0,
+        hasMore: true,
+      })
+      .mockResolvedValueOnce({
+        items: page1Items,
+        total: 3,
+        unreadCount: 2,
+        limit: 25,
+        offset: 0,
+        hasMore: true,
+      })
+      .mockResolvedValueOnce({
+        items: page2Items,
+        total: 3,
+        unreadCount: 2,
+        limit: 25,
+        offset: 2,
+        hasMore: false,
+      });
+
+    render(<NotificationsDropdown currentUser={EMPLOYEE_USER} />);
+    fireEvent.click(screen.getByRole('button', { name: /Notifications/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Expense Reimbursement Paid')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+    });
+
+    // Overlapping item from page 2 was deduplicated (rendered once, not twice)
+    expect(screen.getAllByText('Shift Schedule Updated')).toHaveLength(1);
+    expect(getNotificationsSpy).toHaveBeenLastCalledWith({
+      limit: 25,
+      offset: 2,
+    });
+  });
+
+  it('switches between All and Unread filters via unreadOnly API parameter', async () => {
+    const getNotificationsSpy = vi
+      .spyOn(api, 'getNotifications')
+      .mockResolvedValueOnce({
+        items: SAMPLE_EMPLOYEE_NOTIFICATIONS,
+        total: 2,
+        unreadCount: 1,
+        limit: 25,
+        offset: 0,
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({
+        items: SAMPLE_EMPLOYEE_NOTIFICATIONS,
+        total: 2,
+        unreadCount: 1,
+        limit: 25,
+        offset: 0,
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({
+        items: [SAMPLE_EMPLOYEE_NOTIFICATIONS[0]],
+        total: 1,
+        unreadCount: 1,
+        limit: 25,
+        offset: 0,
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({
+        items: SAMPLE_EMPLOYEE_NOTIFICATIONS,
+        total: 2,
+        unreadCount: 1,
+        limit: 25,
+        offset: 0,
+        hasMore: false,
+      });
+
+    render(<NotificationsDropdown currentUser={EMPLOYEE_USER} />);
+    fireEvent.click(screen.getByRole('button', { name: /Notifications/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Shift Schedule Updated')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Unread' }));
+    await waitFor(() => {
+      expect(getNotificationsSpy).toHaveBeenCalledWith({
+        limit: 25,
+        offset: 0,
+        unreadOnly: true,
+      });
+      expect(screen.getByText('Payslip Ready')).toBeTruthy();
+      expect(screen.queryByText('Shift Schedule Updated')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'All' }));
+    await waitFor(() => {
+      expect(screen.getByText('Shift Schedule Updated')).toBeTruthy();
+    });
+  });
+
+  it('automatically marks unread notification as read on Open without blocking navigation even if mark-read fails', async () => {
+    vi.spyOn(api, 'getNotifications').mockResolvedValue({
+      items: [SAMPLE_EMPLOYEE_NOTIFICATIONS[0]],
+      total: 1,
+      unreadCount: 1,
+      limit: 25,
+      offset: 0,
+      hasMore: false,
+    });
+    const markReadSpy = vi
+      .spyOn(api, 'markNotificationRead')
+      .mockRejectedValueOnce(new Error('Transient network error'));
+
+    const onNavigate = vi.fn();
+    render(<NotificationsDropdown currentUser={EMPLOYEE_USER} onNavigate={onNavigate} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Notifications/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Open' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    // Navigation executes immediately and non-blockingly while best-effort mark-read fires
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith('self-service');
+    await waitFor(() => {
+      expect(markReadSpy).toHaveBeenCalledWith(SAMPLE_EMPLOYEE_NOTIFICATIONS[0].id);
+    });
+  });
+
+  it('restricts EMPLOYEE navigation strictly to employee-accessible tabs and blocks admin-only tabs', async () => {
+    const mixedEmployeeItems: PersistentNotificationItem[] = [
+      {
+        ...SAMPLE_EMPLOYEE_NOTIFICATIONS[0],
+        id: 'eeee1111-1111-4111-8111-111111111111',
+        title: 'Leave Approved',
+        actionUrl: '/leave',
+      },
+      {
+        ...SAMPLE_EMPLOYEE_NOTIFICATIONS[0],
+        id: 'eeee2222-2222-4222-8222-222222222222',
+        title: 'Blocked Admin Users Link',
+        actionUrl: '/users',
+      },
+      {
+        ...SAMPLE_EMPLOYEE_NOTIFICATIONS[0],
+        id: 'eeee3333-3333-4333-8333-333333333333',
+        title: 'Blocked Backups Link',
+        actionUrl: '/backups',
+      },
+      {
+        ...SAMPLE_EMPLOYEE_NOTIFICATIONS[0],
+        id: 'eeee4444-4444-4444-8444-444444444444',
+        title: 'Blocked COA Link',
+        actionUrl: '/coa',
+      },
+    ];
+
+    vi.spyOn(api, 'getNotifications').mockResolvedValue({
+      items: mixedEmployeeItems,
+      total: mixedEmployeeItems.length,
+      unreadCount: mixedEmployeeItems.length,
+      limit: 25,
+      offset: 0,
+      hasMore: false,
+    });
+    const markReadSpy = vi.spyOn(api, 'markNotificationRead').mockResolvedValue({
+      id: mixedEmployeeItems[0].id,
+      isRead: true,
+      readAt: '2026-12-26T10:10:00.000Z',
+      isDismissed: false,
+      dismissedAt: null,
+      unreadCount: 3,
+    });
+
+    const onNavigate = vi.fn();
+    render(<NotificationsDropdown currentUser={EMPLOYEE_USER} onNavigate={onNavigate} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Notifications/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Leave Approved')).toBeTruthy();
+      expect(screen.getByText('Blocked Admin Users Link')).toBeTruthy();
+      expect(screen.getByText('Blocked Backups Link')).toBeTruthy();
+      expect(screen.getByText('Blocked COA Link')).toBeTruthy();
+    });
+
+    // Only /leave renders an Open button for EMPLOYEE; admin-only tabs are hidden/blocked
+    const openButtons = screen.getAllByRole('button', { name: 'Open' });
+    expect(openButtons).toHaveLength(1);
+    fireEvent.click(openButtons[0]);
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith('leave');
+    await waitFor(() => {
+      expect(markReadSpy).toHaveBeenCalledWith(mixedEmployeeItems[0].id);
+    });
+  });
+
+  it('refreshes unread count on window focus and visibilitychange with throttling and skips preview mode', async () => {
+    let nowMs = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+    vi.spyOn(api, 'getNotifications').mockResolvedValue({
+      items: [SAMPLE_EMPLOYEE_NOTIFICATIONS[0]],
+      total: 1,
+      unreadCount: 1,
+      limit: 25,
+      offset: 0,
+      hasMore: false,
+    });
+    const unreadCountSpy = vi
+      .spyOn(api, 'getUnreadNotificationCount')
+      .mockResolvedValueOnce({ unreadCount: 4 })
+      .mockResolvedValueOnce({ unreadCount: 6 });
+
+    const { rerender } = render(<NotificationsDropdown currentUser={EMPLOYEE_USER} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-badge').textContent).toBe('1');
+    });
+
+    // Immediate focus within throttle window -> skipped
+    nowMs += 5_000;
+    fireEvent(window, new Event('focus'));
+    expect(unreadCountSpy).not.toHaveBeenCalled();
+
+    // Focus after throttle window -> calls GET /api/notifications/unread-count and updates badge
+    nowMs += 15_000;
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => {
+      expect(unreadCountSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('notifications-badge').textContent).toBe('4');
+    });
+
+    // Visibility change back to visible after throttle window -> updates badge again
+    nowMs += 20_000;
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => {
+      expect(unreadCountSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('notifications-badge').textContent).toBe('6');
+    });
+
+    // Preview mode must NEVER trigger live unread-count refreshes
+    rerender(<NotificationsDropdown currentUser={{ ...EMPLOYEE_USER, isPreview: true }} />);
+    nowMs += 30_000;
+    fireEvent(window, new Event('focus'));
+    expect(unreadCountSpy).toHaveBeenCalledTimes(2);
+
+    dateNowSpy.mockRestore();
+  });
 });
