@@ -271,6 +271,7 @@ describe('Database Migration History & Integrity Tests', () => {
       '20261221000000_phase5_receipt_payment_multi_ledger',
       '20261222000000_phase6_payment_voucher_cash_source',
       '20261226000000_phase12b_unified_in_app_notifications',
+      '20261227000000_phase2a_push_subscriptions',
     ]);
   });
 
@@ -627,6 +628,41 @@ describe('Database Migration History & Integrity Tests', () => {
     const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
     expect(schemaContent).toContain('enum NotificationAudience');
     expect(schemaContent).toContain('Notification_audience_target_chk');
+  });
+
+  it('should include additive Phase 2A PushSubscription migration (20261227000000_phase2a_push_subscriptions)', () => {
+    const dir = path.join(migrationsDir, '20261227000000_phase2a_push_subscriptions');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain("SET lock_timeout = '3s';");
+    expect(content).toContain('RESET lock_timeout;');
+    expect(content).toContain('CREATE UNIQUE INDEX IF NOT EXISTS "User_id_companyId_key"');
+    expect(content).toContain('CREATE TABLE IF NOT EXISTS "PushSubscription"');
+    expect(content).toContain('CREATE UNIQUE INDEX IF NOT EXISTS "PushSubscription_endpointHash_key"');
+    expect(content).toContain('PushSubscription_companyId_userId_isActive_idx');
+    expect(content).toContain('PushSubscription_companyId_isActive_updatedAt_idx');
+    expect(content).toContain('PushSubscription_userId_companyId_idx');
+    expect(content).toContain('PushSubscription_companyId_fkey');
+    expect(content).toContain('PushSubscription_userId_companyId_fkey');
+    expect(content).toContain('FOREIGN KEY ("userId", "companyId")');
+    expect(content).toContain('REFERENCES "User"("id", "companyId")');
+    expect(content).toContain('ON DELETE CASCADE');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).toContain('PushSubscription_consecutiveFailures_nonneg_chk');
+    expect(content).toContain('PushSubscription_revoked_state_chk');
+    expect(content).toContain('PushSubscription_endpointHash_hex64_chk');
+    expect(content).toContain('PushSubscription_encrypted_envelopes_chk');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('model PushSubscription');
+    expect(schemaContent).toContain('PushSubscription_encrypted_envelopes_chk');
   });
 });
 

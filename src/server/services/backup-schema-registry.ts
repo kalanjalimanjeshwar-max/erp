@@ -3,10 +3,12 @@ import { Prisma } from '@prisma/client';
 /**
  * CoreERP Canonical Backup Schema Registry & Serializer (Phase 11B)
  *
- * Explicitly accounts for EVERY model in `prisma/schema.prisma` (46 total):
+ * Explicitly accounts for EVERY model in `prisma/schema.prisma` (47 total):
  * - 45 company-scoped models in strict topological foreign-key dependency order
  *   (forward = safe insert order; reverse = safe delete order).
  * - 1 platform-global model (`SystemSetting`) explicitly excluded from company backups.
+ * - 1 environment-ephemeral company model (`PushSubscription`) explicitly excluded from
+ *   company backups/restores and purged for the target company before restore deletion.
  *
  * Special scoping & ordering handled explicitly:
  * - `Company`: scoped by `id === companyId`.
@@ -23,8 +25,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261226000000_phase12b_unified_in_app_notifications';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 28;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261227000000_phase2a_push_subscriptions';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 29;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -43,6 +45,12 @@ export interface BackupModelDescriptor {
 }
 
 export interface ExcludedGlobalModelDescriptor {
+  modelName: string;
+  delegateName: string;
+  reason: string;
+}
+
+export interface ExcludedEphemeralCompanyModelDescriptor {
   modelName: string;
   delegateName: string;
   reason: string;
@@ -126,9 +134,25 @@ export const EXCLUDED_GLOBAL_MODELS: readonly ExcludedGlobalModelDescriptor[] = 
   },
 ] as const;
 
+/**
+ * Company-scoped, environment-ephemeral models intentionally excluded from company
+ * backup exports and restores (e.g. device push endpoints bound to a specific
+ * deployment's VAPID keys and browser origin). Target-company rows are explicitly
+ * purged during restore before User/Company deletion.
+ */
+export const EXCLUDED_EPHEMERAL_COMPANY_MODELS: readonly ExcludedEphemeralCompanyModelDescriptor[] = [
+  {
+    modelName: 'PushSubscription',
+    delegateName: 'pushSubscription',
+    reason:
+      'Environment-specific Web Push device registration bound to deployment VAPID keys and browser origin; must never be exported or restored across environments.',
+  },
+] as const;
+
 export const ALL_ACCOUNTED_PRISMA_MODELS: readonly string[] = [
   ...BACKUP_COMPANY_MODELS.map((m) => m.modelName),
   ...EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName),
+  ...EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName),
 ];
 
 export class BackupSchemaIsolationError extends Error {

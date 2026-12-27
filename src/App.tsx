@@ -89,6 +89,12 @@ import { DatabaseDisconnectedNotice } from './client/components/common/DatabaseD
 import { LoadingSpinner } from './client/components/common/LoadingSpinner.tsx';
 import { OfflineIndicator } from './client/pwa/OfflineIndicator.tsx';
 import { purgeServiceWorkerCaches } from './client/pwa/registerSw.ts';
+import {
+  cleanupCurrentDevicePushOnAccountSwitch,
+  cleanupCurrentDevicePushOnLogout,
+} from './client/pwa/pushLifecycle.ts';
+import { syncExistingWebPushSubscriptionIfGranted } from './client/pwa/webPushClient.ts';
+import { resolveInternalTabFromActionUrl } from './client/components/notifications/NotificationsDropdown.tsx';
 import { api, ApiError } from './client/services/api.ts';
 import {
   formatHashForTab,
@@ -194,6 +200,72 @@ export default function App() {
       return resolved;
     });
   }, []);
+
+  const currentUserRef = useRef<AuthUser | null>(currentUser);
+  currentUserRef.current = currentUser;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    const handleHashChange = () => {
+      const hashTab = parseTabFromHash(window.location.hash);
+      const activeUser = currentUserRef.current;
+      if (hashTab && activeUser) {
+        const permittedTab = resolveInternalTabFromActionUrl(`/${hashTab}`, activeUser);
+        if (permittedTab) {
+          setCurrentTab(permittedTab);
+        }
+      }
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload =
+        event && event.data && typeof event.data === 'object'
+          ? (event.data as Record<string, unknown>)
+          : null;
+      if (!payload || typeof payload.type !== 'string') {
+        return;
+      }
+
+      const activeUser = currentUserRef.current;
+      if (!activeUser) {
+        return;
+      }
+
+      if (payload.type === 'COREERP_NOTIFICATION_CLICK') {
+        const rawTab = typeof payload.tab === 'string' ? payload.tab : null;
+        const rawUrl = typeof payload.url === 'string' ? payload.url : null;
+        const candidatePath = rawTab
+          ? `/${rawTab.replace(/^\/+/, '')}`
+          : rawUrl && rawUrl.startsWith('/#/')
+            ? `/${rawUrl.slice(3)}`
+            : rawUrl;
+        const permittedTab = resolveInternalTabFromActionUrl(candidatePath, activeUser);
+        if (permittedTab) {
+          setCurrentTab(permittedTab);
+        }
+        return;
+      }
+
+      if (payload.type === 'COREERP_PUSH_SUBSCRIPTION_CHANGED' && !activeUser.isPreview) {
+        void syncExistingWebPushSubscriptionIfGranted();
+      }
+    };
+
+    window.addEventListener('hashchange', handleHashChange);
+    const swContainer =
+      typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+        ? navigator.serviceWorker
+        : null;
+    swContainer?.addEventListener?.('message', handleSwMessage);
+
+    return () => {
+      window.removeEventListener('hashchange', handleHashChange);
+      swContainer?.removeEventListener?.('message', handleSwMessage);
+    };
+  }, [setCurrentTab]);
 
   const refreshDiagnostics = useCallback(async () => {
     const epoch = sessionEpochRef.current;
@@ -412,11 +484,16 @@ export default function App() {
 
   const handleLoginSuccess = (data: LoginResponse) => {
     isLoggingOutRef.current = false;
-    if (
-      currentUser &&
-      (currentUser.id !== data.user.id || currentUser.companyId !== data.user.companyId)
-    ) {
+    const isDifferentAccount =
+      Boolean(currentUser) &&
+      (currentUser!.id !== data.user.id || currentUser!.companyId !== data.user.companyId);
+    if (isDifferentAccount) {
       void purgeServiceWorkerCaches();
+    }
+    // On any fresh interactive login (including after an expired prior session on a shared device),
+    // clear any lingering browser push subscription so the previous account never stays bound.
+    if (!data.user.isPreview || isDifferentAccount) {
+      void cleanupCurrentDevicePushOnAccountSwitch();
     }
     advanceSessionEpoch();
     setIsInitializing(false);
@@ -453,7 +530,14 @@ export default function App() {
     const logoutEpoch = advanceSessionEpoch({ resetHydrationFinished: false });
     try {
       if (!wasPreview) {
-        await api.logout();
+        const pushCleanup = await cleanupCurrentDevicePushOnLogout((identifier) =>
+          api.deletePushSubscription(identifier)
+        );
+        if (pushCleanup.endpointHash) {
+          await api.logout({ pushEndpointHash: pushCleanup.endpointHash });
+        } else {
+          await api.logout();
+        }
       }
     } catch {
       // Safe exit — always clear local state even if session already expired

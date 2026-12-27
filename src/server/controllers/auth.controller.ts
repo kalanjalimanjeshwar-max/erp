@@ -1,6 +1,10 @@
 import { CookieOptions, Request, Response, NextFunction } from 'express';
 import { AuthService, SESSION_COOKIE_NAME, SESSION_DURATION_SECONDS } from '../services/auth.service.js';
 import { CompanyService } from '../services/company.service.js';
+import {
+  PushSubscriptionService,
+  extractOptionalEndpointHashSafely,
+} from '../services/push-subscription.service.js';
 import { validateCookieCsrfRequest } from '../middleware/auth.middleware.js';
 import { isHttpsRequest } from '../security/origin.policy.js';
 import { LoginResponse } from '../../shared/types.js';
@@ -79,6 +83,32 @@ export class AuthController {
 
       const { sessionToken, response } = await AuthService.login(email, password, metadata);
 
+      // Account-switch push hygiene: if the request carried an existing session cookie belonging
+      // to a different account AND supplied the current device's push endpoint/hash, deactivate
+      // the previous account's device subscription so old ownership is never retained.
+      const switchEndpointHash = extractOptionalEndpointHashSafely(body);
+      if (switchEndpointHash) {
+        const previousRawToken = extractRawSessionToken(req);
+        if (previousRawToken) {
+          const previousPayload = AuthService.verifySessionToken(previousRawToken);
+          if (
+            previousPayload &&
+            (previousPayload.userId !== response.user.id ||
+              previousPayload.companyId !== response.user.companyId)
+          ) {
+            await PushSubscriptionService.deactivateDeviceForUserSafely({
+              companyId: previousPayload.companyId,
+              userId: previousPayload.userId,
+              endpointHash: switchEndpointHash,
+              reason: 'ACCOUNT_SWITCHED',
+              correlationId: req.correlationId,
+              ipAddress: req.ip || req.socket.remoteAddress,
+              userAgent: req.get('User-Agent'),
+            });
+          }
+        }
+      }
+
       // Set tamper-evident HTTP-Only cookie with protocol-matched attributes
       res.cookie(SESSION_COOKIE_NAME, sessionToken, {
         ...getSessionCookieOptions(req),
@@ -127,10 +157,16 @@ export class AuthController {
       }
 
       if (activeUser) {
+        const logoutBody =
+          req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const pushEndpointHash = extractOptionalEndpointHashSafely(logoutBody) ?? undefined;
         await AuthService.logout(activeUser.id, activeUser.companyId, {
           ipAddress: req.ip || req.socket.remoteAddress,
           userAgent: req.get('User-Agent'),
           correlationId: req.correlationId,
+          pushEndpointHash,
         });
       }
 

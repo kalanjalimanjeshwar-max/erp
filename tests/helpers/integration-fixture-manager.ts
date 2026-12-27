@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import net from 'net';
 import type { PrismaClient } from '@prisma/client';
+import { EXCLUDED_EPHEMERAL_COMPANY_MODELS } from '../../src/server/services/backup-schema-registry.js';
 
 export const INTEGRATION_TEST_PORT = 5434;
 export const INTEGRATION_TEST_DB_NAME = 'core_erp_integration_test';
@@ -263,6 +264,13 @@ export async function wipeCompanyRecordsAtomically(
       }
     };
 
+    for (const ephemeral of EXCLUDED_EPHEMERAL_COMPANY_MODELS) {
+      const ephemeralDelegate = tx[ephemeral.delegateName];
+      if (ephemeralDelegate?.deleteMany) {
+        await ephemeralDelegate.deleteMany({ where: { companyId } });
+      }
+    }
+
     for (const desc of reverseModels) {
       const delegate = tx[desc.delegateName];
       if (!delegate?.deleteMany) continue;
@@ -514,6 +522,9 @@ export interface FixturePrismaSubset {
     deleteMany: (args: any) => Promise<any>;
   };
   notification?: {
+    deleteMany: (args: any) => Promise<any>;
+  };
+  pushSubscription?: {
     deleteMany: (args: any) => Promise<any>;
   };
   rolePermission?: {
@@ -838,6 +849,11 @@ export class IntegrationFixtureScope {
       if (client.notification) {
         await runStep('notification.deleteMany(owned companies)', () =>
           client.notification!.deleteMany({ where: { companyId: { in: companyIds } } })
+        );
+      }
+      if (client.pushSubscription) {
+        await runStep('pushSubscription.deleteMany(owned companies)', () =>
+          client.pushSubscription!.deleteMany({ where: { companyId: { in: companyIds } } })
         );
       }
       if (client.attendanceInterval) {

@@ -12,6 +12,7 @@ import {
   Check,
   CheckCheck,
   X,
+  BellRing,
 } from 'lucide-react';
 import { api, ApiError } from '../../services/api.ts';
 import { OPERATIONAL_TABS } from '../../utils/authSessionState.ts';
@@ -21,6 +22,7 @@ import {
   NotificationSeverity,
   PersistentNotificationItem,
 } from '../../../shared/types.ts';
+import { PushNotificationControls } from './PushNotificationControls.tsx';
 
 interface NotificationsDropdownProps {
   currentUser: AuthUser;
@@ -232,6 +234,7 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
   onNavigate,
 }) => {
   const [isOpen, setIsOpen] = useState<boolean>(false);
+  const [showPushSettings, setShowPushSettings] = useState<boolean>(false);
   const [filterMode, setFilterMode] = useState<NotificationFilterMode>('ALL');
   const [persistentItems, setPersistentItems] = useState<PersistentNotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
@@ -681,7 +684,7 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
         <div
           role="dialog"
           aria-label="Notifications panel"
-          className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl z-50 overflow-hidden"
+          className="absolute right-0 mt-2 w-[min(24rem,calc(100vw-1.5rem))] sm:w-96 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl z-50 overflow-hidden"
         >
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-slate-950/70 gap-2">
@@ -722,39 +725,54 @@ export const NotificationsDropdown: React.FC<NotificationsDropdownProps> = ({
             </div>
           </div>
 
-          {/* All / Unread Filter Bar */}
-          <div
-            role="tablist"
-            aria-label="Filter notifications"
-            className="flex items-center gap-1 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40"
-          >
+          {/* All / Unread Filter Bar + Device Push Alerts Toggle */}
+          <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40">
+            <div role="tablist" aria-label="Filter notifications" className="flex items-center gap-1">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === 'ALL'}
+                onClick={() => handleFilterChange('ALL')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  filterMode === 'ALL'
+                    ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === 'UNREAD'}
+                onClick={() => handleFilterChange('UNREAD')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  filterMode === 'UNREAD'
+                    ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+                }`}
+              >
+                Unread
+              </button>
+            </div>
             <button
               type="button"
-              role="tab"
-              aria-selected={filterMode === 'ALL'}
-              onClick={() => handleFilterChange('ALL')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                filterMode === 'ALL'
-                  ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              onClick={() => setShowPushSettings((prev) => !prev)}
+              aria-expanded={showPushSettings}
+              aria-controls="push-notification-controls-panel"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer border ${
+                showPushSettings
+                  ? 'bg-indigo-600/30 text-indigo-200 border-indigo-500/40'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70 border-slate-800'
               }`}
+              title="Manage push notifications on this device"
             >
-              All
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === 'UNREAD'}
-              onClick={() => handleFilterChange('UNREAD')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                filterMode === 'UNREAD'
-                  ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-              }`}
-            >
-              Unread
+              <BellRing className="w-3 h-3" />
+              <span>Push Alerts</span>
             </button>
           </div>
+
+          {showPushSettings && <PushNotificationControls currentUser={currentUser} />}
 
           {/* Error banner */}
           {error && (

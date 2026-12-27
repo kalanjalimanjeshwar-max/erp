@@ -152,6 +152,23 @@ export function errorHandler(
   }
 
   // Never leak internal encryption/decryption errors, key IDs, or envelope details
+  if (errName === 'PushSubscriptionCryptoError' || rawCode.startsWith('PUSH_CRYPTO_')) {
+    console.error('[PushCryptoMiddlewareSanitizer]', {
+      statusCode: 503,
+      code: 'PUSH_SUBSCRIPTION_CRYPTO_ERROR',
+      timestamp,
+    });
+    res.status(503).json({
+      error: {
+        code: 'PUSH_SUBSCRIPTION_CRYPTO_ERROR',
+        message:
+          'Push subscription encryption service is temporarily unavailable. Please contact an administrator.',
+        timestamp,
+      },
+    });
+    return;
+  }
+
   if (
     /\[CRYPTO_(ERROR|AUTH_FAILED)\]/i.test(message) ||
     /Unsupported state or unable to authenticate data/i.test(message) ||

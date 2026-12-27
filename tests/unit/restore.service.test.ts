@@ -834,4 +834,144 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
       })
     ).rejects.toMatchObject({ code: 'UNRESOLVED_RESTORE_JOURNAL', statusCode: 409 });
   });
+
+  it('purges only target company PushSubscription rows before reverse company deletion and never restores PushSubscription rows', async () => {
+    const archivePath = await createMinimalValidArchive(tempDir);
+    const fakeSafetyId = crypto.randomUUID();
+    const fakeSafetyPath = path.join(tempDir, 'safety-push.coreerp-backup');
+
+    vi.spyOn(BackupService, 'createBackup').mockResolvedValue({
+      backup: {
+        version: 1,
+        backupId: fakeSafetyId,
+        companyId: COMPANY_ID,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        fileName: 'safety-push.coreerp-backup',
+        archiveSizeBytes: 123,
+        archiveSha256: 'a'.repeat(64),
+        createdAt: NOW_ISO,
+        createdByUserId: SUPER_ADMIN_ID,
+        triggerType: 'PRE_RESTORE_SAFETY',
+        status: 'COMPLETED',
+        encryptionMode: 'PASSPHRASE',
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+        migrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+        tableCounts: { Company: 1, User: 1 },
+        totalRows: 2,
+        fileCount: 0,
+        totalFileBytes: 0,
+        bankSecretCount: 0,
+        pinned: true,
+      },
+      archivePath: fakeSafetyPath,
+      companyWatermark: undefined as never,
+    });
+    vi.spyOn(BackupService, 'verifyBackup').mockResolvedValue({
+      valid: true,
+      backupId: fakeSafetyId,
+      archiveSha256: 'a'.repeat(64),
+      entryCount: 46,
+      verifiedAt: NOW_ISO,
+    } as never);
+    vi.spyOn(RestoreAccountingVerifier, 'verifyCompanyInTransaction').mockResolvedValue({
+      verified: true,
+      companyId: COMPANY_ID,
+      trialBalanceTotalDebit: '0',
+      trialBalanceTotalCredit: '0',
+      postedOrReversedJournalCount: 0,
+      documentSequenceCount: 0,
+    } as never);
+
+    const deleteOrder: Array<{ model: string; where: Record<string, unknown> }> = [];
+    const pushCreateSpy = vi.fn();
+    const pushCreateManySpy = vi.fn();
+
+    const txMock: Record<string, unknown> = {
+      $queryRaw: vi.fn().mockResolvedValue([
+        { acquired: true, id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' },
+      ]),
+      pushSubscription: {
+        deleteMany: vi.fn(async (args: { where: Record<string, unknown> }) => {
+          deleteOrder.push({ model: 'PushSubscription', where: args.where });
+          return { count: 2 };
+        }),
+        create: pushCreateSpy,
+        createMany: pushCreateManySpy,
+      },
+    };
+
+    for (const desc of BACKUP_COMPANY_MODELS) {
+      txMock[desc.delegateName] = {
+        deleteMany: vi.fn(async (args: { where: Record<string, unknown> }) => {
+          deleteOrder.push({ model: desc.modelName, where: args.where });
+          return { count: 0 };
+        }),
+        create: vi.fn().mockResolvedValue({}),
+        createMany: vi.fn().mockResolvedValue({ count: 0 }),
+        findFirst: vi.fn().mockResolvedValue(null),
+        findUnique: vi.fn().mockResolvedValue(null),
+        findMany: vi.fn().mockResolvedValue([]),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      };
+    }
+    (txMock.company as Record<string, unknown>).findUnique = vi.fn().mockResolvedValue({
+      id: COMPANY_ID,
+      code: 'ACME',
+      name: 'Acme Corp',
+    });
+    (txMock.user as Record<string, unknown>).findUnique = vi.fn().mockResolvedValue({
+      id: SUPER_ADMIN_ID,
+      companyId: COMPANY_ID,
+      role: 'SUPER_ADMIN',
+      isActive: true,
+    });
+
+    const mockDb = {
+      company: {
+        findUnique: vi.fn().mockResolvedValue({ id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' }),
+      },
+      user: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: SUPER_ADMIN_ID,
+          companyId: COMPANY_ID,
+          role: 'SUPER_ADMIN',
+          isActive: true,
+        }),
+      },
+      auditLog: {
+        create: vi.fn().mockResolvedValue({ id: 'audit-ok' }),
+      },
+      $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(txMock)),
+    } as unknown as PrismaClient;
+
+    await RestoreService.restoreExistingCompany({
+      targetCompanyId: COMPANY_ID,
+      archivePath,
+      passphrase: PASSPHRASE,
+      confirmReplaceExisting: true,
+      confirmCompanyCode: 'ACME',
+      actor: { companyId: COMPANY_ID, userId: SUPER_ADMIN_ID, role: 'SUPER_ADMIN' },
+      storageConfig: { storageRoot: tempDir },
+      prismaClient: mockDb,
+    });
+
+    // PushSubscription must be purged strictly first and strictly scoped to target companyId
+    expect(deleteOrder[0]).toEqual({
+      model: 'PushSubscription',
+      where: { companyId: COMPANY_ID },
+    });
+
+    const pushIdx = deleteOrder.findIndex((d) => d.model === 'PushSubscription');
+    const userIdx = deleteOrder.findIndex((d) => d.model === 'User');
+    const companyIdx = deleteOrder.findIndex((d) => d.model === 'Company');
+    expect(pushIdx).toBe(0);
+    expect(pushIdx).toBeLessThan(userIdx);
+    expect(userIdx).toBeLessThan(companyIdx);
+
+    // PushSubscription rows must NEVER be inserted/restored
+    expect(pushCreateSpy).not.toHaveBeenCalled();
+    expect(pushCreateManySpy).not.toHaveBeenCalled();
+  });
 });
+

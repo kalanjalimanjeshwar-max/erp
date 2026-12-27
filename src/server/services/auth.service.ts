@@ -5,6 +5,7 @@ import { Role, AuthUser, CompanyProfile, LoginResponse } from '../../shared/type
 import { AuditService } from './audit.service.js';
 import { CompanyService } from './company.service.js';
 import { PermissionService } from './permission.service.js';
+import { PushSubscriptionService } from './push-subscription.service.js';
 import { getConfig } from '../config/env.js';
 
 export interface SessionPayload {
@@ -520,7 +521,12 @@ export class AuthService {
   static async logout(
     userId: string,
     companyId: string,
-    metadata?: { ipAddress?: string; userAgent?: string; correlationId?: string }
+    metadata?: {
+      ipAddress?: string;
+      userAgent?: string;
+      correlationId?: string;
+      pushEndpointHash?: string;
+    }
   ): Promise<void> {
     const safeIp = truncateString(metadata?.ipAddress, 45);
     const safeUserAgent = truncateString(metadata?.userAgent, 255);
@@ -531,6 +537,18 @@ export class AuthService {
           tokenVersion: { increment: 1 },
         },
       });
+
+      if (metadata?.pushEndpointHash) {
+        await PushSubscriptionService.deactivateDeviceForUserSafely({
+          companyId,
+          userId,
+          endpointHash: metadata.pushEndpointHash,
+          reason: 'USER_LOGOUT',
+          correlationId: metadata.correlationId,
+          ipAddress: safeIp,
+          userAgent: safeUserAgent,
+        });
+      }
 
       await AuditService.log({
         companyId,

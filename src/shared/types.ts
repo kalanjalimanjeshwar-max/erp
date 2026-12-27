@@ -2811,6 +2811,47 @@ export interface NotificationUnreadCountResponse {
 }
 
 // ============================================================================
+// Phase 2B: Web Push Subscription API & Lifecycle Contracts
+// ============================================================================
+
+export interface PushClientConfigResponse {
+  enabled: boolean;
+  vapidPublicKey: string | null;
+  maxSubscriptionsPerUser: number;
+}
+
+export interface RegisterPushSubscriptionRequest {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  deviceLabel?: string | null;
+  platform?: string | null;
+}
+
+export interface PushSubscriptionSummaryResponse {
+  id: string;
+  endpointHash: string;
+  deviceLabel: string | null;
+  platform: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeletePushSubscriptionResponse {
+  success: true;
+  deactivated: boolean;
+}
+
+export interface DeleteAllPushSubscriptionsResponse {
+  success: true;
+  deactivatedCount: number;
+}
+
+// ============================================================================
 // Phase 2.3: Company Bank Accounts (Masked at API Boundary)
 // ============================================================================
 

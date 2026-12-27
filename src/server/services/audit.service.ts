@@ -26,6 +26,8 @@ const SENSITIVE_KEY_PATTERNS = [
   /creditcard/i,
   /cvv/i,
   /pin/i,
+  /p256dh/i,
+  /vapid/i,
 ];
 
 /**

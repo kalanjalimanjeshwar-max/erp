@@ -501,7 +501,31 @@ describe('Phase 11C Sub-phase A — RestoreValidatorService', () => {
         archivePath: globalModelPath,
         passphrase: PASSPHRASE,
       })
-    ).rejects.toMatchObject({ code: 'UNEXPECTED_MODEL' });
+    ).rejects.toMatchObject({ code: 'UNEXPECTED_MODEL', statusCode: 400 });
+
+    const ephemeralPushPath = await writeArchiveFixture(tempDir, {
+      addEntries: [
+        {
+          path: 'db/PushSubscription.ndjson',
+          kind: 'database',
+          content: Buffer.from(
+            JSON.stringify({
+              id: crypto.randomUUID(),
+              companyId: COMPANY_ID,
+              userId: crypto.randomUUID(),
+              endpointHash: 'a'.repeat(64),
+            }) + '\n'
+          ),
+          rowCount: 1,
+        },
+      ],
+    });
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: ephemeralPushPath,
+        passphrase: PASSPHRASE,
+      })
+    ).rejects.toMatchObject({ code: 'UNEXPECTED_MODEL', statusCode: 400 });
   });
 
   it('rejects broken FK references, self-reference cycles, duplicate IDs, and unique constraint violations', async () => {

@@ -211,5 +211,52 @@ describe('Phase 2 Schema and Relation Consistency Tests', () => {
   it('should enforce Decimal(18, 4) exact precision on employee fixed salary column', () => {
     expect(schemaContent).toMatch(/fixedSalary\s+Decimal\s+@default\(0\.0000\)\s+@db\.Decimal\(18,\s*4\)/);
   });
+
+  it('should define Phase 2A PushSubscription model with composite tenant-safe FK, unique endpointHash, and encrypted TEXT storage', () => {
+    const pushMatch = schemaContent.match(/model PushSubscription \{[\s\S]*?\}/);
+    expect(pushMatch).not.toBeNull();
+    const pushBody = pushMatch![0];
+
+    // Strict UUID PK & tenant/user columns
+    expect(pushBody).toMatch(/id\s+String\s+@id\s+@default\(uuid\(\)\)\s+@db\.Uuid/);
+    expect(pushBody).toMatch(/companyId\s+String\s+@db\.Uuid/);
+    expect(pushBody).toMatch(/userId\s+String\s+@db\.Uuid/);
+
+    // Tenant-safe FKs: Restrict on Company, Composite Cascade on User(id, companyId)
+    expect(pushBody).toMatch(
+      /@relation\(fields:\s*\[companyId\],\s*references:\s*\[id\],\s*onDelete:\s*Restrict\)/
+    );
+    expect(pushBody).toMatch(
+      /@relation\("UserPushSubscriptions",\s*fields:\s*\[userId,\s*companyId\],\s*references:\s*\[id,\s*companyId\],\s*onDelete:\s*Cascade\)/
+    );
+
+    // Globally unique endpointHash and encrypted TEXT fields + versioned key ID
+    expect(pushBody).toMatch(/endpointHash\s+String\s+@unique\s+@db\.VarChar\(64\)/);
+    expect(pushBody).toMatch(/endpoint\s+String\s+@db\.Text/);
+    expect(pushBody).toMatch(/p256dhEncrypted\s+String\s+@db\.Text/);
+    expect(pushBody).toMatch(/authEncrypted\s+String\s+@db\.Text/);
+    expect(pushBody).toMatch(/encryptionKeyVersion\s+String\s+@default\("k1"\)\s+@db\.VarChar\(32\)/);
+
+    // Lifecycle & diagnostic fields
+    expect(pushBody).toContain('isActive');
+    expect(pushBody).toContain('consecutiveFailures');
+    expect(pushBody).toContain('lastSuccessAt');
+    expect(pushBody).toContain('lastFailureAt');
+    expect(pushBody).toContain('lastFailureStatus');
+    expect(pushBody).toContain('revokedAt');
+    expect(pushBody).toContain('revokedReason');
+
+    // Required indexes
+    expect(pushBody).toContain('@@index([companyId, userId, isActive])');
+    expect(pushBody).toContain('@@index([companyId, isActive, updatedAt])');
+    expect(pushBody).toContain('@@index([userId, companyId])');
+
+    // Inverse relations on Company and User
+    const companyMatch = schemaContent.match(/model Company \{[\s\S]*?\n\}/);
+    const userMatch = schemaContent.match(/model User \{[\s\S]*?\n\}/);
+    expect(companyMatch?.[0]).toContain('pushSubscriptions');
+    expect(userMatch?.[0]).toContain('pushSubscriptions');
+  });
 });
+
 

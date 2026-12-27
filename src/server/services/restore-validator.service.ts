@@ -25,6 +25,7 @@ import {
   BACKUP_COMPANY_MODELS,
   CURRENT_BACKUP_MIGRATION_COUNT,
   CURRENT_BACKUP_SCHEMA_VERSION,
+  EXCLUDED_EPHEMERAL_COMPANY_MODELS,
   EXCLUDED_GLOBAL_MODELS,
   sortSelfReferencingRows,
 } from './backup-schema-registry.js';
@@ -1044,15 +1045,25 @@ export class RestoreValidatorService {
         );
       }
 
-      // 2. Verify strict SystemSetting exclusion & exact 45-model coverage
-      const excludedNames = new Set(EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName));
+      // 2. Verify strict exclusion of global & ephemeral device models and exact 45-model coverage
+      const excludedGlobalNames = new Set(EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName));
+      const excludedEphemeralNames = new Set(
+        EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)
+      );
       for (const entryPath of entries.keys()) {
         if (entryPath.startsWith('db/')) {
           const modelName = entryPath.slice(3, -'.ndjson'.length);
-          if (excludedNames.has(modelName)) {
+          if (excludedGlobalNames.has(modelName)) {
             throw new RestoreValidationError(
               'UNEXPECTED_MODEL',
               `Global model "${modelName}" must never be present in a company backup archive.`,
+              400
+            );
+          }
+          if (excludedEphemeralNames.has(modelName)) {
+            throw new RestoreValidationError(
+              'UNEXPECTED_MODEL',
+              `Environment-ephemeral model "${modelName}" must never be present in a company backup archive.`,
               400
             );
           }

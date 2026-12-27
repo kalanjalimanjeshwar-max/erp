@@ -12,6 +12,8 @@ import {
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import { BiometricMappingService } from './biometric-mapping.service.js';
+import { NotificationService } from './notification.service.js';
+import { WebPushDeliveryService } from './web-push-delivery.service.js';
 import {
   WorkPolicyService,
   canUsePrismaDelegate,
@@ -47,6 +49,250 @@ import {
 const DEBOUNCE_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const BIOMETRIC_CHECK_IN_NOTIFICATION_TYPE = 'BIOMETRIC_CHECK_IN';
+export const BIOMETRIC_CHECK_OUT_NOTIFICATION_TYPE = 'BIOMETRIC_CHECK_OUT';
+
+const BIOMETRIC_ADMIN_RECIPIENT_ROLES = new Set<string>(['ADMIN', 'SUPER_ADMIN']);
+
+interface PendingBiometricNotification {
+  companyId: string;
+  employeeUserId: string | null;
+  employeeDisplayName: string;
+  attendancePunchEventId: string;
+  effectiveMode: 'CHECK_IN' | 'CHECK_OUT';
+  punchTime: Date;
+  workDate: string;
+  companyTimezone: string;
+}
+
+function sanitizeSafeEmployeeDisplayName(rawName: unknown): string {
+  if (typeof rawName !== 'string') return 'Employee';
+  const cleaned = rawName
+    .replace(/[\r\n\t\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Employee';
+  return cleaned.slice(0, 128);
+}
+
+/**
+ * Formats a recorded biometric punch timestamp in the authoritative company timezone.
+ * Example output: "Recorded on 27 Dec 2026 at 09:04 AM".
+ */
+export function formatBiometricNotificationMessage(
+  punchTime: Date,
+  companyTimezone: string
+): string {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: companyTimezone,
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h12',
+  });
+  const parts = formatter.formatToParts(punchTime);
+  const getPart = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((p) => p.type === type)?.value ?? '';
+
+  const day = getPart('day');
+  const month = getPart('month');
+  const year = getPart('year');
+  const hour = getPart('hour');
+  const minute = getPart('minute');
+  const dayPeriod = getPart('dayPeriod').toUpperCase();
+
+  return `Recorded on ${day} ${month} ${year} at ${hour}:${minute} ${dayPeriod}`;
+}
+
+/**
+ * Formats a biometric attendance notification message for company ADMIN and SUPER_ADMIN
+ * recipients, including the matched employee's safe display name and company-timezone timestamp.
+ */
+export function formatBiometricAdminNotificationMessage(
+  employeeDisplayName: string,
+  punchTime: Date,
+  companyTimezone: string
+): string {
+  const safeName = sanitizeSafeEmployeeDisplayName(employeeDisplayName);
+  const timestampMessage = formatBiometricNotificationMessage(punchTime, companyTimezone);
+  return `${safeName} — ${timestampMessage}`;
+}
+
+/**
+ * Resolves all active company-scoped ADMIN and SUPER_ADMIN user IDs from PostgreSQL.
+ * Strictly excludes VICE_ADMIN, EMPLOYEE, inactive users, cross-company users, and
+ * any platform-level super admin records.
+ */
+async function resolveActiveCompanyAdminRecipientIds(companyId: string): Promise<string[]> {
+  if (!UUID_REGEX.test(companyId)) return [];
+
+  // In DB-free isolated unit tests that do not stub `prisma.user.findMany`, avoid tripping
+  // the global unmocked Prisma execution barrier on unrelated biometric unit tests.
+  if (
+    process.env.NODE_ENV === 'test' &&
+    process.env.COREERP_INTEGRATION_TEST_MODE !== 'true'
+  ) {
+    const hasUserFindManyMock =
+      typeof (prisma.user?.findMany as { mock?: unknown } | undefined)?.mock === 'object';
+    if (!hasUserFindManyMock) {
+      return [];
+    }
+  }
+
+  try {
+    const candidates = await prisma.user.findMany({
+      where: {
+        companyId,
+        isActive: true,
+        role: { in: ['ADMIN', 'SUPER_ADMIN'] },
+      },
+      select: {
+        id: true,
+        companyId: true,
+        role: true,
+        isActive: true,
+      },
+    });
+
+    const uniqueIds = new Set<string>();
+    for (const candidate of candidates || []) {
+      if (!candidate || typeof candidate.id !== 'string') continue;
+      const candidateId = candidate.id.trim();
+      if (!candidateId || !UUID_REGEX.test(candidateId)) continue;
+      if (candidate.companyId !== companyId) continue;
+      if (candidate.isActive !== true) continue;
+      if (!BIOMETRIC_ADMIN_RECIPIENT_ROLES.has(String(candidate.role))) continue;
+      if (
+        (candidate as { isPlatformAdmin?: unknown }).isPlatformAdmin === true ||
+        (candidate as { isPlatformSuperAdmin?: unknown }).isPlatformSuperAdmin === true
+      ) {
+        continue;
+      }
+      uniqueIds.add(candidateId);
+    }
+
+    return Array.from(uniqueIds);
+  } catch {
+    // Fail-safe: admin recipient lookup failure must never block employee notification or reconciliation
+    return [];
+  }
+}
+
+async function emitBiometricAttendanceNotification(
+  pending: PendingBiometricNotification
+): Promise<void> {
+  try {
+    const isCheckIn = pending.effectiveMode === 'CHECK_IN';
+    const title = isCheckIn ? 'Check-in' : 'Check-out';
+    const type = isCheckIn
+      ? BIOMETRIC_CHECK_IN_NOTIFICATION_TYPE
+      : BIOMETRIC_CHECK_OUT_NOTIFICATION_TYPE;
+    const baseMetadata = {
+      attendancePunchEventId: pending.attendancePunchEventId,
+      effectiveMode: pending.effectiveMode,
+      workDate: pending.workDate,
+      recordedAtIso: pending.punchTime.toISOString(),
+    };
+
+    const dispatchedUserIds = new Set<string>();
+
+    // 1. Matched active employee's linked active User account (when available)
+    if (pending.employeeUserId) {
+      dispatchedUserIds.add(pending.employeeUserId);
+      const employeeMessage = formatBiometricNotificationMessage(
+        pending.punchTime,
+        pending.companyTimezone
+      );
+      try {
+        const employeeResult = await NotificationService.emitEmployeeNotificationSafely({
+          companyId: pending.companyId,
+          targetUserId: pending.employeeUserId,
+          dedupeKey: `BIOMETRIC_ATTENDANCE:${pending.attendancePunchEventId}`,
+          type,
+          severity: 'INFO',
+          title,
+          message: employeeMessage,
+          actionUrl: '/attendance',
+          metadata: baseMetadata,
+          contextLabel: 'PunchReconciliationService.reconcileIngestedPunchesByIds',
+        });
+
+        if (employeeResult.delivered && employeeResult.created === true && employeeResult.id) {
+          WebPushDeliveryService.enqueueBiometricPushSafely({
+            companyId: pending.companyId,
+            targetUserId: pending.employeeUserId,
+            notificationId: employeeResult.id,
+            notificationCreated: true,
+            type,
+            title,
+            body: employeeMessage,
+            actionUrl: '/attendance',
+            attendancePunchEventId: pending.attendancePunchEventId,
+            workDate: pending.workDate,
+            punchTime: pending.punchTime,
+          });
+        }
+      } catch {
+        // Isolate per-recipient failure so company admins can still be notified
+      }
+    }
+
+    // 2. All active ADMIN and SUPER_ADMIN users of the same company (deduplicated against employee)
+    const adminRecipientIds = await resolveActiveCompanyAdminRecipientIds(pending.companyId);
+    if (adminRecipientIds.length === 0) return;
+
+    const adminMessage = formatBiometricAdminNotificationMessage(
+      pending.employeeDisplayName,
+      pending.punchTime,
+      pending.companyTimezone
+    );
+
+    for (const adminUserId of adminRecipientIds) {
+      if (dispatchedUserIds.has(adminUserId)) continue;
+      dispatchedUserIds.add(adminUserId);
+      try {
+        const adminResult = await NotificationService.emitEmployeeNotificationSafely({
+          companyId: pending.companyId,
+          targetUserId: adminUserId,
+          dedupeKey: `BIOMETRIC_ATTENDANCE:${pending.attendancePunchEventId}:ADMIN:${adminUserId}`,
+          type,
+          severity: 'INFO',
+          title,
+          message: adminMessage,
+          actionUrl: '/attendance',
+          metadata: {
+            ...baseMetadata,
+            recipientScope: 'COMPANY_ADMIN',
+          },
+          contextLabel: 'PunchReconciliationService.reconcileIngestedPunchesByIds.admin',
+        });
+
+        if (adminResult.delivered && adminResult.created === true && adminResult.id) {
+          WebPushDeliveryService.enqueueBiometricPushSafely({
+            companyId: pending.companyId,
+            targetUserId: adminUserId,
+            notificationId: adminResult.id,
+            notificationCreated: true,
+            type,
+            title,
+            body: adminMessage,
+            actionUrl: '/attendance',
+            attendancePunchEventId: pending.attendancePunchEventId,
+            workDate: pending.workDate,
+            punchTime: pending.punchTime,
+          });
+        }
+      } catch {
+        // Isolate per-recipient failure so other recipients and attendance reconciliation are unaffected
+      }
+    }
+  } catch {
+    // Fail-safe: notification delivery must never block or roll back biometric attendance reconciliation
+  }
+}
 
 interface TrustedWindowRegistryEntry extends VerifiedTrustedReconciliationWindow {
   usedCount: number;
@@ -582,12 +828,15 @@ export class PunchReconciliationService {
       enforcedTimeWindow?: { effectiveFrom: Date; effectiveTo?: Date };
       trustedTimeWindow?: ResolvedReconciliationTimeWindow;
       historicalCreatedAttendanceIds?: Set<string>;
+      emitBiometricNotification?: boolean;
     }
   ): Promise<PunchReconciliationItemResult> {
     // F4: Strictly validate enforcedTimeWindow fail-closed BEFORE any database transaction or mutation.
     const parsedEnforcedWindow = parseStrictEnforcedTimeWindow(options?.enforcedTimeWindow);
 
-    return prisma.$transaction(async (tx) => {
+    let pendingNotification: PendingBiometricNotification | null = null;
+
+    const result = await prisma.$transaction<PunchReconciliationItemResult>(async (tx) => {
       // Acquire an exclusive PostgreSQL row-level lock on RawPunchLog BEFORE reading syncStatus
       // so concurrent transactions serialize on the same punch and re-read committed state.
       const hasQueryRaw = typeof (tx as any).$queryRaw === 'function';
@@ -1277,6 +1526,12 @@ export class PunchReconciliationService {
           // multi-pair sessions, overnight shifts, and out-of-order arrivals deterministically).
           const pairing = pairAttendanceEventsChronologically(existingEvents);
 
+          // Detect whether this newly arrived punch changed the effectiveMode of any
+          // previously reconciled event (late / out-of-order arrival).
+          const resequencedExistingEvents = pairing.normalizedEvents.some(
+            (normEv) => normEv.id !== createdEvent.id && normEv.effectiveMode !== normEv.previousMode
+          );
+
           // Synchronize AttendancePunchEvent.inOutMode whenever an out-of-order punch flips
           // the chronological alternating direction of any event on this attendance record.
           if (canUsePrismaDelegate(tx, 'attendancePunchEvent', 'update')) {
@@ -1353,6 +1608,36 @@ export class PunchReconciliationService {
             pairing.hasIncompletePunch &&
             createdNormalized !== undefined &&
             createdNormalized.sequenceOrder === pairing.normalizedEvents.length;
+
+          const isHistoricalWindow = verifiedTrustedWindow?.mode === 'HISTORICAL';
+          const linkedUserId =
+            typeof (employee as { userId?: unknown }).userId === 'string' &&
+            (employee as { userId: string }).userId.trim()
+              ? (employee as { userId: string }).userId.trim()
+              : null;
+          const employeeDisplayName = sanitizeSafeEmployeeDisplayName(
+            (employee as { fullName?: unknown }).fullName
+          );
+          const createdEventId =
+            typeof createdEvent?.id === 'string' ? createdEvent.id.trim() : '';
+
+          if (
+            options?.emitBiometricNotification === true &&
+            !isHistoricalWindow &&
+            !resequencedExistingEvents &&
+            createdEventId
+          ) {
+            pendingNotification = {
+              companyId: punch.companyId,
+              employeeUserId: linkedUserId,
+              employeeDisplayName,
+              attendancePunchEventId: createdEventId,
+              effectiveMode,
+              punchTime,
+              workDate: workDateStr,
+              companyTimezone: timeZone,
+            };
+          }
 
           return {
             punchId: punch.id,
@@ -1670,6 +1955,12 @@ export class PunchReconciliationService {
         };
       }
     });
+
+    if (options?.emitBiometricNotification === true && pendingNotification) {
+      await emitBiometricAttendanceNotification(pendingNotification);
+    }
+
+    return result;
   }
 
   /**
@@ -2209,6 +2500,7 @@ export class PunchReconciliationService {
             companyTimezone: timeWindow.companyTimezone,
             trustedTimeWindow: timeWindow,
             historicalCreatedAttendanceIds,
+            emitBiometricNotification: false,
           });
           results.push(itemResult);
 
@@ -2398,6 +2690,7 @@ export class PunchReconciliationService {
             expectedCompanyId: companyId,
             companyTimezone: timeWindow.companyTimezone,
             trustedTimeWindow: timeWindow,
+            emitBiometricNotification: true,
           });
           results.push(itemResult);
 

@@ -31,6 +31,11 @@ import { BackupController } from '../controllers/backup.controller.js';
 import { SetupRecoveryController } from '../controllers/setup-recovery.controller.js';
 import { NotificationController } from '../controllers/notification.controller.js';
 import {
+  PushSubscriptionController,
+  pushConfigRateLimiter,
+  pushSubscriptionMutationRateLimiter,
+} from '../controllers/push-subscription.controller.js';
+import {
   requireAuth,
   requirePermission,
   requireAnyPermission,
@@ -326,6 +331,32 @@ apiRouter.get('/notifications/unread-count', requireAuth, NotificationController
 apiRouter.post('/notifications/read-all', requireAuth, NotificationController.markAllAsRead);
 apiRouter.post('/notifications/:id/read', requireAuth, NotificationController.markAsRead);
 apiRouter.post('/notifications/:id/dismiss', requireAuth, NotificationController.dismiss);
+
+// 17C. Web Push Subscription Lifecycle Endpoints (Phase 2B)
+apiRouter.get(
+  '/notifications/push/config',
+  requireAuth,
+  pushConfigRateLimiter,
+  PushSubscriptionController.getConfig
+);
+apiRouter.post(
+  '/notifications/push/subscriptions',
+  requireAuth,
+  pushSubscriptionMutationRateLimiter,
+  PushSubscriptionController.register
+);
+apiRouter.delete(
+  '/notifications/push/subscriptions',
+  requireAuth,
+  pushSubscriptionMutationRateLimiter,
+  PushSubscriptionController.deleteCurrent
+);
+apiRouter.delete(
+  '/notifications/push/subscriptions/all',
+  requireAuth,
+  pushSubscriptionMutationRateLimiter,
+  PushSubscriptionController.deleteAll
+);
 
 // 18. Leave Management Endpoints (Phase 7.2)
 // Leave Types

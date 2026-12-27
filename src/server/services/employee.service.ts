@@ -18,6 +18,7 @@ import {
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
+import { PushSubscriptionService } from './push-subscription.service.js';
 import { BiometricMappingService } from './biometric-mapping.service.js';
 import { CoaService } from './coa.service.js';
 import {
@@ -1284,13 +1285,44 @@ export class EmployeeService {
       throw err;
     }
 
-    await prisma.user.update({
-      where: { id: employee.userId },
-      data: {
-        isActive,
-        tokenVersion: { increment: 1 },
-      },
-    });
+    if (
+      !isActive &&
+      typeof prisma.$transaction === 'function' &&
+      typeof prisma.pushSubscription?.updateMany === 'function'
+    ) {
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: employee.userId! },
+          data: {
+            isActive,
+            tokenVersion: { increment: 1 },
+          },
+        });
+        await PushSubscriptionService.deactivateAllForUserDeactivation({
+          companyId: actor.companyId,
+          userId: employee.userId!,
+          actorUserId: actor.userId || actor.id,
+          correlationId,
+          tx,
+        });
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: employee.userId },
+        data: {
+          isActive,
+          tokenVersion: { increment: 1 },
+        },
+      });
+      if (!isActive) {
+        await PushSubscriptionService.deactivateAllForUserDeactivation({
+          companyId: actor.companyId,
+          userId: employee.userId,
+          actorUserId: actor.userId || actor.id,
+          correlationId,
+        });
+      }
+    }
 
     await AuditService.log({
       companyId: actor.companyId,

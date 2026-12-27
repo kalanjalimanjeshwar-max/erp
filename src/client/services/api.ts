@@ -181,6 +181,11 @@ import {
   RestorePreviewSummaryDto,
   RestoreExecutionResponseDto,
   PruneBackupsResponseDto,
+  PushClientConfigResponse,
+  RegisterPushSubscriptionRequest,
+  PushSubscriptionSummaryResponse,
+  DeletePushSubscriptionResponse,
+  DeleteAllPushSubscriptionsResponse,
 } from '../../shared/types.ts';
 import {
   MAX_BRANDING_FILE_SIZE_BYTES,
@@ -605,11 +610,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  logout: () =>
+  logout: (options?: { pushEndpointHash?: string }) =>
     request<{ success: boolean; message: string }>('/api/auth/logout', {
       method: 'POST',
+      ...(options?.pushEndpointHash
+        ? { body: JSON.stringify({ pushEndpointHash: options.pushEndpointHash }) }
+        : {}),
     }),
   getMe: () => request<LoginResponse>('/api/auth/me'),
+
+  // Phase 2B: Web Push Subscription APIs
+  getPushConfig: () => request<PushClientConfigResponse>('/api/notifications/push/config'),
+  registerPushSubscription: (data: RegisterPushSubscriptionRequest) =>
+    request<PushSubscriptionSummaryResponse>('/api/notifications/push/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  deletePushSubscription: (identifier: { endpointHash?: string; endpoint?: string }) =>
+    request<DeletePushSubscriptionResponse>('/api/notifications/push/subscriptions', {
+      method: 'DELETE',
+      body: JSON.stringify(identifier),
+    }),
+  deleteAllPushSubscriptions: () =>
+    request<DeleteAllPushSubscriptionsResponse>('/api/notifications/push/subscriptions/all', {
+      method: 'DELETE',
+    }),
 
   // User Administration
   listUsers: (params?: { search?: string; role?: Role; isActive?: boolean }) => {

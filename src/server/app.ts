@@ -133,6 +133,7 @@ export function createApp(options?: CreateAppOptions): Express {
       limit: '2.2mb',
     })
   );
+  app.use('/api/notifications/push', express.json({ limit: '16kb' }));
   app.use(express.json());
 
   // Fail-closed startup restore reconciliation gate:

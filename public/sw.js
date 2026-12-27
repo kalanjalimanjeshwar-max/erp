@@ -201,3 +201,301 @@ self.addEventListener('fetch', (event) => {
     })()
   );
 });
+
+// ============================================================================
+// CoreERP Phase 2D — Safe Notification Push & Click Handlers
+// ============================================================================
+
+const ALLOWED_NOTIFICATION_TABS = new Set([
+  'dashboard',
+  'users',
+  'users-create',
+  'company',
+  'backups',
+  'permissions',
+  'customers',
+  'quotations',
+  'invoices',
+  'receipts',
+  'payments',
+  'employees',
+  'departments',
+  'my-profile',
+  'self-service',
+  'attendance',
+  'biometric',
+  'leave',
+  'payroll',
+  'expenses',
+  'coa',
+  'contra',
+  'journals',
+  'reports',
+  'audit',
+  'health',
+  'modules',
+]);
+
+const BIOMETRIC_PUSH_TYPES = new Set(['BIOMETRIC_CHECK_IN', 'BIOMETRIC_CHECK_OUT']);
+
+function sanitizeNotificationText(value, maxLength, fallback) {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    return fallback;
+  }
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
+}
+
+function sanitizeNotificationTag(value) {
+  if (typeof value !== 'string') {
+    return 'coreerp-notification';
+  }
+  const cleaned = value.trim().replace(/[^a-zA-Z0-9:_-]/g, '').slice(0, 128);
+  return cleaned || 'coreerp-notification';
+}
+
+function sanitizeOpaqueNotificationId(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const cleaned = value.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned || null;
+}
+
+function resolveSafeNotificationTarget(rawUrl, payloadType) {
+  const defaultTab = BIOMETRIC_PUSH_TYPES.has(payloadType) ? 'attendance' : 'dashboard';
+  const fallbackTarget = { tab: defaultTab, hashUrl: `/#/${defaultTab}` };
+
+  if (typeof rawUrl !== 'string') {
+    return fallbackTarget;
+  }
+
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    trimmed.includes('://')
+  ) {
+    return fallbackTarget;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed, self.location.origin);
+  } catch {
+    return fallbackTarget;
+  }
+
+  // Strictly enforce current CoreERP origin — never allow external navigation
+  if (parsed.origin !== self.location.origin) {
+    return fallbackTarget;
+  }
+
+  // Never navigate a browser window to an API endpoint
+  if (isApiPath(parsed.pathname)) {
+    return fallbackTarget;
+  }
+
+  let candidateSegment = '';
+  if (parsed.pathname === '/' && parsed.hash) {
+    candidateSegment = parsed.hash.replace(/^#\/?/, '').split(/[/?#]/)[0].toLowerCase();
+  } else {
+    candidateSegment = parsed.pathname.slice(1).split(/[/?#]/)[0].toLowerCase();
+  }
+
+  if (!ALLOWED_NOTIFICATION_TABS.has(candidateSegment)) {
+    return fallbackTarget;
+  }
+
+  return {
+    tab: candidateSegment,
+    hashUrl: `/#/${candidateSegment}`,
+  };
+}
+
+function parseSafePushPayload(event) {
+  let raw = null;
+  if (event && event.data) {
+    try {
+      if (typeof event.data.json === 'function') {
+        raw = event.data.json();
+      } else if (typeof event.data.text === 'function') {
+        raw = JSON.parse(event.data.text());
+      }
+    } catch {
+      raw = null;
+    }
+  }
+
+  const payload = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const payloadType = typeof payload.type === 'string' ? payload.type.trim() : '';
+
+  let title;
+  if (payloadType === 'BIOMETRIC_CHECK_IN') {
+    title = 'Check-in';
+  } else if (payloadType === 'BIOMETRIC_CHECK_OUT') {
+    title = 'Check-out';
+  } else {
+    title = sanitizeNotificationText(payload.title, 80, 'CoreERP Notification');
+  }
+
+  const body = sanitizeNotificationText(
+    payload.body,
+    240,
+    'New attendance update recorded.'
+  );
+  const tag = sanitizeNotificationTag(payload.tag);
+  const target = resolveSafeNotificationTarget(payload.url, payloadType);
+  const notificationId = sanitizeOpaqueNotificationId(payload.notificationId);
+
+  return {
+    title,
+    body,
+    tag,
+    target,
+    notificationId,
+  };
+}
+
+self.addEventListener('push', (event) => {
+  if (!self.registration || typeof self.registration.showNotification !== 'function') {
+    return;
+  }
+
+  const parsed = parseSafePushPayload(event);
+
+  event.waitUntil(
+    self.registration.showNotification(parsed.title, {
+      body: parsed.body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: parsed.tag,
+      renotify: false,
+      data: {
+        url: parsed.target.hashUrl,
+        tab: parsed.target.tab,
+        ...(parsed.notificationId ? { notificationId: parsed.notificationId } : {}),
+      },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const notification = event && event.notification;
+  if (notification && typeof notification.close === 'function') {
+    notification.close();
+  }
+
+  const notifData =
+    notification && notification.data && typeof notification.data === 'object'
+      ? notification.data
+      : {};
+  const target = resolveSafeNotificationTarget(
+    typeof notifData.url === 'string'
+      ? notifData.url
+      : typeof notifData.tab === 'string'
+        ? `/${notifData.tab}`
+        : null,
+    ''
+  );
+  const notificationId = sanitizeOpaqueNotificationId(notifData.notificationId);
+  const targetHref = new URL(target.hashUrl, self.location.origin).href;
+
+  if (!self.clients || typeof self.clients.matchAll !== 'function') {
+    return;
+  }
+
+  event.waitUntil(
+    (async () => {
+      const windowClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+
+      const sameOriginClients = windowClients.filter((client) => {
+        if (!client || typeof client.url !== 'string') {
+          return false;
+        }
+        try {
+          return new URL(client.url).origin === self.location.origin;
+        } catch {
+          return false;
+        }
+      });
+
+      if (sameOriginClients.length > 0) {
+        const preferred =
+          sameOriginClients.find((c) => c.focused || c.visibilityState === 'visible') ||
+          sameOriginClients[0];
+
+        let clientPath = '/';
+        try {
+          clientPath = new URL(preferred.url).pathname;
+        } catch {
+          clientPath = '/';
+        }
+
+        if (clientPath === '/offline.html' && typeof preferred.navigate === 'function') {
+          await preferred.navigate(targetHref);
+        } else if (typeof preferred.postMessage === 'function') {
+          preferred.postMessage({
+            type: 'COREERP_NOTIFICATION_CLICK',
+            tab: target.tab,
+            url: target.hashUrl,
+            ...(notificationId ? { notificationId } : {}),
+          });
+        } else if (typeof preferred.navigate === 'function') {
+          await preferred.navigate(targetHref);
+        }
+
+        if (typeof preferred.focus === 'function') {
+          await preferred.focus();
+        }
+        return;
+      }
+
+      if (typeof self.clients.openWindow === 'function') {
+        await self.clients.openWindow(targetHref);
+      }
+    })()
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  if (!self.clients || typeof self.clients.matchAll !== 'function') {
+    return;
+  }
+
+  event.waitUntil(
+    (async () => {
+      const windowClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+
+      for (const client of windowClients) {
+        if (!client || typeof client.url !== 'string' || typeof client.postMessage !== 'function') {
+          continue;
+        }
+        try {
+          if (new URL(client.url).origin !== self.location.origin) {
+            continue;
+          }
+          client.postMessage({
+            type: 'COREERP_PUSH_SUBSCRIPTION_CHANGED',
+            hasNewSubscription: Boolean(event && event.newSubscription),
+          });
+        } catch {
+          // Ignore malformed client URLs or transient messaging errors
+        }
+      }
+    })()
+  );
+});
+

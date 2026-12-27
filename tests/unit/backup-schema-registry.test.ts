@@ -6,6 +6,9 @@ import {
   ALL_ACCOUNTED_PRISMA_MODELS,
   BACKUP_COMPANY_MODELS,
   BackupSchemaIsolationError,
+  CURRENT_BACKUP_MIGRATION_COUNT,
+  CURRENT_BACKUP_SCHEMA_VERSION,
+  EXCLUDED_EPHEMERAL_COMPANY_MODELS,
   EXCLUDED_GLOBAL_MODELS,
   fetchScopedModelRows,
   serializeBackupRow,
@@ -70,6 +73,14 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     // Verify SystemSetting is explicitly in EXCLUDED_GLOBAL_MODELS and NOT in BACKUP_COMPANY_MODELS
     expect(EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName)).toEqual(['SystemSetting']);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'SystemSetting')).toBe(false);
+
+    // Verify PushSubscription is explicitly in EXCLUDED_EPHEMERAL_COMPANY_MODELS and NOT in BACKUP_COMPANY_MODELS or EXCLUDED_GLOBAL_MODELS
+    expect(EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)).toEqual(['PushSubscription']);
+    expect(BACKUP_COMPANY_MODELS).toHaveLength(45);
+    expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
+    expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261227000000_phase2a_push_subscriptions');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(29);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');

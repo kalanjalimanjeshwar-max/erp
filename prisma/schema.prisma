@@ -74,35 +74,35 @@ enum JournalStatus {
 
 /// Primary Company entity for strict multi-tenant isolation
 model Company {
-  id             String   @id @default(uuid()) @db.Uuid
-  code           String   @unique @db.VarChar(32)
-  name           String   @db.VarChar(128)
-  legalName      String?  @db.VarChar(255)
-  taxId          String?  @db.VarChar(64)
-  currency       String   @default("USD") @db.VarChar(3)
-  timezone       String   @default("UTC") @db.VarChar(64)
-  logoUrl        String?  @db.VarChar(512)
-  address        String?  @db.VarChar(255)
-  phone          String?  @db.VarChar(32)
-  email          String?  @db.VarChar(255)
-  website        String?  @db.VarChar(255)
-  appHeaderTitle String?  @db.VarChar(128)
-  isConfigured   Boolean  @default(true)
+  id             String  @id @default(uuid()) @db.Uuid
+  code           String  @unique @db.VarChar(32)
+  name           String  @db.VarChar(128)
+  legalName      String? @db.VarChar(255)
+  taxId          String? @db.VarChar(64)
+  currency       String  @default("USD") @db.VarChar(3)
+  timezone       String  @default("UTC") @db.VarChar(64)
+  logoUrl        String? @db.VarChar(512)
+  address        String? @db.VarChar(255)
+  phone          String? @db.VarChar(32)
+  email          String? @db.VarChar(255)
+  website        String? @db.VarChar(255)
+  appHeaderTitle String? @db.VarChar(128)
+  isConfigured   Boolean @default(true)
 
   // Phase 2.1: Structured statutory, location, and regional foundations
-  registrationNumber      String?  @db.VarChar(64)
-  taxRegistrationNumber   String?  @db.VarChar(64)
-  country                 String   @default("US") @db.VarChar(64)
-  state                   String?  @db.VarChar(64)
-  city                    String?  @db.VarChar(64)
-  postalCode              String?  @db.VarChar(20)
-  addressLine1            String?  @db.VarChar(255)
-  addressLine2            String?  @db.VarChar(255)
-  fiscalYearStartMonth    Int      @default(1) @db.SmallInt
-  defaultDocumentLanguage String   @default("EN") @db.VarChar(10)
+  registrationNumber      String? @db.VarChar(64)
+  taxRegistrationNumber   String? @db.VarChar(64)
+  country                 String  @default("US") @db.VarChar(64)
+  state                   String? @db.VarChar(64)
+  city                    String? @db.VarChar(64)
+  postalCode              String? @db.VarChar(20)
+  addressLine1            String? @db.VarChar(255)
+  addressLine2            String? @db.VarChar(255)
+  fiscalYearStartMonth    Int     @default(1) @db.SmallInt
+  defaultDocumentLanguage String  @default("EN") @db.VarChar(10)
 
-  createdAt      DateTime @default(now()) @db.Timestamptz(6)
-  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
 
   // Company-scoped child relations with ON DELETE RESTRICT for enterprise data safety
   users           User[]
@@ -113,15 +113,15 @@ model Company {
   auditLogs       AuditLog[]
 
   // Phase 2.1: Company Settings Foundations Relations
-  bankAccounts           CompanyBankAccount[]
-  settingsChangeRequests CompanySettingsChangeRequest[]
+  bankAccounts            CompanyBankAccount[]
+  settingsChangeRequests  CompanySettingsChangeRequest[]
   documentNumberSequences DocumentNumberSequence[]
 
   // Accounting Core Relations
-  accountGroups   AccountGroup[]
-  accountLedgers  AccountLedger[]
-  journalEntries  JournalEntry[]
-  journalLines    JournalLine[]
+  accountGroups  AccountGroup[]
+  accountLedgers AccountLedger[]
+  journalEntries JournalEntry[]
+  journalLines   JournalLine[]
 
   // Phase 5: Billing, Quotations & Receipts Relations
   customers          Customer[]
@@ -131,21 +131,21 @@ model Company {
   receiptAllocations ReceiptAllocation[]
 
   // Phase 6: Employee Management, Departments, Designations & Salary Relations
-  departments        Department[]
-  designations       Designation[]
-  employees          Employee[]
-  salaryRevisions    SalaryRevision[]
+  departments     Department[]
+  designations    Designation[]
+  employees       Employee[]
+  salaryRevisions SalaryRevision[]
 
   // Phase 7: Attendance, Shift, Leave and Payroll Relations
-  shifts               Shift[]
-  attendances          Attendance[]
-  leaveTypes           LeaveType[]
-  leaveRequests        LeaveRequest[]
-  payrollPeriods       PayrollPeriod[]
-  payslips             Payslip[]
-  workPolicyRevisions  EmployeeWorkPolicyRevision[]
+  shifts                Shift[]
+  attendances           Attendance[]
+  leaveTypes            LeaveType[]
+  leaveRequests         LeaveRequest[]
+  payrollPeriods        PayrollPeriod[]
+  payslips              Payslip[]
+  workPolicyRevisions   EmployeeWorkPolicyRevision[]
   attendancePunchEvents AttendancePunchEvent[]
-  attendanceIntervals  AttendanceInterval[]
+  attendanceIntervals   AttendanceInterval[]
 
   // Employee Expense Claims Relations
   expenseClaims           ExpenseClaim[]
@@ -161,12 +161,15 @@ model Company {
   notifications      Notification[]
   notificationStates NotificationUserState[]
 
+  // Phase 2A: Mobile Web Push Subscriptions (Environment-Ephemeral)
+  pushSubscriptions PushSubscription[]
+
   // Phase 2: General Payment Vouchers Relations
   paymentVouchers     PaymentVoucher[]
   paymentVoucherLines PaymentVoucherLine[]
 
   // Phase 5B: Multi-Ledger Customer Receipt Lines Relation
-  receiptLines        CustomerReceiptLine[]
+  receiptLines CustomerReceiptLine[]
 
   @@index([code])
 }
@@ -194,36 +197,39 @@ model User {
   closedFiscalPeriods FiscalPeriod[] @relation("FiscalPeriodClosedByUser")
 
   // Accounting relations
-  journalsCreated     JournalEntry[] @relation("JournalCreatedByUser")
-  journalsPosted      JournalEntry[] @relation("JournalPostedByUser")
-  journalsReversed    JournalEntry[] @relation("JournalReversedByUser")
+  journalsCreated  JournalEntry[] @relation("JournalCreatedByUser")
+  journalsPosted   JournalEntry[] @relation("JournalPostedByUser")
+  journalsReversed JournalEntry[] @relation("JournalReversedByUser")
 
   // Phase 5 Billing & Quotations relations
-  quotationsCreated   Quotation[]       @relation("QuotationCreatedByUser")
-  quotationsDeleted   Quotation[]       @relation("QuotationDeletedByUser")
-  invoicesCreated     Invoice[]         @relation("InvoiceCreatedByUser")
-  invoicesIssued      Invoice[]         @relation("InvoiceIssuedByUser")
-  invoicesVoided      Invoice[]         @relation("InvoiceVoidedByUser")
-  receiptsCreated     CustomerReceipt[] @relation("ReceiptCreatedByUser")
-  receiptsVoided      CustomerReceipt[] @relation("ReceiptVoidedByUser")
+  quotationsCreated Quotation[]       @relation("QuotationCreatedByUser")
+  quotationsDeleted Quotation[]       @relation("QuotationDeletedByUser")
+  invoicesCreated   Invoice[]         @relation("InvoiceCreatedByUser")
+  invoicesIssued    Invoice[]         @relation("InvoiceIssuedByUser")
+  invoicesVoided    Invoice[]         @relation("InvoiceVoidedByUser")
+  receiptsCreated   CustomerReceipt[] @relation("ReceiptCreatedByUser")
+  receiptsVoided    CustomerReceipt[] @relation("ReceiptVoidedByUser")
 
   // Phase 6 Employee & Salary relations
   employee               Employee?        @relation("EmployeeUser")
   salaryRevisionsCreated SalaryRevision[] @relation("SalaryRevisionCreatedByUser")
 
   // Phase 7 Attendance, Leave & Payroll relations
-  leaveRequestsReviewed       LeaveRequest[]               @relation("LeaveReviewedByUser")
-  payrollPeriodsCreated       PayrollPeriod[]              @relation("PayrollCreatedByUser")
-  payrollAccountsApproved     PayrollPeriod[]              @relation("PayrollAccountsApprovedByUser")
-  payrollAdminApproved        PayrollPeriod[]              @relation("PayrollAdminApprovedByUser")
-  workPolicyRevisionsCreated  EmployeeWorkPolicyRevision[] @relation("WorkPolicyRevisionCreatedByUser")
+  leaveRequestsReviewed      LeaveRequest[]               @relation("LeaveReviewedByUser")
+  payrollPeriodsCreated      PayrollPeriod[]              @relation("PayrollCreatedByUser")
+  payrollAccountsApproved    PayrollPeriod[]              @relation("PayrollAccountsApprovedByUser")
+  payrollAdminApproved       PayrollPeriod[]              @relation("PayrollAdminApprovedByUser")
+  workPolicyRevisionsCreated EmployeeWorkPolicyRevision[] @relation("WorkPolicyRevisionCreatedByUser")
 
   // Phase 8 Biometric relations
-  terminalsRegistered   BiometricTerminal[] @relation("TerminalRegisteredByUser")
+  terminalsRegistered BiometricTerminal[] @relation("TerminalRegisteredByUser")
 
   // Stage 2.1 & Phase 12B: Persistent In-App Notifications Relations
   notificationStates    NotificationUserState[]
   targetedNotifications Notification[]          @relation("NotificationTargetUser")
+
+  // Phase 2A: Mobile Web Push Subscriptions (Environment-Ephemeral)
+  pushSubscriptions PushSubscription[] @relation("UserPushSubscriptions")
 
   // Phase 2.1: Settings Change Request Relations (Maker-Checker)
   settingsChangeRequestsCreated  CompanySettingsChangeRequest[] @relation("SettingsChangeRequestCreatedByUser")
@@ -237,10 +243,10 @@ model User {
   expenseEvents                 ExpenseClaimEvent[]      @relation("ExpenseEventActorUser")
 
   // Phase 2: General Payment Vouchers Relations
-  paymentVouchersCreated        PaymentVoucher[]         @relation("PaymentVoucherCreatedByUser")
-  paymentVouchersApproved       PaymentVoucher[]         @relation("PaymentVoucherApprovedByUser")
-  paymentVouchersPosted         PaymentVoucher[]         @relation("PaymentVoucherPostedByUser")
-  paymentVouchersReversed       PaymentVoucher[]         @relation("PaymentVoucherReversedByUser")
+  paymentVouchersCreated  PaymentVoucher[] @relation("PaymentVoucherCreatedByUser")
+  paymentVouchersApproved PaymentVoucher[] @relation("PaymentVoucherApprovedByUser")
+  paymentVouchersPosted   PaymentVoucher[] @relation("PaymentVoucherPostedByUser")
+  paymentVouchersReversed PaymentVoucher[] @relation("PaymentVoucherReversedByUser")
 
   @@unique([companyId, email])
   @@unique([id, companyId])
@@ -325,7 +331,7 @@ model AccountGroup {
   createdAt     DateTime        @default(now()) @db.Timestamptz(6)
   updatedAt     DateTime        @updatedAt @db.Timestamptz(6)
 
-  ledgers       AccountLedger[]
+  ledgers AccountLedger[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -336,16 +342,16 @@ model AccountGroup {
 
 /// Company-scoped Individual General Ledgers under an AccountGroup
 model AccountLedger {
-  id                 String          @id @default(uuid()) @db.Uuid
-  companyId          String          @db.Uuid
-  company            Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  groupId            String          @db.Uuid
-  group              AccountGroup    @relation(fields: [groupId], references: [id], onDelete: Restrict)
-  code               String?         @db.VarChar(32)
-  name               String          @db.VarChar(128)
-  description        String?         @db.Text
-  currency           String          @default("USD") @db.VarChar(3)
-  isActive           Boolean         @default(true)
+  id                    String                       @id @default(uuid()) @db.Uuid
+  companyId             String                       @db.Uuid
+  company               Company                      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  groupId               String                       @db.Uuid
+  group                 AccountGroup                 @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  code                  String?                      @db.VarChar(32)
+  name                  String                       @db.VarChar(128)
+  description           String?                      @db.Text
+  currency              String                       @default("USD") @db.VarChar(3)
+  isActive              Boolean                      @default(true)
   openingBalance        Decimal                      @default(0.0000) @db.Decimal(18, 4)
   openingBalanceType    BalanceType                  @default(DEBIT)
   employeeId            String?                      @db.Uuid // Future employee linkage safeguard
@@ -353,7 +359,7 @@ model AccountLedger {
   createdAt             DateTime                     @default(now()) @db.Timestamptz(6)
   updatedAt             DateTime                     @updatedAt @db.Timestamptz(6)
 
-  journalLines       JournalLine[]
+  journalLines JournalLine[]
 
   // Phase 5 Billing & Receipts relations
   customerReceivables Customer[]            @relation("CustomerReceivableLedger")
@@ -363,10 +369,10 @@ model AccountLedger {
   invoiceLines        InvoiceLine[]
 
   // Phase 6 Employee relation
-  employee            Employee?         @relation("EmployeeLedger")
+  employee Employee? @relation("EmployeeLedger")
 
   // Phase 7 Payroll relations
-  payslips            Payslip[]         @relation("PayslipLedger")
+  payslips Payslip[] @relation("PayslipLedger")
 
   // Employee Expense Claims relations
   payableExpenseClaims ExpenseClaim[]     @relation("ExpenseClaimPayableLedger")
@@ -374,14 +380,14 @@ model AccountLedger {
   expenseClaimLines    ExpenseClaimLine[] @relation("ExpenseLineLedger")
 
   // Phase 1 Accounting Integrity: Corporate bank accounts mapped to this GL ledger (many-to-one)
-  companyBankAccounts  CompanyBankAccount[] @relation("CompanyBankAccountLedger")
+  companyBankAccounts CompanyBankAccount[] @relation("CompanyBankAccountLedger")
 
   // Phase 2 & 5B: General Payment Vouchers relations
-  paymentVouchersPaidTo       PaymentVoucher[]     @relation("PaymentVoucherPaidToLedger")
-  paymentVouchersAdvance      PaymentVoucher[]     @relation("PaymentVoucherAdvanceLedger")
-  paymentVouchersPaidFrom     PaymentVoucher[]     @relation("PaymentVoucherPaymentFromLedger")
-  paymentVoucherLines         PaymentVoucherLine[] @relation("PaymentVoucherLineLedger")
-  paymentVoucherLineAdvances  PaymentVoucherLine[] @relation("PaymentVoucherLineAdvanceLedger")
+  paymentVouchersPaidTo      PaymentVoucher[]     @relation("PaymentVoucherPaidToLedger")
+  paymentVouchersAdvance     PaymentVoucher[]     @relation("PaymentVoucherAdvanceLedger")
+  paymentVouchersPaidFrom    PaymentVoucher[]     @relation("PaymentVoucherPaymentFromLedger")
+  paymentVoucherLines        PaymentVoucherLine[] @relation("PaymentVoucherLineLedger")
+  paymentVoucherLineAdvances PaymentVoucherLine[] @relation("PaymentVoucherLineAdvanceLedger")
 
   @@unique([companyId, name])
   @@unique([companyId, code])
@@ -394,43 +400,43 @@ model AccountLedger {
 
 /// Double-Entry Journal Entry with transaction header and balance validation
 model JournalEntry {
-  id                  String        @id @default(uuid()) @db.Uuid
-  companyId           String        @db.Uuid
-  company             Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  voucherNumber       String        @db.VarChar(64)
-  idempotencyKey      String?       @db.VarChar(64)
-  entryDate           DateTime      @db.Date
-  fiscalPeriodId      String?       @db.Uuid
-  fiscalPeriod        FiscalPeriod? @relation(fields: [fiscalPeriodId], references: [id], onDelete: Restrict)
-  narration           String        @db.Text
-  reference           String?       @db.VarChar(128)
-  status              JournalStatus @default(DRAFT)
-  totalDebit          Decimal       @default(0.0000) @db.Decimal(18, 4)
-  totalCredit         Decimal       @default(0.0000) @db.Decimal(18, 4)
-  postedAt            DateTime?     @db.Timestamptz(6)
-  postedByUserId      String?       @db.Uuid
-  postedByUser        User?         @relation("JournalPostedByUser", fields: [postedByUserId], references: [id], onDelete: SetNull)
-  reversedAt          DateTime?     @db.Timestamptz(6)
-  reversedByUserId    String?       @db.Uuid
-  reversedByUser      User?         @relation("JournalReversedByUser", fields: [reversedByUserId], references: [id], onDelete: SetNull)
-  reversalOfId        String?       @db.Uuid
-  createdByUserId     String        @db.Uuid
-  createdByUser       User          @relation("JournalCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
-  createdAt           DateTime      @default(now()) @db.Timestamptz(6)
-  updatedAt           DateTime      @updatedAt @db.Timestamptz(6)
+  id               String        @id @default(uuid()) @db.Uuid
+  companyId        String        @db.Uuid
+  company          Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  voucherNumber    String        @db.VarChar(64)
+  idempotencyKey   String?       @db.VarChar(64)
+  entryDate        DateTime      @db.Date
+  fiscalPeriodId   String?       @db.Uuid
+  fiscalPeriod     FiscalPeriod? @relation(fields: [fiscalPeriodId], references: [id], onDelete: Restrict)
+  narration        String        @db.Text
+  reference        String?       @db.VarChar(128)
+  status           JournalStatus @default(DRAFT)
+  totalDebit       Decimal       @default(0.0000) @db.Decimal(18, 4)
+  totalCredit      Decimal       @default(0.0000) @db.Decimal(18, 4)
+  postedAt         DateTime?     @db.Timestamptz(6)
+  postedByUserId   String?       @db.Uuid
+  postedByUser     User?         @relation("JournalPostedByUser", fields: [postedByUserId], references: [id], onDelete: SetNull)
+  reversedAt       DateTime?     @db.Timestamptz(6)
+  reversedByUserId String?       @db.Uuid
+  reversedByUser   User?         @relation("JournalReversedByUser", fields: [reversedByUserId], references: [id], onDelete: SetNull)
+  reversalOfId     String?       @db.Uuid
+  createdByUserId  String        @db.Uuid
+  createdByUser    User          @relation("JournalCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime      @updatedAt @db.Timestamptz(6)
 
-  lines               JournalLine[]
+  lines JournalLine[]
 
   // Phase 5 Billing & Receipts relations
-  invoices            Invoice[]         @relation("InvoiceJournalEntry")
-  receipts            CustomerReceipt[] @relation("ReceiptJournalEntry")
+  invoices Invoice[]         @relation("InvoiceJournalEntry")
+  receipts CustomerReceipt[] @relation("ReceiptJournalEntry")
 
   // Phase 7 Payroll relations
-  payslips            Payslip[]         @relation("PayslipJournalEntry")
+  payslips Payslip[] @relation("PayslipJournalEntry")
 
   // Employee Expense Claims relations
-  expenseClaims        ExpenseClaim[]     @relation("ExpenseClaimJournalEntry")
-  expensePaymentClaims ExpenseClaim[]     @relation("ExpenseClaimPaymentJournalEntry")
+  expenseClaims        ExpenseClaim[] @relation("ExpenseClaimJournalEntry")
+  expensePaymentClaims ExpenseClaim[] @relation("ExpenseClaimPaymentJournalEntry")
 
   // Phase 2: General Payment Vouchers relations
   paymentVouchers         PaymentVoucher[] @relation("PaymentVoucherJournalEntry")
@@ -519,21 +525,21 @@ enum DocumentNumberType {
 ///      ON "CompanyBankAccount"("companyId") WHERE "isDefault" = true AND "isActive" = true
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop this index.
 model CompanyBankAccount {
-  id                String   @id @default(uuid()) @db.Uuid
-  companyId         String   @db.Uuid
-  company           Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  bankName          String   @db.VarChar(128)
-  accountHolderName String   @db.VarChar(128)
-  accountNumber     String   @db.VarChar(255)
-  routingCode       String?  @db.VarChar(255) // Country-dependent (e.g. IFSC, Routing Transit, Sort Code)
-  branchName        String?  @db.VarChar(255)
-  swiftBic          String?  @db.VarChar(255)
-  iban              String?  @db.VarChar(255)
-  upiId             String?  @db.VarChar(255)
-  accountType       String?  @db.VarChar(32) // e.g. CURRENT, SAVINGS
-  currency          String   @default("USD") @db.VarChar(3)
-  isDefault         Boolean  @default(false)
-  isActive          Boolean  @default(true)
+  id                String         @id @default(uuid()) @db.Uuid
+  companyId         String         @db.Uuid
+  company           Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  bankName          String         @db.VarChar(128)
+  accountHolderName String         @db.VarChar(128)
+  accountNumber     String         @db.VarChar(255)
+  routingCode       String?        @db.VarChar(255) // Country-dependent (e.g. IFSC, Routing Transit, Sort Code)
+  branchName        String?        @db.VarChar(255)
+  swiftBic          String?        @db.VarChar(255)
+  iban              String?        @db.VarChar(255)
+  upiId             String?        @db.VarChar(255)
+  accountType       String?        @db.VarChar(32) // e.g. CURRENT, SAVINGS
+  currency          String         @default("USD") @db.VarChar(3)
+  isDefault         Boolean        @default(false)
+  isActive          Boolean        @default(true)
   showOnInvoices    Boolean        @default(true)
   showOnQuotations  Boolean        @default(false)
   ledgerId          String?        @db.Uuid
@@ -541,8 +547,8 @@ model CompanyBankAccount {
   createdAt         DateTime       @default(now()) @db.Timestamptz(6)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
 
-  expenseClaims     ExpenseClaim[]
-  paymentVouchers   PaymentVoucher[] @relation("PaymentVoucherBankAccount")
+  expenseClaims   ExpenseClaim[]
+  paymentVouchers PaymentVoucher[] @relation("PaymentVoucherBankAccount")
 
   @@index([companyId])
   @@index([companyId, isActive])
@@ -556,7 +562,7 @@ model CompanySettingsChangeRequest {
   company         Company                     @relation(fields: [companyId], references: [id], onDelete: Restrict)
   requestedById   String                      @db.Uuid
   requestedBy     User                        @relation("SettingsChangeRequestCreatedByUser", fields: [requestedById], references: [id], onDelete: Restrict)
-  payload         Json                        // Proposed diff: company fields and company settings key-value pairs
+  payload         Json // Proposed diff: company fields and company settings key-value pairs
   status          SettingsChangeRequestStatus @default(PENDING)
   rejectionReason String?                     @db.Text
   reviewedById    String?                     @db.Uuid
@@ -656,26 +662,26 @@ enum ReceiptLineType {
 
 /// Company-scoped Customer entity
 model Customer {
-  id                 String          @id @default(uuid()) @db.Uuid
-  companyId          String          @db.Uuid
-  company            Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  code               String          @db.VarChar(32)
-  name               String          @db.VarChar(128)
-  email              String?         @db.VarChar(255)
-  phone              String?         @db.VarChar(32)
-  address            String?         @db.Text
-  taxId              String?         @db.VarChar(64)
-  currency           String          @default("USD") @db.VarChar(3)
-  paymentTermsDays   Int             @default(30)
-  receivableLedgerId String?         @db.Uuid
-  receivableLedger   AccountLedger?  @relation("CustomerReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
-  isActive           Boolean         @default(true)
-  createdAt          DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime        @updatedAt @db.Timestamptz(6)
+  id                 String         @id @default(uuid()) @db.Uuid
+  companyId          String         @db.Uuid
+  company            Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code               String         @db.VarChar(32)
+  name               String         @db.VarChar(128)
+  email              String?        @db.VarChar(255)
+  phone              String?        @db.VarChar(32)
+  address            String?        @db.Text
+  taxId              String?        @db.VarChar(64)
+  currency           String         @default("USD") @db.VarChar(3)
+  paymentTermsDays   Int            @default(30)
+  receivableLedgerId String?        @db.Uuid
+  receivableLedger   AccountLedger? @relation("CustomerReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
+  isActive           Boolean        @default(true)
+  createdAt          DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime       @updatedAt @db.Timestamptz(6)
 
-  quotations         Quotation[]
-  invoices           Invoice[]
-  receipts           CustomerReceipt[]
+  quotations Quotation[]
+  invoices   Invoice[]
+  receipts   CustomerReceipt[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -685,15 +691,15 @@ model Customer {
 
 /// Company-scoped Sales Quotation (Accounting-Neutral)
 model Quotation {
-  id                  String          @id @default(uuid()) @db.Uuid
-  companyId           String          @db.Uuid
-  company             Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  quotationNumber     String          @db.VarChar(64)
-  customerId          String?         @db.Uuid
-  customer            Customer?       @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  customerName        String          @db.VarChar(128)
-  customerEmail       String?         @db.VarChar(255)
-  customerPhone       String?         @db.VarChar(32)
+  id                       String          @id @default(uuid()) @db.Uuid
+  companyId                String          @db.Uuid
+  company                  Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  quotationNumber          String          @db.VarChar(64)
+  customerId               String?         @db.Uuid
+  customer                 Customer?       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  customerName             String          @db.VarChar(128)
+  customerEmail            String?         @db.VarChar(255)
+  customerPhone            String?         @db.VarChar(32)
   customerAddress          String?         @db.Text
   customerTaxId            String?         @db.VarChar(64)
   quotationDate            DateTime        @db.Date
@@ -718,8 +724,8 @@ model Quotation {
   createdAt                DateTime        @default(now()) @db.Timestamptz(6)
   updatedAt                DateTime        @updatedAt @db.Timestamptz(6)
 
-  lines                    QuotationLine[]
-  invoices                 Invoice[]
+  lines    QuotationLine[]
+  invoices Invoice[]
 
   @@unique([companyId, quotationNumber])
   @@index([companyId])
@@ -790,8 +796,8 @@ model Invoice {
   createdAt       DateTime      @default(now()) @db.Timestamptz(6)
   updatedAt       DateTime      @updatedAt @db.Timestamptz(6)
 
-  lines           InvoiceLine[]
-  allocations     ReceiptAllocation[]
+  lines       InvoiceLine[]
+  allocations ReceiptAllocation[]
 
   @@unique([companyId, invoiceNumber])
   @@index([companyId])
@@ -804,20 +810,20 @@ model Invoice {
 
 /// Line items of a Sales Invoice
 model InvoiceLine {
-  id              String        @id @default(uuid()) @db.Uuid
-  invoiceId       String        @db.Uuid
-  invoice         Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  id              String         @id @default(uuid()) @db.Uuid
+  invoiceId       String         @db.Uuid
+  invoice         Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   lineNumber      Int
-  itemDescription String        @db.Text
-  quantity        Decimal       @default(1.0000) @db.Decimal(18, 4)
-  unitPrice       Decimal       @default(0.0000) @db.Decimal(18, 4)
-  discountAmount  Decimal       @default(0.0000) @db.Decimal(18, 4)
-  taxRate         Decimal       @default(0.0000) @db.Decimal(18, 4)
-  taxAmount       Decimal       @default(0.0000) @db.Decimal(18, 4)
-  lineTotal       Decimal       @default(0.0000) @db.Decimal(18, 4)
-  revenueLedgerId String?       @db.Uuid
+  itemDescription String         @db.Text
+  quantity        Decimal        @default(1.0000) @db.Decimal(18, 4)
+  unitPrice       Decimal        @default(0.0000) @db.Decimal(18, 4)
+  discountAmount  Decimal        @default(0.0000) @db.Decimal(18, 4)
+  taxRate         Decimal        @default(0.0000) @db.Decimal(18, 4)
+  taxAmount       Decimal        @default(0.0000) @db.Decimal(18, 4)
+  lineTotal       Decimal        @default(0.0000) @db.Decimal(18, 4)
+  revenueLedgerId String?        @db.Uuid
   revenueLedger   AccountLedger? @relation(fields: [revenueLedgerId], references: [id], onDelete: Restrict)
-  createdAt       DateTime      @default(now()) @db.Timestamptz(6)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(6)
 
   @@unique([invoiceId, lineNumber])
   @@index([invoiceId])
@@ -826,38 +832,38 @@ model InvoiceLine {
 
 /// Customer Payment Receipt with Accounting Integration
 model CustomerReceipt {
-  id                 String          @id @default(uuid()) @db.Uuid
-  companyId          String          @db.Uuid
-  company            Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  receiptNumber      String          @db.VarChar(64)
-  receiptDate        DateTime        @db.Date
-  customerId         String          @db.Uuid
-  customer           Customer        @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  amount             Decimal         @db.Decimal(18, 4)
-  allocatedTotal     Decimal         @default(0.0000) @db.Decimal(18, 4)
-  unallocatedAmount  Decimal         @default(0.0000) @db.Decimal(18, 4)
-  paymentMethod      PaymentMethod   @default(BANK_TRANSFER)
-  referenceNumber    String?         @db.VarChar(128)
-  receivingLedgerId  String          @db.Uuid
-  receivingLedger    AccountLedger   @relation("ReceiptReceivingLedger", fields: [receivingLedgerId], references: [id], onDelete: Restrict)
-  receivableLedgerId String?         @db.Uuid
-  receivableLedger   AccountLedger?  @relation("ReceiptReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
-  receivableAmount   Decimal?        @db.Decimal(18, 4)
-  journalEntryId     String?         @db.Uuid
-  journalEntry       JournalEntry?   @relation("ReceiptJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
-  status             ReceiptStatus   @default(POSTED)
-  notes              String?         @db.Text
-  voidedAt           DateTime?       @db.Timestamptz(6)
-  voidedByUserId     String?         @db.Uuid
-  voidedByUser       User?           @relation("ReceiptVoidedByUser", fields: [voidedByUserId], references: [id], onDelete: SetNull)
-  voidReason         String?         @db.Text
-  createdByUserId    String          @db.Uuid
-  createdByUser      User            @relation("ReceiptCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
-  createdAt          DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime        @updatedAt @db.Timestamptz(6)
+  id                 String         @id @default(uuid()) @db.Uuid
+  companyId          String         @db.Uuid
+  company            Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  receiptNumber      String         @db.VarChar(64)
+  receiptDate        DateTime       @db.Date
+  customerId         String         @db.Uuid
+  customer           Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  amount             Decimal        @db.Decimal(18, 4)
+  allocatedTotal     Decimal        @default(0.0000) @db.Decimal(18, 4)
+  unallocatedAmount  Decimal        @default(0.0000) @db.Decimal(18, 4)
+  paymentMethod      PaymentMethod  @default(BANK_TRANSFER)
+  referenceNumber    String?        @db.VarChar(128)
+  receivingLedgerId  String         @db.Uuid
+  receivingLedger    AccountLedger  @relation("ReceiptReceivingLedger", fields: [receivingLedgerId], references: [id], onDelete: Restrict)
+  receivableLedgerId String?        @db.Uuid
+  receivableLedger   AccountLedger? @relation("ReceiptReceivableLedger", fields: [receivableLedgerId], references: [id], onDelete: Restrict)
+  receivableAmount   Decimal?       @db.Decimal(18, 4)
+  journalEntryId     String?        @db.Uuid
+  journalEntry       JournalEntry?  @relation("ReceiptJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
+  status             ReceiptStatus  @default(POSTED)
+  notes              String?        @db.Text
+  voidedAt           DateTime?      @db.Timestamptz(6)
+  voidedByUserId     String?        @db.Uuid
+  voidedByUser       User?          @relation("ReceiptVoidedByUser", fields: [voidedByUserId], references: [id], onDelete: SetNull)
+  voidReason         String?        @db.Text
+  createdByUserId    String         @db.Uuid
+  createdByUser      User           @relation("ReceiptCreatedByUser", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  createdAt          DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime       @updatedAt @db.Timestamptz(6)
 
-  allocations        ReceiptAllocation[]
-  lines              CustomerReceiptLine[]
+  allocations ReceiptAllocation[]
+  lines       CustomerReceiptLine[]
 
   @@unique([companyId, receiptNumber])
   @@index([companyId])
@@ -928,17 +934,17 @@ enum EmploymentType {
 
 /// Department master entity scoped to company
 model Department {
-  id          String     @id @default(uuid()) @db.Uuid
-  companyId   String     @db.Uuid
-  company     Company    @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  code        String     @db.VarChar(32)
-  name        String     @db.VarChar(128)
-  description String?    @db.Text
-  isActive    Boolean    @default(true)
-  createdAt   DateTime   @default(now()) @db.Timestamptz(6)
-  updatedAt   DateTime   @updatedAt @db.Timestamptz(6)
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code        String   @db.VarChar(32)
+  name        String   @db.VarChar(128)
+  description String?  @db.Text
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(6)
 
-  employees   Employee[]
+  employees Employee[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -948,17 +954,17 @@ model Department {
 
 /// Designation / Job Title master entity scoped to company
 model Designation {
-  id          String     @id @default(uuid()) @db.Uuid
-  companyId   String     @db.Uuid
-  company     Company    @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  code        String     @db.VarChar(32)
-  name        String     @db.VarChar(128)
-  description String?    @db.Text
-  isActive    Boolean    @default(true)
-  createdAt   DateTime   @default(now()) @db.Timestamptz(6)
-  updatedAt   DateTime   @updatedAt @db.Timestamptz(6)
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code        String   @db.VarChar(32)
+  name        String   @db.VarChar(128)
+  description String?  @db.Text
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(6)
 
-  employees   Employee[]
+  employees Employee[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -968,33 +974,33 @@ model Designation {
 
 /// Company-scoped Employee Record
 model Employee {
-  id                String           @id @default(uuid()) @db.Uuid
-  companyId         String           @db.Uuid
-  company           Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  employeeCode      String           @db.VarChar(32)
-  fullName          String           @db.VarChar(128)
-  email             String?          @db.VarChar(255)
-  phone             String?          @db.VarChar(32)
-  address           String?          @db.VarChar(255)
-  photoUrl          String?          @db.VarChar(512)
-  dateOfBirth       DateTime?        @db.Date
-  dateOfJoining     DateTime         @db.Date
-  departmentId      String?          @db.Uuid
-  department        Department?      @relation(fields: [departmentId], references: [id], onDelete: Restrict)
-  designationId     String?          @db.Uuid
-  designation       Designation?     @relation(fields: [designationId], references: [id], onDelete: Restrict)
-  employmentType    EmploymentType   @default(FULL_TIME)
-  status            EmployeeStatus   @default(ACTIVE)
-  notes             String?          @db.Text
-  biometricDeviceId String?          @db.VarChar(64) // Kept separate from ERP employee ID
-  userId            String?          @unique @db.Uuid // 1-to-1 link to User login
-  user              User?            @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
-  ledgerId          String?          @unique @db.Uuid // 1-to-1 link to AccountLedger
-  ledger            AccountLedger?   @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
-  createdAt         DateTime         @default(now()) @db.Timestamptz(6)
-  updatedAt         DateTime         @updatedAt @db.Timestamptz(6)
+  id                String         @id @default(uuid()) @db.Uuid
+  companyId         String         @db.Uuid
+  company           Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  employeeCode      String         @db.VarChar(32)
+  fullName          String         @db.VarChar(128)
+  email             String?        @db.VarChar(255)
+  phone             String?        @db.VarChar(32)
+  address           String?        @db.VarChar(255)
+  photoUrl          String?        @db.VarChar(512)
+  dateOfBirth       DateTime?      @db.Date
+  dateOfJoining     DateTime       @db.Date
+  departmentId      String?        @db.Uuid
+  department        Department?    @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  designationId     String?        @db.Uuid
+  designation       Designation?   @relation(fields: [designationId], references: [id], onDelete: Restrict)
+  employmentType    EmploymentType @default(FULL_TIME)
+  status            EmployeeStatus @default(ACTIVE)
+  notes             String?        @db.Text
+  biometricDeviceId String?        @db.VarChar(64) // Kept separate from ERP employee ID
+  userId            String?        @unique @db.Uuid // 1-to-1 link to User login
+  user              User?          @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
+  ledgerId          String?        @unique @db.Uuid // 1-to-1 link to AccountLedger
+  ledger            AccountLedger? @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  createdAt         DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
 
-  salaryRevisions   SalaryRevision[]
+  salaryRevisions SalaryRevision[]
 
   // Phase 7: Shift, Attendance, Leave, Work Policy and Payroll relations
   shiftId               String?                      @db.Uuid
@@ -1007,14 +1013,14 @@ model Employee {
   payslips              Payslip[]
 
   // Phase 8: Biometric raw punch logs
-  rawPunchLogs          RawPunchLog[]                @relation("EmployeeRawPunches")
+  rawPunchLogs RawPunchLog[] @relation("EmployeeRawPunches")
 
   // Stage 2.1: Persistent Admin Notifications Relations
-  notifications         Notification[]
+  notifications Notification[]
 
   // Employee Expense Claims Relations
-  expenseClaims         ExpenseClaim[]               @relation("EmployeeExpenseClaims")
-  managedExpenseClaims  ExpenseClaim[]               @relation("ManagerExpenseClaims")
+  expenseClaims        ExpenseClaim[] @relation("EmployeeExpenseClaims")
+  managedExpenseClaims ExpenseClaim[] @relation("ManagerExpenseClaims")
 
   @@unique([companyId, employeeCode])
   @@unique([id, companyId])
@@ -1122,20 +1128,20 @@ enum PayslipStatus {
 
 /// Work Shift Definition scoped to company
 model Shift {
-  id              String       @id @default(uuid()) @db.Uuid
-  companyId       String       @db.Uuid
-  company         Company      @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  code            String       @db.VarChar(32)
-  name            String       @db.VarChar(128)
-  startTime       String       @db.VarChar(8) // Format "HH:mm" (e.g., "09:00" or "22:00")
-  endTime         String       @db.VarChar(8) // Format "HH:mm" (e.g., "18:00" or "06:00")
-  isOvernight     Boolean      @default(false) // Supports overnight shifts across midnight boundary
-  graceMinutes    Int          @default(15)
-  halfDayMinutes  Int          @default(240)
-  isActive        Boolean      @default(true)
-  description     String?      @db.Text
-  createdAt       DateTime     @default(now()) @db.Timestamptz(6)
-  updatedAt       DateTime     @updatedAt @db.Timestamptz(6)
+  id             String   @id @default(uuid()) @db.Uuid
+  companyId      String   @db.Uuid
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code           String   @db.VarChar(32)
+  name           String   @db.VarChar(128)
+  startTime      String   @db.VarChar(8) // Format "HH:mm" (e.g., "09:00" or "22:00")
+  endTime        String   @db.VarChar(8) // Format "HH:mm" (e.g., "18:00" or "06:00")
+  isOvernight    Boolean  @default(false) // Supports overnight shifts across midnight boundary
+  graceMinutes   Int      @default(15)
+  halfDayMinutes Int      @default(240)
+  isActive       Boolean  @default(true)
+  description    String?  @db.Text
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
 
   employees           Employee[]
   workPolicyRevisions EmployeeWorkPolicyRevision[]
@@ -1149,29 +1155,29 @@ model Shift {
 
 /// Company-scoped Employee Attendance Log
 model Attendance {
-  id                  String                 @id @default(uuid()) @db.Uuid
-  companyId           String                 @db.Uuid
-  company             Company                @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  employeeId          String                 @db.Uuid
-  employee            Employee               @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  shiftId             String?                @db.Uuid
-  shift               Shift?                 @relation(fields: [shiftId], references: [id], onDelete: SetNull)
-  workDate            DateTime               @db.Date
-  checkIn             DateTime?              @db.Timestamptz(6)
-  checkOut            DateTime?              @db.Timestamptz(6)
-  status              AttendanceStatus       @default(PRESENT)
-  lateMinutes         Int                    @default(0)
-  overtimeMinutes     Int                    @default(0)
+  id                  String           @id @default(uuid()) @db.Uuid
+  companyId           String           @db.Uuid
+  company             Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  employeeId          String           @db.Uuid
+  employee            Employee         @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  shiftId             String?          @db.Uuid
+  shift               Shift?           @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  workDate            DateTime         @db.Date
+  checkIn             DateTime?        @db.Timestamptz(6)
+  checkOut            DateTime?        @db.Timestamptz(6)
+  status              AttendanceStatus @default(PRESENT)
+  lateMinutes         Int              @default(0)
+  overtimeMinutes     Int              @default(0)
   actualWorkedMinutes Int?
-  hasIncompletePunch  Boolean                @default(false)
-  punchPairsCount     Int                    @default(0)
-  source              AttendanceSource       @default(MANUAL)
-  notes               String?                @db.Text
-  createdAt           DateTime               @default(now()) @db.Timestamptz(6)
-  updatedAt           DateTime               @updatedAt @db.Timestamptz(6)
+  hasIncompletePunch  Boolean          @default(false)
+  punchPairsCount     Int              @default(0)
+  source              AttendanceSource @default(MANUAL)
+  notes               String?          @db.Text
+  createdAt           DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime         @updatedAt @db.Timestamptz(6)
 
-  punchEvents         AttendancePunchEvent[]
-  intervals           AttendanceInterval[]
+  punchEvents AttendancePunchEvent[]
+  intervals   AttendanceInterval[]
 
   @@unique([companyId, employeeId, workDate])
   @@unique([id, companyId])
@@ -1183,21 +1189,21 @@ model Attendance {
 
 /// Individual chronological IN/OUT punch event linked to a daily Attendance record
 model AttendancePunchEvent {
-  id            String               @id @default(uuid()) @db.Uuid
-  companyId     String               @db.Uuid
-  company       Company              @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  attendanceId  String               @db.Uuid
-  attendance    Attendance           @relation(fields: [attendanceId, companyId], references: [id, companyId], onDelete: Cascade)
-  rawPunchLogId String?              @db.Uuid
-  rawPunchLog   RawPunchLog?         @relation("RawPunchAttendanceEvent", fields: [rawPunchLogId, companyId], references: [id, companyId], onDelete: Restrict)
-  punchTime     DateTime             @db.Timestamptz(6)
+  id            String           @id @default(uuid()) @db.Uuid
+  companyId     String           @db.Uuid
+  company       Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  attendanceId  String           @db.Uuid
+  attendance    Attendance       @relation(fields: [attendanceId, companyId], references: [id, companyId], onDelete: Cascade)
+  rawPunchLogId String?          @db.Uuid
+  rawPunchLog   RawPunchLog?     @relation("RawPunchAttendanceEvent", fields: [rawPunchLogId, companyId], references: [id, companyId], onDelete: Restrict)
+  punchTime     DateTime         @db.Timestamptz(6)
   inOutMode     PunchInOutMode
-  source        AttendanceSource     @default(BIOMETRIC)
-  createdAt     DateTime             @default(now()) @db.Timestamptz(6)
-  updatedAt     DateTime             @updatedAt @db.Timestamptz(6)
+  source        AttendanceSource @default(BIOMETRIC)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(6)
 
-  inIntervals   AttendanceInterval[] @relation("IntervalInEvent")
-  outIntervals  AttendanceInterval[] @relation("IntervalOutEvent")
+  inIntervals  AttendanceInterval[] @relation("IntervalInEvent")
+  outIntervals AttendanceInterval[] @relation("IntervalOutEvent")
 
   @@unique([rawPunchLogId, companyId])
   @@unique([id, attendanceId, companyId])
@@ -1233,19 +1239,19 @@ model AttendanceInterval {
 
 /// Company-scoped Leave Type Configuration
 model LeaveType {
-  id               String         @id @default(uuid()) @db.Uuid
-  companyId        String         @db.Uuid
-  company          Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  code             String         @db.VarChar(32)
-  name             String         @db.VarChar(128)
-  description      String?        @db.Text
-  isPaid           Boolean        @default(true)
-  defaultAllowance Int            @default(12)
-  isActive         Boolean        @default(true)
-  createdAt        DateTime       @default(now()) @db.Timestamptz(6)
-  updatedAt        DateTime       @updatedAt @db.Timestamptz(6)
+  id               String   @id @default(uuid()) @db.Uuid
+  companyId        String   @db.Uuid
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code             String   @db.VarChar(32)
+  name             String   @db.VarChar(128)
+  description      String?  @db.Text
+  isPaid           Boolean  @default(true)
+  defaultAllowance Int      @default(12)
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(6)
 
-  leaveRequests    LeaveRequest[]
+  leaveRequests LeaveRequest[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -1283,14 +1289,14 @@ model LeaveRequest {
 
 /// Monthly Payroll Period scoped to company
 model PayrollPeriod {
-  id              String        @id @default(uuid()) @db.Uuid
-  companyId       String        @db.Uuid
-  company         Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  month           Int
-  year            Int
-  name            String?       @db.VarChar(64)
-  startDate       DateTime      @db.Date
-  endDate         DateTime      @db.Date
+  id                       String        @id @default(uuid()) @db.Uuid
+  companyId                String        @db.Uuid
+  company                  Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  month                    Int
+  year                     Int
+  name                     String?       @db.VarChar(64)
+  startDate                DateTime      @db.Date
+  endDate                  DateTime      @db.Date
   status                   PayrollStatus @default(DRAFT)
   processedAt              DateTime?     @db.Timestamptz(6)
   accountsApprovedAt       DateTime?     @db.Timestamptz(6)
@@ -1306,7 +1312,7 @@ model PayrollPeriod {
   createdAt                DateTime      @default(now()) @db.Timestamptz(6)
   updatedAt                DateTime      @updatedAt @db.Timestamptz(6)
 
-  payslips                 Payslip[]
+  payslips Payslip[]
 
   @@unique([companyId, year, month])
   @@index([companyId])
@@ -1410,7 +1416,7 @@ model BiometricTerminal {
   createdAt          DateTime                @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime                @updatedAt @db.Timestamptz(6)
 
-  rawPunchLogs       RawPunchLog[]
+  rawPunchLogs RawPunchLog[]
 
   @@unique([companyId, deviceSerialNumber])
   @@index([companyId])
@@ -1420,25 +1426,25 @@ model BiometricTerminal {
 
 /// Immutable incoming raw biometric punch event from physical hardware
 model RawPunchLog {
-  id                 String              @id @default(uuid()) @db.Uuid
-  companyId          String              @db.Uuid
-  company            Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  terminalId         String              @db.Uuid
-  terminal           BiometricTerminal   @relation(fields: [terminalId], references: [id], onDelete: Restrict)
-  devicePunchId      String?             @db.VarChar(64)
-  userEnrollmentId   String              @db.VarChar(64)
-  punchTime          DateTime            @db.Timestamptz(6)
-  verifyType         BiometricVerifyType @default(FINGERPRINT)
-  inOutMode          PunchInOutMode      @default(CHECK_IN)
-  syncStatus         PunchSyncStatus     @default(PENDING)
-  errorMessage       String?             @db.Text
-  rawPayload         String?             @db.Text
-  idempotencyKey     String              @db.VarChar(128)
-  matchedEmployeeId  String?               @db.Uuid
-  matchedEmployee    Employee?             @relation("EmployeeRawPunches", fields: [matchedEmployeeId], references: [id], onDelete: SetNull)
-  attendanceEvent    AttendancePunchEvent? @relation("RawPunchAttendanceEvent")
-  createdAt          DateTime              @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime              @updatedAt @db.Timestamptz(6)
+  id                String                @id @default(uuid()) @db.Uuid
+  companyId         String                @db.Uuid
+  company           Company               @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  terminalId        String                @db.Uuid
+  terminal          BiometricTerminal     @relation(fields: [terminalId], references: [id], onDelete: Restrict)
+  devicePunchId     String?               @db.VarChar(64)
+  userEnrollmentId  String                @db.VarChar(64)
+  punchTime         DateTime              @db.Timestamptz(6)
+  verifyType        BiometricVerifyType   @default(FINGERPRINT)
+  inOutMode         PunchInOutMode        @default(CHECK_IN)
+  syncStatus        PunchSyncStatus       @default(PENDING)
+  errorMessage      String?               @db.Text
+  rawPayload        String?               @db.Text
+  idempotencyKey    String                @db.VarChar(128)
+  matchedEmployeeId String?               @db.Uuid
+  matchedEmployee   Employee?             @relation("EmployeeRawPunches", fields: [matchedEmployeeId], references: [id], onDelete: SetNull)
+  attendanceEvent   AttendancePunchEvent? @relation("RawPunchAttendanceEvent")
+  createdAt         DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime              @updatedAt @db.Timestamptz(6)
 
   @@unique([companyId, idempotencyKey])
   @@unique([id, companyId])
@@ -1481,7 +1487,7 @@ model Notification {
   createdAt    DateTime                @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime                @updatedAt @db.Timestamptz(6)
 
-  userStates   NotificationUserState[]
+  userStates NotificationUserState[]
 
   @@unique([companyId, dedupeKey])
   @@unique([id, companyId])
@@ -1511,6 +1517,53 @@ model NotificationUserState {
   @@unique([notificationId, userId])
   @@index([userId, companyId, isDismissed, isRead])
   @@index([companyId])
+}
+
+// ============================================================================
+// PHASE 2A: MOBILE WEB PUSH SUBSCRIPTIONS (ENVIRONMENT-EPHEMERAL)
+// ============================================================================
+
+/// Company-scoped, user-owned Web Push device subscription (RFC 8291 / VAPID).
+/// Excluded from company backups/restores via EXCLUDED_EPHEMERAL_COMPANY_MODELS
+/// because push endpoints and VAPID keys are environment-specific and must never
+/// cross production/staging boundaries.
+///
+/// Encrypted-at-rest fields (`endpoint`, `p256dhEncrypted`, `authEncrypted`) store
+/// AES-256-GCM ciphertext envelopes (`enc:v1:<keyId>:<base64>`).
+///
+/// SQL-ONLY CONSTRAINTS (enforced in migration 20261227000000_phase2a_push_subscriptions — do not drop):
+/// - CHECK "PushSubscription_consecutiveFailures_nonneg_chk": ("consecutiveFailures" >= 0)
+/// - CHECK "PushSubscription_revoked_state_chk":
+///   (("isActive" = true AND "revokedAt" IS NULL) OR ("isActive" = false))
+/// - CHECK "PushSubscription_endpointHash_hex64_chk": ("endpointHash" ~ '^[0-9a-f]{64}$')
+/// - CHECK "PushSubscription_encrypted_envelopes_chk":
+///   enforces versioned ciphertext envelope format on endpoint, p256dhEncrypted, and authEncrypted.
+model PushSubscription {
+  id                   String    @id @default(uuid()) @db.Uuid
+  companyId            String    @db.Uuid
+  company              Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  userId               String    @db.Uuid
+  user                 User      @relation("UserPushSubscriptions", fields: [userId, companyId], references: [id, companyId], onDelete: Cascade)
+  endpointHash         String    @unique @db.VarChar(64)
+  endpoint             String    @db.Text
+  p256dhEncrypted      String    @db.Text
+  authEncrypted        String    @db.Text
+  encryptionKeyVersion String    @default("k1") @db.VarChar(32)
+  deviceLabel          String?   @db.VarChar(120)
+  platform             String?   @db.VarChar(32)
+  isActive             Boolean   @default(true)
+  consecutiveFailures  Int       @default(0)
+  lastSuccessAt        DateTime? @db.Timestamptz(6)
+  lastFailureAt        DateTime? @db.Timestamptz(6)
+  lastFailureStatus    Int?      @db.SmallInt
+  revokedAt            DateTime? @db.Timestamptz(6)
+  revokedReason        String?   @db.VarChar(64)
+  createdAt            DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime  @updatedAt @db.Timestamptz(6)
+
+  @@index([companyId, userId, isActive])
+  @@index([companyId, isActive, updatedAt])
+  @@index([userId, companyId])
 }
 
 // ============================================================================
@@ -1547,49 +1600,49 @@ enum ExpensePaymentMethod {
 
 /// Central Employee Expense Reimbursement Claim
 model ExpenseClaim {
-  id                         String               @id @default(uuid()) @db.Uuid
-  companyId                  String               @db.Uuid
-  company                    Company              @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  claimNumber                String               @db.VarChar(64)
-  employeeId                 String               @db.Uuid
-  employee                   Employee             @relation("EmployeeExpenseClaims", fields: [employeeId], references: [id], onDelete: Restrict)
-  title                      String               @db.VarChar(255)
-  description                String?              @db.Text
-  originalExpenseDate        DateTime             @db.Date
-  currency                   String               @default("USD") @db.VarChar(3)
-  totalAmount                Decimal              @default(0.0000) @db.Decimal(18, 4)
-  status                     ExpenseClaimStatus   @default(DRAFT)
-  managerId                  String?              @db.Uuid
-  manager                    Employee?            @relation("ManagerExpenseClaims", fields: [managerId], references: [id], onDelete: SetNull)
-  managerApprovedAt          DateTime?            @db.Timestamptz(6)
-  managerApprovedById        String?              @db.Uuid
-  managerApprovedBy          User?                @relation("ExpenseClaimManagerApprovedByUser", fields: [managerApprovedById], references: [id], onDelete: SetNull)
-  accountsApprovedAt         DateTime?            @db.Timestamptz(6)
-  accountsApprovedById       String?              @db.Uuid
-  accountsApprovedBy         User?                @relation("ExpenseClaimAccountsApprovedByUser", fields: [accountsApprovedById], references: [id], onDelete: SetNull)
-  payableLedgerId            String?              @db.Uuid
-  payableLedger              AccountLedger?       @relation("ExpenseClaimPayableLedger", fields: [payableLedgerId], references: [id], onDelete: Restrict)
-  journalEntryId             String?              @db.Uuid
-  journalEntry               JournalEntry?        @relation("ExpenseClaimJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
-  paidAt                     DateTime?            @db.Timestamptz(6)
-  paidById                   String?              @db.Uuid
-  paidBy                     User?                @relation("ExpenseClaimPaidByUser", fields: [paidById], references: [id], onDelete: SetNull)
-  paymentJournalEntryId      String?              @db.Uuid
-  paymentJournalEntry        JournalEntry?        @relation("ExpenseClaimPaymentJournalEntry", fields: [paymentJournalEntryId], references: [id], onDelete: SetNull)
-  paymentReference           String?              @db.VarChar(128)
-  paymentMethod              ExpensePaymentMethod?
-  bankAccountId              String?              @db.Uuid
-  bankAccount                CompanyBankAccount?  @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
-  bankLedgerId               String?              @db.Uuid
-  bankLedger                 AccountLedger?       @relation("ExpenseClaimBankLedger", fields: [bankLedgerId], references: [id], onDelete: SetNull)
-  rejectionReason            String?              @db.Text
-  returnReason               String?              @db.Text
-  createdAt                  DateTime             @default(now()) @db.Timestamptz(6)
-  updatedAt                  DateTime             @updatedAt @db.Timestamptz(6)
+  id                    String                @id @default(uuid()) @db.Uuid
+  companyId             String                @db.Uuid
+  company               Company               @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  claimNumber           String                @db.VarChar(64)
+  employeeId            String                @db.Uuid
+  employee              Employee              @relation("EmployeeExpenseClaims", fields: [employeeId], references: [id], onDelete: Restrict)
+  title                 String                @db.VarChar(255)
+  description           String?               @db.Text
+  originalExpenseDate   DateTime              @db.Date
+  currency              String                @default("USD") @db.VarChar(3)
+  totalAmount           Decimal               @default(0.0000) @db.Decimal(18, 4)
+  status                ExpenseClaimStatus    @default(DRAFT)
+  managerId             String?               @db.Uuid
+  manager               Employee?             @relation("ManagerExpenseClaims", fields: [managerId], references: [id], onDelete: SetNull)
+  managerApprovedAt     DateTime?             @db.Timestamptz(6)
+  managerApprovedById   String?               @db.Uuid
+  managerApprovedBy     User?                 @relation("ExpenseClaimManagerApprovedByUser", fields: [managerApprovedById], references: [id], onDelete: SetNull)
+  accountsApprovedAt    DateTime?             @db.Timestamptz(6)
+  accountsApprovedById  String?               @db.Uuid
+  accountsApprovedBy    User?                 @relation("ExpenseClaimAccountsApprovedByUser", fields: [accountsApprovedById], references: [id], onDelete: SetNull)
+  payableLedgerId       String?               @db.Uuid
+  payableLedger         AccountLedger?        @relation("ExpenseClaimPayableLedger", fields: [payableLedgerId], references: [id], onDelete: Restrict)
+  journalEntryId        String?               @db.Uuid
+  journalEntry          JournalEntry?         @relation("ExpenseClaimJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
+  paidAt                DateTime?             @db.Timestamptz(6)
+  paidById              String?               @db.Uuid
+  paidBy                User?                 @relation("ExpenseClaimPaidByUser", fields: [paidById], references: [id], onDelete: SetNull)
+  paymentJournalEntryId String?               @db.Uuid
+  paymentJournalEntry   JournalEntry?         @relation("ExpenseClaimPaymentJournalEntry", fields: [paymentJournalEntryId], references: [id], onDelete: SetNull)
+  paymentReference      String?               @db.VarChar(128)
+  paymentMethod         ExpensePaymentMethod?
+  bankAccountId         String?               @db.Uuid
+  bankAccount           CompanyBankAccount?   @relation(fields: [bankAccountId], references: [id], onDelete: SetNull)
+  bankLedgerId          String?               @db.Uuid
+  bankLedger            AccountLedger?        @relation("ExpenseClaimBankLedger", fields: [bankLedgerId], references: [id], onDelete: SetNull)
+  rejectionReason       String?               @db.Text
+  returnReason          String?               @db.Text
+  createdAt             DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime              @updatedAt @db.Timestamptz(6)
 
-  lines                      ExpenseClaimLine[]
-  attachments                ExpenseClaimAttachment[]
-  events                     ExpenseClaimEvent[]
+  lines       ExpenseClaimLine[]
+  attachments ExpenseClaimAttachment[]
+  events      ExpenseClaimEvent[]
 
   @@unique([companyId, claimNumber])
   @@index([companyId])
@@ -1601,22 +1654,22 @@ model ExpenseClaim {
 
 /// Itemized posting line within an expense claim
 model ExpenseClaimLine {
-  id               String                 @id @default(uuid()) @db.Uuid
-  claimId          String                 @db.Uuid
-  claim            ExpenseClaim           @relation(fields: [claimId], references: [id], onDelete: Cascade)
-  companyId        String                 @db.Uuid
-  company          Company                @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  category         ExpenseCategory        @default(OTHER)
-  description      String                 @db.VarChar(255)
-  expenseDate      DateTime               @db.Date
-  amount           Decimal                @default(0.0000) @db.Decimal(18, 4)
-  merchant         String?                @db.VarChar(128)
-  expenseLedgerId  String?                @db.Uuid
-  expenseLedger    AccountLedger?         @relation("ExpenseLineLedger", fields: [expenseLedgerId], references: [id], onDelete: Restrict)
-  attachmentId     String?                @db.Uuid
-  attachment       ExpenseClaimAttachment? @relation(fields: [attachmentId], references: [id], onDelete: SetNull)
-  createdAt        DateTime               @default(now()) @db.Timestamptz(6)
-  updatedAt        DateTime               @updatedAt @db.Timestamptz(6)
+  id              String                  @id @default(uuid()) @db.Uuid
+  claimId         String                  @db.Uuid
+  claim           ExpenseClaim            @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  companyId       String                  @db.Uuid
+  company         Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  category        ExpenseCategory         @default(OTHER)
+  description     String                  @db.VarChar(255)
+  expenseDate     DateTime                @db.Date
+  amount          Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  merchant        String?                 @db.VarChar(128)
+  expenseLedgerId String?                 @db.Uuid
+  expenseLedger   AccountLedger?          @relation("ExpenseLineLedger", fields: [expenseLedgerId], references: [id], onDelete: Restrict)
+  attachmentId    String?                 @db.Uuid
+  attachment      ExpenseClaimAttachment? @relation(fields: [attachmentId], references: [id], onDelete: SetNull)
+  createdAt       DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime                @updatedAt @db.Timestamptz(6)
 
   @@index([claimId])
   @@index([companyId])
@@ -1626,21 +1679,21 @@ model ExpenseClaimLine {
 
 /// Secure cryptographic attachment metadata with MIME and hash verification
 model ExpenseClaimAttachment {
-  id               String             @id @default(uuid()) @db.Uuid
-  claimId          String?            @db.Uuid
-  claim            ExpenseClaim?      @relation(fields: [claimId], references: [id], onDelete: Cascade)
-  companyId        String             @db.Uuid
-  company          Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  fileName         String             @db.VarChar(255)
-  storageKey       String             @db.VarChar(255)
-  mimeType         String             @db.VarChar(128)
+  id               String        @id @default(uuid()) @db.Uuid
+  claimId          String?       @db.Uuid
+  claim            ExpenseClaim? @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  companyId        String        @db.Uuid
+  company          Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  fileName         String        @db.VarChar(255)
+  storageKey       String        @db.VarChar(255)
+  mimeType         String        @db.VarChar(128)
   fileSizeBytes    Int
-  sha256Hash       String             @db.VarChar(64)
-  uploadedByUserId String             @db.Uuid
-  uploadedByUser   User               @relation("ExpenseAttachmentUploadedByUser", fields: [uploadedByUserId], references: [id], onDelete: Restrict)
-  createdAt        DateTime           @default(now()) @db.Timestamptz(6)
+  sha256Hash       String        @db.VarChar(64)
+  uploadedByUserId String        @db.Uuid
+  uploadedByUser   User          @relation("ExpenseAttachmentUploadedByUser", fields: [uploadedByUserId], references: [id], onDelete: Restrict)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(6)
 
-  claimLines       ExpenseClaimLine[]
+  claimLines ExpenseClaimLine[]
 
   @@index([companyId])
   @@index([claimId])
@@ -1769,7 +1822,7 @@ model PaymentVoucher {
   createdAt                  DateTime               @default(now()) @db.Timestamptz(6)
   updatedAt                  DateTime               @updatedAt @db.Timestamptz(6)
 
-  lines                      PaymentVoucherLine[]
+  lines PaymentVoucherLine[]
 
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
@@ -1810,4 +1863,3 @@ model PaymentVoucherLine {
   @@index([ledgerId])
   @@index([advanceLedgerId])
 }
-

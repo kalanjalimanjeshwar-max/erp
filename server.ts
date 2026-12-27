@@ -11,6 +11,14 @@ import { defaultAutoCheckoutScheduler } from './src/server/services/auto-checkou
 import { defaultPayrollMonthEndScheduler } from './src/server/services/payroll-month-end.scheduler.js';
 import { RestoreReconcilerService } from './src/server/services/restore-reconciler.service.js';
 import { resolveAppRoot, resolveStorageRoot } from './src/server/config/runtime-paths.js';
+import {
+  PushSubscriptionCryptoError,
+  PushSubscriptionCryptoService,
+} from './src/server/security/push-subscription-crypto.service.js';
+import {
+  WebPushDeliveryService,
+  type WebPushShutdownDrainResult,
+} from './src/server/services/web-push-delivery.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,6 +56,8 @@ async function startServer() {
 
   // Environment validation
   const config = validateEnv();
+  // F-LOW-4: Eagerly initialize dedicated Push encryption key ring at startup when push is enabled
+  initializePushEncryptionAtStartup(config);
   const storageRoot = resolveStorageRoot();
   logEvent('info', `Environment: ${config.NODE_ENV}`, { env: config.NODE_ENV });
   logEvent('info', `Port: ${config.PORT}`, { port: config.PORT });
@@ -205,6 +215,8 @@ async function startServer() {
         }
       }
       await schedulerStopped;
+      // F-LOW-1: Drain in-flight Web Push deliveries (bounded timeout) BEFORE disconnecting Prisma
+      await drainWebPushBeforeDbDisconnect({ timeoutMs: 5000 });
       try {
         const { prisma } = await import('./src/server/db/client.js');
         await prisma.$disconnect();
@@ -226,6 +238,98 @@ async function startServer() {
       void shutdown('IPC_SHUTDOWN');
     }
   });
+}
+
+/**
+ * F-LOW-4: Eagerly initializes the dedicated PushSubscriptionCryptoService key ring
+ * during application startup whenever Web Push notifications are enabled.
+ * Fails fast with sanitized error details if encryption configuration is invalid.
+ */
+export function initializePushEncryptionAtStartup(config: {
+  PUSH_NOTIFICATIONS_ENABLED?: string;
+}): boolean {
+  if (config.PUSH_NOTIFICATIONS_ENABLED !== 'true') {
+    return false;
+  }
+  try {
+    PushSubscriptionCryptoService.init();
+    const activeKeyId = PushSubscriptionCryptoService.getActiveKeyId();
+    logEvent('info', `Push subscription encryption initialized (activeKeyId=${activeKeyId}).`, {
+      activeKeyId,
+    });
+    return true;
+  } catch (err) {
+    const code = err instanceof PushSubscriptionCryptoError ? err.code : 'PUSH_CRYPTO_INIT_FAILED';
+    logEvent('error', `Push subscription encryption startup initialization failed (${code}).`, {
+      code,
+    });
+    throw err;
+  }
+}
+
+/**
+ * F-LOW-1: Bounded graceful drain of in-flight Web Push deliveries before Prisma disconnects.
+ * Never throws and enforces a hard upper bound so shutdown cannot hang indefinitely.
+ */
+export async function drainWebPushBeforeDbDisconnect(options?: {
+  timeoutMs?: number;
+  drainFn?: (timeoutMs?: number) => Promise<WebPushShutdownDrainResult>;
+}): Promise<WebPushShutdownDrainResult> {
+  const rawTimeout = options?.timeoutMs ?? 5000;
+  const effectiveTimeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+      ? Math.min(Math.max(Math.trunc(rawTimeout), 0), 30_000)
+      : 5000;
+  const drainFn = options?.drainFn ?? ((ms?: number) => WebPushDeliveryService.drainForShutdown(ms));
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const drainPromise = Promise.resolve().then(() => drainFn(effectiveTimeoutMs));
+    drainPromise.catch(() => undefined);
+
+    const guardTimeoutPromise = new Promise<WebPushShutdownDrainResult>((resolve) => {
+      timer = setTimeout(() => {
+        resolve({
+          drained: false,
+          timedOut: true,
+          remainingPending: 0,
+          remainingActive: 0,
+        });
+      }, effectiveTimeoutMs + 250);
+      timer.unref?.();
+    });
+
+    const result = await Promise.race([drainPromise, guardTimeoutPromise]);
+    if (result.timedOut) {
+      logEvent(
+        'warn',
+        `Web Push shutdown drain timed out after ${effectiveTimeoutMs}ms (remainingPending=${result.remainingPending}, remainingActive=${result.remainingActive}).`,
+        {
+          timeoutMs: effectiveTimeoutMs,
+          remainingPending: result.remainingPending,
+          remainingActive: result.remainingActive,
+        }
+      );
+    } else if (!result.drained) {
+      logEvent('warn', 'Web Push shutdown drain finished with remaining jobs.', {
+        remainingPending: result.remainingPending,
+        remainingActive: result.remainingActive,
+      });
+    }
+    return result;
+  } catch {
+    logEvent('warn', 'Web Push shutdown drain encountered an error; continuing shutdown.');
+    return {
+      drained: false,
+      timedOut: false,
+      remainingPending: 0,
+      remainingActive: 0,
+    };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 if (process.env.VITEST !== 'true') {

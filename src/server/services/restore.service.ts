@@ -6,6 +6,7 @@ import type { BackupArchiveLimits, BackupScryptParams } from '../security/backup
 import {
   BACKUP_COMPANY_MODELS,
   BackupModelDescriptor,
+  EXCLUDED_EPHEMERAL_COMPANY_MODELS,
 } from './backup-schema-registry.js';
 import {
   BackupStorageRootConfig,
@@ -539,6 +540,23 @@ async function deleteCompanyDataInReverseOrder(
   tx: Prisma.TransactionClient,
   companyId: string
 ): Promise<void> {
+  // Purge environment-ephemeral company records (e.g. PushSubscription) strictly for the target
+  // company before reverse-deleting company models so ON DELETE RESTRICT on Company is preserved
+  // and stale pre-restore device registrations never linger post-restore.
+  for (const ephemeral of EXCLUDED_EPHEMERAL_COMPANY_MODELS) {
+    const rawDelegate = (tx as unknown as Record<string, unknown>)[ephemeral.delegateName] as
+      | { deleteMany?: (args: { where: Record<string, unknown> }) => Promise<{ count: number }> }
+      | undefined;
+    if (!rawDelegate || typeof rawDelegate.deleteMany !== 'function') {
+      throw new RestoreServiceError(
+        'RESTORE_TRANSACTION_FAILED',
+        `Prisma delegate "${ephemeral.delegateName}" is unavailable during ephemeral restore cleanup.`,
+        500
+      );
+    }
+    await rawDelegate.deleteMany({ where: { companyId } });
+  }
+
   const reverseModels = [...BACKUP_COMPANY_MODELS].reverse();
 
   for (const descriptor of reverseModels) {

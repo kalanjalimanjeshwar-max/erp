@@ -3,6 +3,7 @@ import { prisma } from '../db/client.js';
 import { AuthUser, Role, UserListItem, CreateUserRequest } from '../../shared/types.js';
 import { PermissionService } from './permission.service.js';
 import { AuditService } from './audit.service.js';
+import { PushSubscriptionService } from './push-subscription.service.js';
 
 export class UserService {
   /**
@@ -328,13 +329,44 @@ export class UserService {
       }
     }
 
-    await prisma.user.update({
-      where: { id: targetUserId },
-      data: {
-        isActive,
-        tokenVersion: { increment: 1 }, // Revoke all active sessions
-      },
-    });
+    if (
+      !isActive &&
+      typeof prisma.$transaction === 'function' &&
+      typeof prisma.pushSubscription?.updateMany === 'function'
+    ) {
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: targetUserId },
+          data: {
+            isActive,
+            tokenVersion: { increment: 1 }, // Revoke all active sessions
+          },
+        });
+        await PushSubscriptionService.deactivateAllForUserDeactivation({
+          companyId: actor.companyId,
+          userId: targetUserId,
+          actorUserId: actor.id,
+          correlationId,
+          tx,
+        });
+      });
+    } else {
+      await prisma.user.update({
+        where: { id: targetUserId },
+        data: {
+          isActive,
+          tokenVersion: { increment: 1 }, // Revoke all active sessions
+        },
+      });
+      if (!isActive) {
+        await PushSubscriptionService.deactivateAllForUserDeactivation({
+          companyId: actor.companyId,
+          userId: targetUserId,
+          actorUserId: actor.id,
+          correlationId,
+        });
+      }
+    }
 
     await AuditService.log({
       companyId: actor.companyId,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
@@ -181,6 +182,25 @@ export const envSchema = z
     DISABLE_AUTO_CHECKOUT_SCHEDULER: z.enum(['true', 'false']).optional(),
     DISABLE_PAYROLL_MONTH_END_SCHEDULER: z.enum(['true', 'false']).optional(),
     PAYROLL_MONTH_END_POLL_INTERVAL_MS: z.string().optional(),
+    // Phase 2A: Mobile Web Push (VAPID + dedicated push key encryption at rest)
+    PUSH_NOTIFICATIONS_ENABLED: z.enum(['true', 'false']).default('false'),
+    VAPID_PUBLIC_KEY: z.string().optional(),
+    VAPID_PRIVATE_KEY: z.string().optional(),
+    VAPID_SUBJECT: z.string().optional(),
+    BIOMETRIC_PUSH_MAX_AGE_MINUTES: z.string().optional(),
+    PUSH_DELIVERY_TIMEOUT_MS: z.string().optional(),
+    PUSH_TTL_SECONDS: z.string().optional(),
+    PUSH_MAX_SUBSCRIPTIONS_PER_USER: z.string().optional(),
+    PUSH_ENCRYPTION_KEY: z.string().optional(),
+    PUSH_ACTIVE_KEY_ID: z
+      .string()
+      .trim()
+      .regex(
+        /^[a-zA-Z0-9_-]{1,32}$/,
+        'PUSH_ACTIVE_KEY_ID must be 1-32 alphanumeric, dash, or underscore characters'
+      )
+      .default('k1'),
+    PUSH_HISTORICAL_KEYS: z.string().optional(),
   })
   .superRefine((data, ctx) => {
     const isIntegrationFlagSet = data.COREERP_INTEGRATION_TEST_MODE === 'true';
@@ -659,6 +679,275 @@ export const envSchema = z
         });
       }
     }
+
+    // 6. Phase 2A: Web Push numeric bounds, historical key ring & VAPID validation
+    const validatePositiveIntRange = (
+      rawVal: string | undefined,
+      fieldName: string,
+      min: number,
+      max: number
+    ) => {
+      if (rawVal === undefined || rawVal.trim() === '') return;
+      const trimmed = rawVal.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [fieldName],
+          message: `${fieldName} must be an integer between ${min} and ${max}.`,
+        });
+        return;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [fieldName],
+          message: `${fieldName} must be an integer between ${min} and ${max}.`,
+        });
+      }
+    };
+
+    validatePositiveIntRange(data.BIOMETRIC_PUSH_MAX_AGE_MINUTES, 'BIOMETRIC_PUSH_MAX_AGE_MINUTES', 1, 1440);
+    validatePositiveIntRange(data.PUSH_DELIVERY_TIMEOUT_MS, 'PUSH_DELIVERY_TIMEOUT_MS', 1000, 15000);
+    validatePositiveIntRange(data.PUSH_TTL_SECONDS, 'PUSH_TTL_SECONDS', 60, 86400);
+    validatePositiveIntRange(
+      data.PUSH_MAX_SUBSCRIPTIONS_PER_USER,
+      'PUSH_MAX_SUBSCRIPTIONS_PER_USER',
+      1,
+      50
+    );
+
+    if (data.PUSH_ENCRYPTION_KEY && data.PUSH_ENCRYPTION_KEY.trim() !== '') {
+      if (!/^[0-9a-fA-F]{64}$/.test(data.PUSH_ENCRYPTION_KEY.trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['PUSH_ENCRYPTION_KEY'],
+          message:
+            'PUSH_ENCRYPTION_KEY must be exactly 64 hexadecimal characters representing a 256-bit key.',
+        });
+      }
+    }
+
+    if (data.PUSH_HISTORICAL_KEYS && data.PUSH_HISTORICAL_KEYS.trim() !== '') {
+      let parsedPushHist: unknown;
+      try {
+        parsedPushHist = JSON.parse(data.PUSH_HISTORICAL_KEYS.trim());
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['PUSH_HISTORICAL_KEYS'],
+          message:
+            'PUSH_HISTORICAL_KEYS must be a valid JSON object mapping key IDs to 64-hexadecimal key strings.',
+        });
+        parsedPushHist = null;
+      }
+
+      if (parsedPushHist !== null) {
+        if (typeof parsedPushHist !== 'object' || Array.isArray(parsedPushHist)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PUSH_HISTORICAL_KEYS'],
+            message: 'PUSH_HISTORICAL_KEYS must be a JSON object (dictionary) of { [keyId: string]: string }.',
+          });
+        } else {
+          const activePushKeyId = data.PUSH_ACTIVE_KEY_ID || 'k1';
+          for (const [keyId, keyMaterial] of Object.entries(parsedPushHist as Record<string, unknown>)) {
+            if (!keyId || typeof keyId !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(keyId)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['PUSH_HISTORICAL_KEYS', keyId],
+                message: `Historical push key ID "${keyId}" is invalid. Must be 1-32 characters of [a-zA-Z0-9_-].`,
+              });
+            }
+            if (typeof keyMaterial !== 'string' || !/^[0-9a-fA-F]{64}$/.test(keyMaterial.trim())) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['PUSH_HISTORICAL_KEYS', keyId],
+                message: `Historical push key "${keyId}" material must be a 64-character hexadecimal string representing a 256-bit key.`,
+              });
+            }
+            if (keyId === activePushKeyId) {
+              const activePushKeyHex = data.PUSH_ENCRYPTION_KEY?.trim();
+              if (
+                activePushKeyHex &&
+                typeof keyMaterial === 'string' &&
+                keyMaterial.trim().toLowerCase() !== activePushKeyHex.toLowerCase()
+              ) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  path: ['PUSH_HISTORICAL_KEYS', keyId],
+                  message: `Historical push key ID "${keyId}" conflicts with PUSH_ACTIVE_KEY_ID but contains different key material.`,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (data.PUSH_NOTIFICATIONS_ENABLED === 'true') {
+      const base64UrlRegex = /^[A-Za-z0-9_-]+$/;
+      const containsPlaceholder = (val: string): boolean => {
+        const lower = val.toLowerCase();
+        return (
+          lower.includes('replace_with') ||
+          lower.includes('changeme') ||
+          lower.includes('change_me') ||
+          lower.includes('example.com') ||
+          lower.includes('yourcompany')
+        );
+      };
+
+      const pubKey = data.VAPID_PUBLIC_KEY?.trim() ?? '';
+      let validPubBytes: Buffer | null = null;
+      if (!pubKey) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_PUBLIC_KEY'],
+          message:
+            'VAPID_PUBLIC_KEY is required when PUSH_NOTIFICATIONS_ENABLED=true (Base64URL-encoded 65-byte uncompressed P-256 public key).',
+        });
+      } else if (!base64UrlRegex.test(pubKey)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_PUBLIC_KEY'],
+          message: 'VAPID_PUBLIC_KEY must be a valid unpadded Base64URL string.',
+        });
+      } else {
+        const pubBytes = Buffer.from(pubKey, 'base64url');
+        if (pubBytes.length !== 65 || pubBytes[0] !== 0x04) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PUBLIC_KEY'],
+            message:
+              'VAPID_PUBLIC_KEY must decode to an uncompressed 65-byte P-256 public key (leading byte 0x04).',
+          });
+        } else if (data.NODE_ENV === 'production' && containsPlaceholder(pubKey)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PUBLIC_KEY'],
+            message: 'In production mode, VAPID_PUBLIC_KEY cannot use a placeholder string.',
+          });
+        } else {
+          validPubBytes = pubBytes;
+        }
+      }
+
+      const privKey = data.VAPID_PRIVATE_KEY?.trim() ?? '';
+      let validPrivBytes: Buffer | null = null;
+      if (!privKey) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_PRIVATE_KEY'],
+          message:
+            'VAPID_PRIVATE_KEY is required when PUSH_NOTIFICATIONS_ENABLED=true (Base64URL-encoded 32-byte P-256 private key).',
+        });
+      } else if (!base64UrlRegex.test(privKey)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_PRIVATE_KEY'],
+          message: 'VAPID_PRIVATE_KEY must be a valid unpadded Base64URL string.',
+        });
+      } else {
+        const privBytes = Buffer.from(privKey, 'base64url');
+        if (privBytes.length !== 32) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PRIVATE_KEY'],
+            message: 'VAPID_PRIVATE_KEY must decode to a 32-byte P-256 private key.',
+          });
+        } else if (data.NODE_ENV === 'production' && containsPlaceholder(privKey)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PRIVATE_KEY'],
+            message: 'In production mode, VAPID_PRIVATE_KEY cannot use a placeholder string.',
+          });
+        } else {
+          validPrivBytes = privBytes;
+        }
+      }
+
+      // F-MED-1: Fail fast at startup if VAPID_PRIVATE_KEY is an invalid P-256 scalar
+      // or does not mathematically match VAPID_PUBLIC_KEY.
+      if (validPubBytes && validPrivBytes) {
+        let derivedPubBytes: Buffer | null = null;
+        try {
+          const ecdh = crypto.createECDH('prime256v1');
+          ecdh.setPrivateKey(validPrivBytes);
+          derivedPubBytes = ecdh.getPublicKey(undefined, 'uncompressed');
+        } catch {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PRIVATE_KEY'],
+            message: 'VAPID_PRIVATE_KEY is not a valid P-256 elliptic-curve private scalar.',
+          });
+        }
+
+        if (
+          derivedPubBytes &&
+          (derivedPubBytes.length !== validPubBytes.length ||
+            !crypto.timingSafeEqual(derivedPubBytes, validPubBytes))
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_PUBLIC_KEY'],
+            message:
+              'VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY. Configure a matching P-256 VAPID key pair.',
+          });
+        }
+      }
+
+      const subject = data.VAPID_SUBJECT?.trim() ?? '';
+      if (!subject) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_SUBJECT'],
+          message:
+            'VAPID_SUBJECT is required when PUSH_NOTIFICATIONS_ENABLED=true (e.g. "mailto:admin@company.com" or "https://erp.company.com").',
+        });
+      } else if (/\s/.test(subject)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VAPID_SUBJECT'],
+          message: 'VAPID_SUBJECT must not contain whitespace.',
+        });
+      } else {
+        const isMailto = /^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(subject);
+        let isValidHttps = false;
+        if (subject.startsWith('https://')) {
+          try {
+            const parsedSubj = new URL(subject);
+            isValidHttps = parsedSubj.protocol === 'https:' && parsedSubj.hostname.length > 0;
+          } catch {
+            isValidHttps = false;
+          }
+        }
+        if (!isMailto && !isValidHttps) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_SUBJECT'],
+            message: 'VAPID_SUBJECT must be a valid "mailto:" address or "https://" origin URL.',
+          });
+        } else if (data.NODE_ENV === 'production' && containsPlaceholder(subject)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['VAPID_SUBJECT'],
+            message: 'In production mode, VAPID_SUBJECT cannot use an example or placeholder value.',
+          });
+        }
+      }
+
+      if (data.NODE_ENV === 'production') {
+        if (!data.PUSH_ENCRYPTION_KEY || data.PUSH_ENCRYPTION_KEY.trim() === '') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PUSH_ENCRYPTION_KEY'],
+            message:
+              'In production mode with PUSH_NOTIFICATIONS_ENABLED=true, PUSH_ENCRYPTION_KEY is strictly required (64 hex characters / 256 bits). It does NOT fall back to SESSION_SECRET or BANK_ENCRYPTION_KEY.',
+          });
+        }
+      }
+    }
   });
 
 export function parseBankHistoricalKeys(rawJson?: string): Record<string, string> {
@@ -678,6 +967,10 @@ export function parseBankHistoricalKeys(rawJson?: string): Record<string, string
   } catch {
     return {};
   }
+}
+
+export function parsePushHistoricalKeys(rawJson?: string): Record<string, string> {
+  return parseBankHistoricalKeys(rawJson);
 }
 
 export type AppConfig = z.infer<typeof envSchema>;

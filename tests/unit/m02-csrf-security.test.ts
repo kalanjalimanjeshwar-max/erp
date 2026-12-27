@@ -351,7 +351,7 @@ describe('M-02 Batch 4 — Pre-Body-Parser CSRF, Public Setup/Login Origin & Opt
       expect(routerIdx).toBeGreaterThan(firstRawIdx);
 
       const parsers = instrumentBodyParsers(app);
-      expect(parsers.jsonLayerCount).toBe(3); // 15mb, 5mb, default express.json()
+      expect(parsers.jsonLayerCount).toBe(4); // 15mb, 5mb, 16kb push, default express.json()
       expect(parsers.rawLayerCount).toBe(1); // 2.2mb express.raw()
     });
   });
