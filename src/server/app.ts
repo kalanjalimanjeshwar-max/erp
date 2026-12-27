@@ -103,6 +103,11 @@ export function createApp(options?: CreateAppOptions): Express {
   app.locals.allowedOrigins = allowedOrigins;
   app.use(createStrictCorsMiddleware(allowedOrigins));
   app.use(cookieParser());
+  // Never store API responses (including 401/403/500 errors) in browser or proxy caches unless a controller explicitly overrides Cache-Control
+  app.use('/api', (_req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
   // Enforce fail-closed cookie CSRF validation before any JSON/raw body parser buffers payloads
   app.use('/api', requireCookieCsrfPreBody);
   // Enforce public login/setup origin & Fetch-Metadata checks before JSON/raw body parsers buffer payloads
