@@ -34,6 +34,7 @@ import {
   encryptWebPushPayload,
 } from '../security/web-push-crypto.js';
 import { AuditService } from './audit.service.js';
+import type { AuthUser, SendTestPushResponse } from '../../shared/types.js';
 
 export const DEFAULT_BIOMETRIC_PUSH_MAX_AGE_MINUTES = 30;
 export const MIN_BIOMETRIC_PUSH_MAX_AGE_MINUTES = 1;
@@ -111,6 +112,27 @@ export interface BiometricPushDeliverySummary {
   failedCount: number;
   deactivatedCount: number;
   results: SingleSubscriptionDeliveryResult[];
+}
+
+export interface TestWebPushPayload {
+  type: 'PUSH_TEST';
+  title: 'CoreERP Test Push';
+  body: string;
+  recordedAt: string;
+  url: string;
+  tag: string;
+}
+
+export class WebPushTestDeliveryError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'WebPushTestDeliveryError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
 }
 
 export function resolveBiometricPushMaxAgeMinutes(override?: number): number {
@@ -225,6 +247,39 @@ export function buildBiometricPushPayload(
     url: sanitizeInternalNavigationUrl(input.actionUrl),
     tag: `biometric:${String(input.attendancePunchEventId || '').trim().slice(0, 64)}`,
     notificationId: String(input.notificationId || '').trim().slice(0, 64),
+  };
+}
+
+/**
+ * Runtime defense-in-depth check: Web Push test mode is strictly allowed ONLY when
+ * NODE_ENV is explicitly 'development' or 'test' AND PUSH_TEST_ENDPOINT_ENABLED === 'true'.
+ * Production ('production') and unknown environments ALWAYS fail closed (false).
+ */
+export function isPushTestModeEnabled(): boolean {
+  const nodeEnv = process.env.NODE_ENV;
+  if (nodeEnv !== 'development' && nodeEnv !== 'test') {
+    return false;
+  }
+  return process.env.PUSH_TEST_ENDPOINT_ENABLED === 'true';
+}
+
+/**
+ * Builds a minimal, clearly identifiable test Web Push JSON payload containing zero secrets,
+ * zero internal URLs/endpoints, and zero business/employee data.
+ */
+export function buildTestPushPayload(nowMs: number = Date.now()): TestWebPushPayload {
+  const date = new Date(nowMs);
+  const safeIso = Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
+  const displayUtc = `${safeIso.replace('T', ' ').slice(0, 19)} UTC`;
+  const tagTs = Number.isFinite(nowMs) ? Math.max(0, Math.trunc(nowMs)) : Date.now();
+
+  return {
+    type: 'PUSH_TEST',
+    title: 'CoreERP Test Push',
+    body: `Test notification verified at ${displayUtc}.`,
+    recordedAt: safeIso,
+    url: '/dashboard',
+    tag: `coreerp-test-push:${tagTs}`,
   };
 }
 
@@ -663,6 +718,239 @@ export class WebPushDeliveryService {
       failedCount,
       deactivatedCount,
       results,
+    };
+  }
+
+  /**
+   * Sends a temporary verification Web Push notification strictly to the authenticated
+   * ADMIN / SUPER_ADMIN actor's own active device subscriptions in their own company.
+   * Reuses the Phase 2C encrypted delivery engine without writing any Notification or
+   * business records. Never permitted when NODE_ENV=production or when flag is disabled.
+   */
+  static async deliverTestPushForUser(
+    actor: AuthUser,
+    options?: WebPushDeliveryOptions
+  ): Promise<SendTestPushResponse> {
+    if (!isPushTestModeEnabled()) {
+      const isProdOrDisallowedEnv =
+        process.env.NODE_ENV !== 'development' && process.env.NODE_ENV !== 'test';
+      throw new WebPushTestDeliveryError(
+        403,
+        'PUSH_TEST_DISABLED',
+        isProdOrDisallowedEnv
+          ? 'Test Web Push notifications are strictly forbidden in this environment.'
+          : 'Test Web Push notifications are disabled on this server.'
+      );
+    }
+
+    if (!actor) {
+      throw new WebPushTestDeliveryError(401, 'UNAUTHENTICATED', 'Authentication required.');
+    }
+    if (actor.isPreview) {
+      throw new WebPushTestDeliveryError(
+        403,
+        'PREVIEW_MODE_READ_ONLY',
+        'Preview sessions cannot send live test push notifications.'
+      );
+    }
+
+    const userId = (actor.userId || actor.id || '').trim();
+    const companyId = (actor.companyId || '').trim();
+    if (!userId || !companyId) {
+      throw new WebPushTestDeliveryError(
+        401,
+        'UNAUTHENTICATED',
+        'Valid authenticated user and company context required.'
+      );
+    }
+
+    if (actor.role !== 'ADMIN' && actor.role !== 'SUPER_ADMIN') {
+      throw new WebPushTestDeliveryError(
+        403,
+        'FORBIDDEN',
+        'Only company administrators (ADMIN or SUPER_ADMIN) can send test push notifications.'
+      );
+    }
+
+    const vapidCredentials = resolveActiveVapidCredentials();
+    if (!vapidCredentials) {
+      throw new WebPushTestDeliveryError(
+        503,
+        'PUSH_NOTIFICATIONS_DISABLED',
+        'Web Push notifications are not enabled or configured on this server.'
+      );
+    }
+
+    const db = options?.prismaClient ?? defaultPrisma;
+    if (typeof db?.user?.findUnique !== 'function' || typeof db?.pushSubscription?.findMany !== 'function') {
+      throw new WebPushTestDeliveryError(
+        503,
+        'PUSH_STORAGE_UNAVAILABLE',
+        'Push notification storage is temporarily unavailable.'
+      );
+    }
+
+    const liveUser = await db.user.findUnique({
+      where: { id: userId },
+      select: { id: true, companyId: true, role: true, isActive: true },
+    });
+
+    if (!liveUser || !liveUser.isActive || liveUser.companyId !== companyId) {
+      throw new WebPushTestDeliveryError(
+        401,
+        'ACCOUNT_INACTIVE_OR_REVOKED',
+        'Account is inactive or session has been revoked.'
+      );
+    }
+
+    if (liveUser.role !== 'ADMIN' && liveUser.role !== 'SUPER_ADMIN') {
+      throw new WebPushTestDeliveryError(
+        403,
+        'FORBIDDEN',
+        'Only active company administrators (ADMIN or SUPER_ADMIN) can send test push notifications.'
+      );
+    }
+
+    const subscriptions = await db.pushSubscription.findMany({
+      where: {
+        companyId,
+        userId,
+        isActive: true,
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: MAX_ACTIVE_SUBSCRIPTIONS_PER_DELIVERY,
+      select: {
+        id: true,
+        companyId: true,
+        userId: true,
+        endpointHash: true,
+        endpoint: true,
+        p256dhEncrypted: true,
+        authEncrypted: true,
+        consecutiveFailures: true,
+      },
+    });
+
+    if (!subscriptions || subscriptions.length === 0) {
+      return {
+        dispatched: false,
+        attemptedCount: 0,
+        deliveredCount: 0,
+        failedCount: 0,
+        deactivatedCount: 0,
+        message:
+          'No active push subscriptions found for your account. Enable Push Notifications on a device first.',
+      };
+    }
+
+    const payload = buildTestPushPayload(options?.nowMs);
+    const payloadJson = JSON.stringify(payload);
+    const transport = options?.transport ?? sharedPushHttpsTransport;
+    const ttlSeconds = resolvePushTtlSeconds(options?.ttlSeconds);
+    const timeoutMs = resolvePushDeliveryTimeoutMs(options?.timeoutMs);
+    const maxRetries = Math.max(0, Math.min(5, Math.trunc(options?.maxRetries ?? DEFAULT_PUSH_MAX_RETRIES)));
+    const retryBaseMs = Math.max(0, Math.trunc(options?.retryBaseMs ?? DEFAULT_PUSH_RETRY_BASE_MS));
+    const maxConsecutiveFailures = Math.max(
+      1,
+      Math.trunc(options?.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES)
+    );
+    const sleepFn = options?.sleepFn ?? defaultSleep;
+
+    const results = await Promise.all(
+      subscriptions.map((sub) =>
+        this.deliverToSingleSubscription({
+          subscription: sub,
+          expectedCompanyId: companyId,
+          expectedUserId: userId,
+          payloadJson,
+          vapidCredentials,
+          transport,
+          ttlSeconds,
+          timeoutMs,
+          maxRetries,
+          retryBaseMs,
+          maxConsecutiveFailures,
+          sleepFn,
+          db,
+          nowMs: options?.nowMs,
+        })
+      )
+    );
+
+    const attemptedCount = subscriptions.length;
+    let deliveredCount = 0;
+    let failedCount = 0;
+    let deactivatedCount = 0;
+
+    for (const r of results) {
+      if (r.outcome === 'DELIVERED') {
+        deliveredCount += 1;
+      } else {
+        failedCount += 1;
+        if (
+          r.outcome === 'DEACTIVATED_STALE' ||
+          r.outcome === 'DEACTIVATED_SECURITY' ||
+          r.outcome === 'DEACTIVATED_FAILURES_LIMIT'
+        ) {
+          deactivatedCount += 1;
+        }
+      }
+    }
+
+    if (typeof db.auditLog?.create === 'function') {
+      await AuditService.log(
+        {
+          companyId,
+          userId,
+          action: 'PUSH_TEST_NOTIFICATION_SENT',
+          entity: 'PushSubscription',
+          severity: deliveredCount > 0 ? 'INFO' : 'WARN',
+          metadata: {
+            attemptedCount,
+            deliveredCount,
+            failedCount,
+            deactivatedCount,
+          },
+        },
+        db
+      ).catch(() => null);
+    }
+
+    const deviceNoun = (count: number) => (count === 1 ? 'device' : 'devices');
+
+    if (deliveredCount > 0 && failedCount === 0) {
+      return {
+        dispatched: true,
+        attemptedCount,
+        deliveredCount,
+        failedCount,
+        deactivatedCount,
+        message: `Sent test push to ${deliveredCount} active ${deviceNoun(deliveredCount)}.`,
+      };
+    }
+
+    if (deliveredCount > 0) {
+      return {
+        dispatched: true,
+        attemptedCount,
+        deliveredCount,
+        failedCount,
+        deactivatedCount,
+        message: `Sent test push to ${deliveredCount} of ${attemptedCount} ${deviceNoun(attemptedCount)} (${failedCount} failed${
+          deactivatedCount > 0 ? `, ${deactivatedCount} deactivated` : ''
+        }).`,
+      };
+    }
+
+    return {
+      dispatched: false,
+      attemptedCount,
+      deliveredCount: 0,
+      failedCount,
+      deactivatedCount,
+      message: `Test push delivery failed for ${attemptedCount} subscribed ${deviceNoun(attemptedCount)}${
+        deactivatedCount > 0 ? ` (${deactivatedCount} stale or invalid deactivated)` : ''
+      }.`,
     };
   }
 

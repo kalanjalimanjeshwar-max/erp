@@ -2818,6 +2818,16 @@ export interface PushClientConfigResponse {
   enabled: boolean;
   vapidPublicKey: string | null;
   maxSubscriptionsPerUser: number;
+  testPushEnabled?: boolean;
+}
+
+export interface SendTestPushResponse {
+  dispatched: boolean;
+  attemptedCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  deactivatedCount: number;
+  message: string;
 }
 
 export interface RegisterPushSubscriptionRequest {

@@ -8,6 +8,7 @@ import {
   Smartphone,
   ShieldAlert,
   Trash2,
+  Send,
 } from 'lucide-react';
 import type { AuthUser } from '../../../shared/types.ts';
 import {
@@ -18,6 +19,7 @@ import {
   disableWebPushForCurrentDevice,
   enableWebPushForCurrentDevice,
   getWebPushStatus,
+  sendTestWebPushNotification,
 } from '../../pwa/webPushClient.ts';
 
 interface PushNotificationControlsProps {
@@ -55,9 +57,9 @@ export const PushNotificationControls: React.FC<PushNotificationControlsProps> =
 }) => {
   const [status, setStatus] = useState<WebPushStatusSnapshot | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [busyAction, setBusyAction] = useState<'enable' | 'disable-device' | 'disable-all' | null>(
-    null
-  );
+  const [busyAction, setBusyAction] = useState<
+    'enable' | 'disable-device' | 'disable-all' | 'send-test' | null
+  >(null);
   const [feedback, setFeedback] = useState<{
     tone: 'success' | 'error' | 'info';
     message: string;
@@ -159,6 +161,26 @@ export const PushNotificationControls: React.FC<PushNotificationControlsProps> =
     }
   };
 
+  const handleSendTestPush = async () => {
+    if (
+      busyAction ||
+      currentUser.isPreview ||
+      (currentUser.role !== 'ADMIN' && currentUser.role !== 'SUPER_ADMIN')
+    ) {
+      return;
+    }
+    setBusyAction('send-test');
+    setFeedback(null);
+    try {
+      const result = await sendTestWebPushNotification();
+      await applyActionResult(result);
+    } finally {
+      if (isMountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
   if (currentUser.isPreview) {
     return (
       <section
@@ -188,6 +210,12 @@ export const PushNotificationControls: React.FC<PushNotificationControlsProps> =
       status.vapidConfigured &&
       permission !== 'denied' &&
       !isSubscribed
+  );
+  const canSendTestPush = Boolean(
+    !currentUser.isPreview &&
+      (currentUser.role === 'ADMIN' || currentUser.role === 'SUPER_ADMIN') &&
+      status?.serverEnabled &&
+      status?.testPushEnabled
   );
   const isBusy = busyAction !== null;
 
@@ -341,6 +369,23 @@ export const PushNotificationControls: React.FC<PushNotificationControlsProps> =
                 <BellOff className="w-3.5 h-3.5 text-amber-300" />
                 <span>
                   {busyAction === 'disable-device' ? 'Disabling...' : 'Disable this device'}
+                </span>
+              </button>
+            )}
+
+            {canSendTestPush && (
+              <button
+                type="button"
+                onClick={() => void handleSendTestPush()}
+                disabled={isBusy}
+                data-testid="send-test-push-btn"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/70 disabled:opacity-50 text-emerald-200 text-[11px] font-medium transition-colors cursor-pointer"
+                aria-label="Send Test Push"
+                title="Send a temporary test push notification to your active subscribed devices"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>
+                  {busyAction === 'send-test' ? 'Sending test...' : 'Send Test Push'}
                 </span>
               </button>
             )}

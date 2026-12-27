@@ -184,6 +184,7 @@ export const envSchema = z
     PAYROLL_MONTH_END_POLL_INTERVAL_MS: z.string().optional(),
     // Phase 2A: Mobile Web Push (VAPID + dedicated push key encryption at rest)
     PUSH_NOTIFICATIONS_ENABLED: z.enum(['true', 'false']).default('false'),
+    PUSH_TEST_ENDPOINT_ENABLED: z.enum(['true', 'false']).default('false'),
     VAPID_PUBLIC_KEY: z.string().optional(),
     VAPID_PRIVATE_KEY: z.string().optional(),
     VAPID_SUBJECT: z.string().optional(),
@@ -783,6 +784,19 @@ export const envSchema = z
           }
         }
       }
+    }
+
+    if (
+      data.PUSH_TEST_ENDPOINT_ENABLED === 'true' &&
+      data.NODE_ENV !== 'development' &&
+      data.NODE_ENV !== 'test'
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PUSH_TEST_ENDPOINT_ENABLED'],
+        message:
+          'PUSH_TEST_ENDPOINT_ENABLED=true is strictly prohibited outside development and test environments. It must never be enabled in production.',
+      });
     }
 
     if (data.PUSH_NOTIFICATIONS_ENABLED === 'true') {

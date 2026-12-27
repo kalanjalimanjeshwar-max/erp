@@ -10,6 +10,11 @@ import {
   PushSubscriptionServiceError,
 } from '../services/push-subscription.service.js';
 import { PushSubscriptionCryptoError } from '../security/push-subscription-crypto.service.js';
+import type { PushHttpsTransport } from '../security/push-https-transport.js';
+import {
+  WebPushDeliveryService,
+  WebPushTestDeliveryError,
+} from '../services/web-push-delivery.service.js';
 import {
   type PushDnsLookupFn,
   PUSH_AUTH_MAX_LENGTH,
@@ -42,6 +47,8 @@ const deletePushSubscriptionBodySchema = z
   })
   .strict();
 
+const sendTestPushBodySchema = z.object({}).strict();
+
 function resolvePushRateLimitIdentity(req: Request): string {
   const companyId = req.user?.companyId || 'anon';
   const userId = req.user?.userId || req.user?.id || 'anon';
@@ -65,6 +72,14 @@ export const pushSubscriptionMutationRateLimiter = createBackupRateLimiter({
   message: 'Too many push subscription update requests. Please wait before trying again.',
 });
 
+export const pushTestDeliveryRateLimiter = createBackupRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 5,
+  keyPrefix: 'push-test',
+  keyFn: resolvePushRateLimitIdentity,
+  message: 'Too many test push requests. Please wait a few minutes before trying again.',
+});
+
 export const resetPushRateLimitersForTesting = resetBackupRateLimitersForTesting;
 
 function resolveInjectedPrisma(req: Request): PrismaClient | undefined {
@@ -74,7 +89,7 @@ function resolveInjectedPrisma(req: Request): PrismaClient | undefined {
 function sendPushError(res: Response, err: unknown, fallbackCode: string): void {
   const timestamp = new Date().toISOString();
 
-  if (err instanceof PushSubscriptionServiceError) {
+  if (err instanceof PushSubscriptionServiceError || err instanceof WebPushTestDeliveryError) {
     res.status(err.statusCode).json({
       error: {
         code: err.code,
@@ -143,7 +158,9 @@ export class PushSubscriptionController {
         return;
       }
 
-      const config = PushSubscriptionService.getClientConfig();
+      const config = PushSubscriptionService.getClientConfig({
+        actorRole: actor?.role,
+      });
       res.status(200).json(config);
     } catch (err: unknown) {
       sendPushError(res, err, 'PUSH_CONFIG_FETCH_FAILED');
@@ -285,6 +302,54 @@ export class PushSubscriptionController {
       res.status(200).json(result);
     } catch (err: unknown) {
       sendPushError(res, err, 'PUSH_SUBSCRIPTION_DELETE_ALL_FAILED');
+    }
+  }
+
+  /**
+   * POST /api/notifications/push/test
+   * Sends a temporary verification push notification strictly to the authenticated
+   * ADMIN / SUPER_ADMIN user's own active subscriptions when explicitly enabled in
+   * development/test environments. Always blocked in production.
+   */
+  static async sendTestPush(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser | undefined;
+      if (rejectIfPreview(actor, res, 'send test notifications using')) {
+        return;
+      }
+
+      if (actor!.role !== 'ADMIN' && actor!.role !== 'SUPER_ADMIN') {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Only company administrators (ADMIN or SUPER_ADMIN) can send test push notifications.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const rawBody = req.body === undefined || req.body === null ? {} : req.body;
+      const parsedBody = sendTestPushBodySchema.safeParse(rawBody);
+      if (!parsedBody.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Test push endpoint does not accept arbitrary parameters.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      const result = await WebPushDeliveryService.deliverTestPushForUser(actor!, {
+        prismaClient: resolveInjectedPrisma(req),
+        transport: req.app?.locals?.pushTransport as PushHttpsTransport | undefined,
+      });
+
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      sendPushError(res, err, 'PUSH_TEST_DELIVERY_FAILED');
     }
   }
 }

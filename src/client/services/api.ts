@@ -186,6 +186,7 @@ import {
   PushSubscriptionSummaryResponse,
   DeletePushSubscriptionResponse,
   DeleteAllPushSubscriptionsResponse,
+  SendTestPushResponse,
 } from '../../shared/types.ts';
 import {
   MAX_BRANDING_FILE_SIZE_BYTES,
@@ -634,6 +635,11 @@ export const api = {
   deleteAllPushSubscriptions: () =>
     request<DeleteAllPushSubscriptionsResponse>('/api/notifications/push/subscriptions/all', {
       method: 'DELETE',
+    }),
+  sendTestPush: () =>
+    request<SendTestPushResponse>('/api/notifications/push/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 
   // User Administration

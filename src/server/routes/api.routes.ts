@@ -34,6 +34,7 @@ import {
   PushSubscriptionController,
   pushConfigRateLimiter,
   pushSubscriptionMutationRateLimiter,
+  pushTestDeliveryRateLimiter,
 } from '../controllers/push-subscription.controller.js';
 import {
   requireAuth,
@@ -356,6 +357,12 @@ apiRouter.delete(
   requireAuth,
   pushSubscriptionMutationRateLimiter,
   PushSubscriptionController.deleteAll
+);
+apiRouter.post(
+  '/notifications/push/test',
+  requireAuth,
+  pushTestDeliveryRateLimiter,
+  PushSubscriptionController.sendTestPush
 );
 
 // 18. Leave Management Endpoints (Phase 7.2)

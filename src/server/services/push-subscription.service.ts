@@ -35,6 +35,7 @@ import {
   validatePushKeyMaterial,
 } from '../security/push-endpoint-validator.js';
 import { buildValidatedVapidPrivateKey } from '../security/web-push-crypto.js';
+import { isPushTestModeEnabled } from './web-push-delivery.service.js';
 import { AuditService } from './audit.service.js';
 import type {
   AuthUser,
@@ -163,7 +164,10 @@ export class PushSubscriptionService {
    * Returns strictly safe client-side Web Push configuration.
    * Never exposes VAPID_PRIVATE_KEY, VAPID_SUBJECT, PUSH_ENCRYPTION_KEY, or subscription data.
    */
-  static getClientConfig(options?: { maxActiveSubscriptionsPerUser?: number }): PushClientConfigResponse {
+  static getClientConfig(options?: {
+    maxActiveSubscriptionsPerUser?: number;
+    actorRole?: string;
+  }): PushClientConfigResponse {
     const flagEnabled = process.env.PUSH_NOTIFICATIONS_ENABLED === 'true';
     const rawPublicKey = process.env.VAPID_PUBLIC_KEY?.trim() ?? '';
     const rawPrivateKey = process.env.VAPID_PRIVATE_KEY?.trim() ?? '';
@@ -172,6 +176,7 @@ export class PushSubscriptionService {
     const maxSubscriptionsPerUser = resolveMaxActiveSubscriptionsPerUser(
       options?.maxActiveSubscriptionsPerUser
     );
+    const isAdminActor = options?.actorRole === 'ADMIN' || options?.actorRole === 'SUPER_ADMIN';
 
     if (!flagEnabled || !rawPublicKey || !rawPrivateKey || !rawSubject) {
       return {
@@ -190,10 +195,12 @@ export class PushSubscriptionService {
         subject: rawSubject,
       });
 
+      const testPushEnabled = Boolean(isPushTestModeEnabled() && isAdminActor);
       return {
         enabled: true,
         vapidPublicKey: validated.publicKeyBase64Url,
         maxSubscriptionsPerUser,
+        ...(testPushEnabled ? { testPushEnabled: true } : {}),
       };
     } catch {
       return {

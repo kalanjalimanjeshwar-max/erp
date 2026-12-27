@@ -17,6 +17,7 @@ import type {
   PushClientConfigResponse,
   PushSubscriptionSummaryResponse,
   RegisterPushSubscriptionRequest,
+  SendTestPushResponse,
 } from '../../shared/types.ts';
 import {
   computeBrowserPushEndpointHash,
@@ -55,6 +56,7 @@ export interface WebPushStatusSnapshot {
   support: WebPushSupportInfo;
   serverEnabled: boolean;
   vapidConfigured: boolean;
+  testPushEnabled: boolean;
   maxSubscriptionsPerUser: number;
   permission: WebPushPermissionState;
   isSubscribedOnThisDevice: boolean;
@@ -67,6 +69,7 @@ export type WebPushActionStatus =
   | 'REUSED_EXISTING'
   | 'DISABLED_DEVICE'
   | 'DISABLED_ALL'
+  | 'TEST_SENT'
   | 'UNSUPPORTED'
   | 'SERVER_DISABLED'
   | 'PERMISSION_DENIED'
@@ -91,6 +94,7 @@ export interface WebPushClientDeps {
     endpoint?: string;
   }) => Promise<DeletePushSubscriptionResponse>;
   deleteAllPushSubscriptions?: () => Promise<DeleteAllPushSubscriptionsResponse>;
+  sendTestPush?: () => Promise<SendTestPushResponse>;
   registerSw?: () => Promise<ServiceWorkerRegistration | null>;
   getActiveSubscription?: () => Promise<PushSubscription | null>;
   computeEndpointHash?: (endpoint: string) => Promise<string | null>;
@@ -478,6 +482,7 @@ export async function getWebPushStatus(
 
   let serverEnabled = false;
   let vapidConfigured = false;
+  let testPushEnabled = false;
   let maxSubscriptionsPerUser = 0;
   let configError: string | undefined;
 
@@ -485,6 +490,7 @@ export async function getWebPushStatus(
     const config = await getConfig();
     serverEnabled = Boolean(config?.enabled);
     vapidConfigured = Boolean(config?.enabled && config?.vapidPublicKey);
+    testPushEnabled = Boolean(config?.enabled && config?.testPushEnabled);
     maxSubscriptionsPerUser = typeof config?.maxSubscriptionsPerUser === 'number'
       ? config.maxSubscriptionsPerUser
       : 0;
@@ -507,6 +513,7 @@ export async function getWebPushStatus(
     support,
     serverEnabled,
     vapidConfigured,
+    testPushEnabled,
     maxSubscriptionsPerUser,
     permission: support.permission,
     isSubscribedOnThisDevice,
@@ -840,6 +847,52 @@ export async function disableWebPushForAllDevices(
           ? `Push notifications disabled on all devices (${deactivatedCount} ${deactivatedCount === 1 ? 'device' : 'devices'} removed).`
           : 'Push notifications disabled on all devices.',
     };
+  };
+
+  inFlightPushAction = run().finally(() => {
+    inFlightPushAction = null;
+  });
+
+  return inFlightPushAction;
+}
+
+/**
+ * Triggers a temporary server-side test Web Push notification strictly for the
+ * authenticated administrator's own active device subscriptions when server test mode is enabled.
+ */
+export async function sendTestWebPushNotification(
+  deps?: WebPushClientDeps
+): Promise<WebPushActionResult> {
+  if (inFlightPushAction) {
+    return inFlightPushAction;
+  }
+
+  const run = async (): Promise<WebPushActionResult> => {
+    const sendTest = deps?.sendTestPush ?? (() => api.sendTestPush());
+    try {
+      const response = await sendTest();
+      if (response.dispatched && response.deliveredCount > 0) {
+        return {
+          ok: true,
+          status: 'TEST_SENT',
+          message: response.message || 'Test push notification sent.',
+          deactivatedCount: response.deactivatedCount,
+        };
+      }
+      return {
+        ok: false,
+        status: 'ERROR',
+        message:
+          response.message || 'No active subscribed devices received the test push notification.',
+        deactivatedCount: response.deactivatedCount,
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        status: 'ERROR',
+        message: formatErrorMessage(err, 'Failed to send test push notification.'),
+      };
+    }
   };
 
   inFlightPushAction = run().finally(() => {

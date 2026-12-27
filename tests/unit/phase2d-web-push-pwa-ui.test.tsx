@@ -15,6 +15,7 @@ import {
   enableWebPushForCurrentDevice,
   getWebPushStatus,
   resetWebPushInFlightLockForTesting,
+  sendTestWebPushNotification,
   syncExistingWebPushSubscriptionIfGranted,
   urlBase64ToUint8Array,
 } from '../../src/client/pwa/webPushClient.ts';
@@ -965,6 +966,130 @@ describe('CoreERP Phase 2D — Mobile PWA Web Push, Service Worker & Opt-in UI',
       expect(await sw.dispatchFetch('/api/notifications/push/subscriptions', 'GET')).toBe(false);
       expect(await sw.dispatchFetch('/api/auth/me', 'GET')).toBe(false);
       expect(await sw.dispatchFetch('/assets/main-abc123.js', 'GET')).toBe(true);
+    });
+  });
+
+  describe('8. Temporary Admin Web Push Test UI & Role/Environment Gating', () => {
+    it('shows "Send Test Push" only for non-preview ADMIN/SUPER_ADMIN when server enables test mode, and renders delivery feedback', async () => {
+      configureBrowserEnvironment({
+        permission: 'granted',
+        existingSubscription: createFakePushSubscription(),
+      });
+
+      vi.spyOn(api, 'getPushConfig').mockResolvedValue({
+        enabled: true,
+        vapidPublicKey: VALID_VAPID_PUBLIC_KEY,
+        maxSubscriptionsPerUser: 10,
+        testPushEnabled: true,
+      });
+
+      const sendTestSpy = vi.spyOn(api, 'sendTestPush').mockResolvedValue({
+        dispatched: true,
+        attemptedCount: 1,
+        deliveredCount: 1,
+        failedCount: 0,
+        deactivatedCount: 0,
+        message: 'Sent test push to 1 active device.',
+      });
+
+      render(<PushNotificationControls currentUser={ADMIN_USER} />);
+
+      const testBtn = await screen.findByTestId('send-test-push-btn');
+      expect(testBtn.textContent).toContain('Send Test Push');
+
+      fireEvent.click(testBtn);
+
+      await waitFor(() => {
+        expect(sendTestSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('push-feedback-banner').textContent).toContain(
+          'Sent test push to 1 active device.'
+        );
+      });
+
+      cleanup();
+
+      // SUPER_ADMIN also sees Send Test Push when server reports testPushEnabled: true
+      render(
+        <PushNotificationControls
+          currentUser={{ ...ADMIN_USER, role: 'SUPER_ADMIN' }}
+        />
+      );
+      expect(await screen.findByTestId('send-test-push-btn')).toBeTruthy();
+    });
+
+    it('hides "Send Test Push" for EMPLOYEE, VICE_ADMIN, preview users, and when server disables test mode', async () => {
+      configureBrowserEnvironment({
+        permission: 'granted',
+        existingSubscription: createFakePushSubscription(),
+      });
+
+      const getConfigSpy = vi.spyOn(api, 'getPushConfig').mockResolvedValue({
+        enabled: true,
+        vapidPublicKey: VALID_VAPID_PUBLIC_KEY,
+        maxSubscriptionsPerUser: 10,
+        testPushEnabled: true,
+      });
+
+      // EMPLOYEE never sees Send Test Push even if config has testPushEnabled=true
+      render(<PushNotificationControls currentUser={EMPLOYEE_USER} />);
+      await screen.findByTestId('push-device-status');
+      expect(screen.queryByTestId('send-test-push-btn')).toBeNull();
+      cleanup();
+
+      // VICE_ADMIN never sees Send Test Push
+      render(
+        <PushNotificationControls
+          currentUser={{ ...EMPLOYEE_USER, role: 'VICE_ADMIN' }}
+        />
+      );
+      await screen.findByTestId('push-device-status');
+      expect(screen.queryByTestId('send-test-push-btn')).toBeNull();
+      cleanup();
+
+      // ADMIN in production / testPushEnabled: false never sees Send Test Push
+      getConfigSpy.mockResolvedValueOnce({
+        enabled: true,
+        vapidPublicKey: VALID_VAPID_PUBLIC_KEY,
+        maxSubscriptionsPerUser: 10,
+        testPushEnabled: false,
+      });
+      render(<PushNotificationControls currentUser={ADMIN_USER} />);
+      await screen.findByTestId('push-device-status');
+      expect(screen.queryByTestId('send-test-push-btn')).toBeNull();
+      cleanup();
+
+      // Preview admin never sees Send Test Push
+      render(
+        <PushNotificationControls
+          currentUser={{ ...ADMIN_USER, isPreview: true }}
+        />
+      );
+      expect(screen.queryByTestId('send-test-push-btn')).toBeNull();
+    });
+
+    it('sendTestWebPushNotification maps zero-delivery and API failures safely without throwing', async () => {
+      const zeroResult = await sendTestWebPushNotification({
+        sendTestPush: async () => ({
+          dispatched: false,
+          attemptedCount: 0,
+          deliveredCount: 0,
+          failedCount: 0,
+          deactivatedCount: 0,
+          message: 'No active push subscriptions found for your account.',
+        }),
+      });
+      expect(zeroResult.ok).toBe(false);
+      expect(zeroResult.status).toBe('ERROR');
+      expect(zeroResult.message).toContain('No active push subscriptions found');
+
+      const errorResult = await sendTestWebPushNotification({
+        sendTestPush: async () => {
+          throw new Error('Test Web Push notifications are disabled on this server.');
+        },
+      });
+      expect(errorResult.ok).toBe(false);
+      expect(errorResult.status).toBe('ERROR');
+      expect(errorResult.message).toBe('Test Web Push notifications are disabled on this server.');
     });
   });
 });
