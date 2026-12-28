@@ -43,6 +43,7 @@ import {
   BiometricTerminalEnrollmentOptionsResponse,
   EmployeeBiometricMappingInput,
   ShiftItem,
+  CompanyBranchItem,
   EmployeeWorkPolicyRevisionItem,
   CreateEmployeeWorkPolicyRevisionRequest,
 } from '../../shared/types.ts';
@@ -763,6 +764,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
   const [totalEmployees, setTotalEmployees] = useState(0);
   const [departments, setDepartments] = useState<DepartmentItem[]>([]);
   const [designations, setDesignations] = useState<DesignationItem[]>([]);
+  const [branches, setBranches] = useState<CompanyBranchItem[]>([]);
   const [ledgers, setLedgers] = useState<AccountLedgerItem[]>([]);
   const [shifts, setShifts] = useState<ShiftItem[]>([]);
   const [loadedCompanyProfile, setLoadedCompanyProfile] = useState<CompanyProfile | null>(null);
@@ -785,6 +787,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
   // Filters
   const [departmentFilter, setDepartmentFilter] = useState('');
   const [designationFilter, setDesignationFilter] = useState('');
+  const [branchFilter, setBranchFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<EmployeeStatus | 'ALL'>('ALL');
   const [search, setSearch] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -819,6 +822,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
   const [formDoj, setFormDoj] = useState(new Date().toISOString().split('T')[0]);
   const [formDeptId, setFormDeptId] = useState('');
   const [formDesigId, setFormDesigId] = useState('');
+  const [formBranchId, setFormBranchId] = useState('');
   const [formEmpType, setFormEmpType] = useState<EmploymentType>('FULL_TIME');
   const [formStatus, setFormStatus] = useState<EmployeeStatus>('ACTIVE');
   const [formNotes, setFormNotes] = useState('');
@@ -900,12 +904,13 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
         setWorkPolicies(sortWorkPolicyRevisionsChronologically(policyList));
         setIsLoadingWorkPolicies(false);
       } else {
-        // Load full administrative employee directory, masters, shifts, company policy options, and active biometric terminal options
-        const [empRes, deptList, desigList, ledgerList, shiftList, profileData, bioOpts] =
+        // Load full administrative employee directory, masters, branches, shifts, company policy options, and active biometric terminal options
+        const [empRes, deptList, desigList, branchList, ledgerList, shiftList, profileData, bioOpts] =
           await Promise.all([
             api.getEmployees({
               departmentId: departmentFilter || undefined,
               designationId: designationFilter || undefined,
+              branchId: branchFilter || undefined,
               status: statusFilter === 'ALL' ? undefined : statusFilter,
               search: search.trim() || undefined,
               page: currentPage,
@@ -913,6 +918,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             }),
             api.getDepartments(),
             api.getDesignations(),
+            api.getBranches().catch(() => [] as CompanyBranchItem[]),
             api.getLedgers(),
             api.getShifts(false).catch(() => []),
             api.getCompanyProfile().catch(() => null),
@@ -923,6 +929,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
         setTotalEmployees(empRes.total);
         setDepartments(deptList);
         setDesignations(desigList);
+        setBranches(branchList);
         setLedgers(ledgerList);
         setShifts(shiftList);
         if (profileData) {
@@ -939,7 +946,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [showSelfServiceOnly, departmentFilter, designationFilter, statusFilter, search, currentPage]);
+  }, [showSelfServiceOnly, departmentFilter, designationFilter, branchFilter, statusFilter, search, currentPage]);
 
   useEffect(() => {
     loadData();
@@ -1183,6 +1190,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
           dateOfJoining: formDoj,
           departmentId: formDeptId || null,
           designationId: formDesigId || null,
+          branchId: formBranchId || null,
           employmentType: formEmpType,
           status: formStatus,
           notes: formNotes.trim() || null,
@@ -1225,6 +1233,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
           dateOfJoining: formDoj,
           departmentId: formDeptId || null,
           designationId: formDesigId || null,
+          branchId: formBranchId || null,
           employmentType: formEmpType,
           status: formStatus,
           notes: formNotes.trim() || null,
@@ -1263,6 +1272,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     setFormDoj(new Date().toISOString().split('T')[0]);
     setFormDeptId('');
     setFormDesigId('');
+    setFormBranchId('');
     setFormEmpType('FULL_TIME');
     setFormStatus('ACTIVE');
     setFormNotes('');
@@ -1298,6 +1308,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     setFormDoj(emp.dateOfJoining);
     setFormDeptId(emp.departmentId || '');
     setFormDesigId(emp.designationId || '');
+    setFormBranchId(emp.branchId || '');
     setFormEmpType(emp.employmentType);
     setFormStatus(emp.status);
     setFormNotes(emp.notes || '');
@@ -1767,6 +1778,26 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                <label className="text-xs text-slate-400">Branch:</label>
+                <select
+                  aria-label="Filter by Branch"
+                  value={branchFilter}
+                  onChange={(e) => {
+                    setBranchFilter(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="">All Branches</option>
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
                 <label className="text-xs text-slate-400">Status:</label>
                 <select
                   value={statusFilter}
@@ -1849,6 +1880,9 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                           </div>
                           <div className="text-[10px] text-indigo-400">
                             {emp.departmentName || <span className="text-slate-500 italic">No Dept</span>}
+                            {emp.branchName ? (
+                              <span className="text-slate-400"> · {emp.branchName}</span>
+                            ) : null}
                           </div>
                         </td>
                         <td className="py-3 px-4">
@@ -2070,7 +2104,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             {/* Sub-Tab 1: Profile Overview */}
             {detailTab === 'PROFILE' && (
               <div className="space-y-4 text-xs">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                   <div className="p-3 bg-slate-800/40 border border-slate-800 rounded-xl space-y-1">
                     <span className="text-slate-400 text-[10px] uppercase font-semibold">Department</span>
                     <div className="font-semibold text-slate-200">{selectedEmployee.departmentName || '—'}</div>
@@ -2078,6 +2112,10 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                   <div className="p-3 bg-slate-800/40 border border-slate-800 rounded-xl space-y-1">
                     <span className="text-slate-400 text-[10px] uppercase font-semibold">Designation</span>
                     <div className="font-semibold text-slate-200">{selectedEmployee.designationName || '—'}</div>
+                  </div>
+                  <div className="p-3 bg-slate-800/40 border border-slate-800 rounded-xl space-y-1">
+                    <span className="text-slate-400 text-[10px] uppercase font-semibold">Branch</span>
+                    <div className="font-semibold text-slate-200">{selectedEmployee.branchName || 'Unassigned'}</div>
                   </div>
                   <div className="p-3 bg-slate-800/40 border border-slate-800 rounded-xl space-y-1">
                     <span className="text-slate-400 text-[10px] uppercase font-semibold">Employment Type</span>
@@ -2571,7 +2609,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-slate-400 mb-1">Department</label>
                   <select
@@ -2599,6 +2637,26 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                     {designations.map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="employee-branch-select" className="block text-slate-400 mb-1">
+                    Branch
+                  </label>
+                  <select
+                    id="employee-branch-select"
+                    aria-label="Employee Branch"
+                    value={formBranchId}
+                    onChange={(e) => setFormBranchId(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">-- Unassigned --</option>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
                       </option>
                     ))}
                   </select>

@@ -120,6 +120,12 @@ import {
   BiometricTerminalStatus,
   CreateBiometricTerminalRequest,
   CreateBiometricTerminalResponse,
+  UpdateBiometricTerminalRequest,
+  CompanyBranchItem,
+  CreateBranchRequest,
+  UpdateBranchRequest,
+  OnlineEmployeesResponse,
+  MultiBranchSummaryResponse,
   TestBiometricConnectionResponse,
   TriggerTerminalSyncResponse,
   TriggerTerminalUserSyncResponse,
@@ -1388,6 +1394,7 @@ export const api = {
   getEmployees: (params?: {
     departmentId?: string;
     designationId?: string;
+    branchId?: string;
     status?: EmployeeStatus;
     search?: string;
     fromJoiningDate?: string;
@@ -1398,6 +1405,7 @@ export const api = {
     const searchParams = new URLSearchParams();
     if (params?.departmentId) searchParams.append('departmentId', params.departmentId);
     if (params?.designationId) searchParams.append('designationId', params.designationId);
+    if (params?.branchId) searchParams.append('branchId', params.branchId);
     if (params?.status) searchParams.append('status', params.status);
     if (params?.search) searchParams.append('search', params.search);
     if (params?.fromJoiningDate) searchParams.append('fromJoiningDate', params.fromJoiningDate);
@@ -1546,6 +1554,16 @@ export const api = {
     }),
   getLogoutSummary: (employeeId?: string) =>
     request<WorkingHoursSummary>(`/api/attendance/logout-summary${employeeId ? `?employeeId=${employeeId}` : ''}`),
+  getOnlineEmployees: (params?: { branchId?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.branchId && params.branchId !== 'ALL') {
+      searchParams.append('branchId', params.branchId);
+    }
+    const qs = searchParams.toString();
+    return request<OnlineEmployeesResponse>(`/api/attendance/online${qs ? `?${qs}` : ''}`, {
+      cache: 'no-store',
+    });
+  },
   getAdminNotifications: () =>
     request<{ items: AdminNotificationItem[]; total: number }>('/api/attendance/admin-notifications'),
 
@@ -1716,6 +1734,41 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  updateBiometricTerminal: (id: string, data: UpdateBiometricTerminalRequest) =>
+    request<BiometricTerminalItem>(`/api/biometric/devices/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  getBranches: (params?: { includeInactive?: boolean }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.includeInactive) searchParams.append('includeInactive', 'true');
+    const qs = searchParams.toString();
+    return request<CompanyBranchItem[]>(`/api/branches${qs ? `?${qs}` : ''}`, {
+      cache: 'no-store',
+    });
+  },
+  createBranch: (data: CreateBranchRequest) =>
+    request<CompanyBranchItem>('/api/branches', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateBranch: (id: string, data: UpdateBranchRequest) =>
+    request<CompanyBranchItem>(`/api/branches/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  getMultiBranchSummary: (params?: { reportDate?: string; branchId?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.reportDate) searchParams.append('reportDate', params.reportDate);
+    if (params?.branchId && params.branchId !== 'ALL') {
+      searchParams.append('branchId', params.branchId);
+    }
+    const qs = searchParams.toString();
+    return request<MultiBranchSummaryResponse>(
+      `/api/biometric/multi-branch/summary${qs ? `?${qs}` : ''}`,
+      { cache: 'no-store' }
+    );
+  },
   deactivateBiometricDevice: (id: string) =>
     request<{ success: boolean; terminal: BiometricTerminalItem }>(`/api/biometric/devices/${id}/deactivate`, {
       method: 'POST',

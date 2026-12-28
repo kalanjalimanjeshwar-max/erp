@@ -1568,6 +1568,9 @@ export interface EmployeeItem {
   departmentName?: string | null;
   designationId: string | null;
   designationName?: string | null;
+  branchId?: string | null;
+  branchCode?: string | null;
+  branchName?: string | null;
   employmentType: EmploymentType;
   status: EmployeeStatus;
   notes: string | null;
@@ -1645,6 +1648,7 @@ export interface CreateEmployeeRequest {
   dateOfJoining: string;
   departmentId?: string | null;
   designationId?: string | null;
+  branchId?: string | null;
   employmentType?: EmploymentType;
   status?: EmployeeStatus;
   notes?: string | null;
@@ -1668,6 +1672,7 @@ export interface UpdateEmployeeRequest {
   dateOfJoining?: string;
   departmentId?: string | null;
   designationId?: string | null;
+  branchId?: string | null;
   employmentType?: EmploymentType;
   status?: EmployeeStatus;
   notes?: string | null;
@@ -2171,9 +2176,15 @@ export interface BiometricUserSyncJob {
 export interface BiometricTerminalItem {
   id: string;
   companyId: string;
+  branchId?: string | null;
+  branchCode?: string | null;
+  branchName?: string | null;
+  deviceCode?: string | null;
   deviceSerialNumber: string;
   name: string;
+  manufacturer?: string | null;
   terminalModel: string;
+  protocol?: BiometricProtocolType | null;
   ipAddress: string | null;
   port: number;
   location: string | null;
@@ -2235,8 +2246,25 @@ export interface BiometricTerminalItem {
 
 export interface CreateBiometricTerminalRequest {
   deviceSerialNumber: string;
+  deviceCode?: string | null;
   name: string;
+  branchId?: string | null;
+  manufacturer?: string | null;
   terminalModel?: string;
+  protocol?: BiometricProtocolType | null;
+  ipAddress?: string | null;
+  port?: number;
+  location?: string | null;
+  notes?: string | null;
+}
+
+export interface UpdateBiometricTerminalRequest {
+  branchId?: string | null;
+  deviceCode?: string | null;
+  name?: string;
+  manufacturer?: string | null;
+  terminalModel?: string;
+  protocol?: BiometricProtocolType | null;
   ipAddress?: string | null;
   port?: number;
   location?: string | null;
@@ -3774,6 +3802,194 @@ export interface PruneBackupsResponseDto {
   retainedCount: number;
   cleanedTempFiles: number;
 }
+
+// ============================================================================
+// ONLINE EMPLOYEES & MULTI-BRANCH BIOMETRIC INTEGRATION (UI CONTRACTS)
+// ============================================================================
+
+export type BiometricProtocolType =
+  | 'ZKTECO_TCP_4370'
+  | 'ZKTECO_ADMS_HTTP'
+  | 'ANVIZ_CROSSCHEX'
+  | 'HIKVISION_ISAPI'
+  | 'SUPREMA_BIOSTAR'
+  | 'CUSTOM_BRIDGE_HTTPS';
+
+export interface CompanyBranchItem {
+  id: string;
+  companyId: string;
+  code: string;
+  name: string;
+  city: string;
+  timezone: string;
+  address: string | null;
+  isHeadquarters: boolean;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface MultiBranchBiometricDevice {
+  id: string;
+  companyId: string;
+  branchId: string;
+  branchName: string;
+  deviceCode: string | null;
+  name: string;
+  manufacturer: string | null;
+  model: string;
+  serialNumber: string;
+  protocol: BiometricProtocolType | null;
+  host: string;
+  port: number;
+  bridgeAgentId: string;
+  bridgeHost: string | null;
+  connectionStatus: BiometricTerminalStatus;
+  lastHeartbeatAt: string | null;
+  lastSyncAt: string | null;
+  firmwareVersion: string | null;
+  enrolledUserCount: number;
+  isActive: boolean;
+  notes: string | null;
+  sourceOrigin: 'LIVE_TERMINAL' | 'PREVIEW_SANDBOX';
+}
+
+export interface BranchBridgeAgentItem {
+  id: string;
+  companyId: string;
+  branchId: string;
+  branchName: string;
+  agentName: string;
+  hostPlatform: 'Windows Local' | 'Windows Server' | 'Linux VPS';
+  endpointUrl: string;
+  transportSecurity: 'HTTPS_TLS_1_3';
+  status: 'ONLINE' | 'BUFFERING' | 'OFFLINE';
+  offlineQueueCount: number;
+  lastSyncAt: string | null;
+  lastRetryAt: string | null;
+  duplicatesBlockedToday: number;
+  lastError: string | null;
+}
+
+export interface BranchBridgeSyncLogItem {
+  id: string;
+  companyId: string;
+  branchId: string;
+  branchName: string;
+  deviceId: string;
+  deviceName: string;
+  eventType:
+    | 'PUNCH_BATCH_SYNC'
+    | 'OFFLINE_QUEUE_FLUSH'
+    | 'DUPLICATE_BLOCKED'
+    | 'CONNECTION_PROBE'
+    | 'BRIDGE_OFFLINE';
+  severity: 'INFO' | 'WARN' | 'ERROR';
+  punchTimeIso: string;
+  syncedAtIso: string | null;
+  message: string;
+  idempotencyKey: string;
+  recordsSynced: number;
+  duplicatesSkipped: number;
+}
+
+export interface DevicePunchHistoryItem {
+  id: string;
+  companyId: string;
+  branchId: string;
+  branchName: string;
+  deviceId: string;
+  deviceName: string;
+  employeeId: string | null;
+  employeeCode: string | null;
+  employeeName: string | null;
+  userEnrollmentId: string;
+  punchTime: string; // Original biometric punch timestamp (UTC ISO)
+  inOutMode: PunchInOutMode;
+  verifyType: BiometricVerifyType;
+  syncStatus: PunchSyncStatus;
+  idempotencyKey: string;
+  queuedOffline?: boolean;
+}
+
+export interface OnlineEmployeeItem {
+  employeeId: string;
+  companyId: string;
+  employeeCode: string;
+  fullName: string;
+  photoUrl: string | null;
+  phone: string | null;
+  departmentName: string | null;
+  designationName: string | null;
+  branchId: string;
+  branchName: string;
+  deviceId: string;
+  deviceName: string;
+  deviceModel: string;
+  workDate: string; // YYYY-MM-DD
+  checkInTime: string; // UTC ISO of biometric check-in punch
+  lastPunchTime: string; // UTC ISO
+  source: 'BIOMETRIC';
+  sourceOrigin: 'LIVE_API' | 'PREVIEW_SANDBOX';
+}
+
+export interface OnlineEmployeesResponse {
+  companyId: string;
+  timezone: string;
+  workDatesEvaluated: string[];
+  totalOnline: number;
+  items: OnlineEmployeeItem[];
+  branches: CompanyBranchItem[];
+  loadedAtIso: string;
+}
+
+export interface CreateBranchRequest {
+  code: string;
+  name: string;
+  city?: string | null;
+  timezone?: string;
+  address?: string | null;
+  isHeadquarters?: boolean;
+}
+
+export interface UpdateBranchRequest {
+  code?: string;
+  name?: string;
+  city?: string | null;
+  timezone?: string;
+  address?: string | null;
+  isHeadquarters?: boolean;
+  isActive?: boolean;
+}
+
+export interface MultiBranchSummaryResponse {
+  companyId: string;
+  timezone: string;
+  reportDate: string;
+  branches: CompanyBranchItem[];
+  devices: MultiBranchBiometricDevice[];
+  bridgeAgents: BranchBridgeAgentItem[];
+  syncLogs: BranchBridgeSyncLogItem[];
+  punchHistory: DevicePunchHistoryItem[];
+  punchHistoryTotal?: number;
+  onlineEmployees: OnlineEmployeeItem[];
+  attendanceReports: BranchAttendanceReportRow[];
+  loadedAtIso: string;
+}
+
+export interface BranchAttendanceReportRow {
+  branchId: string;
+  branchCode: string;
+  branchName: string;
+  reportDate: string; // YYYY-MM-DD
+  totalAssignedEmployees: number;
+  currentlyOnlineCount: number;
+  checkedInTodayCount: number;
+  checkedOutCount: number;
+  lateCount: number;
+  duplicatesSuppressedCount: number;
+  offlineQueuedCount: number;
+}
+
 
 
 

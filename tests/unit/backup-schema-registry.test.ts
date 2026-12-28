@@ -76,11 +76,11 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
 
     // Verify PushSubscription is explicitly in EXCLUDED_EPHEMERAL_COMPANY_MODELS and NOT in BACKUP_COMPANY_MODELS or EXCLUDED_GLOBAL_MODELS
     expect(EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)).toEqual(['PushSubscription']);
-    expect(BACKUP_COMPANY_MODELS).toHaveLength(45);
+    expect(BACKUP_COMPANY_MODELS).toHaveLength(46);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261227000000_phase2a_push_subscriptions');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(29);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261228000000_multi_branch_biometric_foundation');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(30);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');
@@ -112,6 +112,8 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(idx('Department')).toBeLessThan(idx('Employee'));
     expect(idx('Designation')).toBeLessThan(idx('Employee'));
     expect(idx('Shift')).toBeLessThan(idx('Employee'));
+    expect(idx('Branch')).toBeLessThan(idx('Employee'));
+    expect(idx('Branch')).toBeLessThan(idx('BiometricTerminal'));
     expect(idx('Employee')).toBeLessThan(idx('EmployeeWorkPolicyRevision'));
     expect(idx('BiometricTerminal')).toBeLessThan(idx('RawPunchLog'));
     expect(idx('RawPunchLog')).toBeLessThan(idx('AttendancePunchEvent'));

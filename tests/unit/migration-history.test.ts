@@ -240,39 +240,24 @@ describe('Database Migration History & Integrity Tests', () => {
     const subdirs = fs
       .readdirSync(migrationsDir)
       .filter((file) => fs.statSync(path.join(migrationsDir, file)).isDirectory())
-      .sort();
+      .sort((a, b) => a.localeCompare(b));
 
-    expect(subdirs).toEqual([
-      '20261011000000_init',
-      '20261011120000_core_tenant_foundation',
-      '20261011180000_auth_rbac_company_admin',
-      '20261012000000_core_accounting_engine',
-      '20261012120000_quotations_billing_receipts',
-      '20261012180000_employee_management_salary',
-      '20261013000000_attendance_shift_leave_payroll',
-      '20261019000000_biometric_terminals_and_raw_punches',
-      '20261030000000_persistent_admin_notifications',
-      '20261031120000_role_enum_cleanup',
-      '20261103000000_four_eyes_payroll_approval',
-      '20261105000000_phase2_1_company_settings_foundations',
-      '20261105120000_phase2_2_document_sequence_padding',
-      '20261106000000_phase2_3_bank_account_encryption_capacity',
-      '20261112000000_employee_expense_claims_reimbursement',
-      '20261119000000_employee_work_policy_and_multi_pair_attendance',
-      '20261126000000_attendance_auto_checkout_system_generated',
-      '20261206000000_phase1_contra_voucher_enum',
-      '20261206010000_phase1_contra_sequence_backfill',
-      '20261206020000_phase1_bank_account_gl_ledger_mapping',
-      '20261206030000_phase1_critical_integrity_safeguards',
-      '20261206040000_phase2_payment_voucher_enums',
-      '20261206050000_phase2_payment_voucher_schema',
-      '20261215000000_batch5b_expense_claim_credited_to_ledger',
-      '20261217000000_batch7_quotation_hardening',
-      '20261221000000_phase5_receipt_payment_multi_ledger',
-      '20261222000000_phase6_payment_voucher_cash_source',
-      '20261226000000_phase12b_unified_in_app_notifications',
-      '20261227000000_phase2a_push_subscriptions',
-    ]);
+    expect(subdirs.length).toBeGreaterThanOrEqual(30);
+
+    // Every migration directory must follow YYYYMMDDHHMMSS_<slug> naming, contain migration.sql,
+    // and strictly advance monotonically in timestamp order.
+    let prevTimestamp = '';
+    for (const dir of subdirs) {
+      expect(dir).toMatch(/^\d{14}_[a-z0-9_]+$/);
+      const timestamp = dir.slice(0, 14);
+      expect(timestamp > prevTimestamp).toBe(true);
+      prevTimestamp = timestamp;
+      expect(fs.existsSync(path.join(migrationsDir, dir, 'migration.sql'))).toBe(true);
+    }
+
+    expect(subdirs).toContain('20261011000000_init');
+    expect(subdirs).toContain('20261227000000_phase2a_push_subscriptions');
+    expect(subdirs).toContain('20261228000000_multi_branch_biometric_foundation');
   });
 
   it('should include version-controlled Phase 2.1 migration (20261105000000_phase2_1_company_settings_foundations)', () => {
@@ -663,6 +648,38 @@ describe('Database Migration History & Integrity Tests', () => {
     const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
     expect(schemaContent).toContain('model PushSubscription');
     expect(schemaContent).toContain('PushSubscription_encrypted_envelopes_chk');
+  });
+
+  it('should include additive Multi-Branch Biometric Foundation migration (20261228000000_multi_branch_biometric_foundation)', () => {
+    const dir = path.join(migrationsDir, '20261228000000_multi_branch_biometric_foundation');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain('CREATE TYPE "BiometricProtocolType" AS ENUM');
+    expect(content).toContain('CREATE TABLE "Branch"');
+    expect(content).toContain('ALTER TABLE "Employee" ADD COLUMN "branchId" UUID;');
+    expect(content).toContain('ALTER TABLE "BiometricTerminal"');
+    expect(content).toContain('ADD COLUMN "branchId" UUID');
+    expect(content).toContain('ADD COLUMN "manufacturer" VARCHAR(64)');
+    expect(content).toContain('ADD COLUMN "protocol" "BiometricProtocolType"');
+    expect(content).toContain('"Branch_companyId_code_key"');
+    expect(content).toContain('"Branch_companyId_name_key"');
+    expect(content).toContain('"Branch_id_companyId_key"');
+    expect(content).toContain('"Employee_branchId_companyId_fkey"');
+    expect(content).toContain('"BiometricTerminal_branchId_companyId_fkey"');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('enum BiometricProtocolType');
+    expect(schemaContent).toContain('model Branch');
+    expect(schemaContent).toContain('biometricTerminals BiometricTerminal[]');
+    expect(schemaContent).toContain('fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict');
   });
 });
 

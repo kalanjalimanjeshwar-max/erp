@@ -41,6 +41,7 @@ import {
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
 import {
   executeInPgSavepoint,
+  isCanonicalUuid,
   isPgUniqueViolation,
   isRetryablePgTransactionError,
   lockAccountingRowForUpdate,
@@ -127,6 +128,9 @@ export class EmployeeService {
       departmentName: e.department?.name || null,
       designationId: e.designationId,
       designationName: e.designation?.name || null,
+      branchId: e.branchId ?? null,
+      branchCode: e.branch?.code ?? null,
+      branchName: e.branch?.name ?? null,
       employmentType: e.employmentType,
       status: e.status,
       notes: e.notes,
@@ -197,6 +201,7 @@ export class EmployeeService {
     filters?: {
       departmentId?: string;
       designationId?: string;
+      branchId?: string;
       status?: EmployeeStatus;
       search?: string;
       fromJoiningDate?: string;
@@ -215,6 +220,7 @@ export class EmployeeService {
       companyId: string;
       departmentId?: string;
       designationId?: string;
+      branchId?: string;
       status?: EmployeeStatus;
       dateOfJoining?: { gte?: Date; lte?: Date };
       OR?: Array<{
@@ -227,6 +233,7 @@ export class EmployeeService {
 
     if (filters?.departmentId) where.departmentId = filters.departmentId;
     if (filters?.designationId) where.designationId = filters.designationId;
+    if (filters?.branchId) where.branchId = filters.branchId;
     if (filters?.status) where.status = filters.status;
 
     if (filters?.fromJoiningDate || filters?.toJoiningDate) {
@@ -259,6 +266,7 @@ export class EmployeeService {
         include: {
           department: { select: { name: true } },
           designation: { select: { name: true } },
+          branch: { select: { id: true, code: true, name: true } },
           shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
           user: { select: { email: true, isActive: true } },
           ledger: { select: { code: true, name: true } },
@@ -304,6 +312,7 @@ export class EmployeeService {
       include: {
         department: { select: { name: true } },
         designation: { select: { name: true } },
+        branch: { select: { id: true, code: true, name: true } },
         shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
         user: { select: { email: true, isActive: true } },
         ledger: { select: { code: true, name: true } },
@@ -344,6 +353,7 @@ export class EmployeeService {
       include: {
         department: { select: { name: true } },
         designation: { select: { name: true } },
+        branch: { select: { id: true, code: true, name: true } },
         shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
         user: { select: { email: true, isActive: true } },
         ledger: { select: { code: true, name: true } },
@@ -471,6 +481,25 @@ export class EmployeeService {
       }
     }
 
+    // Validate optional branch reference belongs to company
+    let branchIdToAssign: string | null = null;
+    if (input.branchId !== undefined && input.branchId !== null) {
+      if (typeof input.branchId !== 'string' || !input.branchId.trim() || !isCanonicalUuid(input.branchId.trim())) {
+        const err = new Error("Invalid 'branchId': must be a valid canonical UUID.");
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'INVALID_BRANCH_ID';
+        throw err;
+      }
+      const trimmedBranchId = input.branchId.trim();
+      const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+      if (!branch || branch.companyId !== actor.companyId) {
+        const err = new Error('Referenced branch is invalid or belongs to another company.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      branchIdToAssign = branch.id;
+    }
+
     // Validate shift reference if provided
     let shiftIdToAssign: string | null = null;
     if (input.shiftId && input.shiftId.trim()) {
@@ -561,6 +590,7 @@ export class EmployeeService {
             dateOfJoining: joiningDate,
             departmentId: input.departmentId || null,
             designationId: input.designationId || null,
+            branchId: branchIdToAssign,
             shiftId: shiftIdToAssign,
             ...(dailyWorkingHoursToAssign !== null ? { dailyWorkingHours: dailyWorkingHoursToAssign } : {}),
             ...(monthlyLeaveAllowanceToAssign !== null ? { monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign } : {}),
@@ -806,6 +836,7 @@ export class EmployeeService {
       dateOfJoining?: Date;
       departmentId?: string | null;
       designationId?: string | null;
+      branchId?: string | null;
       shiftId?: string | null;
       employmentType?: EmploymentType;
       status?: EmployeeStatus;
@@ -908,6 +939,27 @@ export class EmployeeService {
         updateData.designationId = input.designationId;
       } else {
         updateData.designationId = null;
+      }
+    }
+
+    if (input.branchId !== undefined) {
+      if (input.branchId === null) {
+        updateData.branchId = null;
+      } else {
+        if (typeof input.branchId !== 'string' || !input.branchId.trim() || !isCanonicalUuid(input.branchId.trim())) {
+          const err = new Error("Invalid 'branchId': must be a valid canonical UUID.");
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'INVALID_BRANCH_ID';
+          throw err;
+        }
+        const trimmedBranchId = input.branchId.trim();
+        const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+        if (!branch || branch.companyId !== actor.companyId) {
+          const err = new Error('Referenced branch is invalid or belongs to another company.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        updateData.branchId = branch.id;
       }
     }
 

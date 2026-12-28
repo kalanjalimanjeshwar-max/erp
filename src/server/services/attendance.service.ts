@@ -10,6 +10,10 @@ import {
   WorkingHoursStatus,
   AdminNotificationItem,
   AdminNotificationType,
+  CompanyBranchItem,
+  OnlineEmployeeItem,
+  OnlineEmployeesResponse,
+  PunchInOutMode,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import {
@@ -20,8 +24,15 @@ import {
 import {
   localDateTimeToUtcIso,
   formatTimeInTimezone,
+  formatDateInTimezone,
+  getEffectiveTimeZone,
   addCalendarDaysToDateStr,
 } from '../../shared/timezone.js';
+import {
+  computeLocalDateEndUtc,
+  computeLocalDateStartUtc,
+  resolveStrictCompanyTimezone,
+} from './biometric-safety.js';
 
 const VALID_STATUSES: AttendanceStatus[] = ['PRESENT', 'ABSENT', 'HALF_DAY', 'ON_LEAVE'];
 const VALID_SOURCES: AttendanceSource[] = ['MANUAL', 'BIOMETRIC'];
@@ -1442,6 +1453,349 @@ export class AttendanceService {
 
     const items = Array.from(notificationsMap.values());
     return { items, total: items.length };
+  }
+
+  /**
+   * Derives currently checked-in employees strictly from biometric attendance records
+   * and processed biometric raw punches without any 100-row cap.
+   * Covers overnight/cross-midnight shifts by inspecting [yesterdayLocalDate, todayLocalDate].
+   */
+  static async listOnlineBiometricEmployees(
+    actor: AuthUser,
+    options?: { branchId?: string }
+  ): Promise<OnlineEmployeesResponse> {
+    if (actor.role === 'EMPLOYEE') {
+      const err = new Error(
+        'Access denied. Employee self-service accounts cannot view company-wide online presence.'
+      ) as Error & { statusCode?: number; code?: string };
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_PERMISSION_DENIED';
+      throw err;
+    }
+
+    const companyId = actor.companyId;
+    const timezone = await resolveStrictCompanyTimezone(companyId);
+    const todayDate = formatDateInTimezone(new Date(), timezone);
+    const yesterdayDate = addCalendarDaysToDateStr(todayDate, -1);
+    const workDatesEvaluated = [yesterdayDate, todayDate];
+
+    const rangeStartUtc = computeLocalDateStartUtc(yesterdayDate, timezone);
+    const rangeEndUtc = computeLocalDateEndUtc(todayDate, timezone);
+    const includeIntervals = canUsePrismaDelegate(prisma, 'attendanceInterval', 'findMany');
+
+    const [attendances, rawPunches, dbBranches, terminals] = await Promise.all([
+      prisma.attendance.findMany({
+        where: {
+          companyId,
+          source: 'BIOMETRIC',
+          workDate: {
+            gte: new Date(`${yesterdayDate}T00:00:00.000Z`),
+            lte: new Date(`${todayDate}T23:59:59.999Z`),
+          },
+          employee: {
+            companyId,
+            status: 'ACTIVE',
+          },
+        },
+        orderBy: [{ workDate: 'desc' }, { updatedAt: 'desc' }],
+        include: {
+          shift: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              startTime: true,
+              endTime: true,
+              isOvernight: true,
+              graceMinutes: true,
+            },
+          },
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              fullName: true,
+              photoUrl: true,
+              phone: true,
+              branchId: true,
+              dailyWorkingHours: true,
+              monthlyLeaveAllowance: true,
+              shiftId: true,
+              shift: {
+                select: {
+                  id: true,
+                  code: true,
+                  name: true,
+                  startTime: true,
+                  endTime: true,
+                  isOvernight: true,
+                  graceMinutes: true,
+                },
+              },
+              branch: { select: { id: true, code: true, name: true } },
+              department: { select: { name: true } },
+              designation: { select: { name: true } },
+            },
+          },
+          ...(includeIntervals
+            ? { intervals: { orderBy: { sequence: 'asc' as const } } }
+            : {}),
+        },
+      }),
+      prisma.rawPunchLog.findMany({
+        where: {
+          companyId,
+          matchedEmployeeId: { not: null },
+          syncStatus: { notIn: ['IGNORED', 'ERROR'] },
+          punchTime: {
+            gte: rangeStartUtc,
+            lte: rangeEndUtc,
+          },
+        },
+        orderBy: [{ punchTime: 'desc' }],
+        include: {
+          terminal: {
+            select: {
+              id: true,
+              name: true,
+              terminalModel: true,
+              branchId: true,
+              branch: { select: { id: true, code: true, name: true } },
+            },
+          },
+          attendanceEvent: { select: { inOutMode: true } },
+        },
+      }),
+      prisma.branch.findMany({
+        where: { companyId, isActive: true },
+        orderBy: [{ isHeadquarters: 'desc' }, { name: 'asc' }],
+      }),
+      prisma.biometricTerminal.findMany({
+        where: { companyId, isActive: true },
+        select: {
+          id: true,
+          name: true,
+          terminalModel: true,
+          branchId: true,
+          branch: { select: { id: true, code: true, name: true } },
+        },
+      }),
+    ]);
+
+    const branchById = new Map<string, CompanyBranchItem>();
+    for (const b of dbBranches) {
+      branchById.set(b.id, {
+        id: b.id,
+        companyId: b.companyId,
+        code: b.code,
+        name: b.name,
+        city: b.city || '',
+        timezone: b.timezone || timezone,
+        address: b.address ?? null,
+        isHeadquarters: Boolean(b.isHeadquarters),
+        isActive: Boolean(b.isActive),
+        createdAt: b.createdAt.toISOString(),
+      });
+    }
+
+    const latestPunchByEmployeeId = new Map<string, any>();
+    const latestCheckInByEmployeeId = new Map<string, any>();
+    for (const punch of rawPunches) {
+      if (!punch.matchedEmployeeId) continue;
+      if (!latestPunchByEmployeeId.has(punch.matchedEmployeeId)) {
+        latestPunchByEmployeeId.set(punch.matchedEmployeeId, punch);
+      }
+      const mode: PunchInOutMode = punch.attendanceEvent?.inOutMode ?? punch.inOutMode;
+      if (
+        (mode === 'CHECK_IN' || mode === 'BREAK_IN') &&
+        !latestCheckInByEmployeeId.has(punch.matchedEmployeeId)
+      ) {
+        latestCheckInByEmployeeId.set(punch.matchedEmployeeId, punch);
+      }
+    }
+
+    const terminalById = new Map<string, any>();
+    for (const term of terminals) {
+      terminalById.set(term.id, term);
+    }
+
+    const evaluatedEmployeeIds = Array.from(
+      new Set((attendances as any[]).map((att) => att.employeeId).filter(Boolean))
+    );
+    const policyRevisionsByEmployee = await WorkPolicyService.listRevisionsForEmployees(
+      companyId,
+      evaluatedEmployeeIds,
+      prisma,
+      {
+        startDate: new Date(`${yesterdayDate}T00:00:00.000Z`),
+        endDate: new Date(`${todayDate}T23:59:59.999Z`),
+      }
+    );
+
+    // Track employees who already have an attendance record for todayDate so a newer
+    // closed record today prevents a stale previous-day unclosed row from surfacing.
+    const employeesWithTodayRecord = new Set<string>();
+    for (const att of attendances as any[]) {
+      const wDate =
+        att.workDate instanceof Date
+          ? att.workDate.toISOString().split('T')[0]
+          : String(att.workDate).split('T')[0];
+      if (wDate === todayDate && att.employeeId) {
+        employeesWithTodayRecord.add(att.employeeId);
+      }
+    }
+
+    const nowMs = Date.now();
+    const STALE_SHIFTLESS_YESTERDAY_MAX_AGE_MS = 14 * 3600_000;
+    const STALE_OVERNIGHT_YESTERDAY_MAX_AGE_MS = 16 * 3600_000;
+
+    const unassignedBranchId = 'UNASSIGNED';
+    let needsUnassignedBucket = branchById.size === 0;
+    const onlineByEmployeeId = new Map<string, OnlineEmployeeItem>();
+
+    for (const att of attendances as any[]) {
+      const emp = att.employee;
+      if (!emp || onlineByEmployeeId.has(att.employeeId)) continue;
+
+      const workDateStr =
+        att.workDate instanceof Date
+          ? att.workDate.toISOString().split('T')[0]
+          : String(att.workDate).split('T')[0];
+
+      if (workDateStr === yesterdayDate && employeesWithTodayRecord.has(att.employeeId)) {
+        continue;
+      }
+
+      let activeCheckInDate: Date | null = null;
+      if (Array.isArray(att.intervals) && att.intervals.length > 0) {
+        const sortedIntervals = [...att.intervals].sort((a, b) => a.sequence - b.sequence);
+        const openInterval = [...sortedIntervals]
+          .reverse()
+          .find((iv) => Boolean(iv.checkIn) && !iv.checkOut);
+        if (openInterval?.checkIn) {
+          activeCheckInDate = new Date(openInterval.checkIn);
+        }
+      } else if (att.checkIn && !att.checkOut) {
+        activeCheckInDate = new Date(att.checkIn);
+      }
+
+      if (!activeCheckInDate) continue;
+
+      // Guard against stale previous-day open attendance rows when auto-checkout did not run
+      if (workDateStr === yesterdayDate) {
+        const elapsedMs = nowMs - activeCheckInDate.getTime();
+        const policy = WorkPolicyService.resolvePolicyForDate({
+          date: yesterdayDate,
+          employee: {
+            shiftId: emp.shiftId ?? null,
+            shift: emp.shift ?? null,
+            dailyWorkingHours: emp.dailyWorkingHours ?? null,
+            monthlyLeaveAllowance: emp.monthlyLeaveAllowance ?? null,
+          },
+          revisions: policyRevisionsByEmployee.get(att.employeeId) || [],
+          attendanceShiftOverride: att.shift ?? null,
+        });
+
+        if (policy.shift) {
+          if (!policy.shift.isOvernight) {
+            continue;
+          }
+          if (elapsedMs > STALE_OVERNIGHT_YESTERDAY_MAX_AGE_MS) {
+            continue;
+          }
+        } else if (elapsedMs > STALE_SHIFTLESS_YESTERDAY_MAX_AGE_MS) {
+          continue;
+        }
+      }
+
+      // Double-check raw punch logs so an explicit CHECK_OUT never lags behind
+      const latestRaw = latestPunchByEmployeeId.get(att.employeeId);
+      if (latestRaw) {
+        const latestMode: PunchInOutMode =
+          latestRaw.attendanceEvent?.inOutMode ?? latestRaw.inOutMode;
+        if (
+          latestMode === 'CHECK_OUT' &&
+          new Date(latestRaw.punchTime).getTime() >= activeCheckInDate.getTime()
+        ) {
+          continue;
+        }
+      }
+
+      const checkInPunch = latestCheckInByEmployeeId.get(att.employeeId) || latestRaw;
+      const punchTerminal =
+        checkInPunch?.terminal ||
+        (checkInPunch?.terminalId ? terminalById.get(checkInPunch.terminalId) : undefined);
+
+      const resolvedBranchId =
+        (punchTerminal?.branchId && branchById.has(punchTerminal.branchId)
+          ? punchTerminal.branchId
+          : null) ||
+        (emp.branchId && branchById.has(emp.branchId) ? emp.branchId : null) ||
+        unassignedBranchId;
+
+      if (resolvedBranchId === unassignedBranchId) {
+        needsUnassignedBucket = true;
+      }
+
+      const branchObj = branchById.get(resolvedBranchId);
+
+      onlineByEmployeeId.set(att.employeeId, {
+        employeeId: emp.id,
+        companyId,
+        employeeCode: emp.employeeCode,
+        fullName: emp.fullName,
+        photoUrl: emp.photoUrl ?? null,
+        phone: emp.phone ?? null,
+        departmentName: emp.department?.name ?? null,
+        designationName: emp.designation?.name ?? null,
+        branchId: resolvedBranchId,
+        branchName: branchObj?.name || 'Unassigned / Main Location',
+        deviceId: punchTerminal?.id || checkInPunch?.terminalId || 'biometric-device',
+        deviceName: punchTerminal?.name || 'Registered Biometric Terminal',
+        deviceModel: punchTerminal?.terminalModel || 'Biometric Terminal',
+        workDate: workDateStr,
+        checkInTime: activeCheckInDate.toISOString(),
+        lastPunchTime: latestRaw?.punchTime
+          ? new Date(latestRaw.punchTime).toISOString()
+          : activeCheckInDate.toISOString(),
+        source: 'BIOMETRIC',
+        sourceOrigin: 'LIVE_API',
+      });
+    }
+
+    const branches = Array.from(branchById.values());
+    if (needsUnassignedBucket && !branchById.has(unassignedBranchId)) {
+      branches.push({
+        id: unassignedBranchId,
+        companyId,
+        code: 'UNASSIGNED',
+        name: 'Unassigned / Main Location',
+        city: '',
+        timezone,
+        address: null,
+        isHeadquarters: branchById.size === 0,
+        isActive: true,
+        createdAt: new Date(0).toISOString(),
+      });
+    }
+
+    let items = Array.from(onlineByEmployeeId.values()).sort(
+      (a, b) => new Date(b.checkInTime).getTime() - new Date(a.checkInTime).getTime()
+    );
+
+    if (options?.branchId && options.branchId !== 'ALL') {
+      items = items.filter((item) => item.branchId === options.branchId);
+    }
+
+    return {
+      companyId,
+      timezone,
+      workDatesEvaluated,
+      totalOnline: items.length,
+      items,
+      branches,
+      loadedAtIso: new Date().toISOString(),
+    };
   }
 }
 

@@ -1,5 +1,5 @@
 import React, { useState, lazy, Suspense } from 'react';
-import { Building2, Database, Shield, LogOut, User, LogIn } from 'lucide-react';
+import { Building2, Database, Shield, LogOut, User, LogIn, Menu } from 'lucide-react';
 import { DatabaseReadiness, AuthUser, CompanyProfile } from '../../../shared/types.ts';
 import { NotificationsDropdown } from '../notifications/NotificationsDropdown.tsx';
 import { LoadingSpinner } from '../common/LoadingSpinner.tsx';
@@ -18,6 +18,7 @@ interface HeaderProps {
   onLogout?: () => void;
   onNavigateToLogin?: () => void;
   onNavigate?: (tab: string) => void;
+  onToggleMobileMenu?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -27,6 +28,7 @@ export const Header: React.FC<HeaderProps> = ({
   onLogout,
   onNavigateToLogin,
   onNavigate,
+  onToggleMobileMenu,
 }) => {
   const [showLogoutModal, setShowLogoutModal] = useState<boolean>(false);
   const isDbConnected = readiness?.status === 'connected';
@@ -43,10 +45,20 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="h-16 bg-slate-900 border-b border-slate-800 px-6 flex items-center justify-between shrink-0">
+    <header className="h-16 bg-slate-900 border-b border-slate-800 px-4 md:px-6 flex items-center justify-between shrink-0">
       {/* Dynamic Company Branding Placeholders */}
-      <div className="flex items-center gap-3">
-        <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 overflow-hidden">
+      <div className="flex items-center gap-3 min-w-0">
+        {onToggleMobileMenu && (
+          <button
+            type="button"
+            onClick={onToggleMobileMenu}
+            aria-label="Open navigation menu"
+            className="md:hidden p-2 -ml-1 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-800 cursor-pointer shrink-0"
+          >
+            <Menu className="w-4 h-4" />
+          </button>
+        )}
+        <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 overflow-hidden shrink-0">
           {companyProfile?.logoUrl ? (
             <img src={companyProfile.logoUrl} alt="Logo" className="w-full h-full object-cover" />
           ) : (

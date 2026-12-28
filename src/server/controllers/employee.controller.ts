@@ -11,9 +11,10 @@ import { AuthUser, EmployeeStatus } from '../../shared/types.js';
 const VALID_EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] as const;
 const VALID_EMPLOYEE_STATUSES = ['ACTIVE', 'INACTIVE', 'EXITED'] as const;
 
-function validationError(message: string): Error & { statusCode: number } {
-  const err = new Error(message) as Error & { statusCode: number };
+function validationError(message: string): Error & { statusCode: number; code: string } {
+  const err = new Error(message) as Error & { statusCode: number; code: string };
   err.statusCode = 400;
+  err.code = 'VALIDATION_ERROR';
   return err;
 }
 
@@ -48,6 +49,20 @@ function validateOptionalString(value: unknown, fieldName: string): void {
   if (value === undefined || value === null) return;
   if (typeof value !== 'string') {
     throw validationError(`Field '${fieldName}' must be a string or null.`);
+  }
+}
+
+function validateOptionalUuid(value: unknown, fieldName: string): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'string') {
+    throw validationError(`Field '${fieldName}' must be a UUID string or null.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw validationError(`Field '${fieldName}' cannot be empty; pass null or a valid canonical UUID.`);
+  }
+  if (!isCanonicalUuid(trimmed)) {
+    throw validationError(`Invalid '${fieldName}': must be a valid canonical UUID.`);
   }
 }
 
@@ -173,6 +188,7 @@ function validateCreateEmployeePayload(body: unknown, permittedAllowances: numbe
   validateOptionalString(body.notes, 'notes');
   validateOptionalString(body.departmentId, 'departmentId');
   validateOptionalString(body.designationId, 'designationId');
+  validateOptionalUuid(body.branchId, 'branchId');
   validateOptionalString(body.shiftId, 'shiftId');
   validateOptionalString(body.biometricDeviceId, 'biometricDeviceId');
 
@@ -236,6 +252,7 @@ function validateUpdateEmployeePayload(body: unknown, permittedAllowances: numbe
   validateOptionalString(body.notes, 'notes');
   validateOptionalString(body.departmentId, 'departmentId');
   validateOptionalString(body.designationId, 'designationId');
+  validateOptionalUuid(body.branchId, 'branchId');
   validateOptionalString(body.shiftId, 'shiftId');
   validateOptionalString(body.biometricDeviceId, 'biometricDeviceId');
   validateOptionalString(body.policyRevisionReason, 'policyRevisionReason');
@@ -393,6 +410,7 @@ export class EmployeeController {
       const {
         departmentId,
         designationId,
+        branchId,
         status,
         search,
         fromJoiningDate,
@@ -401,11 +419,26 @@ export class EmployeeController {
         limit,
       } = req.query;
 
+      let normalizedBranchId: string | undefined;
+      if (branchId !== undefined) {
+        if (typeof branchId !== 'string') {
+          throw validationError(`Query parameter 'branchId' must be a UUID string.`);
+        }
+        const trimmedBranchId = branchId.trim();
+        if (trimmedBranchId) {
+          if (!isCanonicalUuid(trimmedBranchId)) {
+            throw validationError(`Invalid 'branchId': must be a valid canonical UUID.`);
+          }
+          normalizedBranchId = trimmedBranchId;
+        }
+      }
+
       const result = await EmployeeService.listEmployees(
         actor.companyId,
         {
           departmentId: typeof departmentId === 'string' ? departmentId : undefined,
           designationId: typeof designationId === 'string' ? designationId : undefined,
+          branchId: normalizedBranchId,
           status: typeof status === 'string' ? (status as EmployeeStatus) : undefined,
           search: typeof search === 'string' ? search : undefined,
           fromJoiningDate: typeof fromJoiningDate === 'string' ? fromJoiningDate : undefined,

@@ -1396,4 +1396,91 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
       expect(notFoundRes.body.error.timestamp).toBeUndefined();
     });
   });
+
+  describe('Strict Canonical UUID Validation & Filtering for Employee branchId (Issue #2)', () => {
+    it('rejects non-UUID or empty branchId on create, update, and list filter, and filters cleanly with valid canonical UUID', async () => {
+      const BRANCH_A_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      vi.spyOn(prisma.rolePermission, 'findUnique').mockResolvedValue(null);
+      vi.spyOn(WorkPolicyService, 'resolveCompanyTimezone').mockResolvedValue('UTC');
+      const createSpy = vi.spyOn(prisma.employee, 'create');
+      const updateSpy = vi.spyOn(prisma.employee, 'update');
+      const findManySpy = vi.spyOn(prisma.employee, 'findMany').mockResolvedValue([] as any);
+      const countSpy = vi.spyOn(prisma.employee, 'count').mockResolvedValue(0);
+      vi.spyOn(prisma.employeeWorkPolicyRevision, 'findMany').mockResolvedValue([] as any);
+      vi.spyOn(prisma.branch, 'findUnique').mockResolvedValue({
+        id: BRANCH_A_ID,
+        companyId: COMPANY_A_ID,
+        code: 'HQ',
+        name: 'Head Office',
+      } as any);
+
+      const adminToken = issueToken(adminUserRecord);
+
+      // 1. POST /api/employees rejects malformed branchId
+      const badCreateRes = await request(app)
+        .post('/api/employees')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          employeeCode: 'EMP-BR-1',
+          fullName: 'Branch Validation Test',
+          dateOfJoining: '2026-12-01',
+          branchId: 'not-a-uuid',
+        });
+
+      expect(badCreateRes.status).toBe(400);
+      expect(badCreateRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(badCreateRes.body.error.message).toMatch(/branchId/i);
+      expect(createSpy).not.toHaveBeenCalled();
+
+      // 2. POST /api/employees rejects empty string branchId
+      const emptyCreateRes = await request(app)
+        .post('/api/employees')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          employeeCode: 'EMP-BR-2',
+          fullName: 'Branch Empty String Test',
+          dateOfJoining: '2026-12-01',
+          branchId: '   ',
+        });
+
+      expect(emptyCreateRes.status).toBe(400);
+      expect(emptyCreateRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(createSpy).not.toHaveBeenCalled();
+
+      // 3. PATCH /api/employees/:id rejects malformed branchId
+      const badUpdateRes = await request(app)
+        .patch(`/api/employees/${EMP_OTHER_A_ID}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ branchId: '12345' });
+
+      expect(badUpdateRes.status).toBe(400);
+      expect(badUpdateRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      // 4. GET /api/employees?branchId=bad rejects malformed branchId query
+      const badListRes = await request(app)
+        .get('/api/employees?branchId=bad-branch-id')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(badListRes.status).toBe(400);
+      expect(badListRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(findManySpy).not.toHaveBeenCalled();
+
+      // 5. GET /api/employees?branchId=<canonical UUID> passes companyId + branchId to Prisma
+      const goodListRes = await request(app)
+        .get(`/api/employees?branchId=${BRANCH_A_ID}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(goodListRes.status).toBe(200);
+      expect(countSpy).toHaveBeenCalledWith({
+        where: { companyId: COMPANY_A_ID, branchId: BRANCH_A_ID },
+      });
+      expect(findManySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { companyId: COMPANY_A_ID, branchId: BRANCH_A_ID },
+        })
+      );
+    });
+  });
 });
+

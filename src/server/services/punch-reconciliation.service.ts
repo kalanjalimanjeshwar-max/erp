@@ -2913,12 +2913,19 @@ export class PunchReconciliationService {
       where.userEnrollmentId = filters.userEnrollmentId.trim();
     }
     if (filters?.startDate || filters?.endDate) {
+      const calendarDatePattern = /^\d{4}-\d{2}-\d{2}$/;
       where.punchTime = {};
       if (filters.startDate) {
-        where.punchTime.gte = new Date(filters.startDate);
+        const trimmedStart = filters.startDate.trim();
+        where.punchTime.gte = calendarDatePattern.test(trimmedStart)
+          ? new Date(`${trimmedStart}T00:00:00.000Z`)
+          : new Date(trimmedStart);
       }
       if (filters.endDate) {
-        where.punchTime.lte = new Date(filters.endDate);
+        const trimmedEnd = filters.endDate.trim();
+        where.punchTime.lte = calendarDatePattern.test(trimmedEnd)
+          ? new Date(`${trimmedEnd}T23:59:59.999Z`)
+          : new Date(trimmedEnd);
       }
     }
 

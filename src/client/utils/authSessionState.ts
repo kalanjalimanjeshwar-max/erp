@@ -23,7 +23,9 @@ export const OPERATIONAL_TABS = new Set<string>([
   'my-profile',
   'self-service',
   'attendance',
+  'online-employees',
   'biometric',
+  'biometric-branches',
   'leave',
   'payroll',
   'expenses',
@@ -214,4 +216,71 @@ export function resolvePaymentVoucherAccessState(
 
   return { status: 'MISSING_PERMISSIONS', canView: false };
 }
+
+/**
+ * Resolves access to the Online Employees biometric presence directory.
+ * Strictly restricted to non-EMPLOYEE operational/admin roles unless explicitly denied
+ * via effectivePermissions.ATTENDANCE.VIEW === false (matches GET /api/attendance/online).
+ */
+export function canViewOnlineEmployees(
+  currentUser: AuthUser | null,
+  isPermissionsLoading = false
+): boolean {
+  if (isPermissionsLoading || !currentUser) return false;
+  if (currentUser.role === 'SUPER_ADMIN') return true;
+  if (currentUser.role === 'EMPLOYEE') return false;
+  if (currentUser.effectivePermissions?.ATTENDANCE?.VIEW === false) return false;
+  return currentUser.role === 'ADMIN' || currentUser.role === 'VICE_ADMIN';
+}
+
+/**
+ * Resolves access to the Multi-Branch Biometric Integration console.
+ * Strictly restricted to non-EMPLOYEE roles unless BIOMETRIC.VIEW is explicitly denied.
+ */
+export function canViewMultiBranchBiometric(
+  currentUser: AuthUser | null,
+  isPermissionsLoading = false
+): boolean {
+  if (isPermissionsLoading || !currentUser) return false;
+  if (currentUser.role === 'SUPER_ADMIN') return true;
+  if (currentUser.role === 'EMPLOYEE') return false;
+  if (currentUser.effectivePermissions?.BIOMETRIC?.VIEW === false) return false;
+  return currentUser.role === 'ADMIN' || currentUser.role === 'VICE_ADMIN';
+}
+
+/**
+ * Sanitizes a registered employee mobile number for safe mobile-only `tel:` links.
+ * Returns normalized dial string (optional leading `+` plus 7..15 digits) or `null` if invalid.
+ */
+export function sanitizeTelHref(phone: string | null | undefined): string | null {
+  if (!phone || typeof phone !== 'string') return null;
+  const trimmed = phone.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
+  // Reject non-phone schemes or alphabetic injection attempts
+  if (/[a-zA-Z]/.test(trimmed)) return null;
+
+  const hasLeadingPlus = trimmed.startsWith('+');
+  const digitsOnly = trimmed.replace(/\D/g, '');
+  if (digitsOnly.length < 7 || digitsOnly.length > 15) {
+    return null;
+  }
+  return hasLeadingPlus ? `+${digitsOnly}` : digitsOnly;
+}
+
+/**
+ * Validates employee photo URLs so only safe HTTP(S), root-relative `/`, or `data:image/*`
+ * (non-SVG) URLs render in `<img>`.
+ */
+export function isSafeImageSrc(url: string | null | undefined): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 

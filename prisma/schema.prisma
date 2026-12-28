@@ -153,7 +153,8 @@ model Company {
   expenseClaimAttachments ExpenseClaimAttachment[]
   expenseClaimEvents      ExpenseClaimEvent[]
 
-  // Phase 8: Biometric Hardware LAN Bridge Relations
+  // Phase 8: Biometric Hardware LAN Bridge & Multi-Branch Relations
+  branches           Branch[]
   biometricTerminals BiometricTerminal[]
   rawPunchLogs       RawPunchLog[]
 
@@ -972,6 +973,31 @@ model Designation {
   @@index([isActive])
 }
 
+/// Branch / Location master entity scoped strictly to company
+model Branch {
+  id             String   @id @default(uuid()) @db.Uuid
+  companyId      String   @db.Uuid
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  code           String   @db.VarChar(32)
+  name           String   @db.VarChar(128)
+  city           String?  @db.VarChar(64)
+  timezone       String   @default("UTC") @db.VarChar(64)
+  address        String?  @db.VarChar(255)
+  isHeadquarters Boolean  @default(false)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+
+  employees          Employee[]
+  biometricTerminals BiometricTerminal[]
+
+  @@unique([companyId, code])
+  @@unique([companyId, name])
+  @@unique([id, companyId])
+  @@index([companyId])
+  @@index([isActive])
+}
+
 /// Company-scoped Employee Record
 model Employee {
   id                String         @id @default(uuid()) @db.Uuid
@@ -989,6 +1015,8 @@ model Employee {
   department        Department?    @relation(fields: [departmentId], references: [id], onDelete: Restrict)
   designationId     String?        @db.Uuid
   designation       Designation?   @relation(fields: [designationId], references: [id], onDelete: Restrict)
+  branchId          String?        @db.Uuid
+  branch            Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   employmentType    EmploymentType @default(FULL_TIME)
   status            EmployeeStatus @default(ACTIVE)
   notes             String?        @db.Text
@@ -1027,6 +1055,7 @@ model Employee {
   @@index([companyId])
   @@index([departmentId])
   @@index([designationId])
+  @@index([branchId])
   @@index([shiftId])
   @@index([status])
   @@index([dateOfJoining])
@@ -1392,14 +1421,27 @@ enum PunchSyncStatus {
   ERROR
 }
 
+enum BiometricProtocolType {
+  ZKTECO_TCP_4370
+  ZKTECO_ADMS_HTTP
+  ANVIZ_CROSSCHEX
+  HIKVISION_ISAPI
+  SUPREMA_BIOSTAR
+  CUSTOM_BRIDGE_HTTPS
+}
+
 /// Registered Physical Biometric Hardware Terminal scoped to company
 model BiometricTerminal {
   id                 String                  @id @default(uuid()) @db.Uuid
   companyId          String                  @db.Uuid
   company            Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId           String?                 @db.Uuid
+  branch             Branch?                 @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   deviceSerialNumber String                  @db.VarChar(64)
   name               String                  @db.VarChar(128)
+  manufacturer       String?                 @db.VarChar(64)
   terminalModel      String                  @default("ZKTeco-F22") @db.VarChar(64)
+  protocol           BiometricProtocolType?
   ipAddress          String?                 @db.VarChar(45)
   port               Int                     @default(4370)
   location           String?                 @db.VarChar(128)
@@ -1420,6 +1462,7 @@ model BiometricTerminal {
 
   @@unique([companyId, deviceSerialNumber])
   @@index([companyId])
+  @@index([branchId])
   @@index([status])
   @@index([isActive])
 }

@@ -23,6 +23,7 @@ import { AttendanceController } from '../controllers/attendance.controller.js';
 import { LeaveController } from '../controllers/leave.controller.js';
 import { PayrollController } from '../controllers/payroll.controller.js';
 import { BiometricController } from '../controllers/biometric.controller.js';
+import { BranchController } from '../controllers/branch.controller.js';
 import { ExpenseClaimController } from '../controllers/expense-claim.controller.js';
 import { DocumentExportController } from '../controllers/document-export.controller.js';
 import { FiscalPeriodController } from '../controllers/fiscal-period.controller.js';
@@ -321,10 +322,25 @@ apiRouter.post('/shifts/:id/deactivate', requireAuth, requirePermission('ATTENDA
 // 17. Attendance Management Endpoints (Phase 7.2 & Stage 1.4)
 apiRouter.get('/attendance/logout-summary', requireAuth, AttendanceController.getWorkingHoursSummary);
 apiRouter.get('/attendance/admin-notifications', requireAuth, AttendanceController.getAdminNotifications);
+apiRouter.get('/attendance/online', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.listOnline);
 apiRouter.get('/attendance', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.list);
 apiRouter.get('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.getById);
 apiRouter.post('/attendance', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), AttendanceController.create);
 apiRouter.patch('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), AttendanceController.update);
+
+// 17A. Company Branch Master Endpoints (Multi-Branch Option A)
+apiRouter.get(
+  '/branches',
+  requireAuth,
+  requireAnyPermission([
+    { module: 'BIOMETRIC', action: 'VIEW' },
+    { module: 'ATTENDANCE', action: 'VIEW' },
+    { module: 'EMPLOYEE', action: 'VIEW' },
+  ]),
+  BranchController.list
+);
+apiRouter.post('/branches', requireAuth, requirePermission('BIOMETRIC', 'CREATE'), BranchController.create);
+apiRouter.patch('/branches/:id', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BranchController.update);
 
 // 17B. Unified Persistent In-App Notification Endpoints (Phase 12B Batch 1)
 apiRouter.get('/notifications', requireAuth, NotificationController.list);
@@ -399,6 +415,7 @@ apiRouter.get('/payroll/my-payslips', requireAuth, PayrollController.listMyPaysl
 // 21. Biometric Hardware LAN Bridge & Terminal Management Endpoints (Phase 8.1)
 apiRouter.get('/biometric/devices', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.list);
 apiRouter.post('/biometric/devices', requireAuth, requirePermission('BIOMETRIC', 'CREATE'), BiometricController.create);
+apiRouter.patch('/biometric/devices/:id', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.update);
 apiRouter.post('/biometric/devices/:id/deactivate', requireAuth, requirePermission('BIOMETRIC', 'DEACTIVATE'), BiometricController.deactivate);
 apiRouter.post('/biometric/devices/:id/rotate-key', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.rotateKey);
 apiRouter.post('/biometric/devices/:id/test-connection', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.testConnection);
@@ -413,6 +430,7 @@ apiRouter.post('/biometric/users', requireDeviceAuth, BiometricController.ingest
 apiRouter.post('/biometric/punches', requireDeviceAuth, BiometricController.ingestPunches);
 
 // 22. Biometric Punch Reconciliation & Sync Endpoints (Phase 8.2)
+apiRouter.get('/biometric/multi-branch/summary', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BranchController.getMultiBranchSummary);
 apiRouter.get('/biometric/enrollments', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.listEnrollments);
 apiRouter.get('/biometric/punches', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.listPunches);
 apiRouter.post('/biometric/sync', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.triggerSync);

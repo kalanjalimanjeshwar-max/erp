@@ -1,4 +1,4 @@
-import React, { ReactNode } from 'react';
+import React, { ReactNode, useState } from 'react';
 import { Sidebar } from './Sidebar.tsx';
 import { Header } from './Header.tsx';
 import { ConnectionStatusBanner } from '../common/ConnectionStatusBanner.tsx';
@@ -33,8 +33,18 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
   onNavigateToLogin,
   children,
 }) => {
+  const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+
   return (
     <div className="flex min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white">
+      {isMobileNavOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-xs md:hidden"
+          onClick={() => setIsMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       {/* Sidebar Navigation */}
       <Sidebar
         currentTab={currentTab}
@@ -43,6 +53,8 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
         companyProfile={companyProfile}
         isSetupRequired={setupStatus?.isSetupRequired !== false}
         isPermissionsLoading={isPermissionsLoading}
+        isMobileOpen={isMobileNavOpen}
+        onCloseMobile={() => setIsMobileNavOpen(false)}
       />
 
       {/* Main Content Area */}
@@ -55,6 +67,7 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           onLogout={onLogout}
           onNavigateToLogin={onNavigateToLogin}
           onNavigate={onTabChange}
+          onToggleMobileMenu={() => setIsMobileNavOpen((prev) => !prev)}
         />
 
         {/* Temporary Preview Account Exploration Banner */}

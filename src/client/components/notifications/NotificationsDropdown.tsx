@@ -15,7 +15,11 @@ import {
   BellRing,
 } from 'lucide-react';
 import { api, ApiError } from '../../services/api.ts';
-import { OPERATIONAL_TABS } from '../../utils/authSessionState.ts';
+import {
+  OPERATIONAL_TABS,
+  canViewMultiBranchBiometric,
+  canViewOnlineEmployees,
+} from '../../utils/authSessionState.ts';
 import {
   AdminNotificationItem,
   AuthUser,
@@ -61,6 +65,12 @@ export function resolveInternalTabFromActionUrl(
   }
 
   if (!currentUser || ADMIN_ROLES.has(currentUser.role)) {
+    if (currentUser && firstSegment === 'online-employees') {
+      return canViewOnlineEmployees(currentUser as AuthUser) ? firstSegment : null;
+    }
+    if (currentUser && (firstSegment === 'biometric-branches' || firstSegment === 'biometric')) {
+      return canViewMultiBranchBiometric(currentUser as AuthUser) ? firstSegment : null;
+    }
     return firstSegment;
   }
 

@@ -127,5 +127,23 @@ export class AttendanceController {
       });
     }
   }
+
+  static async listOnline(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
+      const result = await AttendanceService.listOnlineBiometricEmployees(actor, { branchId });
+      res.json(result);
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
+      res.status(status).json({
+        error: {
+          code: explicitCode || (status === 403 ? 'FORBIDDEN_PERMISSION_DENIED' : 'ONLINE_EMPLOYEES_LIST_FAILED'),
+          message: (err as Error).message,
+        },
+      });
+    }
+  }
 }
 

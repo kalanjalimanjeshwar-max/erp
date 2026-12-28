@@ -72,6 +72,14 @@ const AttendancePage = lazy(() =>
 const BiometricDevicesPage = lazy(() =>
   import('./client/pages/BiometricDevicesPage.tsx').then((m) => ({ default: m.BiometricDevicesPage }))
 );
+const OnlineEmployeesPage = lazy(() =>
+  import('./client/pages/OnlineEmployeesPage.tsx').then((m) => ({ default: m.OnlineEmployeesPage }))
+);
+const MultiBranchBiometricPage = lazy(() =>
+  import('./client/pages/MultiBranchBiometricPage.tsx').then((m) => ({
+    default: m.MultiBranchBiometricPage,
+  }))
+);
 const LeavePage = lazy(() =>
   import('./client/pages/LeavePage.tsx').then((m) => ({ default: m.LeavePage }))
 );
@@ -97,6 +105,8 @@ import { syncExistingWebPushSubscriptionIfGranted } from './client/pwa/webPushCl
 import { resolveInternalTabFromActionUrl } from './client/components/notifications/NotificationsDropdown.tsx';
 import { api, ApiError } from './client/services/api.ts';
 import {
+  canViewMultiBranchBiometric,
+  canViewOnlineEmployees,
   formatHashForTab,
   isOperationalTab,
   parseTabFromHash,
@@ -976,6 +986,31 @@ export default function App() {
             <AttendancePage currentUser={currentUser!} companyProfile={companyProfile} />
           ))}
 
+        {currentTab === 'online-employees' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="Online Employees · Biometric Presence"
+              phaseTag="Workforce Presence"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : effectiveIsPermissionsLoading ? (
+            <div className="min-h-[40vh] flex items-center justify-center">
+              <LoadingSpinner message="Verifying Online Employees permissions..." size="md" />
+            </div>
+          ) : !canViewOnlineEmployees(currentUser, false) ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
+          ) : (
+            <OnlineEmployeesPage
+              currentUser={currentUser}
+              companyProfile={companyProfile}
+              onNavigate={setCurrentTab}
+            />
+          ))}
+
         {currentTab === 'biometric' &&
           (showOfflineNotice || !currentUser ? (
             <DatabaseDisconnectedNotice
@@ -991,6 +1026,31 @@ export default function App() {
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <BiometricDevicesPage currentUser={currentUser!} companyProfile={companyProfile} />
+          ))}
+
+        {currentTab === 'biometric-branches' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="Multi-Branch Biometric Integration"
+              phaseTag="Multi-Branch Operations"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : effectiveIsPermissionsLoading ? (
+            <div className="min-h-[40vh] flex items-center justify-center">
+              <LoadingSpinner message="Verifying Multi-Branch Biometric permissions..." size="md" />
+            </div>
+          ) : !canViewMultiBranchBiometric(currentUser, false) ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
+          ) : (
+            <MultiBranchBiometricPage
+              currentUser={currentUser}
+              companyProfile={companyProfile}
+              onNavigate={setCurrentTab}
+            />
           ))}
 
         {currentTab === 'leave' &&

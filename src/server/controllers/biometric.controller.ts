@@ -72,9 +72,40 @@ export class BiometricController {
       res.status(201).json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 409 ? 'BIOMETRIC_DEVICE_CONFLICT' : 'BIOMETRIC_DEVICE_CREATE_FAILED',
+          code:
+            explicitCode ||
+            (status === 409 ? 'BIOMETRIC_DEVICE_CONFLICT' : 'BIOMETRIC_DEVICE_CREATE_FAILED'),
+          message: (err as Error).message,
+        },
+      });
+    }
+  }
+
+  /**
+   * PATCH /api/biometric/devices/:id
+   * Updates terminal branch assignment, vendor/protocol metadata, or display fields (requires BIOMETRIC:EDIT)
+   */
+  static async update(req: Request, res: Response): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const terminal = await BiometricService.updateTerminal(
+        actor,
+        req.params.id,
+        req.body,
+        req.correlationId
+      );
+      res.json(terminal);
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
+      res.status(status).json({
+        error: {
+          code:
+            explicitCode ||
+            (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_DEVICE_UPDATE_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -593,6 +624,25 @@ export class BiometricController {
       const actor = req.user as AuthUser;
       const { syncStatus, terminalId, matchedEmployeeId, userEnrollmentId, startDate, endDate, page, limit } = req.query;
 
+      const trimmedStart = typeof startDate === 'string' ? startDate.trim() : undefined;
+      const trimmedEnd = typeof endDate === 'string' ? endDate.trim() : undefined;
+
+      let resolvedStartDate = trimmedStart;
+      let resolvedEndDate = trimmedEnd;
+      const needsTimezoneNormalization =
+        (trimmedStart && CALENDAR_DATE_REGEX.test(trimmedStart)) ||
+        (trimmedEnd && CALENDAR_DATE_REGEX.test(trimmedEnd));
+
+      if (needsTimezoneNormalization) {
+        const tz = await resolveStrictCompanyTimezone(actor.companyId);
+        if (trimmedStart && CALENDAR_DATE_REGEX.test(trimmedStart)) {
+          resolvedStartDate = computeLocalDateStartUtc(trimmedStart, tz).toISOString();
+        }
+        if (trimmedEnd && CALENDAR_DATE_REGEX.test(trimmedEnd)) {
+          resolvedEndDate = computeLocalDateEndUtc(trimmedEnd, tz).toISOString();
+        }
+      }
+
       const result = await PunchReconciliationService.listPunches(
         actor.companyId,
         {
@@ -600,8 +650,8 @@ export class BiometricController {
           terminalId: typeof terminalId === 'string' ? terminalId : undefined,
           matchedEmployeeId: typeof matchedEmployeeId === 'string' ? matchedEmployeeId : undefined,
           userEnrollmentId: typeof userEnrollmentId === 'string' && userEnrollmentId.trim() ? userEnrollmentId.trim() : undefined,
-          startDate: typeof startDate === 'string' ? startDate : undefined,
-          endDate: typeof endDate === 'string' ? endDate : undefined,
+          startDate: resolvedStartDate,
+          endDate: resolvedEndDate,
         },
         {
           page: page ? parseInt(page as string, 10) : undefined,
@@ -612,9 +662,10 @@ export class BiometricController {
       res.json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BIOMETRIC_PUNCH_LIST_FAILED',
+          code: explicitCode || 'BIOMETRIC_PUNCH_LIST_FAILED',
           message: (err as Error).message,
         },
       });

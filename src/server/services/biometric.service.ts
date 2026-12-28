@@ -32,10 +32,12 @@ import {
   TriggerTerminalSyncResponse,
   TriggerTerminalUserSyncResponse,
   BiometricTerminalStatus,
+  BiometricProtocolType,
   BiometricVerifyType,
   PunchInOutMode,
   PunchReconciliationOptions,
   RawPunchEventInput,
+  UpdateBiometricTerminalRequest,
 } from '../../shared/types.js';
 import { isValidLanHost, redactSensitiveText } from '../../shared/biometric.js';
 import { AuditService } from './audit.service.js';
@@ -50,7 +52,16 @@ import {
   resolveStrictCompanyTimezone,
   validateReconciliationRequestPreDb,
 } from './biometric-safety.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
 
+const VALID_PROTOCOLS: ReadonlySet<BiometricProtocolType> = new Set([
+  'ZKTECO_TCP_4370',
+  'ZKTECO_ADMS_HTTP',
+  'ANVIZ_CROSSCHEX',
+  'HIKVISION_ISAPI',
+  'SUPREMA_BIOSTAR',
+  'CUSTOM_BRIDGE_HTTPS',
+]);
 const VALID_VERIFY_TYPES: BiometricVerifyType[] = ['FINGERPRINT', 'CARD', 'PASSWORD', 'FACE'];
 const VALID_IN_OUT_MODES: PunchInOutMode[] = ['CHECK_IN', 'CHECK_OUT', 'BREAK_OUT', 'BREAK_IN'];
 const MAX_BATCH_PUNCHES = 500;
@@ -61,6 +72,7 @@ const USER_SYNC_EXECUTION_LEASE_MS = 60 * 1000; // 60 seconds active execution l
 const USER_SYNC_DEFAULT_MAX_ATTEMPTS = 3;
 
 export interface TerminalBridgeTelemetry {
+  deviceCode?: string | null;
   bridgeConnected?: boolean;
   bridgeHost?: string | null;
   bridgeVersion?: string | null;
@@ -375,6 +387,9 @@ export class BiometricService {
           registeredByUser: {
             select: { fullName: true },
           },
+          branch: {
+            select: { id: true, code: true, name: true },
+          },
         },
       }),
       this.readBridgeTelemetryMap(companyId),
@@ -484,9 +499,15 @@ export class BiometricService {
     return {
       id: t.id,
       companyId: t.companyId,
+      branchId: t.branchId ?? t.branch?.id ?? null,
+      branchCode: t.branch?.code ?? null,
+      branchName: t.branch?.name ?? null,
+      deviceCode: telemetry?.deviceCode ?? null,
       deviceSerialNumber: t.deviceSerialNumber,
       name: t.name,
+      manufacturer: t.manufacturer ?? null,
       terminalModel: t.terminalModel,
+      protocol: t.protocol ?? null,
       ipAddress: t.ipAddress,
       port: t.port,
       location: t.location,
@@ -605,6 +626,64 @@ export class BiometricService {
       throw err;
     }
 
+    let validatedBranchId: string | null = null;
+    if (input.branchId !== undefined && input.branchId !== null) {
+      if (typeof input.branchId !== 'string') {
+        const err = new Error("Field 'branchId' must be a UUID string or null.") as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'INVALID_BRANCH_ID';
+        throw err;
+      }
+      const trimmedBranchId = input.branchId.trim();
+      if (trimmedBranchId) {
+        if (!isCanonicalUuid(trimmedBranchId)) {
+          const err = new Error("Invalid 'branchId': must be a valid canonical UUID.") as Error & {
+            statusCode?: number;
+            code?: string;
+          };
+          err.statusCode = 400;
+          err.code = 'INVALID_BRANCH_ID';
+          throw err;
+        }
+        const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+        if (!branch || branch.companyId !== actor.companyId) {
+          const err = new Error(
+            'Referenced branch is invalid or belongs to another company.'
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 400;
+          err.code = 'INVALID_BRANCH_ID';
+          throw err;
+        }
+        validatedBranchId = branch.id;
+      }
+    }
+
+    let validatedProtocol: BiometricProtocolType | null = null;
+    if (input.protocol) {
+      if (!VALID_PROTOCOLS.has(input.protocol)) {
+        const err = new Error(`Unsupported biometric protocol '${input.protocol}'.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      validatedProtocol = input.protocol;
+    }
+
+    const validatedManufacturer = input.manufacturer?.trim() || null;
+
+    let validatedDeviceCode: string | null = null;
+    if (input.deviceCode !== undefined && input.deviceCode !== null) {
+      const trimmedDeviceCode = input.deviceCode.trim();
+      if (trimmedDeviceCode.length > 32) {
+        const err = new Error('Device code cannot exceed 32 characters.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      validatedDeviceCode = trimmedDeviceCode ? trimmedDeviceCode.toUpperCase() : null;
+    }
+
     // Generate 256-bit cryptographically secure random API key
     const rawSecret = crypto.randomBytes(32).toString('hex');
     const plainApiKey = `bio_live_${rawSecret}`;
@@ -614,9 +693,12 @@ export class BiometricService {
     const terminal = await prisma.biometricTerminal.create({
       data: {
         companyId: actor.companyId,
+        branchId: validatedBranchId,
         deviceSerialNumber,
         name,
+        manufacturer: validatedManufacturer,
         terminalModel: (input.terminalModel || 'ZKTeco-F22').trim(),
+        protocol: validatedProtocol,
         ipAddress: rawIp,
         port: resolvedPort,
         location: input.location?.trim() || null,
@@ -631,8 +713,18 @@ export class BiometricService {
         registeredByUser: {
           select: { fullName: true },
         },
+        branch: {
+          select: { id: true, code: true, name: true },
+        },
       },
     });
+
+    let persistedTelemetry: TerminalBridgeTelemetry | undefined;
+    if (validatedDeviceCode !== null) {
+      persistedTelemetry = await this.upsertTerminalTelemetry(actor.companyId, terminal.id, {
+        deviceCode: validatedDeviceCode,
+      });
+    }
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -642,18 +734,200 @@ export class BiometricService {
       entityId: terminal.id,
       correlationId,
       details: {
+        deviceCode: validatedDeviceCode,
         deviceSerialNumber: terminal.deviceSerialNumber,
         name: terminal.name,
+        branchId: terminal.branchId,
+        manufacturer: terminal.manufacturer,
         terminalModel: terminal.terminalModel,
+        protocol: terminal.protocol,
         ipAddress: terminal.ipAddress,
         apiKeyPrefix: terminal.apiKeyPrefix,
       },
     });
 
     return {
-      terminal: this.mapToTerminalItem(terminal),
+      terminal: this.mapToTerminalItem(terminal, persistedTelemetry),
       apiKey: plainApiKey,
     };
+  }
+
+  /**
+   * Updates terminal branch assignment, vendor/protocol metadata, or display settings.
+   * Strictly company-scoped and preserves existing ESSL X2008 compatibility.
+   */
+  static async updateTerminal(
+    actor: AuthUser,
+    terminalId: string,
+    input: UpdateBiometricTerminalRequest,
+    correlationId?: string
+  ): Promise<BiometricTerminalItem> {
+    const existing = await prisma.biometricTerminal.findUnique({ where: { id: terminalId } });
+    if (!existing || existing.companyId !== actor.companyId) {
+      const err = new Error('Biometric terminal not found in this company.');
+      (err as { statusCode?: number }).statusCode = 404;
+      throw err;
+    }
+
+    const updateData: {
+      branchId?: string | null;
+      name?: string;
+      manufacturer?: string | null;
+      terminalModel?: string;
+      protocol?: BiometricProtocolType | null;
+      ipAddress?: string | null;
+      port?: number;
+      location?: string | null;
+      notes?: string | null;
+    } = {};
+
+    if (input.branchId !== undefined) {
+      if (input.branchId === null) {
+        updateData.branchId = null;
+      } else if (typeof input.branchId !== 'string') {
+        const err = new Error("Field 'branchId' must be a UUID string or null.") as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 400;
+        err.code = 'INVALID_BRANCH_ID';
+        throw err;
+      } else {
+        const trimmedBranchId = input.branchId.trim();
+        if (trimmedBranchId) {
+          if (!isCanonicalUuid(trimmedBranchId)) {
+            const err = new Error("Invalid 'branchId': must be a valid canonical UUID.") as Error & {
+              statusCode?: number;
+              code?: string;
+            };
+            err.statusCode = 400;
+            err.code = 'INVALID_BRANCH_ID';
+            throw err;
+          }
+          const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+          if (!branch || branch.companyId !== actor.companyId) {
+            const err = new Error(
+              'Referenced branch is invalid or belongs to another company.'
+            ) as Error & { statusCode?: number; code?: string };
+            err.statusCode = 400;
+            err.code = 'INVALID_BRANCH_ID';
+            throw err;
+          }
+          updateData.branchId = branch.id;
+        } else {
+          updateData.branchId = null;
+        }
+      }
+    }
+
+    if (input.name !== undefined) {
+      const trimmed = input.name.trim();
+      if (!trimmed) {
+        const err = new Error('Terminal name cannot be empty.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      updateData.name = trimmed;
+    }
+
+    if (input.manufacturer !== undefined) {
+      updateData.manufacturer = input.manufacturer?.trim() || null;
+    }
+
+    if (input.terminalModel !== undefined) {
+      const trimmed = input.terminalModel.trim();
+      if (!trimmed) {
+        const err = new Error('Terminal model cannot be empty.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      updateData.terminalModel = trimmed;
+    }
+
+    if (input.protocol !== undefined) {
+      if (input.protocol && !VALID_PROTOCOLS.has(input.protocol)) {
+        const err = new Error(`Unsupported biometric protocol '${input.protocol}'.`);
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      updateData.protocol = input.protocol || null;
+    }
+
+    if (input.ipAddress !== undefined) {
+      const rawIp = input.ipAddress?.trim() || null;
+      if (rawIp && !isValidLanHost(rawIp)) {
+        const err = new Error('Invalid LAN IP address or hostname format.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      updateData.ipAddress = rawIp;
+    }
+
+    if (input.port !== undefined) {
+      const resolvedPort = Number(input.port);
+      if (!Number.isInteger(resolvedPort) || resolvedPort < 1 || resolvedPort > 65535) {
+        const err = new Error('Hardware TCP port must be an integer between 1 and 65535.');
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+      updateData.port = resolvedPort;
+    }
+
+    if (input.location !== undefined) {
+      updateData.location = input.location?.trim() || null;
+    }
+    if (input.notes !== undefined) {
+      updateData.notes = input.notes?.trim() || null;
+    }
+
+    let nextDeviceCode: string | null | undefined;
+    if (input.deviceCode !== undefined) {
+      if (input.deviceCode === null) {
+        nextDeviceCode = null;
+      } else {
+        const trimmedDeviceCode = input.deviceCode.trim();
+        if (trimmedDeviceCode.length > 32) {
+          const err = new Error('Device code cannot exceed 32 characters.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+        nextDeviceCode = trimmedDeviceCode ? trimmedDeviceCode.toUpperCase() : null;
+      }
+    }
+
+    const updated = await prisma.biometricTerminal.update({
+      where: { id: terminalId },
+      data: updateData,
+      include: {
+        registeredByUser: { select: { fullName: true } },
+        branch: { select: { id: true, code: true, name: true } },
+      },
+    });
+
+    let telemetryMap: Record<string, TerminalBridgeTelemetry>;
+    if (nextDeviceCode !== undefined) {
+      const updatedEntry = await this.upsertTerminalTelemetry(actor.companyId, updated.id, {
+        deviceCode: nextDeviceCode,
+      });
+      telemetryMap = { [updated.id]: updatedEntry };
+    } else {
+      telemetryMap = await this.readBridgeTelemetryMap(actor.companyId);
+    }
+
+    await AuditService.log({
+      companyId: actor.companyId,
+      userId: actor.userId || actor.id,
+      action: 'BIOMETRIC_TERMINAL_UPDATE',
+      entity: 'BiometricTerminal',
+      entityId: updated.id,
+      correlationId,
+      details: {
+        ...updateData,
+        ...(nextDeviceCode !== undefined ? { deviceCode: nextDeviceCode } : {}),
+      },
+    });
+
+    return this.mapToTerminalItem(updated, telemetryMap[updated.id]);
   }
 
   /**
