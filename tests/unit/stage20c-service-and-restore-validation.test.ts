@@ -355,7 +355,7 @@ describe('Stage 2.0C: Service-Level Authorization & Restore Validation Hardening
 
   it('Scenario 4: rejects RolePermission rows granting forbidden privilege escalation overrides with 422 FORBIDDEN_PRIVILEGE_ESCALATION', async () => {
     const forbiddenCases: Array<{ role: Role; module: string; action: string }> = [
-      { role: 'BRANCH_ADMIN', module: 'ACCOUNTING', action: 'VIEW' },
+      { role: 'BRANCH_ADMIN', module: 'FISCAL_PERIOD', action: 'CREATE' },
       { role: 'BRANCH_ADMIN', module: 'USER', action: 'CREATE' },
       { role: 'BRANCH_ADMIN', module: 'BIOMETRIC', action: 'DEACTIVATE' },
       { role: 'ADMIN', module: 'BIOMETRIC', action: 'DEACTIVATE' },

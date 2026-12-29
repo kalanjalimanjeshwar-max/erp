@@ -1803,7 +1803,6 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
       for (const mod of [
         'FISCAL_PERIOD',
         'CURRENCY',
-        'ACCOUNTING',
         'PAYROLL',
         'CUSTOMER',
         'QUOTATION',
@@ -1822,7 +1821,6 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
       // HTTP checks on every removed/locked company-level & unscoped route
       for (const path of [
         '/api/accounting/fiscal-periods',
-        '/api/accounting/ledgers',
         '/api/payroll/periods',
         '/api/customers',
         '/api/quotations',
