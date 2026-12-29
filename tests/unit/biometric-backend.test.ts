@@ -608,7 +608,7 @@ describe('Phase 8.1: Biometric Hardware LAN Bridge Backend & Database Tests', ()
       ).rejects.toThrowError(/not found/i);
     });
 
-    it('should allow ADMIN and SUPER_ADMIN to call POST /api/biometric/devices/:id/deactivate', async () => {
+    it('should restrict POST /api/biometric/devices/:id/deactivate strictly to SUPER_ADMIN (403 for ADMIN)', async () => {
       const adminToken = AuthService.generateSessionToken({
         userId: adminUser.userId,
         companyId: adminUser.companyId,
@@ -617,14 +617,31 @@ describe('Phase 8.1: Biometric Hardware LAN Bridge Backend & Database Tests', ()
         tokenVersion: adminUser.tokenVersion,
       });
 
-      vi.spyOn(prisma.user, 'findUnique').mockResolvedValueOnce({
-        ...adminUser,
-        role: 'ADMIN',
-      } as any);
+      const superAdminToken = AuthService.generateSessionToken({
+        userId: superAdminUser.userId,
+        companyId: superAdminUser.companyId,
+        email: superAdminUser.email,
+        role: superAdminUser.role,
+        tokenVersion: superAdminUser.tokenVersion,
+      });
+
+      vi.spyOn(prisma.user, 'findUnique')
+        .mockResolvedValueOnce({ ...adminUser, role: 'ADMIN' } as any)
+        .mockResolvedValueOnce({ ...superAdminUser, role: 'SUPER_ADMIN' } as any);
+
+      const adminRes = await request(app)
+        .post('/api/biometric/devices/term-to-deactivate/deactivate')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(adminRes.status).toBe(403);
+      expect(adminRes.body.error.code).toBe('FORBIDDEN_PERMISSION_DENIED');
+      await expect(
+        BiometricService.deactivateTerminal(adminUser, 'term-to-deactivate')
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED' });
 
       vi.spyOn(BiometricService, 'deactivateTerminal').mockResolvedValueOnce({
         id: 'term-to-deactivate',
-        companyId: adminUser.companyId,
+        companyId: superAdminUser.companyId,
         deviceSerialNumber: 'SN-01',
         name: 'Gate 1',
         terminalModel: 'ZKTeco',
@@ -636,20 +653,20 @@ describe('Phase 8.1: Biometric Hardware LAN Bridge Backend & Database Tests', ()
         lastHeartbeatAt: null,
         lastSyncAt: null,
         firmwareVersion: null,
-        registeredByUserId: adminUser.userId,
+        registeredByUserId: superAdminUser.userId,
         isActive: false,
         notes: null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
 
-      const res = await request(app)
+      const superAdminRes = await request(app)
         .post('/api/biometric/devices/term-to-deactivate/deactivate')
-        .set('Authorization', `Bearer ${adminToken}`);
+        .set('Authorization', `Bearer ${superAdminToken}`);
 
-      expect(res.status).toBe(200);
-      expect(res.body.success).toBe(true);
-      expect(res.body.terminal.status).toBe('DEACTIVATED');
+      expect(superAdminRes.status).toBe(200);
+      expect(superAdminRes.body.success).toBe(true);
+      expect(superAdminRes.body.terminal.status).toBe('DEACTIVATED');
     });
 
     it('should block EMPLOYEE and VICE_ADMIN from deactivating devices with 403 Forbidden', async () => {

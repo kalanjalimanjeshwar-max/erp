@@ -30,6 +30,8 @@ import {
   sortSelfReferencingRows,
 } from './backup-schema-registry.js';
 import { BACKUP_HISTORY_SETTING_KEY } from './backup.service.js';
+import { PermissionService } from './permission.service.js';
+import type { AppAction, AppModule, Role } from '../../shared/types.js';
 
 /**
  * CoreERP Pre-Restore Archive Validator & Parser (Phase 11C — Remediated)
@@ -38,12 +40,12 @@ import { BACKUP_HISTORY_SETTING_KEY } from './backup.service.js';
  * - ALWAYS executes full cryptographic verification (`BackupCryptoService.verifyArchive`)
  *   BEFORE parsing a single row or touching any filesystem/database surface.
  * - Preserves `COMPANY_MISMATCH` (403) error classification instead of flattening to `INVALID_ARCHIVE`.
- * - Verifies format/version, schemaVersion, migrationCount, 45-model completeness, and strict
+ * - Verifies format/version, schemaVersion, migrationCount, 47-model completeness, and strict
  *   exclusion of global `SystemSetting` and host-local `BACKUP_HISTORY_V1`.
  * - Dynamically validates every scalar type (`Decimal`, `DateTime`, `Int`, `Float`, `Boolean`,
  *   required non-nulls), EVERY Prisma DMMF enum membership, primary key uniqueness, `@unique` /
  *   `@@unique` constraints, self-referencing cycle freedom, and EVERY foreign-key reference.
- * - Enforces ALL 10 PostgreSQL SQL-only partial unique indexes, ALL 19 PostgreSQL CHECK
+ * - Enforces ALL 14 PostgreSQL SQL-only partial unique indexes, ALL 20 PostgreSQL CHECK
  *   constraints, and `EmployeeWorkPolicyRevision` non-overlapping date-range trigger invariants
  *   before any database write or safety backup runs.
  * - Dry-run validates `BackupSecretBridge` re-encryption across all 4 encrypted bank surfaces under
@@ -84,7 +86,8 @@ export type RestoreValidationErrorCode =
   | 'INVALID_FILE_REFERENCE'
   | 'FILE_HASH_MISMATCH'
   | 'SECRET_VALIDATION_FAILED'
-  | 'MISSING_SUPER_ADMIN';
+  | 'MISSING_SUPER_ADMIN'
+  | 'FORBIDDEN_PRIVILEGE_ESCALATION';
 
 export class RestoreValidationError extends Error {
   public readonly code: RestoreValidationErrorCode;
@@ -531,20 +534,64 @@ function assertUniqueNonNull(
 
 /**
  * Validates all PostgreSQL SQL-only constraints that cannot be expressed in Prisma DMMF:
- * - All 10 SQL partial unique indexes
+ * - All 11 SQL partial unique indexes
  * - All 20 SQL CHECK constraints (including Notification_audience_target_chk)
  * - `EmployeeWorkPolicyRevision` non-overlapping date-range trigger invariant
  */
 function validatePostgreSqlConstraints(
   hydratedRowsByModel: Map<string, Record<string, unknown>[]>
 ): void {
-  // === 1. All 10 PostgreSQL Partial Unique Indexes ===
+  // === 1. All 14 PostgreSQL Partial Unique Indexes ===
+  const branchAccesses = hydratedRowsByModel.get('UserBranchAccess') ?? [];
+  assertUniqueNonNull(
+    'UserBranchAccess',
+    'UserBranchAccess_companyId_userId_single_primary_key',
+    branchAccesses,
+    (r) => (r.isPrimary === true ? `${String(r.companyId)}:${String(r.userId)}` : null)
+  );
+
+  // D1-B: Separate partial unique defaults for HQ/shared (branchId IS NULL) and per-branch (branchId IS NOT NULL)
   const bankAccounts = hydratedRowsByModel.get('CompanyBankAccount') ?? [];
   assertUniqueNonNull(
     'CompanyBankAccount',
     'CompanyBankAccount_companyId_default_unique',
     bankAccounts,
-    (r) => (r.isDefault === true && r.isActive === true ? String(r.companyId) : null)
+    (r) =>
+      (r.branchId === null || r.branchId === undefined) &&
+      r.isDefault === true &&
+      r.isActive === true
+        ? String(r.companyId)
+        : null
+  );
+  assertUniqueNonNull(
+    'CompanyBankAccount',
+    'CompanyBankAccount_companyId_branchId_default_unique',
+    bankAccounts,
+    (r) =>
+      typeof r.branchId === 'string' && r.isDefault === true && r.isActive === true
+        ? `${String(r.companyId)}:${r.branchId}`
+        : null
+  );
+
+  // D2-A: Dual partial unique indexes for DocumentNumberSequence (shared branchId IS NULL vs branch-scoped)
+  const docSequences = hydratedRowsByModel.get('DocumentNumberSequence') ?? [];
+  assertUniqueNonNull(
+    'DocumentNumberSequence',
+    'DocumentNumberSequence_companyId_shared_key',
+    docSequences,
+    (r) =>
+      r.branchId === null || r.branchId === undefined
+        ? `${String(r.companyId)}:${String(r.documentType)}:${String(r.prefix)}:${String(r.fiscalYear)}`
+        : null
+  );
+  assertUniqueNonNull(
+    'DocumentNumberSequence',
+    'DocumentNumberSequence_companyId_branchId_key',
+    docSequences,
+    (r) =>
+      typeof r.branchId === 'string'
+        ? `${String(r.companyId)}:${r.branchId}:${String(r.documentType)}:${String(r.prefix)}:${String(r.fiscalYear)}`
+        : null
   );
 
   const receipts = hydratedRowsByModel.get('CustomerReceipt') ?? [];
@@ -1045,7 +1092,7 @@ export class RestoreValidatorService {
         );
       }
 
-      // 2. Verify strict exclusion of global & ephemeral device models and exact 45-model coverage
+      // 2. Verify strict exclusion of global & ephemeral device models and exact 47-model coverage
       const excludedGlobalNames = new Set(EXCLUDED_GLOBAL_MODELS.map((m) => m.modelName));
       const excludedEphemeralNames = new Set(
         EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)
@@ -1368,8 +1415,442 @@ export class RestoreValidatorService {
         }
       }
 
-      // 6b. Validate all 10 PostgreSQL partial unique indexes, 20 CHECK constraints, and overlap trigger
+      // 6b. Validate all 11 PostgreSQL partial unique indexes, 20 CHECK constraints, and overlap trigger
       validatePostgreSqlConstraints(hydratedRowsByModel);
+
+      // 6c. Reject RolePermission privilege-escalation overrides forbidden by runtime ceiling
+      const rolePermissionRows = hydratedRowsByModel.get('RolePermission') ?? [];
+      for (const rp of rolePermissionRows) {
+        if (rp.isGranted !== true) continue;
+        const rpRole = rp.role as Role;
+        const rpModule = rp.module as AppModule;
+        const rpAction = rp.action as AppAction;
+        if (PermissionService.isPrivilegeEscalationForbiddenForRole(rpRole, rpModule, rpAction)) {
+          throw new RestoreValidationError(
+            'FORBIDDEN_PRIVILEGE_ESCALATION',
+            `RolePermission("${String(rp.id)}") grants forbidden privilege escalation (${rpRole} -> ${rpModule}:${rpAction}).`,
+            422,
+            {
+              rolePermissionId: String(rp.id),
+              role: rpRole,
+              module: rpModule,
+              action: rpAction,
+            }
+          );
+        }
+      }
+
+      // 6d. Emit actionable non-mutating branch integrity warnings (never mutate/auto-assign)
+      const branchRows = hydratedRowsByModel.get('Branch') ?? [];
+      const branchById = new Map<string, Record<string, unknown>>();
+      for (const branchRow of branchRows) {
+        if (typeof branchRow.id === 'string') {
+          branchById.set(branchRow.id, branchRow);
+        }
+      }
+
+      const branchAccessRows = hydratedRowsByModel.get('UserBranchAccess') ?? [];
+      const activeBranchIdsByUserId = new Map<string, Set<string>>();
+      for (const accessRow of branchAccessRows) {
+        const accessUserId = typeof accessRow.userId === 'string' ? accessRow.userId : '';
+        const accessBranchId = typeof accessRow.branchId === 'string' ? accessRow.branchId : '';
+        const targetBranch = branchById.get(accessBranchId);
+        const targetBranchActive = targetBranch?.isActive === true;
+
+        if (targetBranchActive && accessUserId) {
+          let activeSet = activeBranchIdsByUserId.get(accessUserId);
+          if (!activeSet) {
+            activeSet = new Set<string>();
+            activeBranchIdsByUserId.set(accessUserId, activeSet);
+          }
+          activeSet.add(accessBranchId);
+        }
+
+        if (accessRow.isPrimary === true && targetBranch && !targetBranchActive) {
+          const branchLabel =
+            typeof targetBranch.code === 'string' && targetBranch.code
+              ? `${targetBranch.code} (${accessBranchId})`
+              : accessBranchId;
+          warnings.push(
+            `UserBranchAccess("${String(accessRow.id)}") sets inactive Branch ${branchLabel} as primary for user "${accessUserId}"; inactive branches are excluded from runtime branch access until reassigned.`
+          );
+        }
+      }
+
+      for (const userRow of userRows) {
+        if (userRow.role === 'BRANCH_ADMIN' && userRow.isActive === true) {
+          const adminUserId = typeof userRow.id === 'string' ? userRow.id : '';
+          const activeBranches = activeBranchIdsByUserId.get(adminUserId);
+          if (!activeBranches || activeBranches.size === 0) {
+            warnings.push(
+              `Active BRANCH_ADMIN user "${adminUserId}" has zero active UserBranchAccess assignments and will fail closed at runtime until assigned an active branch.`
+            );
+          }
+        }
+      }
+
+      // 6e. Phase 4A Accounting & Finance Branch Ownership & Cross-Entity Consistency (D3-A / D5-B)
+      //     Preserves legacy/shared `branchId === null` compatibility; rejects non-null cross-company
+      //     or contradictory non-null cross-branch entity links before any DB write occurs.
+      const accountingBranchModels = [
+        'AccountLedger',
+        'CompanyBankAccount',
+        'DocumentNumberSequence',
+        'Customer',
+        'Quotation',
+        'Invoice',
+        'CustomerReceipt',
+        'PaymentVoucher',
+        'JournalEntry',
+        'JournalLine',
+        'ExpenseClaim',
+      ] as const;
+
+      for (const modelName of accountingBranchModels) {
+        const modelRows = hydratedRowsByModel.get(modelName) ?? [];
+        for (const r of modelRows) {
+          if (r.branchId !== null && r.branchId !== undefined) {
+            const bId = typeof r.branchId === 'string' ? r.branchId : '';
+            const branchRec = branchById.get(bId);
+            if (!branchRec) {
+              throw new RestoreValidationError(
+                'FOREIGN_KEY_VIOLATION',
+                `${modelName}("${String(r.id)}").branchId references missing Branch "${String(r.branchId)}".`,
+                422
+              );
+            }
+            if (branchRec.companyId !== companyId) {
+              throw new RestoreValidationError(
+                'COMPANY_ISOLATION_VIOLATION',
+                `${modelName}("${String(r.id)}").branchId references Branch "${bId}" outside company "${companyId}".`,
+                403
+              );
+            }
+          }
+        }
+      }
+
+      const indexById = (modelName: string): Map<string, Record<string, unknown>> => {
+        const map = new Map<string, Record<string, unknown>>();
+        for (const row of hydratedRowsByModel.get(modelName) ?? []) {
+          if (typeof row.id === 'string') {
+            map.set(row.id, row);
+          }
+        }
+        return map;
+      };
+
+      const ledgerById = indexById('AccountLedger');
+      const bankById = indexById('CompanyBankAccount');
+      const journalById = indexById('JournalEntry');
+      const customerById = indexById('Customer');
+      const invoiceById = indexById('Invoice');
+      const receiptById = indexById('CustomerReceipt');
+      const voucherById = indexById('PaymentVoucher');
+
+      const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+      const assertBranchMatchIfBothNonNull = (
+        leftLabel: string,
+        leftBranchId: unknown,
+        rightLabel: string,
+        rightBranchId: unknown
+      ): void => {
+        const left = optStr(leftBranchId);
+        const right = optStr(rightBranchId);
+        if (left && right && left !== right) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `Cross-branch accounting mismatch: ${leftLabel} (branchId="${left}") conflicts with ${rightLabel} (branchId="${right}").`,
+            422
+          );
+        }
+      };
+
+      // CompanyBankAccount <-> AccountLedger
+      for (const bank of bankById.values()) {
+        if (typeof bank.ledgerId === 'string') {
+          const ledger = ledgerById.get(bank.ledgerId);
+          if (ledger) {
+            assertBranchMatchIfBothNonNull(
+              `CompanyBankAccount("${String(bank.id)}")`,
+              bank.branchId,
+              `AccountLedger("${String(ledger.id)}")`,
+              ledger.branchId
+            );
+          }
+        }
+      }
+
+      // Customer <-> Receivable AccountLedger
+      for (const customer of customerById.values()) {
+        if (typeof customer.receivableLedgerId === 'string') {
+          const recLedger = ledgerById.get(customer.receivableLedgerId);
+          if (recLedger) {
+            assertBranchMatchIfBothNonNull(
+              `Customer("${String(customer.id)}")`,
+              customer.branchId,
+              `AccountLedger("${String(recLedger.id)}")`,
+              recLedger.branchId
+            );
+          }
+        }
+      }
+
+      // Quotation <-> Customer
+      for (const quotation of hydratedRowsByModel.get('Quotation') ?? []) {
+        if (typeof quotation.customerId === 'string') {
+          const customer = customerById.get(quotation.customerId);
+          if (customer) {
+            assertBranchMatchIfBothNonNull(
+              `Quotation("${String(quotation.id)}")`,
+              quotation.branchId,
+              `Customer("${String(customer.id)}")`,
+              customer.branchId
+            );
+          }
+        }
+      }
+
+      // Invoice <-> Customer & JournalEntry
+      for (const invoice of invoiceById.values()) {
+        if (typeof invoice.customerId === 'string') {
+          const customer = customerById.get(invoice.customerId);
+          if (customer) {
+            assertBranchMatchIfBothNonNull(
+              `Invoice("${String(invoice.id)}")`,
+              invoice.branchId,
+              `Customer("${String(customer.id)}")`,
+              customer.branchId
+            );
+          }
+        }
+        if (typeof invoice.journalEntryId === 'string') {
+          const je = journalById.get(invoice.journalEntryId);
+          if (je) {
+            assertBranchMatchIfBothNonNull(
+              `Invoice("${String(invoice.id)}")`,
+              invoice.branchId,
+              `JournalEntry("${String(je.id)}")`,
+              je.branchId
+            );
+          }
+        }
+      }
+
+      // CustomerReceipt <-> Customer, Ledgers, JournalEntry
+      for (const receipt of receiptById.values()) {
+        if (typeof receipt.customerId === 'string') {
+          const customer = customerById.get(receipt.customerId);
+          if (customer) {
+            assertBranchMatchIfBothNonNull(
+              `CustomerReceipt("${String(receipt.id)}")`,
+              receipt.branchId,
+              `Customer("${String(customer.id)}")`,
+              customer.branchId
+            );
+          }
+        }
+        if (typeof receipt.receivingLedgerId === 'string') {
+          const recLedger = ledgerById.get(receipt.receivingLedgerId);
+          if (recLedger) {
+            assertBranchMatchIfBothNonNull(
+              `CustomerReceipt("${String(receipt.id)}")`,
+              receipt.branchId,
+              `receiving AccountLedger("${String(recLedger.id)}")`,
+              recLedger.branchId
+            );
+          }
+        }
+        if (typeof receipt.receivableLedgerId === 'string') {
+          const arLedger = ledgerById.get(receipt.receivableLedgerId);
+          if (arLedger) {
+            assertBranchMatchIfBothNonNull(
+              `CustomerReceipt("${String(receipt.id)}")`,
+              receipt.branchId,
+              `receivable AccountLedger("${String(arLedger.id)}")`,
+              arLedger.branchId
+            );
+          }
+        }
+        if (typeof receipt.journalEntryId === 'string') {
+          const je = journalById.get(receipt.journalEntryId);
+          if (je) {
+            assertBranchMatchIfBothNonNull(
+              `CustomerReceipt("${String(receipt.id)}")`,
+              receipt.branchId,
+              `JournalEntry("${String(je.id)}")`,
+              je.branchId
+            );
+          }
+        }
+      }
+
+      // ReceiptAllocation <-> CustomerReceipt vs Invoice
+      for (const alloc of hydratedRowsByModel.get('ReceiptAllocation') ?? []) {
+        const receipt = typeof alloc.receiptId === 'string' ? receiptById.get(alloc.receiptId) : undefined;
+        const invoice = typeof alloc.invoiceId === 'string' ? invoiceById.get(alloc.invoiceId) : undefined;
+        if (receipt && invoice) {
+          assertBranchMatchIfBothNonNull(
+            `ReceiptAllocation("${String(alloc.id)}") CustomerReceipt("${String(receipt.id)}")`,
+            receipt.branchId,
+            `Invoice("${String(invoice.id)}")`,
+            invoice.branchId
+          );
+        }
+      }
+
+      // JournalLine <-> JournalEntry & AccountLedger
+      // Note (D5-B): When JournalEntry.branchId is null (e.g. consolidated payroll / inter-branch contra),
+      // lines may legitimately carry different non-null branchIds; when JournalEntry.branchId is non-null,
+      // both non-null line.branchId and non-null ledger.branchId must agree with JournalEntry.branchId.
+      for (const line of hydratedRowsByModel.get('JournalLine') ?? []) {
+        const je = typeof line.journalId === 'string' ? journalById.get(line.journalId) : undefined;
+        const ledger = typeof line.ledgerId === 'string' ? ledgerById.get(line.ledgerId) : undefined;
+        if (je) {
+          assertBranchMatchIfBothNonNull(
+            `JournalEntry("${String(je.id)}")`,
+            je.branchId,
+            `JournalLine("${String(line.id)}")`,
+            line.branchId
+          );
+          if (ledger) {
+            assertBranchMatchIfBothNonNull(
+              `JournalEntry("${String(je.id)}")`,
+              je.branchId,
+              `AccountLedger("${String(ledger.id)}")`,
+              ledger.branchId
+            );
+          }
+        }
+        if (ledger) {
+          assertBranchMatchIfBothNonNull(
+            `JournalLine("${String(line.id)}")`,
+            line.branchId,
+            `AccountLedger("${String(ledger.id)}")`,
+            ledger.branchId
+          );
+        }
+      }
+
+      // PaymentVoucher & PaymentVoucherLine
+      for (const voucher of voucherById.values()) {
+        if (typeof voucher.bankAccountId === 'string') {
+          const bank = bankById.get(voucher.bankAccountId);
+          if (bank) {
+            assertBranchMatchIfBothNonNull(
+              `PaymentVoucher("${String(voucher.id)}")`,
+              voucher.branchId,
+              `CompanyBankAccount("${String(bank.id)}")`,
+              bank.branchId
+            );
+          }
+        }
+        for (const [label, fkVal] of [
+          ['paymentFromLedger', voucher.paymentFromLedgerId],
+          ['paidToLedger', voucher.paidToLedgerId],
+          ['advanceLedger', voucher.advanceLedgerId],
+        ] as const) {
+          if (typeof fkVal === 'string') {
+            const ledger = ledgerById.get(fkVal);
+            if (ledger) {
+              assertBranchMatchIfBothNonNull(
+                `PaymentVoucher("${String(voucher.id)}")`,
+                voucher.branchId,
+                `${label} AccountLedger("${String(ledger.id)}")`,
+                ledger.branchId
+              );
+            }
+          }
+        }
+        for (const [label, jeId] of [
+          ['journalEntry', voucher.journalEntryId],
+          ['reversalJournalEntry', voucher.reversalJournalEntryId],
+        ] as const) {
+          if (typeof jeId === 'string') {
+            const je = journalById.get(jeId);
+            if (je) {
+              assertBranchMatchIfBothNonNull(
+                `PaymentVoucher("${String(voucher.id)}")`,
+                voucher.branchId,
+                `${label} JournalEntry("${String(je.id)}")`,
+                je.branchId
+              );
+            }
+          }
+        }
+      }
+
+      for (const pvLine of hydratedRowsByModel.get('PaymentVoucherLine') ?? []) {
+        const voucher =
+          typeof pvLine.paymentVoucherId === 'string'
+            ? voucherById.get(pvLine.paymentVoucherId)
+            : undefined;
+        if (!voucher) continue;
+        if (typeof pvLine.ledgerId === 'string') {
+          const ledger = ledgerById.get(pvLine.ledgerId);
+          if (ledger) {
+            assertBranchMatchIfBothNonNull(
+              `PaymentVoucher("${String(voucher.id)}")`,
+              voucher.branchId,
+              `PaymentVoucherLine("${String(pvLine.id)}") AccountLedger("${String(ledger.id)}")`,
+              ledger.branchId
+            );
+          }
+        }
+        if (typeof pvLine.advanceLedgerId === 'string') {
+          const advLedger = ledgerById.get(pvLine.advanceLedgerId);
+          if (advLedger) {
+            assertBranchMatchIfBothNonNull(
+              `PaymentVoucher("${String(voucher.id)}")`,
+              voucher.branchId,
+              `PaymentVoucherLine("${String(pvLine.id)}") advanceLedger("${String(advLedger.id)}")`,
+              advLedger.branchId
+            );
+          }
+        }
+      }
+
+      // ExpenseClaim <-> bankAccount / bankLedger / journalEntries
+      for (const claim of hydratedRowsByModel.get('ExpenseClaim') ?? []) {
+        if (typeof claim.bankAccountId === 'string') {
+          const bank = bankById.get(claim.bankAccountId);
+          if (bank) {
+            assertBranchMatchIfBothNonNull(
+              `ExpenseClaim("${String(claim.id)}")`,
+              claim.branchId,
+              `CompanyBankAccount("${String(bank.id)}")`,
+              bank.branchId
+            );
+          }
+        }
+        if (typeof claim.bankLedgerId === 'string') {
+          const ledger = ledgerById.get(claim.bankLedgerId);
+          if (ledger) {
+            assertBranchMatchIfBothNonNull(
+              `ExpenseClaim("${String(claim.id)}")`,
+              claim.branchId,
+              `bank AccountLedger("${String(ledger.id)}")`,
+              ledger.branchId
+            );
+          }
+        }
+        for (const [label, jeId] of [
+          ['journalEntry', claim.journalEntryId],
+          ['paymentJournalEntry', claim.paymentJournalEntryId],
+        ] as const) {
+          if (typeof jeId === 'string') {
+            const je = journalById.get(jeId);
+            if (je) {
+              assertBranchMatchIfBothNonNull(
+                `ExpenseClaim("${String(claim.id)}")`,
+                claim.branchId,
+                `${label} JournalEntry("${String(je.id)}")`,
+                je.branchId
+              );
+            }
+          }
+        }
+      }
 
       // 7. Validate all bundled receipt & branding files, paths, DB SHA-256 bindings & 1:1 completeness
       const filesByArchivePath = new Map<string, ValidatedRestoreFile>();

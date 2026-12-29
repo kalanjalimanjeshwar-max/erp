@@ -53,6 +53,7 @@ import {
   validateReconciliationRequestPreDb,
 } from './biometric-safety.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
+import { BranchScopeError, BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const VALID_PROTOCOLS: ReadonlySet<BiometricProtocolType> = new Set([
   'ZKTECO_TCP_4370',
@@ -363,12 +364,21 @@ export class BiometricService {
    */
   static async listTerminals(
     companyId: string,
-    options?: { status?: BiometricTerminalStatus; includeInactive?: boolean }
+    options?: {
+      status?: BiometricTerminalStatus;
+      includeInactive?: boolean;
+      branchIds?: readonly string[];
+    }
   ): Promise<BiometricTerminalItem[]> {
+    if (options?.branchIds && options.branchIds.length === 0) {
+      return [];
+    }
+
     const where: {
       companyId: string;
       status?: BiometricTerminalStatus;
       isActive?: boolean;
+      branchId?: string | { in: string[] };
     } = { companyId };
 
     if (options?.status) {
@@ -377,6 +387,13 @@ export class BiometricService {
 
     if (!options?.includeInactive) {
       where.isActive = true;
+    }
+
+    if (options?.branchIds && options.branchIds.length > 0) {
+      where.branchId =
+        options.branchIds.length === 1
+          ? options.branchIds[0]
+          : { in: [...options.branchIds] };
     }
 
     const [terminals, telemetryMap] = await Promise.all([
@@ -580,6 +597,9 @@ export class BiometricService {
     input: CreateBiometricTerminalRequest,
     correlationId?: string
   ): Promise<CreateBiometricTerminalResponse> {
+    const scopedBranchId = BranchScopePolicy.resolveWriteBranchId(actor, input.branchId, {
+      allowNullForCompanyWide: true,
+    });
     const deviceSerialNumber = (input.deviceSerialNumber || '').trim();
     if (!deviceSerialNumber) {
       const err = new Error('Device serial number is mandatory.');
@@ -627,38 +647,17 @@ export class BiometricService {
     }
 
     let validatedBranchId: string | null = null;
-    if (input.branchId !== undefined && input.branchId !== null) {
-      if (typeof input.branchId !== 'string') {
-        const err = new Error("Field 'branchId' must be a UUID string or null.") as Error & {
-          statusCode?: number;
-          code?: string;
-        };
+    if (scopedBranchId) {
+      const branch = await prisma.branch.findUnique({ where: { id: scopedBranchId } });
+      if (!branch || branch.companyId !== actor.companyId) {
+        const err = new Error(
+          'Referenced branch is invalid or belongs to another company.'
+        ) as Error & { statusCode?: number; code?: string };
         err.statusCode = 400;
         err.code = 'INVALID_BRANCH_ID';
         throw err;
       }
-      const trimmedBranchId = input.branchId.trim();
-      if (trimmedBranchId) {
-        if (!isCanonicalUuid(trimmedBranchId)) {
-          const err = new Error("Invalid 'branchId': must be a valid canonical UUID.") as Error & {
-            statusCode?: number;
-            code?: string;
-          };
-          err.statusCode = 400;
-          err.code = 'INVALID_BRANCH_ID';
-          throw err;
-        }
-        const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
-        if (!branch || branch.companyId !== actor.companyId) {
-          const err = new Error(
-            'Referenced branch is invalid or belongs to another company.'
-          ) as Error & { statusCode?: number; code?: string };
-          err.statusCode = 400;
-          err.code = 'INVALID_BRANCH_ID';
-          throw err;
-        }
-        validatedBranchId = branch.id;
-      }
+      validatedBranchId = branch.id;
     }
 
     let validatedProtocol: BiometricProtocolType | null = null;
@@ -767,6 +766,18 @@ export class BiometricService {
       const err = new Error('Biometric terminal not found in this company.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
+    }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, existing.branchId, {
+      action: 'WRITE',
+      resourceName: 'biometric terminal',
+    });
+
+    if (input.branchId !== undefined) {
+      BranchScopePolicy.resolveWriteBranchId(actor, input.branchId, {
+        allowNullForCompanyWide: true,
+        allowUndefinedOnPatch: true,
+      });
     }
 
     const updateData: {
@@ -1677,6 +1688,15 @@ export class BiometricService {
     terminalId: string,
     correlationId?: string
   ): Promise<BiometricTerminalItem> {
+    if (!actor || actor.role !== 'SUPER_ADMIN') {
+      const err = new Error(
+        'Access denied: only SUPER_ADMIN is authorized to deactivate biometric devices.'
+      ) as Error & { statusCode?: number; code?: string };
+      err.statusCode = 403;
+      err.code = 'FORBIDDEN_SUPER_ADMIN_REQUIRED';
+      throw err;
+    }
+
     const terminal = await prisma.biometricTerminal.findFirst({
       where: {
         id: terminalId,
@@ -1694,6 +1714,11 @@ export class BiometricService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+      action: 'WRITE',
+      resourceName: 'biometric terminal',
+    });
 
     if (!terminal.isActive && terminal.status === 'DEACTIVATED') {
       return this.mapToTerminalItem(terminal);
@@ -1770,6 +1795,11 @@ export class BiometricService {
       throw err;
     }
 
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+      action: 'WRITE',
+      resourceName: 'biometric terminal',
+    });
+
     if (!terminal.isActive || terminal.status === 'DEACTIVATED') {
       const err = new Error('Cannot rotate API key for an inactive or deactivated terminal.');
       (err as { statusCode?: number }).statusCode = 400;
@@ -1842,6 +1872,11 @@ export class BiometricService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+      action: 'READ',
+      resourceName: 'biometric terminal',
+    });
 
     const checkedAt = new Date().toISOString();
     const telemetryMap = await this.readBridgeTelemetryMap(actor.companyId);
@@ -1974,6 +2009,100 @@ export class BiometricService {
       throw err;
     }
 
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+      action: 'WRITE',
+      resourceName: 'biometric terminal',
+    });
+
+    const trimmedEmployeeId =
+      typeof options?.employeeId === 'string' && options.employeeId.trim()
+        ? options.employeeId.trim()
+        : undefined;
+    if (options?.employeeId !== undefined && !trimmedEmployeeId) {
+      throw createBiometricSafetyError(
+        'Targeted employeeId filter cannot be empty.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const branchCtx = BranchScopePolicy.getActorBranchContext(actor);
+
+    if (trimmedEmployeeId) {
+      const targetEmp = await prisma.employee.findFirst({
+        where: { id: trimmedEmployeeId, companyId: actor.companyId },
+        select: { id: true, branchId: true },
+      });
+      if (!targetEmp) {
+        throw createBiometricSafetyError(
+          'Selected employee record not found in this company.',
+          404,
+          'BIOMETRIC_TARGET_NOT_FOUND'
+        );
+      }
+      if (!branchCtx.isCompanyWide) {
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee biometric sync',
+        });
+      }
+    }
+
+    const trimmedPunchId =
+      typeof options?.punchId === 'string' && options.punchId.trim()
+        ? options.punchId.trim()
+        : undefined;
+    if (options?.punchId !== undefined && !trimmedPunchId) {
+      throw createBiometricSafetyError(
+        'Targeted punchId filter cannot be empty.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+    if (trimmedPunchId && !branchCtx.isCompanyWide) {
+      const targetPunch = await prisma.rawPunchLog.findUnique({
+        where: { id: trimmedPunchId },
+        select: {
+          id: true,
+          companyId: true,
+          terminalId: true,
+          userEnrollmentId: true,
+          matchedEmployeeId: true,
+          terminal: { select: { id: true, branchId: true } },
+          matchedEmployee: { select: { id: true, branchId: true } },
+        },
+      });
+      if (!targetPunch || targetPunch.companyId !== actor.companyId) {
+        throw createBiometricSafetyError(
+          'Target biometric punch record not found in this company.',
+          404,
+          'BIOMETRIC_TARGET_NOT_FOUND'
+        );
+      }
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, targetPunch.terminal?.branchId, {
+        action: 'WRITE',
+        resourceName: 'biometric punch terminal',
+      });
+      if (targetPunch.matchedEmployeeId) {
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, targetPunch.matchedEmployee?.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee biometric punch',
+        });
+      } else {
+        const resolution = await BiometricMappingService.resolveEmployeeForPunch(
+          actor.companyId,
+          targetPunch.terminalId,
+          targetPunch.userEnrollmentId
+        );
+        if (resolution.employee) {
+          BranchScopePolicy.assertCanAccessRecordBranch(actor, resolution.employee.branchId, {
+            action: 'WRITE',
+            resourceName: 'employee biometric punch',
+          });
+        }
+      }
+    }
+
     if (!terminal.isActive || terminal.status === 'DEACTIVATED') {
       const err = new Error('Cannot sync a deactivated biometric terminal.');
       (err as { statusCode?: number }).statusCode = 400;
@@ -2066,6 +2195,11 @@ export class BiometricService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+      action: 'WRITE',
+      resourceName: 'biometric terminal',
+    });
 
     if (!terminal.isActive || terminal.status === 'DEACTIVATED') {
       const err = new Error('Cannot sync hardware users for a deactivated biometric terminal.');
@@ -2170,7 +2304,8 @@ export class BiometricService {
    */
   static async getTerminalUserSyncStatus(
     companyId: string,
-    terminalId: string
+    terminalId: string,
+    actor?: AuthUser
   ): Promise<TerminalUserSyncStatusResponse> {
     const terminal = await prisma.biometricTerminal.findFirst({
       where: {
@@ -2188,6 +2323,13 @@ export class BiometricService {
       const err = new Error('Biometric terminal not found.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
+    }
+
+    if (actor) {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+        action: 'READ',
+        resourceName: 'biometric terminal',
+      });
     }
 
     const [telemetryMap, deviceUsersMap] = await Promise.all([
@@ -2212,20 +2354,28 @@ export class BiometricService {
    */
   static async getTerminalDeviceUsers(
     companyId: string,
-    terminalId: string
+    terminalId: string,
+    actor?: AuthUser
   ): Promise<DeviceEnrolledUserItem[]> {
     const terminal = await prisma.biometricTerminal.findFirst({
       where: {
         id: terminalId,
         companyId,
       },
-      select: { id: true },
+      select: { id: true, branchId: true },
     });
 
     if (!terminal) {
       const err = new Error('Biometric terminal not found.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
+    }
+
+    if (actor) {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+        action: 'READ',
+        resourceName: 'biometric terminal',
+      });
     }
 
     const deviceUsersMap = await BiometricMappingService.readDeviceUsersMap(companyId);
@@ -2680,8 +2830,24 @@ export class BiometricService {
    * Exposes explicit health states without leaking API keys, password hashes, DPAPI blobs, or DB URLs.
    */
   static async getBiometricHealthDiagnostics(
-    companyId: string
+    companyId: string,
+    actor: AuthUser
   ): Promise<BiometricHealthDiagnosticsResponse> {
+    if (!actor || typeof actor !== 'object' || !actor.role) {
+      throw new BranchScopeError(
+        'Access denied: authenticated company-wide administrator is required to view biometric health diagnostics.',
+        403,
+        'COMPANY_WIDE_ROLE_REQUIRED'
+      );
+    }
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'view biometric health diagnostics');
+    if (actor.companyId !== companyId) {
+      throw new BranchScopeError(
+        'Access denied: cannot view biometric health diagnostics outside your assigned company.',
+        403,
+        'CROSS_BRANCH_ACCESS_FORBIDDEN'
+      );
+    }
     const now = new Date();
     const checkedAt = now.toISOString();
 

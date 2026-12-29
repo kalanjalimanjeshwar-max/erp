@@ -754,6 +754,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
   isSelfServiceOnly = false,
 }) => {
   const isEmployeeRole = currentUser.role === 'EMPLOYEE';
+  const isBranchAdmin = currentUser.role === 'BRANCH_ADMIN';
   const showSelfServiceOnly = isSelfServiceOnly || isEmployeeRole;
   const baseCurrency = companyProfile?.currency;
   const roundingPrecision = companyProfile?.roundingPrecision;
@@ -892,7 +893,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
         setWorkPolicyError(null);
         setIsLoadingWorkPolicies(true);
         const [salList, policyList] = await Promise.all([
-          api.getEmployeeSalaries(self.id),
+          api.getMyEmployeeSalaries(),
           api.getEmployeeWorkPolicies(self.id).catch((err: unknown) => {
             setWorkPolicyError(
               err instanceof ApiError ? err.message : 'Failed to load work policy history.'
@@ -919,7 +920,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             api.getDepartments(),
             api.getDesignations(),
             api.getBranches().catch(() => [] as CompanyBranchItem[]),
-            api.getLedgers(),
+            isBranchAdmin ? Promise.resolve([] as AccountLedgerItem[]) : api.getLedgers(),
             api.getShifts(false).catch(() => []),
             api.getCompanyProfile().catch(() => null),
             api.getEmployeeBiometricOptions().catch(() => null),
@@ -946,7 +947,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [showSelfServiceOnly, departmentFilter, designationFilter, branchFilter, statusFilter, search, currentPage]);
+  }, [showSelfServiceOnly, isBranchAdmin, departmentFilter, designationFilter, branchFilter, statusFilter, search, currentPage]);
 
   useEffect(() => {
     loadData();
@@ -1001,7 +1002,11 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     setLoginPassword('');
     setWorkPolicySuccess(null);
     syncPolicyRevisionFormWithEmployee(emp);
-    loadSalariesForEmployee(emp.id);
+    if (!isBranchAdmin) {
+      loadSalariesForEmployee(emp.id);
+    } else {
+      setSalaries([]);
+    }
     loadWorkPoliciesForEmployee(emp.id);
   };
 
@@ -1239,7 +1244,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
           notes: formNotes.trim() || null,
           biometricDeviceId: primaryBioId,
           biometricMappings: nextMappings,
-          initialSalary: formInitialSalary ? formInitialSalary : undefined,
+          initialSalary: !isBranchAdmin && formInitialSalary ? formInitialSalary : undefined,
           ...policyResult.fields,
         };
         const created = await api.createEmployee(createPayload);
@@ -1843,8 +1848,12 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                       <th className="py-3 px-4">Work Policy</th>
                       <th className="py-3 px-4">Biometric Mapping</th>
                       <th className="py-3 px-4">Joining Date</th>
-                      <th className="py-3 px-4 text-right">Fixed Salary</th>
-                      <th className="py-3 px-4 text-center">Ledger Link</th>
+                      {!isBranchAdmin && (
+                        <>
+                          <th className="py-3 px-4 text-right">Fixed Salary</th>
+                          <th className="py-3 px-4 text-center">Ledger Link</th>
+                        </>
+                      )}
                       <th className="py-3 px-4 text-center">Login Account</th>
                       <th className="py-3 px-4 text-center">Status</th>
                       <th className="py-3 px-4 text-right">Actions</th>
@@ -1919,22 +1928,26 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-4 text-slate-400 font-mono tabular-nums">{emp.dateOfJoining}</td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-400">
-                          {emp.currentSalary ? (
-                            formatMoney(emp.currentSalary, baseCurrency, { decimals: roundingPrecision })
-                          ) : (
-                            <span className="text-slate-500">—</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          {emp.ledgerId ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300">
-                              <BookOpen className="w-3 h-3 text-indigo-400" /> Linked
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-slate-500">Unlinked</span>
-                          )}
-                        </td>
+                        {!isBranchAdmin && (
+                          <>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-400">
+                              {emp.currentSalary ? (
+                                formatMoney(emp.currentSalary, baseCurrency, { decimals: roundingPrecision })
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              {emp.ledgerId ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300">
+                                  <BookOpen className="w-3 h-3 text-indigo-400" /> Linked
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-slate-500">Unlinked</span>
+                              )}
+                            </td>
+                          </>
+                        )}
                         <td className="py-3 px-4 text-center">
                           {emp.userId ? (
                             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
@@ -1949,7 +1962,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                           <button
                             onClick={() => handleOpenDetailModal(emp)}
                             className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer"
-                            title="View Employee Detail & Salary"
+                            title={isBranchAdmin ? 'View Employee Detail' : 'View Employee Detail & Salary'}
                           >
                             <Eye className="w-4 h-4" />
                           </button>
@@ -2063,33 +2076,37 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                 <Clock className="w-3.5 h-3.5" />
                 Work Policy ({workPolicies.length})
               </button>
-              <button
-                onClick={() => setDetailTab('SALARY')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
-                  detailTab === 'SALARY' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <DollarSign className="w-3.5 h-3.5" />
-                Salary Structure ({salaries.length})
-              </button>
-              <button
-                onClick={() => setDetailTab('LEDGER')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
-                  detailTab === 'LEDGER' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                Accounting Ledger
-              </button>
-              <button
-                onClick={() => setDetailTab('STATEMENT')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
-                  detailTab === 'STATEMENT' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                Account Statement
-              </button>
+              {!isBranchAdmin && (
+                <>
+                  <button
+                    onClick={() => setDetailTab('SALARY')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
+                      detailTab === 'SALARY' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <DollarSign className="w-3.5 h-3.5" />
+                    Salary Structure ({salaries.length})
+                  </button>
+                  <button
+                    onClick={() => setDetailTab('LEDGER')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
+                      detailTab === 'LEDGER' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    Accounting Ledger
+                  </button>
+                  <button
+                    onClick={() => setDetailTab('STATEMENT')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
+                      detailTab === 'STATEMENT' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    Account Statement
+                  </button>
+                </>
+              )}
               <button
                 onClick={() => setDetailTab('LOGIN')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
@@ -2238,7 +2255,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             )}
 
             {/* Sub-Tab 2: Salary Structure & Revision History */}
-            {detailTab === 'SALARY' && (
+            {detailTab === 'SALARY' && !isBranchAdmin && (
               <div className="space-y-5">
                 {/* Add Salary Revision Form */}
                 <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 space-y-3">
@@ -2338,7 +2355,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             )}
 
             {/* Sub-Tab 3: Accounting Ledger Linkage */}
-            {detailTab === 'LEDGER' && (
+            {detailTab === 'LEDGER' && !isBranchAdmin && (
               <div className="space-y-4 text-xs">
                 <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 space-y-2">
                   <div className="font-semibold text-slate-200 flex items-center gap-2">
@@ -2425,7 +2442,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             )}
 
             {/* Sub-Tab 3b: Employee Account Statement */}
-            {detailTab === 'STATEMENT' && (
+            {detailTab === 'STATEMENT' && !isBranchAdmin && (
               <EmployeeAccountStatementView
                 mode={showSelfServiceOnly ? 'self' : 'employee'}
                 employeeId={selectedEmployee.id}
@@ -2726,7 +2743,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                 </div>
               </div>
 
-              {!editingEmployee && (
+              {!editingEmployee && !isBranchAdmin && (
                 <div>
                   <label className="block text-emerald-400 font-semibold mb-1">
                     Initial Monthly Fixed Salary ({currencySymbol})

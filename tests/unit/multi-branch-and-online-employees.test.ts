@@ -656,7 +656,7 @@ describe('Multi-Branch Option A & Online Employees Backend Tests', () => {
         graceMinutes: 15,
       };
 
-      // Employee assigned to Branch A, checked in at 09:25 IST (03:55 UTC) on Branch B terminal -> late & belongs to Branch B only
+      // Employee assigned to Branch A, checked in at 09:25 IST (03:55 UTC) on Branch B terminal -> Policy #1: late & belongs to home Branch A only
       vi.spyOn(prisma.employee, 'findMany').mockResolvedValueOnce([
         {
           id: 'emp-cross',
@@ -713,13 +713,13 @@ describe('Multi-Branch Option A & Online Employees Backend Tests', () => {
       expect(res.status).toBe(200);
       const repA = res.body.attendanceReports.find((r: any) => r.branchId === 'br-a');
       const repB = res.body.attendanceReports.find((r: any) => r.branchId === 'br-b');
-      // Unique employee is NOT double-counted across Branch A and Branch B
+      // Unique employee is NOT double-counted across Branch A and Branch B, and belongs strictly to home branch (Branch A)
       expect(repA.checkedInTodayCount + repB.checkedInTodayCount).toBe(1);
       expect(repA.checkedOutCount + repB.checkedOutCount).toBe(1);
-      expect(repB.checkedInTodayCount).toBe(1);
-      expect(repB.lateCount).toBe(1);
-      expect(repA.checkedInTodayCount).toBe(0);
-      expect(repA.lateCount).toBe(0);
+      expect(repA.checkedInTodayCount).toBe(1);
+      expect(repA.lateCount).toBe(1);
+      expect(repB.checkedInTodayCount).toBe(0);
+      expect(repB.lateCount).toBe(0);
     });
 
     it('Issue #6: persists and returns Device Code (deviceCode) on terminal create and update without modifying deviceSerialNumber', async () => {
@@ -1161,8 +1161,8 @@ describe('Multi-Branch Option A & Online Employees Backend Tests', () => {
       expect(badBranchUpdate.body.error.code).toBe('INVALID_BRANCH_ID');
       expect(branchFindSpy).not.toHaveBeenCalled();
 
-      // 2. POST /api/biometric/devices with malformed branchId
-      vi.spyOn(prisma.biometricTerminal, 'findUnique').mockResolvedValueOnce(null);
+      // 2. POST /api/biometric/devices with malformed branchId (rejected pre-DB by enforceBranchScope)
+      const terminalFindSpy = vi.spyOn(prisma.biometricTerminal, 'findUnique');
       const badTermCreate = await request(app)
         .post('/api/biometric/devices')
         .set('Authorization', makeAuthHeader(admin))
@@ -1174,15 +1174,9 @@ describe('Multi-Branch Option A & Online Employees Backend Tests', () => {
       expect(badTermCreate.status).toBe(400);
       expect(badTermCreate.body.error.code).toBe('INVALID_BRANCH_ID');
       expect(branchFindSpy).not.toHaveBeenCalled();
+      expect(terminalFindSpy).not.toHaveBeenCalled();
 
-      // 3. PATCH /api/biometric/devices/:id with malformed branchId
-      vi.spyOn(prisma.biometricTerminal, 'findUnique').mockResolvedValueOnce({
-        id: 'term-existing-1',
-        companyId: COMPANY_A,
-        deviceSerialNumber: 'SN-UUID-CHECK-2',
-        name: 'Existing Terminal',
-        branchId: null,
-      } as never);
+      // 3. PATCH /api/biometric/devices/:id with malformed branchId (rejected pre-DB by enforceBranchScope)
       const badTermUpdate = await request(app)
         .patch('/api/biometric/devices/term-existing-1')
         .set('Authorization', makeAuthHeader(admin))
@@ -1190,10 +1184,11 @@ describe('Multi-Branch Option A & Online Employees Backend Tests', () => {
       expect(badTermUpdate.status).toBe(400);
       expect(badTermUpdate.body.error.code).toBe('INVALID_BRANCH_ID');
       expect(branchFindSpy).not.toHaveBeenCalled();
+      expect(terminalFindSpy).not.toHaveBeenCalled();
 
       // 4. Valid canonical UUID from another tenant is rejected cleanly (tenant isolation)
       const OTHER_TENANT_BRANCH = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-      vi.spyOn(prisma.biometricTerminal, 'findUnique').mockResolvedValueOnce({
+      terminalFindSpy.mockResolvedValueOnce({
         id: 'term-existing-1',
         companyId: COMPANY_A,
         deviceSerialNumber: 'SN-UUID-CHECK-2',

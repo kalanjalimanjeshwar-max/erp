@@ -169,7 +169,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11B Core Backup Engine, Advisory
         email: `p11b-admin-${tokA.runToken}@coreerp.local`,
         fullName: 'Phase11B Admin',
         passwordHash: 'hashed-password',
-        role: 'ADMIN',
+        role: 'SUPER_ADMIN',
       },
     });
     userAId = userA.id;
@@ -510,7 +510,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11B Core Backup Engine, Advisory
         BackupService.createBackup({
           companyId: companyAId,
           passphrase: BACKUP_PASSPHRASE,
-          actor: { userId: userAId },
+          actor: { companyId: companyAId, userId: userAId, role: 'SUPER_ADMIN' },
           storageConfig: { storageRoot: tmpStorageRoot },
           kdfParamsOverride: FAST_TEST_KDF,
           prismaClient: testPrisma,
@@ -531,7 +531,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11B Core Backup Engine, Advisory
     const created = await BackupService.createBackup({
       companyId: companyAId,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { userId: userAId, ipAddress: '127.0.0.1' },
+      actor: { companyId: companyAId, userId: userAId, role: 'SUPER_ADMIN', ipAddress: '127.0.0.1' },
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: testPrisma,

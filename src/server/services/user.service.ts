@@ -288,6 +288,12 @@ export class UserService {
     isActive: boolean,
     correlationId?: string
   ): Promise<void> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      const err = new Error(`Role "${actor.role}" is not authorized to change user account status.`);
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
     const targetUser = await prisma.user.findUnique({
       where: { id: targetUserId },
     });
@@ -392,6 +398,12 @@ export class UserService {
     newPassword: string,
     correlationId?: string
   ): Promise<void> {
+    if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+      const err = new Error(`Role "${actor.role}" is not authorized to reset user passwords.`);
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+
     const targetUser = await prisma.user.findUnique({
       where: { id: targetUserId },
     });

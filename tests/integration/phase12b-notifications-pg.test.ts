@@ -492,7 +492,7 @@ describe('Phase 12B Batch 1 — Isolated PostgreSQL 16 Unified Persistent Notifi
     const backupResult = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: companyA.id, userId: superAdminA.id },
+      actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_KDF,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: testPrisma,

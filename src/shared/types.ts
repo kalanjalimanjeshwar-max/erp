@@ -39,7 +39,7 @@ export type {
 export type { DocumentLanguage } from './print-translations.js';
 export type { CurrencyDisplayMode } from './currency.js';
 
-export type Role = 'SUPER_ADMIN' | 'ADMIN' | 'VICE_ADMIN' | 'EMPLOYEE';
+export type Role = 'SUPER_ADMIN' | 'ADMIN' | 'BRANCH_ADMIN' | 'VICE_ADMIN' | 'EMPLOYEE';
 
 export type AuditSeverity = 'INFO' | 'WARN' | 'CRITICAL';
 
@@ -186,6 +186,12 @@ export type EffectivePermissionsMap = Partial<
   Record<AppModule, Partial<Record<AppAction, boolean>>>
 >;
 
+export interface UserBranchContext {
+  readonly allowedBranchIds: readonly string[];
+  readonly defaultBranchId: string | null;
+  readonly isCompanyWide: boolean;
+}
+
 export interface AuthUser {
   id: string;
   userId: string;
@@ -198,6 +204,12 @@ export interface AuthUser {
   tokenVersion: number;
   isPreview?: boolean;
   effectivePermissions?: EffectivePermissionsMap;
+  /** Server-derived active branch IDs assigned to this user (never client-supplied) */
+  allowedBranchIds?: readonly string[];
+  /** Server-derived deterministic default branch ID (primary branch or first active branch) */
+  defaultBranchId?: string | null;
+  /** True only for company-wide administrative roles (never true for BRANCH_ADMIN or EMPLOYEE) */
+  isCompanyWide?: boolean;
 }
 
 export interface CompanyBankDetails {
@@ -1978,7 +1990,7 @@ export interface MonthlyShortTimeDayDetail {
   effectiveSalary: string | null;
   dailyRequiredHours: number;
   hourlyRate: string | null;
-  deductionAmount: string;
+  deductionAmount: string | null;
 }
 
 export type MonthlyReconciliationStatus = 'PROVISIONAL' | 'FINAL_ELIGIBLE';
@@ -2017,9 +2029,10 @@ export interface MonthlyLeaveSummary {
   totalRequiredMinutes?: number;
   totalActualWorkedMinutes?: number;
   incompleteAttendanceCount: number;
-  excessLeaveDeduction: string;
-  shortHoursDeduction: string;
-  totalSalaryDeductions: string;
+  excessLeaveDeduction: string | null;
+  shortHoursDeduction: string | null;
+  totalSalaryDeductions: string | null;
+  financialRedacted?: boolean;
   overlappingApprovedDays?: number;
   shortTimeDailyBreakdown?: MonthlyShortTimeDayDetail[];
   warnings?: string[];
@@ -2691,6 +2704,7 @@ export interface PunchReconciliationOptions {
   fromPunchTime?: string | Date;
   toPunchTime?: string | Date;
   allowHistorical?: boolean;
+  requireCompanyWide?: boolean;
 }
 
 export interface PunchReconciliationItemResult {

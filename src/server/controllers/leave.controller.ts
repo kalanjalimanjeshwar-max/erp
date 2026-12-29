@@ -49,9 +49,10 @@ export class LeaveController {
       res.status(201).json(created);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 409 ? 'LEAVE_TYPE_CONFLICT' : 'LEAVE_TYPE_CREATE_FAILED',
+          code: explicitCode || (status === 409 ? 'LEAVE_TYPE_CONFLICT' : 'LEAVE_TYPE_CREATE_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -65,9 +66,10 @@ export class LeaveController {
       res.json(updated);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 409 ? 'LEAVE_TYPE_CONFLICT' : 'LEAVE_TYPE_UPDATE_FAILED',
+          code: explicitCode || (status === 409 ? 'LEAVE_TYPE_CONFLICT' : 'LEAVE_TYPE_UPDATE_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -81,9 +83,10 @@ export class LeaveController {
       res.json(deactivated);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_TYPE_DEACTIVATE_FAILED',
+          code: explicitCode || 'LEAVE_TYPE_DEACTIVATE_FAILED',
           message: (err as Error).message,
         },
       });
@@ -97,12 +100,13 @@ export class LeaveController {
   static async listRequests(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const { employeeId, leaveTypeId, status, startDate, endDate, page, limit } = req.query;
+      const { employeeId, branchId, leaveTypeId, status, startDate, endDate, page, limit } = req.query;
 
       const result = await LeaveService.listLeaveRequests(
         actor,
         {
           employeeId: typeof employeeId === 'string' ? employeeId : undefined,
+          branchId: typeof branchId === 'string' ? branchId : undefined,
           leaveTypeId: typeof leaveTypeId === 'string' ? leaveTypeId : undefined,
           status: typeof status === 'string' ? (status as LeaveStatus) : undefined,
           startDate: typeof startDate === 'string' ? startDate : undefined,
@@ -111,15 +115,17 @@ export class LeaveController {
         {
           page: typeof page === 'string' ? parseInt(page, 10) : undefined,
           limit: typeof limit === 'string' ? parseInt(limit, 10) : undefined,
-        }
+        },
+        req.branchScope
       );
 
       res.json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_REQUEST_LIST_FAILED',
+          code: explicitCode || 'LEAVE_REQUEST_LIST_FAILED',
           message: (err as Error).message,
         },
       });
@@ -133,9 +139,10 @@ export class LeaveController {
       res.json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_REQUEST_NOT_FOUND',
+          code: explicitCode || 'LEAVE_REQUEST_NOT_FOUND',
           message: (err as Error).message,
         },
       });
@@ -149,9 +156,10 @@ export class LeaveController {
       res.status(201).json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_REQUEST_SUBMIT_FAILED',
+          code: explicitCode || 'LEAVE_REQUEST_SUBMIT_FAILED',
           message: (err as Error).message,
         },
       });
@@ -165,9 +173,10 @@ export class LeaveController {
       res.json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_REQUEST_APPROVE_FAILED',
+          code: explicitCode || 'LEAVE_REQUEST_APPROVE_FAILED',
           message: (err as Error).message,
         },
       });
@@ -182,9 +191,10 @@ export class LeaveController {
       res.json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'LEAVE_REQUEST_REJECT_FAILED',
+          code: explicitCode || 'LEAVE_REQUEST_REJECT_FAILED',
           message: (err as Error).message,
         },
       });
@@ -299,7 +309,8 @@ export class LeaveController {
       res.json(summary);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
-      const customCode = (err as { errorCode?: string }).errorCode;
+      const customCode =
+        (err as { errorCode?: string }).errorCode || (err as { code?: string }).code;
       const code =
         customCode ||
         (status === 400

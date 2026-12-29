@@ -1,5 +1,6 @@
 import { prisma } from '../db/client.js';
 import {
+  AuthUser,
   BalanceType,
   EmployeeAccountStatementLine,
   EmployeeAccountStatementReport,
@@ -407,8 +408,17 @@ export class EmployeeStatementService {
   static async getEmployeeStatement(
     companyId: string,
     employeeId: string,
-    options?: { fromDate?: string; toDate?: string }
+    options?: { fromDate?: string; toDate?: string },
+    actor?: AuthUser
   ): Promise<EmployeeAccountStatementReport> {
+    if (actor?.role === 'BRANCH_ADMIN') {
+      throw createServiceError(
+        'Branch Admins are not authorized to access employee financial statements via directory endpoints.',
+        403,
+        'FORBIDDEN_PERMISSION_DENIED'
+      );
+    }
+
     const trimmedEmployeeId = typeof employeeId === 'string' ? employeeId.trim() : '';
     if (!trimmedEmployeeId) {
       throw createServiceError('Employee ID is required.', 400, 'VALIDATION_ERROR');

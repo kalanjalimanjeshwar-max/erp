@@ -60,7 +60,7 @@ import {
  * - Commit-First + Durable Journal + Post-Commit Roll-Forward File Promotion:
  *   1. Stage files durably (`fsync` + on-disk SHA-256) in same-filesystem `.restore-tmp/`.
  *   2. Write durable `PREPARED` journal (`fsync` + dir `fsync`) under `<storageRoot>/.restore-journal/`.
- *   3. Execute single atomic PostgreSQL transaction restoring all 45 company models, running
+ *   3. Execute single atomic PostgreSQL transaction restoring all 47 company models, running
  *      read-only `RestoreAccountingVerifier`, recording the durable commit witness
  *      `AuditLog(action='COMPANY_RESTORE_COMPLETED', entity='CompanyRestore', entityId=restoreId)`,
  *      and COMMITTING PostgreSQL BEFORE any live filesystem mutation.
@@ -96,6 +96,7 @@ export type RestoreErrorCode =
   | 'RESTORE_IN_PROGRESS'
   | 'RESTORE_LOCK_UNAVAILABLE'
   | 'ACCOUNTING_INTEGRITY_VIOLATION'
+  | 'RESTORE_CONSTRAINT_PARITY_FAILED'
   | 'FILE_RESTORE_FAILED'
   | 'FILE_PROMOTION_PENDING_RECOVERY'
   | 'RESTORE_COMMIT_OUTCOME_UNCERTAIN'
@@ -141,13 +142,26 @@ export interface RestoreActorContext extends BackupActorContext {
   userId: string;
 }
 
-export interface ValidateRestoreParams {
-  archivePath: string;
-  passphrase: string;
-  expectedCompanyId?: string;
-  requireActiveSuperAdmin?: boolean;
-  limits?: Partial<BackupArchiveLimits>;
-}
+export type ValidateRestoreParams =
+  | {
+      mode: 'EXISTING_COMPANY';
+      actor: RestoreActorContext;
+      expectedCompanyId: string;
+      archivePath: string;
+      passphrase: string;
+      requireActiveSuperAdmin?: boolean;
+      limits?: Partial<BackupArchiveLimits>;
+      prismaClient?: PrismaClient;
+    }
+  | {
+      mode: 'FRESH_INSTALL';
+      archivePath: string;
+      passphrase: string;
+      expectedCompanyId?: string;
+      requireActiveSuperAdmin?: boolean;
+      limits?: Partial<BackupArchiveLimits>;
+      prismaClient?: PrismaClient;
+    };
 
 export interface RestoreTestHooks {
   /** Test-only hook invoked inside the DB tx right before RestoreAccountingVerifier. */
@@ -531,7 +545,56 @@ async function verifyLiveSuperAdminUser(
 }
 
 /**
- * Deletes all existing rows belonging strictly to `companyId` across all 45 company-scoped models
+ * Read-only PostgreSQL catalog check verifying that the Phase 1A partial unique index
+ * `UserBranchAccess_companyId_userId_single_primary_key` exists with the exact
+ * `UNIQUE ("companyId", "userId") WHERE ("isPrimary" = true)` definition before any
+ * destructive restore deletion or insertion runs.
+ * Never executes DDL or auto-repairs the database schema.
+ */
+async function verifyDatabaseConstraintParity(
+  tx: Prisma.TransactionClient,
+  restoreId: string
+): Promise<void> {
+  if (typeof tx.$queryRaw !== 'function') {
+    throw new RestoreServiceError(
+      'RESTORE_CONSTRAINT_PARITY_FAILED',
+      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify UserBranchAccess_companyId_userId_single_primary_key.',
+      503,
+      {
+        restoreId,
+        details: { indexName: 'UserBranchAccess_companyId_userId_single_primary_key' },
+      }
+    );
+  }
+
+  const rows = await tx.$queryRaw<Array<{ indexname?: string; indexdef?: string }>>(
+    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'UserBranchAccess' AND indexname = 'UserBranchAccess_companyId_userId_single_primary_key'`
+  );
+
+  const match = Array.isArray(rows) ? rows[0] : undefined;
+  const indexDef = typeof match?.indexdef === 'string' ? match.indexdef : '';
+  const isUniqueIndex = /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexDef);
+  const hasKeyColumns = /\(\s*"companyId"\s*,\s*"userId"\s*\)/i.test(indexDef);
+  const hasPrimaryPredicate = /\bWHERE\s*\(?\s*"isPrimary"\s*=\s*true\s*\)?/i.test(indexDef);
+
+  if (!match || !isUniqueIndex || !hasKeyColumns || !hasPrimaryPredicate) {
+    throw new RestoreServiceError(
+      'RESTORE_CONSTRAINT_PARITY_FAILED',
+      'PostgreSQL schema parity check failed: partial unique index "UserBranchAccess_companyId_userId_single_primary_key" on ("companyId", "userId") WHERE ("isPrimary" = true) is missing or invalid.',
+      409,
+      {
+        restoreId,
+        details: {
+          indexName: 'UserBranchAccess_companyId_userId_single_primary_key',
+          observedIndexDef: indexDef || null,
+        },
+      }
+    );
+  }
+}
+
+/**
+ * Deletes all existing rows belonging strictly to `companyId` across all 47 company-scoped models
  * in exact reverse topological FK dependency order.
  *
  * Platform-global `SystemSetting` and all other companies are NEVER touched.
@@ -592,7 +655,7 @@ async function deleteCompanyDataInReverseOrder(
 }
 
 /**
- * Inserts all validated rows for all 45 company-scoped models in exact forward topological order.
+ * Inserts all validated rows for all 47 company-scoped models in exact forward topological order.
  * Applies strict session-invalidation `tokenVersion` bumps on `User` rows and preserves host
  * `BACKUP_HISTORY_V1` when provided.
  */
@@ -912,21 +975,99 @@ async function promoteAfterCommitWithJournal(params: {
 
 export class RestoreService {
   /**
-   * Pure read-only pre-restore validation. Verifies archive cryptographic authenticity,
-   * manifest, schema compatibility, FK/unique/enum/SQL-constraint/Decimal/Date integrity,
-   * bank-secret portability, and strict 1:1 bundled file hashes WITHOUT modifying the database
-   * or filesystem.
+   * Pure read-only pre-restore validation with explicit authorization mode enforcement:
+   * - `EXISTING_COMPANY`: requires authenticated SUPER_ADMIN actor matching `expectedCompanyId`
+   *   plus live active SUPER_ADMIN verification against PostgreSQL.
+   * - `FRESH_INSTALL`: permitted ONLY when the target PostgreSQL database has zero companies
+   *   and zero SuperAdmin users.
    */
   static async validateBackupForRestore(
     params: ValidateRestoreParams
   ): Promise<RestoreValidationSummary> {
-    return await RestoreValidatorService.validateArchiveSummaryOnly({
-      archivePath: params.archivePath,
-      passphrase: params.passphrase,
-      expectedCompanyId: params.expectedCompanyId,
-      requireActiveSuperAdmin: params.requireActiveSuperAdmin ?? true,
-      limits: params.limits,
-    });
+    if (!params || typeof params !== 'object') {
+      throw new RestoreServiceError(
+        'UNAUTHORIZED_RESTORE',
+        'Restore validation requires explicit authorization mode.',
+        403
+      );
+    }
+
+    const db = params.prismaClient ?? defaultPrisma;
+
+    if (params.mode === 'EXISTING_COMPANY') {
+      const safeCompanyId = BackupStorageService.assertValidUuid(
+        params.expectedCompanyId,
+        'expectedCompanyId'
+      );
+      if (
+        !params.actor ||
+        params.actor.role !== 'SUPER_ADMIN' ||
+        params.actor.companyId !== safeCompanyId
+      ) {
+        throw new RestoreServiceError(
+          'UNAUTHORIZED_RESTORE',
+          'Only an active SUPER_ADMIN belonging to the target company may validate a restore archive.',
+          403
+        );
+      }
+      await verifyLiveSuperAdminUser(db, params.actor.userId, safeCompanyId, 'validate-restore');
+
+      return await RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: params.archivePath,
+        passphrase: params.passphrase,
+        expectedCompanyId: safeCompanyId,
+        requireActiveSuperAdmin: params.requireActiveSuperAdmin ?? true,
+        limits: params.limits,
+      });
+    }
+
+    if (params.mode === 'FRESH_INSTALL') {
+      const companyDelegate = (db as unknown as {
+        company?: { count?: () => Promise<number> };
+      })?.company;
+      const userDelegate = (db as unknown as {
+        user?: { count?: (args: { where: { role: Role } }) => Promise<number> };
+      })?.user;
+
+      if (
+        !companyDelegate ||
+        typeof companyDelegate.count !== 'function' ||
+        !userDelegate ||
+        typeof userDelegate.count !== 'function'
+      ) {
+        throw new RestoreServiceError(
+          'UNAUTHORIZED_RESTORE',
+          'Unable to verify fresh-installation eligibility against PostgreSQL.',
+          503
+        );
+      }
+
+      const [companyCount, superAdminCount] = await Promise.all([
+        companyDelegate.count(),
+        userDelegate.count({ where: { role: 'SUPER_ADMIN' } }),
+      ]);
+      if (companyCount > 0 || superAdminCount > 0) {
+        throw new RestoreServiceError(
+          'FRESH_INSTALL_NOT_ELIGIBLE',
+          'Fresh-installation restore validation is only permitted on an empty ERP database with no companies or SuperAdmin users.',
+          409
+        );
+      }
+
+      return await RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: params.archivePath,
+        passphrase: params.passphrase,
+        expectedCompanyId: params.expectedCompanyId,
+        requireActiveSuperAdmin: params.requireActiveSuperAdmin ?? true,
+        limits: params.limits,
+      });
+    }
+
+    throw new RestoreServiceError(
+      'UNAUTHORIZED_RESTORE',
+      'Invalid or missing authorization mode for restore validation.',
+      403
+    );
   }
 
   /**
@@ -1072,6 +1213,8 @@ export class RestoreService {
                   { restoreId }
                 );
               }
+
+              await verifyDatabaseConstraintParity(tx, restoreId);
 
               insertedStats = await insertCompanyDataInForwardOrder({
                 tx,
@@ -1433,6 +1576,7 @@ export class RestoreService {
               actor: {
                 companyId: safeCompanyId,
                 userId: params.actor.userId,
+                role: params.actor.role,
                 ipAddress: params.actor.ipAddress,
                 userAgent: params.actor.userAgent,
                 correlationId: params.actor.correlationId,
@@ -1451,6 +1595,7 @@ export class RestoreService {
               actor: {
                 companyId: safeCompanyId,
                 userId: params.actor.userId,
+                role: params.actor.role,
                 ipAddress: params.actor.ipAddress,
                 userAgent: params.actor.userAgent,
                 correlationId: params.actor.correlationId,
@@ -1659,6 +1804,9 @@ export class RestoreService {
                   maxExistingTokenVersion = u.tokenVersion;
                 }
               }
+
+              // Verify live PostgreSQL partial unique constraint parity BEFORE destructive delete
+              await verifyDatabaseConstraintParity(tx, restoreId);
 
               // Delete existing company rows in exact reverse FK order
               await deleteCompanyDataInReverseOrder(tx, safeCompanyId);

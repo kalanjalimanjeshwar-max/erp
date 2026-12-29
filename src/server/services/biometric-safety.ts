@@ -2,6 +2,7 @@ import { prisma } from '../db/client.js';
 import { isValidTimeZone, localDateTimeToUtcIso } from '../../shared/timezone.js';
 import type { AuthUser, PunchReconciliationOptions } from '../../shared/types.js';
 import { AuthService } from './auth.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 export const MAX_HISTORICAL_RECONCILIATION_SPAN_DAYS = 90;
 const MAX_HISTORICAL_RECONCILIATION_SPAN_MS =
@@ -48,6 +49,8 @@ export interface BiometricActorContext {
   readonly isPreview?: boolean;
   readonly tokenVersion?: number;
   readonly hasServerProvenance: boolean;
+  readonly allowedBranchIds?: readonly string[];
+  readonly isCompanyWide?: boolean;
 }
 
 export interface VerifiedHistoricalActor {
@@ -58,6 +61,8 @@ export interface VerifiedHistoricalActor {
   readonly isActive: true;
   readonly isPreview: false;
   readonly hasServerProvenance: true;
+  readonly isCompanyWide: true;
+  readonly allowedBranchIds?: undefined;
 }
 
 export type ReconciliationActorInput =
@@ -96,6 +101,8 @@ export interface EvaluatedReconciliationWindow {
   readonly scope: ReconciliationWindowScope;
   readonly issuedAtMs: number;
   readonly issuedLocalDateStr: string;
+  readonly isCompanyWide?: boolean;
+  readonly allowedBranchIds?: readonly string[];
 }
 
 export interface ResolvedReconciliationTimeWindow {
@@ -113,6 +120,8 @@ export interface ResolvedReconciliationTimeWindow {
   readonly expiresAt: Date;
   readonly scope: ReconciliationWindowScope;
   readonly maxUses: number;
+  readonly isCompanyWide?: boolean;
+  readonly allowedBranchIds?: readonly string[];
 }
 
 export interface VerifiedTrustedReconciliationWindow {
@@ -128,6 +137,8 @@ export interface VerifiedTrustedReconciliationWindow {
   readonly effectiveToMs: number;
   readonly scope: ReconciliationWindowScope;
   readonly maxUses: number;
+  readonly isCompanyWide?: boolean;
+  readonly allowedBranchIds?: readonly string[];
 }
 
 export interface ParsedEnforcedTimeWindow {
@@ -256,6 +267,7 @@ export function normalizeReconciliationActor(
   // Prefer server-verified immutable provenance if the object was minted by AuthService.validateSessionUser()
   const provenance = AuthService.getAuthenticatedActorProvenance(actorOrUserId);
   if (provenance) {
+    const branchCtx = BranchScopePolicy.getActorBranchContext(actorOrUserId as AuthUser);
     return Object.freeze({
       userId: provenance.userId,
       role: provenance.role,
@@ -264,10 +276,13 @@ export function normalizeReconciliationActor(
       isPreview: false,
       tokenVersion: provenance.tokenVersion,
       hasServerProvenance: true,
+      isCompanyWide: branchCtx.isCompanyWide,
+      allowedBranchIds: branchCtx.isCompanyWide ? undefined : branchCtx.allowedBranchIds,
     });
   }
 
-  // Unprovenanced caller object: read own properties strictly for normal-mode audit userId attribution ONLY.
+  // Unprovenanced caller object: read own properties strictly for normal-mode audit attribution
+  // and defensive branch scoping (non-company-wide roles NEVER gain company-wide privilege).
   // Never trusted for historical authorization.
   const obj = actorOrUserId as Record<string, unknown>;
   const rawUserId =
@@ -288,6 +303,14 @@ export function normalizeReconciliationActor(
       ? obj.tokenVersion
       : undefined;
 
+  let isCompanyWide: boolean | undefined;
+  let allowedBranchIds: readonly string[] | undefined;
+  if (rawRole !== undefined) {
+    const branchCtx = BranchScopePolicy.getActorBranchContext(actorOrUserId as AuthUser);
+    isCompanyWide = branchCtx.isCompanyWide;
+    allowedBranchIds = branchCtx.isCompanyWide ? undefined : branchCtx.allowedBranchIds;
+  }
+
   return Object.freeze({
     userId: rawUserId,
     role: rawRole,
@@ -296,6 +319,8 @@ export function normalizeReconciliationActor(
     isPreview: rawIsPreview,
     tokenVersion: rawTokenVersion,
     hasServerProvenance: false,
+    isCompanyWide,
+    allowedBranchIds,
   });
 }
 
@@ -336,6 +361,7 @@ export function assertAuthorizedHistoricalActor(
     isActive: true,
     isPreview: false,
     hasServerProvenance: true,
+    isCompanyWide: true,
   });
 }
 
@@ -880,6 +906,8 @@ export async function evaluateReconciliationWindow(
       scope: preDb.scope,
       issuedAtMs,
       issuedLocalDateStr,
+      isCompanyWide: verifiedActor.isCompanyWide,
+      allowedBranchIds: verifiedActor.allowedBranchIds,
     });
   }
 
@@ -911,5 +939,7 @@ export async function evaluateReconciliationWindow(
     scope: preDb.scope,
     issuedAtMs,
     issuedLocalDateStr,
+    isCompanyWide: verifiedActor.isCompanyWide,
+    allowedBranchIds: verifiedActor.allowedBranchIds,
   });
 }

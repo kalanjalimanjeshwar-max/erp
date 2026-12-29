@@ -43,9 +43,10 @@ export class ShiftController {
       res.status(201).json(shift);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'SHIFT_CREATE_FAILED',
+          code: explicitCode || 'SHIFT_CREATE_FAILED',
           message: (err as Error).message,
         },
       });
@@ -59,9 +60,10 @@ export class ShiftController {
       res.json(shift);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'SHIFT_UPDATE_FAILED',
+          code: explicitCode || 'SHIFT_UPDATE_FAILED',
           message: (err as Error).message,
         },
       });
@@ -75,9 +77,10 @@ export class ShiftController {
       res.json(shift);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'SHIFT_DEACTIVATE_FAILED',
+          code: explicitCode || 'SHIFT_DEACTIVATE_FAILED',
           message: (err as Error).message,
         },
       });

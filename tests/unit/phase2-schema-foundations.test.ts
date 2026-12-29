@@ -82,10 +82,18 @@ describe('Phase 2.1 Company Settings & Schema Foundations Tests', () => {
       }
     });
 
-    it('should enforce unique compound constraint on DocumentNumberSequence', () => {
-      expect(schemaContent).toMatch(
-        /@@unique\(\[companyId,\s*documentType,\s*prefix,\s*fiscalYear\]\)/
+    it('should enforce unique compound partial indexes on DocumentNumberSequence (Phase 4A D2-A)', () => {
+      // Phase 4A replaced the non-partial @@unique with SQL-only dual partial unique indexes
+      // so nullable branchId (shared) and non-null branchId remain uniquely scoped in PostgreSQL.
+      expect(schemaContent).toContain('DocumentNumberSequence_companyId_shared_key');
+      expect(schemaContent).toContain('DocumentNumberSequence_companyId_branchId_key');
+      const phase4aMigrationPath = path.resolve(
+        process.cwd(),
+        'prisma/migrations/20261229120000_phase4a_accounting_branch_foundation/migration.sql'
       );
+      const phase4aSql = fs.readFileSync(phase4aMigrationPath, 'utf-8');
+      expect(phase4aSql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS "DocumentNumberSequence_companyId_shared_key"');
+      expect(phase4aSql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS "DocumentNumberSequence_companyId_branchId_key"');
     });
 
     it('should link CompanySettingsChangeRequest to User for both requester and reviewer', () => {

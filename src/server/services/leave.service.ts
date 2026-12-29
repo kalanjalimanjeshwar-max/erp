@@ -11,6 +11,7 @@ import {
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import { NotificationService } from './notification.service.js';
+import { BranchScopePolicy, ResolvedBranchScope } from '../security/branch-scope.policy.js';
 import { Decimal, AccountingMath } from '../accounting/decimal-math.js';
 import {
   WorkPolicyService,
@@ -113,6 +114,7 @@ export class LeaveService {
     input: CreateLeaveTypeRequest,
     correlationId?: string
   ): Promise<LeaveTypeItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'create company leave types');
     const trimmedCode = (input.code || '').trim().toUpperCase();
     const trimmedName = (input.name || '').trim();
 
@@ -212,6 +214,7 @@ export class LeaveService {
     input: UpdateLeaveTypeRequest,
     correlationId?: string
   ): Promise<LeaveTypeItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'update company leave types');
     const existing = await prisma.leaveType.findUnique({
       where: { id },
     });
@@ -340,6 +343,7 @@ export class LeaveService {
     id: string,
     correlationId?: string
   ): Promise<LeaveTypeItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'deactivate company leave types');
     const existing = await prisma.leaveType.findUnique({
       where: { id },
     });
@@ -390,6 +394,7 @@ export class LeaveService {
     actor: AuthUser,
     filters?: {
       employeeId?: string;
+      branchId?: string;
       leaveTypeId?: string;
       status?: LeaveStatus;
       startDate?: string;
@@ -398,7 +403,8 @@ export class LeaveService {
     pagination?: {
       page?: number;
       limit?: number;
-    }
+    },
+    resolvedScope?: ResolvedBranchScope
   ): Promise<{ items: LeaveRequestItem[]; total: number; page: number; limit: number }> {
     const page = Math.max(1, pagination?.page || 1);
     const limit = Math.min(100, Math.max(1, pagination?.limit || 20));
@@ -407,6 +413,7 @@ export class LeaveService {
     const where: {
       companyId: string;
       employeeId?: string;
+      employee?: { branchId?: string | { in: string[] } };
       leaveTypeId?: string;
       status?: LeaveStatus;
       startDate?: { gte?: Date };
@@ -417,8 +424,28 @@ export class LeaveService {
     if (actor.role === 'EMPLOYEE') {
       const selfEmployeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
       where.employeeId = selfEmployeeId;
-    } else if (filters?.employeeId) {
-      where.employeeId = filters.employeeId;
+    } else {
+      const scope = resolvedScope ?? BranchScopePolicy.resolveReadScope(actor, filters?.branchId);
+      const branchFilter = BranchScopePolicy.buildBranchIdFilterValue(scope);
+      if (branchFilter !== undefined) {
+        where.employee = { branchId: branchFilter };
+      }
+
+      if (filters?.employeeId) {
+        if (!scope.isCompanyWide) {
+          const targetEmp = await prisma.employee.findUnique({
+            where: { id: filters.employeeId },
+            select: { id: true, companyId: true, branchId: true },
+          });
+          if (targetEmp && targetEmp.companyId === actor.companyId) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+              action: 'READ',
+              resourceName: 'employee leave requests',
+            });
+          }
+        }
+        where.employeeId = filters.employeeId;
+      }
     }
 
     if (filters?.leaveTypeId) {
@@ -488,7 +515,7 @@ export class LeaveService {
     const record = await prisma.leaveRequest.findUnique({
       where: { id },
       include: {
-        employee: { select: { employeeCode: true, fullName: true, userId: true } },
+        employee: { select: { employeeCode: true, fullName: true, userId: true, branchId: true } },
         leaveType: { select: { code: true, name: true } },
         reviewedByUser: { select: { fullName: true } },
       },
@@ -508,6 +535,11 @@ export class LeaveService {
         (err as { statusCode?: number }).statusCode = 403;
         throw err;
       }
+    } else {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, record.employee?.branchId, {
+        action: 'READ',
+        resourceName: 'leave request',
+      });
     }
 
     return {
@@ -553,13 +585,17 @@ export class LeaveService {
       }
       const emp = await prisma.employee.findUnique({
         where: { id: employeeId },
-        select: { id: true, companyId: true },
+        select: { id: true, companyId: true, branchId: true },
       });
       if (!emp || emp.companyId !== actor.companyId) {
         const err = new Error('Employee not found in this company.');
         (err as { statusCode?: number }).statusCode = 404;
         throw err;
       }
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, emp.branchId, {
+        action: 'WRITE',
+        resourceName: 'leave request',
+      });
     }
 
     // Validate leaveType
@@ -707,7 +743,7 @@ export class LeaveService {
     const existing = await prisma.leaveRequest.findUnique({
       where: { id },
       include: {
-        employee: { select: { employeeCode: true, fullName: true, userId: true } },
+        employee: { select: { employeeCode: true, fullName: true, userId: true, branchId: true } },
         leaveType: { select: { code: true, name: true } },
       },
     });
@@ -717,6 +753,11 @@ export class LeaveService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, existing.employee?.branchId, {
+      action: 'WRITE',
+      resourceName: 'leave request',
+    });
 
     // 2. Prevent self-review (reviewing actor cannot be the employee whose leave is requested)
     if (existing.employee.userId && existing.employee.userId === (actor.userId || actor.id)) {
@@ -831,7 +872,12 @@ export class LeaveService {
     tx?: any
   ): Promise<MonthlyLeaveSummary> {
     const db = tx || prisma;
-    let targetEmployeeId = params.employeeId;
+    const requestedEmployeeId =
+      typeof params.employeeId === 'string' && params.employeeId.trim()
+        ? params.employeeId.trim()
+        : undefined;
+    const redactFinancials = actor.role === 'BRANCH_ADMIN' && Boolean(requestedEmployeeId);
+    let targetEmployeeId = requestedEmployeeId;
 
     if (actor.role === "EMPLOYEE") {
       targetEmployeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
@@ -874,6 +920,8 @@ export class LeaveService {
       select: {
         id: true,
         companyId: true,
+        userId: true,
+        branchId: true,
         fullName: true,
         employeeCode: true,
         shiftId: true,
@@ -889,11 +937,15 @@ export class LeaveService {
             isOvernight: true,
           },
         },
-        salaryRevisions: {
-          where: { effectiveFrom: { lte: endOfMonth } },
-          orderBy: { effectiveFrom: 'desc' },
-          select: { fixedSalary: true, effectiveFrom: true, effectiveTo: true },
-        },
+        ...(redactFinancials
+          ? {}
+          : {
+              salaryRevisions: {
+                where: { effectiveFrom: { lte: endOfMonth } },
+                orderBy: { effectiveFrom: 'desc' },
+                select: { fixedSalary: true, effectiveFrom: true, effectiveTo: true },
+              },
+            }),
       },
     });
 
@@ -901,6 +953,16 @@ export class LeaveService {
       const err = new Error("Employee not found in this company.");
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
+    }
+
+    if (
+      actor.role !== 'EMPLOYEE' &&
+      employee.userId !== (actor.userId || actor.id)
+    ) {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+        action: 'READ',
+        resourceName: 'leave summary',
+      });
     }
 
     const leaveTypes = await db.leaveType.findMany({
@@ -1144,6 +1206,7 @@ export class LeaveService {
         : null);
 
     const resolveEffectiveSalaryForDate = (dateKey: string): Decimal | null => {
+      if (redactFinancials) return null;
       const revs = employee.salaryRevisions as
         | Array<{ fixedSalary: string | number | Decimal; effectiveFrom?: Date | string; effectiveTo?: Date | string | null }>
         | undefined;
@@ -1239,7 +1302,7 @@ export class LeaveService {
       effectiveSalary: string | null;
       dailyRequiredHours: number;
       hourlyRate: string | null;
-      deductionAmount: string;
+      deductionAmount: string | null;
     }> = [];
 
     for (const att of monthlyAttendances as any[]) {
@@ -1339,12 +1402,14 @@ export class LeaveService {
             actualWorkedMinutes: workedMin,
             shortMinutes: dayShortMin,
             extraMinutes: dayExtraMin,
-            effectiveSalary: effectiveSalaryForDay
+            effectiveSalary: redactFinancials
+              ? null
+              : effectiveSalaryForDay
               ? AccountingMath.format(effectiveSalaryForDay, 2)
               : null,
             dailyRequiredHours: dayPolicy.effectiveDailyWorkingHours,
-            hourlyRate: dayHourlyRateStr,
-            deductionAmount: dayDeductionAmount,
+            hourlyRate: redactFinancials ? null : dayHourlyRateStr,
+            deductionAmount: redactFinancials ? null : dayDeductionAmount,
           });
         }
       }
@@ -1377,9 +1442,15 @@ export class LeaveService {
 
     const totalSalaryDeductionsDecimal = excessLeaveDeductionDecimal.plus(shortHoursDeductionDecimal);
 
-    const excessLeaveDeduction = AccountingMath.format(excessLeaveDeductionDecimal, 2);
-    const shortHoursDeduction = AccountingMath.format(shortHoursDeductionDecimal, 2);
-    const totalSalaryDeductions = AccountingMath.format(totalSalaryDeductionsDecimal, 2);
+    const excessLeaveDeduction = redactFinancials
+      ? null
+      : AccountingMath.format(excessLeaveDeductionDecimal, 2);
+    const shortHoursDeduction = redactFinancials
+      ? null
+      : AccountingMath.format(shortHoursDeductionDecimal, 2);
+    const totalSalaryDeductions = redactFinancials
+      ? null
+      : AccountingMath.format(totalSalaryDeductionsDecimal, 2);
 
     // 7. Policy Warnings & Notices
     const warnings: string[] = [];
@@ -1432,9 +1503,9 @@ export class LeaveService {
       monthApprovedDays,
       monthRemainingLeave,
       monthlyExcessLeaveDays,
-      monthlySalary: monthlySalaryStr,
-      dailySalaryRate: dailySalaryRateStr,
-      hourlySalaryRate: hourlySalaryRateStr,
+      monthlySalary: redactFinancials ? null : monthlySalaryStr,
+      dailySalaryRate: redactFinancials ? null : dailySalaryRateStr,
+      hourlySalaryRate: redactFinancials ? null : hourlySalaryRateStr,
       configuredDailyWorkingHours,
       shiftSchedule,
       deductibleShortHours,
@@ -1448,6 +1519,7 @@ export class LeaveService {
       excessLeaveDeduction,
       shortHoursDeduction,
       totalSalaryDeductions,
+      financialRedacted: redactFinancials,
       overlappingApprovedDays: cleanOverlappingMonthApprovedDays,
       shortTimeDailyBreakdown,
       warnings,

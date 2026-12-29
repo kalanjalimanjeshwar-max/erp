@@ -11,6 +11,7 @@ import {
   EmployeeStatus,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { createBiometricSafetyError } from './biometric-safety.js';
 
 export const BIOMETRIC_MAPPINGS_SETTING_KEY = 'BIOMETRIC_EMPLOYEE_MAPPINGS_V1';
@@ -456,7 +457,12 @@ export class BiometricMappingService {
 
   static async listCompanyMappings(
     companyId: string,
-    filters?: { terminalId?: string; employeeId?: string; activeOnly?: boolean }
+    filters?: {
+      terminalId?: string;
+      employeeId?: string;
+      activeOnly?: boolean;
+      branchIds?: readonly string[];
+    }
   ): Promise<
     Array<
       EmployeeBiometricMappingItem & {
@@ -466,12 +472,50 @@ export class BiometricMappingService {
       }
     >
   > {
+    const branchFilter: string | { in: string[] } | undefined =
+      filters?.branchIds === undefined
+        ? undefined
+        : filters.branchIds.length === 1
+          ? filters.branchIds[0]
+          : { in: [...filters.branchIds] };
+
     const [records, terminalMap, employees] = await Promise.all([
       this.readCompanyMappings(companyId),
-      this.buildTerminalMetaMap(companyId),
+      branchFilter !== undefined && typeof prisma.biometricTerminal?.findMany === 'function'
+        ? prisma.biometricTerminal
+            .findMany({
+              where: { companyId, branchId: branchFilter },
+              select: {
+                id: true,
+                name: true,
+                terminalModel: true,
+                deviceSerialNumber: true,
+                isActive: true,
+              },
+            })
+            .then((rows) => {
+              const map = new Map<
+                string,
+                {
+                  id: string;
+                  name: string;
+                  terminalModel: string;
+                  deviceSerialNumber: string;
+                  isActive: boolean;
+                }
+              >();
+              for (const t of rows) {
+                map.set(t.id, t);
+              }
+              return map;
+            })
+        : this.buildTerminalMetaMap(companyId),
       typeof prisma.employee?.findMany === 'function'
         ? prisma.employee.findMany({
-            where: { companyId },
+            where:
+              branchFilter !== undefined
+                ? { companyId, branchId: branchFilter }
+                : { companyId },
             select: { id: true, employeeCode: true, fullName: true, status: true },
           })
         : Promise.resolve([]),
@@ -495,6 +539,9 @@ export class BiometricMappingService {
         if (filters?.activeOnly !== false && !r.isActive) return false;
         if (filters?.terminalId && r.terminalId !== filters.terminalId) return false;
         if (filters?.employeeId && r.employeeId !== filters.employeeId) return false;
+        if (branchFilter !== undefined) {
+          if (!terminalMap.has(r.terminalId) || !empMap.has(r.employeeId)) return false;
+        }
         return true;
       })
       .map((r) => {
@@ -510,14 +557,31 @@ export class BiometricMappingService {
 
   static async getEnrollmentOptionsForCompany(
     companyId: string,
-    terminalsInput?: BiometricTerminalItem[]
+    terminalsInput?: BiometricTerminalItem[],
+    options?: { branchIds?: readonly string[] }
   ): Promise<BiometricTerminalEnrollmentOptionsResponse> {
+    const branchIds = options?.branchIds;
+    const branchFilter: string | { in: string[] } | undefined =
+      branchIds === undefined
+        ? undefined
+        : branchIds.length === 1
+          ? branchIds[0]
+          : { in: [...branchIds] };
+    const allowedBranchSet = branchIds ? new Set(branchIds) : null;
+
     const [rawTerminals, deviceUsersByTerminal, mappings, employees, telemetryRow] = await Promise.all([
       terminalsInput
-        ? Promise.resolve(terminalsInput)
+        ? Promise.resolve(
+            allowedBranchSet
+              ? terminalsInput.filter((t) => Boolean(t.branchId && allowedBranchSet.has(t.branchId)))
+              : terminalsInput
+          )
         : typeof prisma.biometricTerminal?.findMany === 'function'
         ? prisma.biometricTerminal.findMany({
-            where: { companyId, isActive: true },
+            where:
+              branchFilter !== undefined
+                ? { companyId, isActive: true, branchId: branchFilter }
+                : { companyId, isActive: true },
             orderBy: [{ createdAt: 'desc' }],
             include: {
               registeredByUser: { select: { fullName: true } },
@@ -528,7 +592,10 @@ export class BiometricMappingService {
       this.readCompanyMappings(companyId),
       typeof prisma.employee?.findMany === 'function'
         ? prisma.employee.findMany({
-            where: { companyId },
+            where:
+              branchFilter !== undefined
+                ? { companyId, branchId: branchFilter }
+                : { companyId },
             select: { id: true, employeeCode: true, fullName: true, status: true },
           })
         : Promise.resolve([]),
@@ -565,6 +632,7 @@ export class BiometricMappingService {
         return {
           id: t.id,
           companyId: t.companyId,
+          branchId: t.branchId ?? null,
           deviceSerialNumber: t.deviceSerialNumber,
           name: t.name,
           terminalModel: t.terminalModel,
@@ -606,8 +674,24 @@ export class BiometricMappingService {
       empMap.set(e.id, e);
     }
 
+    const allowedTerminalIds = new Set(terminals.map((t) => t.id));
+    const scopedDeviceUsersByTerminal: Record<string, DeviceEnrolledUserItem[]> =
+      branchFilter !== undefined
+        ? Object.fromEntries(
+            Object.entries(deviceUsersByTerminal).filter(([terminalId]) =>
+              allowedTerminalIds.has(terminalId)
+            )
+          )
+        : deviceUsersByTerminal;
+
     const activeMappings = mappings
-      .filter((m) => m.isActive)
+      .filter((m) => {
+        if (!m.isActive) return false;
+        if (branchFilter !== undefined) {
+          return allowedTerminalIds.has(m.terminalId) && empMap.has(m.employeeId);
+        }
+        return true;
+      })
       .map((m) => {
         const emp = empMap.get(m.employeeId);
         return {
@@ -623,7 +707,7 @@ export class BiometricMappingService {
 
     return {
       terminals,
-      deviceUsersByTerminal,
+      deviceUsersByTerminal: scopedDeviceUsersByTerminal,
       activeMappings,
     };
   }
@@ -664,6 +748,11 @@ export class BiometricMappingService {
         (err as { statusCode?: number }).statusCode = 404;
         throw err;
       }
+
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+        action: 'WRITE',
+        resourceName: 'employee biometric mappings',
+      });
 
       const activeInputs: Array<{
         terminalId: string;
@@ -709,6 +798,11 @@ export class BiometricMappingService {
           (err as { statusCode?: number }).statusCode = 400;
           throw err;
         }
+
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, terminal.branchId, {
+          action: 'WRITE',
+          resourceName: 'biometric terminal',
+        });
 
         if (!terminal.isActive || terminal.status === 'DEACTIVATED') {
           const err = new Error(

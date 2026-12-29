@@ -15,6 +15,7 @@ import { AuditService } from './audit.service.js';
 import { EmployeeStatementService } from './employee-statement.service.js';
 import { FinancialControlReportService } from './financial-control-report.service.js';
 import { PermissionService } from './permission.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 
 export const MAX_REPORT_EXPORT_ROWS = 50_000;
@@ -884,6 +885,13 @@ export class ReportExportService {
           if (!isCanonicalUuid(targetEmployeeId)) {
             throw createExportError('Valid employeeId (UUID) is required.', 400, 'INVALID_EMPLOYEE_ID');
           }
+          if (actor.role === 'BRANCH_ADMIN') {
+            throw createExportError(
+              'Forbidden: Branch Admins cannot export employee account statements by employeeId. Use self export for your own linked account.',
+              403,
+              'FORBIDDEN_PERMISSION_DENIED'
+            );
+          }
           // DEF-01: EMPLOYEE role is strictly self-only; default EMPLOYEE:VIEW must never
           // grant cross-employee export access. Non-EMPLOYEE roles retain SUPER_ADMIN and
           // PermissionService checks (respecting explicit DB RolePermission overrides).
@@ -905,11 +913,24 @@ export class ReportExportService {
                 'FORBIDDEN_PERMISSION_DENIED'
               );
             }
+          } else if (!BranchScopePolicy.getActorBranchContext(actor).isCompanyWide) {
+            BranchScopePolicy.resolveReadScope(actor);
+            const targetEmp = await prisma.employee.findFirst({
+              where: { id: targetEmployeeId, companyId },
+              select: { id: true, userId: true, branchId: true },
+            });
+            if (targetEmp && targetEmp.userId !== actorUserId) {
+              BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+                action: 'READ',
+                resourceName: 'employee account statement export',
+              });
+            }
           }
           report = await EmployeeStatementService.getEmployeeStatement(
             companyId,
             targetEmployeeId,
-            { fromDate: query.fromDate, toDate: query.toDate }
+            { fromDate: query.fromDate, toDate: query.toDate },
+            actor
           );
         }
         return {

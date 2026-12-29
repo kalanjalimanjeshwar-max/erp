@@ -433,7 +433,7 @@ describe('Phase 2A — Isolated PostgreSQL 16 PushSubscription Integration Test'
     // 1. Export backup for Company A -> PushSubscription MUST NOT appear in archive
     const backupResult = await BackupService.createBackup({
       companyId: companyA.id,
-      actor: { companyId: companyA.id, userId: superAdminA.id },
+      actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       passphrase: BACKUP_PASSPHRASE,
       kdfParamsOverride: FAST_KDF,
       storageConfig: { storageRoot: tmpStorageRoot },

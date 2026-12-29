@@ -351,8 +351,8 @@ describe('Phase 8.3: Biometric Device Management UI & API Integration Tests', ()
       expect(res.body.terminal.apiKeyPrefix).toBe('bio_live_r0t8');
     });
 
-    it('should allow ADMIN to deactivate device and return updated status', async () => {
-      const token = AuthService.generateSessionToken({
+    it('should restrict device deactivation strictly to SUPER_ADMIN (403 for ADMIN, 200 for SUPER_ADMIN)', async () => {
+      const adminToken = AuthService.generateSessionToken({
         userId: adminUser.userId,
         companyId: adminUser.companyId,
         email: adminUser.email,
@@ -360,10 +360,27 @@ describe('Phase 8.3: Biometric Device Management UI & API Integration Tests', ()
         tokenVersion: adminUser.tokenVersion,
       });
 
-      vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValueOnce(adminUser);
+      const superAdminUser = {
+        ...adminUser,
+        id: 'user-sa-ui-1',
+        userId: 'user-sa-ui-1',
+        email: 'sa@company.test',
+        role: 'SUPER_ADMIN' as const,
+      };
+      const superAdminToken = AuthService.generateSessionToken({
+        userId: superAdminUser.userId,
+        companyId: superAdminUser.companyId,
+        email: superAdminUser.email,
+        role: superAdminUser.role,
+        tokenVersion: superAdminUser.tokenVersion,
+      });
+
+      vi.spyOn(AuthService, 'validateSessionUser')
+        .mockResolvedValueOnce(adminUser)
+        .mockResolvedValueOnce(superAdminUser);
       vi.spyOn(BiometricService, 'deactivateTerminal').mockResolvedValueOnce({
         id: 'dev-1',
-        companyId: adminUser.companyId,
+        companyId: superAdminUser.companyId,
         deviceSerialNumber: 'SN-001',
         name: 'Front Turnstile',
         terminalModel: 'ZKTeco-F22',
@@ -375,16 +392,21 @@ describe('Phase 8.3: Biometric Device Management UI & API Integration Tests', ()
         lastHeartbeatAt: null,
         lastSyncAt: null,
         firmwareVersion: null,
-        registeredByUserId: adminUser.userId,
+        registeredByUserId: superAdminUser.userId,
         isActive: false,
         notes: null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
 
+      const adminRes = await request(app)
+        .post('/api/biometric/devices/dev-1/deactivate')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(adminRes.status).toBe(403);
+
       const res = await request(app)
         .post('/api/biometric/devices/dev-1/deactivate')
-        .set('Authorization', `Bearer ${token}`);
+        .set('Authorization', `Bearer ${superAdminToken}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);

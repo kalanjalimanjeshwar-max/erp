@@ -14,7 +14,7 @@ import {
 } from '../../shared/types.js';
 
 const ADMIN_NOTIFICATION_ROLES = new Set<Role>(['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN']);
-const ALLOWED_NOTIFICATION_ROLES = new Set<Role>(['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE']);
+const ALLOWED_NOTIFICATION_ROLES = new Set<Role>(['SUPER_ADMIN', 'ADMIN', 'BRANCH_ADMIN', 'VICE_ADMIN', 'EMPLOYEE']);
 
 const DEFAULT_LIST_LIMIT = 25;
 const MAX_LIST_LIMIT = 100;

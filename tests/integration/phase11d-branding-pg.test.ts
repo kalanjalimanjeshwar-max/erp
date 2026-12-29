@@ -190,7 +190,7 @@ describe('Phase 11D — Isolated PostgreSQL 16 Branding Metadata & Archive Resto
     const backupResult = await BackupService.createBackup({
       companyId: company.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: company.id, userId: superAdmin.id },
+      actor: { companyId: company.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_KDF,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: testPrisma,
@@ -264,7 +264,7 @@ describe('Phase 11D — Isolated PostgreSQL 16 Branding Metadata & Archive Resto
     const backupResult = await BackupService.createBackup({
       companyId: company.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: company.id, userId: superAdmin.id },
+      actor: { companyId: company.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_KDF,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: testPrisma,

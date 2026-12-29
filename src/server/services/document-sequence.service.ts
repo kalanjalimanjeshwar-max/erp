@@ -9,12 +9,13 @@
  *
  * Guarantees:
  * 1. Atomicity: Executed inside a PostgreSQL interactive transaction with row-level locks
- *    using INSERT ... ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")
+ *    using INSERT ... ON CONFLICT ... WHERE ("branchId" IS NULL | "branchId" IS NOT NULL)
  *    DO UPDATE SET "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1 RETURNING ...
- * 2. Simultaneous First-Time Initialization: Conflict-safe against unique key collisions.
+ * 2. Simultaneous First-Time Initialization: Conflict-safe against partial unique key collisions.
  * 3. Rollback Safety: When executed inside caller's transaction, sequence increment rolls
  *    back atomically if document creation fails.
- * 4. Multi-Tenant Scoping: Independent counters partitioned by (companyId, documentType, prefix, fiscalYear).
+ * 4. Multi-Tenant & Optional Branch Scoping (D2-A): Unified company-wide counters
+ *    (`branchId = null`) by default; optional branch-scoped counters when `branchId` is provided.
  * 5. Bounded Retries: Exponential backoff with jitter on PostgreSQL serialization / conflict errors.
  * 6. Immutability: Once allocated, numbers are deterministic and protected from client override.
  */
@@ -48,6 +49,8 @@ export const BASE_RETRY_DELAY_MS = 25;
 export interface AllocateDocumentNumberOptions {
   /** Optional transaction client for atomic document creation + sequence allocation */
   tx?: Prisma.TransactionClient;
+  /** Optional owning branch UUID (defaults to null = unified company-wide numbering under D2-A) */
+  branchId?: string | null;
   /** Explicit fiscal year string (e.g. "2026" or "2026-2027") or number */
   fiscalYear?: string | number;
   /** Transaction / document date used to resolve fiscal year if fiscalYear not provided */
@@ -73,6 +76,8 @@ export interface AllocatedDocumentNumber {
   documentType: DocumentNumberType;
   /** Owning tenant company UUID */
   companyId: string;
+  /** Optional owning branch UUID (null for unified company-wide sequences) */
+  branchId?: string | null;
   /** Padding width applied */
   paddingZeros: number;
 }
@@ -195,9 +200,15 @@ export class DocumentSequenceService {
     documentType: DocumentNumberType,
     options: AllocateDocumentNumberOptions = {}
   ): Promise<AllocatedDocumentNumber> {
-    // 1. Multi-Tenant Validation
+    // 1. Multi-Tenant & Optional Branch Validation
     if (!DocumentSequenceService.isValidUuid(companyId)) {
       throw new Error(`[INVALID_TENANT_ID] Valid companyId (UUID) is required for sequence allocation.`);
+    }
+    const normalizedBranchId = options.branchId === undefined ? null : options.branchId;
+    if (normalizedBranchId !== null && !DocumentSequenceService.isValidUuid(normalizedBranchId)) {
+      throw new Error(
+        `[INVALID_BRANCH_ID] Valid branchId (UUID) is required when branchId is provided for sequence allocation.`
+      );
     }
 
     // 2. Document Type Validation
@@ -287,6 +298,7 @@ export class DocumentSequenceService {
       return DocumentSequenceService.executeInsideCallerTransaction(
         options.tx,
         companyId,
+        normalizedBranchId,
         documentType,
         prefix,
         fiscalYear,
@@ -303,6 +315,7 @@ export class DocumentSequenceService {
           return DocumentSequenceService.executeAtomicUpsertOnce(
             tx,
             companyId,
+            normalizedBranchId,
             documentType,
             prefix,
             fiscalYear,
@@ -338,6 +351,7 @@ export class DocumentSequenceService {
   private static async executeInsideCallerTransaction(
     tx: Prisma.TransactionClient,
     companyId: string,
+    branchId: string | null,
     documentType: DocumentNumberType,
     prefix: string,
     fiscalYear: string,
@@ -350,6 +364,7 @@ export class DocumentSequenceService {
       return DocumentSequenceService.executeAtomicUpsertOnce(
         tx,
         companyId,
+        branchId,
         documentType,
         prefix,
         fiscalYear,
@@ -364,6 +379,7 @@ export class DocumentSequenceService {
         DocumentSequenceService.executeAtomicUpsertOnce(
           tx,
           companyId,
+          branchId,
           documentType,
           prefix,
           fiscalYear,
@@ -405,62 +421,108 @@ export class DocumentSequenceService {
   private static async executeAtomicUpsertOnce(
     tx: Prisma.TransactionClient,
     companyId: string,
+    branchId: string | null,
     documentType: DocumentNumberType,
     prefix: string,
     fiscalYear: string,
     paddingZeros: number
   ): Promise<AllocatedDocumentNumber> {
-    // Atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE RETURNING
-    // Guarantees:
-    // - Row exists: takes exclusive row lock, increments lastNumber by 1
-    // - Row does not exist: inserts row with lastNumber = 1
-    // - Concurrent race on initial insert: conflict handler detects existing row and updates
-    const result = await tx.$queryRaw<
-      Array<{
-        id: string;
-        companyId: string;
-        documentType: string;
-        prefix: string;
-        fiscalYear: string;
-        lastNumber: number | bigint;
-        paddingZeros: number | null;
-      }>
-    >`
-      INSERT INTO "DocumentNumberSequence" (
-        "id",
-        "companyId",
-        "documentType",
-        "prefix",
-        "fiscalYear",
-        "lastNumber",
-        "paddingZeros",
-        "createdAt",
-        "updatedAt"
-      )
-      VALUES (
-        gen_random_uuid(),
-        ${companyId}::uuid,
-        ${documentType}::"DocumentNumberType",
-        ${prefix},
-        ${fiscalYear},
-        1,
-        ${paddingZeros},
-        CURRENT_TIMESTAMP,
-        CURRENT_TIMESTAMP
-      )
-      ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")
-      DO UPDATE SET
-        "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1,
-        "updatedAt" = CURRENT_TIMESTAMP
-      RETURNING
-        "id",
-        "companyId",
-        "documentType",
-        "prefix",
-        "fiscalYear",
-        "lastNumber",
-        "paddingZeros";
-    `;
+    // Atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE RETURNING targeting partial unique indexes:
+    // - branchId IS NULL:  "DocumentNumberSequence_companyId_shared_key"
+    // - branchId IS NOT NULL: "DocumentNumberSequence_companyId_branchId_key"
+    type UpsertRow = {
+      id: string;
+      companyId: string;
+      branchId?: string | null;
+      documentType: string;
+      prefix: string;
+      fiscalYear: string;
+      lastNumber: number | bigint;
+      paddingZeros: number | null;
+    };
+
+    const result =
+      branchId === null
+        ? await tx.$queryRaw<UpsertRow[]>`
+            INSERT INTO "DocumentNumberSequence" (
+              "id",
+              "companyId",
+              "branchId",
+              "documentType",
+              "prefix",
+              "fiscalYear",
+              "lastNumber",
+              "paddingZeros",
+              "createdAt",
+              "updatedAt"
+            )
+            VALUES (
+              gen_random_uuid(),
+              ${companyId}::uuid,
+              NULL,
+              ${documentType}::"DocumentNumberType",
+              ${prefix},
+              ${fiscalYear},
+              1,
+              ${paddingZeros},
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP
+            )
+            ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")
+            WHERE "branchId" IS NULL
+            DO UPDATE SET
+              "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1,
+              "updatedAt" = CURRENT_TIMESTAMP
+            RETURNING
+              "id",
+              "companyId",
+              "branchId",
+              "documentType",
+              "prefix",
+              "fiscalYear",
+              "lastNumber",
+              "paddingZeros";
+          `
+        : await tx.$queryRaw<UpsertRow[]>`
+            INSERT INTO "DocumentNumberSequence" (
+              "id",
+              "companyId",
+              "branchId",
+              "documentType",
+              "prefix",
+              "fiscalYear",
+              "lastNumber",
+              "paddingZeros",
+              "createdAt",
+              "updatedAt"
+            )
+            VALUES (
+              gen_random_uuid(),
+              ${companyId}::uuid,
+              ${branchId}::uuid,
+              ${documentType}::"DocumentNumberType",
+              ${prefix},
+              ${fiscalYear},
+              1,
+              ${paddingZeros},
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP
+            )
+            ON CONFLICT ("companyId", "branchId", "documentType", "prefix", "fiscalYear")
+            WHERE "branchId" IS NOT NULL
+            DO UPDATE SET
+              "lastNumber" = "DocumentNumberSequence"."lastNumber" + 1,
+              "updatedAt" = CURRENT_TIMESTAMP
+            RETURNING
+              "id",
+              "companyId",
+              "branchId",
+              "documentType",
+              "prefix",
+              "fiscalYear",
+              "lastNumber",
+              "paddingZeros";
+          `;
 
     if (!result || result.length === 0) {
       throw new Error('[SEQUENCE_ALLOCATION_FAILED] Database returned 0 rows on atomic sequence upsert.');
@@ -471,6 +533,7 @@ export class DocumentSequenceService {
     const resolvedPadding = row.paddingZeros !== null && row.paddingZeros !== undefined
       ? Number(row.paddingZeros)
       : paddingZeros;
+    const resolvedBranchId = row.branchId !== undefined ? row.branchId : branchId;
 
     const formatted = DocumentSequenceService.formatDocumentNumber(
       prefix,
@@ -486,12 +549,13 @@ export class DocumentSequenceService {
       fiscalYear,
       documentType,
       companyId,
+      branchId: resolvedBranchId ?? null,
       paddingZeros: resolvedPadding,
     };
   }
 
   /**
-   * Read-only inspection of current sequence counter for a company and document type.
+   * Read-only inspection of current sequence counter for a company, document type, and optional branch.
    * Does NOT increment or mutate sequence counters.
    */
   public static async getSequenceStatus(
@@ -499,24 +563,28 @@ export class DocumentSequenceService {
     documentType: DocumentNumberType,
     prefix?: string,
     fiscalYear?: string,
-    tx?: Prisma.TransactionClient
+    tx?: Prisma.TransactionClient,
+    branchId?: string | null
   ) {
     if (!DocumentSequenceService.isValidUuid(companyId)) {
       throw new Error(`[INVALID_TENANT_ID] Valid companyId (UUID) is required.`);
+    }
+    const resolvedBranchId = branchId === undefined ? null : branchId;
+    if (resolvedBranchId !== null && !DocumentSequenceService.isValidUuid(resolvedBranchId)) {
+      throw new Error(`[INVALID_BRANCH_ID] Valid branchId (UUID) is required when branchId is provided.`);
     }
 
     const client = tx || prisma;
     const targetPrefix = prefix ? DocumentSequenceService.sanitizePrefix(prefix) : DEFAULT_DOCUMENT_PREFIXES[documentType];
     const targetFy = fiscalYear ? String(fiscalYear).trim() : DocumentSequenceService.resolveFiscalYear();
 
-    return client.documentNumberSequence.findUnique({
+    return client.documentNumberSequence.findFirst({
       where: {
-        companyId_documentType_prefix_fiscalYear: {
-          companyId,
-          documentType,
-          prefix: targetPrefix,
-          fiscalYear: targetFy,
-        },
+        companyId,
+        branchId: resolvedBranchId,
+        documentType,
+        prefix: targetPrefix,
+        fiscalYear: targetFy,
       },
     });
   }
@@ -532,7 +600,7 @@ export class DocumentSequenceService {
     const client = tx || prisma;
     return client.documentNumberSequence.findMany({
       where: { companyId },
-      orderBy: [{ documentType: 'asc' }, { fiscalYear: 'desc' }, { prefix: 'asc' }],
+      orderBy: [{ documentType: 'asc' }, { fiscalYear: 'desc' }, { prefix: 'asc' }, { branchId: 'asc' }],
     });
   }
 }

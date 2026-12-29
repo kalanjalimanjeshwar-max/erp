@@ -829,6 +829,7 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
       BackupService.createBackup({
         companyId: COMPANY_ID,
         passphrase: PASSPHRASE,
+        actor: { companyId: COMPANY_ID, userId: SUPER_ADMIN_ID, role: 'SUPER_ADMIN' },
         storageConfig: { storageRoot: tempDir },
         prismaClient: mockDb,
       })
@@ -888,9 +889,22 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
     const pushCreateManySpy = vi.fn();
 
     const txMock: Record<string, unknown> = {
-      $queryRaw: vi.fn().mockResolvedValue([
-        { acquired: true, id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' },
-      ]),
+      $queryRaw: vi.fn(async (query: unknown) => {
+        const sqlText =
+          typeof query === 'object' && query !== null && 'strings' in query
+            ? (query as { strings: string[] }).strings.join(' ')
+            : String(query);
+        if (sqlText.includes('pg_indexes')) {
+          return [
+            {
+              indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+              indexdef:
+                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE ("isPrimary" = true)',
+            },
+          ];
+        }
+        return [{ acquired: true, id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' }];
+      }),
       pushSubscription: {
         deleteMany: vi.fn(async (args: { where: Record<string, unknown> }) => {
           deleteOrder.push({ model: 'PushSubscription', where: args.where });

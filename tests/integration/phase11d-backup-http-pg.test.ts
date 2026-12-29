@@ -179,6 +179,7 @@ describe('Phase 11D — Live PostgreSQL 16 Backup Download, Upload Restore & Fre
 
     // Confirm server copy is still intact and BACKUP_DOWNLOADED was persisted in PostgreSQL
     const listed = await BackupService.listBackups(company.id, {
+      actor: { companyId: company.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       storageConfig,
       prismaClient: testPrisma,
     });

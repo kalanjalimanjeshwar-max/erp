@@ -1,17 +1,19 @@
 import { Request, Response } from 'express';
 import { AttendanceService } from '../services/attendance.service.js';
+import { PermissionService } from '../services/permission.service.js';
 import { AuthUser, AttendanceStatus } from '../../shared/types.js';
 
 export class AttendanceController {
   static async list(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const { employeeId, status, startDate, endDate, page, limit } = req.query;
+      const { employeeId, branchId, status, startDate, endDate, page, limit } = req.query;
 
       const result = await AttendanceService.listAttendance(
         actor,
         {
           employeeId: typeof employeeId === 'string' ? employeeId : undefined,
+          branchId: typeof branchId === 'string' ? branchId : undefined,
           status: typeof status === 'string' ? (status as AttendanceStatus) : undefined,
           startDate: typeof startDate === 'string' ? startDate : undefined,
           endDate: typeof endDate === 'string' ? endDate : undefined,
@@ -19,15 +21,17 @@ export class AttendanceController {
         {
           page: typeof page === 'string' ? parseInt(page, 10) : undefined,
           limit: typeof limit === 'string' ? parseInt(limit, 10) : undefined,
-        }
+        },
+        req.branchScope
       );
 
       res.json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'ATTENDANCE_LIST_FAILED',
+          code: explicitCode || 'ATTENDANCE_LIST_FAILED',
           message: (err as Error).message,
         },
       });
@@ -41,9 +45,10 @@ export class AttendanceController {
       res.json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 403 ? 'FORBIDDEN' : 'ATTENDANCE_NOT_FOUND',
+          code: explicitCode || (status === 403 ? 'FORBIDDEN' : 'ATTENDANCE_NOT_FOUND'),
           message: (err as Error).message,
         },
       });
@@ -57,14 +62,16 @@ export class AttendanceController {
       res.status(201).json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
           code:
-            status === 409
+            explicitCode ||
+            (status === 409
               ? 'ATTENDANCE_CONFLICT'
               : status === 403
               ? 'FORBIDDEN'
-              : 'ATTENDANCE_CREATE_FAILED',
+              : 'ATTENDANCE_CREATE_FAILED'),
           message: (err as Error).message,
         },
       });
@@ -78,14 +85,16 @@ export class AttendanceController {
       res.json(record);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       const code =
-        status === 409
+        explicitCode ||
+        (status === 409
           ? 'ATTENDANCE_CONFLICT'
           : status === 404
           ? 'ATTENDANCE_NOT_FOUND'
           : status === 403
           ? 'FORBIDDEN'
-          : 'ATTENDANCE_UPDATE_FAILED';
+          : 'ATTENDANCE_UPDATE_FAILED');
       res.status(status).json({
         error: {
           code,
@@ -98,14 +107,30 @@ export class AttendanceController {
   static async getWorkingHoursSummary(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const employeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : undefined;
+      const canViewAttendance = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'ATTENDANCE',
+        'VIEW'
+      );
+      if (!canViewAttendance) {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN_PERMISSION_DENIED',
+            message: `Access denied: role "${actor.role}" lacks permission for ATTENDANCE:VIEW.`,
+          },
+        });
+        return;
+      }
+      const employeeId = typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined;
       const summary = await AttendanceService.getWorkingHoursSummary(actor, employeeId);
       res.json(summary);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'WORKING_HOURS_SUMMARY_FAILED',
+          code: explicitCode || 'WORKING_HOURS_SUMMARY_FAILED',
           message: (err as Error).message,
         },
       });

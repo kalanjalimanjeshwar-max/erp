@@ -33,6 +33,7 @@ import {
 import { api, ApiError } from '../services/api.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { EmptyState } from '../components/common/EmptyState.tsx';
+import { canDeactivateBiometricDevices } from '../utils/authSessionState.ts';
 import {
   AuthUser,
   BiometricTerminalItem,
@@ -305,6 +306,8 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
   companyProfile,
 }) => {
   const timezone = getEffectiveTimeZone(companyProfile?.timezone);
+  const canDeactivateDevice = canDeactivateBiometricDevices(currentUser);
+  const isBranchAdmin = currentUser.role === 'BRANCH_ADMIN';
   const [activeTab, setActiveTab] = useState<'terminals' | 'punches' | 'sync'>('terminals');
 
   // Terminals State
@@ -1091,18 +1094,20 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
             <span>Refresh</span>
           </button>
 
-          <button
-            onClick={() => {
-              setSyncOutcome(null);
-              setSyncError(null);
-              setIsConfirmingHistoricalSync(false);
-              setIsSyncModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-indigo-200 bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 rounded-lg transition cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Activity className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Reconcile Punches</span>
-          </button>
+          {!isBranchAdmin && (
+            <button
+              onClick={() => {
+                setSyncOutcome(null);
+                setSyncError(null);
+                setIsConfirmingHistoricalSync(false);
+                setIsSyncModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-indigo-200 bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 rounded-lg transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Activity className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Reconcile Punches</span>
+            </button>
+          )}
 
           <button
             onClick={() => {
@@ -1255,17 +1260,19 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
           <span>Raw Punch Logs</span>
         </button>
 
-        <button
-          onClick={() => setActiveTab('sync')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-            activeTab === 'sync'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-          }`}
-        >
-          <Activity className="w-3.5 h-3.5" />
-          <span>Reconciliation Engine</span>
-        </button>
+        {!isBranchAdmin && (
+          <button
+            onClick={() => setActiveTab('sync')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'sync'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Reconciliation Engine</span>
+          </button>
+        )}
       </div>
 
       {/* ==================================================================== */}
@@ -1823,17 +1830,19 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                                     <RotateCw className="w-3 h-3 text-indigo-400" />
                                     <span>Rotate Key</span>
                                   </button>
-                                  <button
-                                    onClick={() => {
-                                      setActionErrorMessage(null);
-                                      setDeactivatingTerminal(terminal);
-                                    }}
-                                    title="Deactivate Terminal"
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-300 hover:text-rose-100 bg-rose-950/60 hover:bg-rose-900/80 border border-rose-800/60 rounded-md transition cursor-pointer"
-                                  >
-                                    <Ban className="w-3 h-3 text-rose-400" />
-                                    <span>Deactivate</span>
-                                  </button>
+                                  {canDeactivateDevice && (
+                                    <button
+                                      onClick={() => {
+                                        setActionErrorMessage(null);
+                                        setDeactivatingTerminal(terminal);
+                                      }}
+                                      title="Deactivate Terminal"
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-300 hover:text-rose-100 bg-rose-950/60 hover:bg-rose-900/80 border border-rose-800/60 rounded-md transition cursor-pointer"
+                                    >
+                                      <Ban className="w-3 h-3 text-rose-400" />
+                                      <span>Deactivate</span>
+                                    </button>
+                                  )}
                                 </>
                               ) : (
                                 <span className="text-[11px] text-slate-500 font-mono italic">Deactivated</span>
@@ -2121,7 +2130,7 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
                             )}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
-                            {(isPending || isError) ? (
+                            {!isBranchAdmin && (isPending || isError) ? (
                               <button
                                 type="button"
                                 onClick={() => handleOpenTargetedPunchReconcile(p)}
@@ -3141,7 +3150,7 @@ export const BiometricDevicesPage: React.FC<BiometricDevicesPageProps> = ({
       )}
 
       {/* MODAL 4: DEACTIVATE TERMINAL CONFIRMATION */}
-      {deactivatingTerminal && (
+      {deactivatingTerminal && canDeactivateDevice && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4">
             <div className="flex items-center gap-3">

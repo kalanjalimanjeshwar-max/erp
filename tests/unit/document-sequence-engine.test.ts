@@ -489,4 +489,114 @@ describe('Phase 2.2: Centralized Document Sequence Engine', () => {
       expect(updatedInvoiceRecord.invoiceNumber).not.toBe(maliciousClientPayload.invoiceNumber);
     });
   });
+
+  describe('7. Phase 4A D2-A Partial Index Conflict Handling & Optional BranchId', () => {
+    const branchId = '33333333-3333-4333-a333-333333333333';
+
+    it('defaults allocateNextNumber to unified company-wide numbering (branchId = null) with WHERE "branchId" IS NULL conflict target', async () => {
+      let capturedSql = '';
+      const mockTx = {
+        $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+          capturedSql = Array.from(strings).join(' ');
+          return [
+            {
+              id: 'seq-shared',
+              companyId: companyA,
+              branchId: null,
+              documentType: 'INVOICE',
+              prefix: 'INV',
+              fiscalYear: '2026',
+              lastNumber: 1,
+              paddingZeros: 5,
+            },
+          ];
+        }),
+      } as any;
+
+      const res = await DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+        tx: mockTx,
+        fiscalYear: '2026',
+      });
+
+      expect(res.branchId).toBeNull();
+      expect(res.formattedNumber).toBe('INV-2026-00001');
+      expect(capturedSql).toContain('WHERE "branchId" IS NULL');
+      expect(capturedSql).toContain('ON CONFLICT ("companyId", "documentType", "prefix", "fiscalYear")');
+    });
+
+    it('targets the branch partial unique index (WHERE "branchId" IS NOT NULL) when explicit branchId is provided', async () => {
+      let capturedSql = '';
+      let capturedValues: unknown[] = [];
+      const mockTx = {
+        $queryRaw: vi.fn().mockImplementation(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          capturedSql = Array.from(strings).join(' ');
+          capturedValues = values;
+          return [
+            {
+              id: 'seq-branch',
+              companyId: companyA,
+              branchId,
+              documentType: 'INVOICE',
+              prefix: 'INV-BR1',
+              fiscalYear: '2026',
+              lastNumber: 3,
+              paddingZeros: 5,
+            },
+          ];
+        }),
+      } as any;
+
+      const res = await DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+        tx: mockTx,
+        branchId,
+        prefix: 'INV-BR1',
+        fiscalYear: '2026',
+      });
+
+      expect(res.branchId).toBe(branchId);
+      expect(res.formattedNumber).toBe('INV-BR1-2026-00003');
+      expect(capturedValues).toContain(branchId);
+      expect(capturedSql).toContain('WHERE "branchId" IS NOT NULL');
+      expect(capturedSql).toContain('ON CONFLICT ("companyId", "branchId", "documentType", "prefix", "fiscalYear")');
+    });
+
+    it('rejects malformed non-UUID branchId values fail-closed', async () => {
+      await expect(
+        DocumentSequenceService.allocateNextNumber(companyA, 'INVOICE', {
+          branchId: 'not-a-valid-uuid',
+        })
+      ).rejects.toThrowError(/\[INVALID_BRANCH_ID\]/);
+    });
+
+    it('queries getSequenceStatus via findFirst with branchId defaulting to null or explicit branchId', async () => {
+      const findFirstSpy = vi.fn().mockResolvedValue(null);
+      const mockTx = {
+        documentNumberSequence: {
+          findFirst: findFirstSpy,
+        },
+      } as any;
+
+      await DocumentSequenceService.getSequenceStatus(companyA, 'INVOICE', 'INV', '2026', mockTx);
+      expect(findFirstSpy).toHaveBeenNthCalledWith(1, {
+        where: {
+          companyId: companyA,
+          branchId: null,
+          documentType: 'INVOICE',
+          prefix: 'INV',
+          fiscalYear: '2026',
+        },
+      });
+
+      await DocumentSequenceService.getSequenceStatus(companyA, 'INVOICE', 'INV-BR1', '2026', mockTx, branchId);
+      expect(findFirstSpy).toHaveBeenNthCalledWith(2, {
+        where: {
+          companyId: companyA,
+          branchId,
+          documentType: 'INVOICE',
+          prefix: 'INV-BR1',
+          fiscalYear: '2026',
+        },
+      });
+    });
+  });
 });

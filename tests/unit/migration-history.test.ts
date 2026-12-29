@@ -681,6 +681,81 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('biometricTerminals BiometricTerminal[]');
     expect(schemaContent).toContain('fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict');
   });
+
+  it('should include additive Multi-Branch Phase 1A migration (20261228120000_phase1a_branch_admin_and_user_branch_access)', () => {
+    const dir = path.join(migrationsDir, '20261228120000_phase1a_branch_admin_and_user_branch_access');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain(`SET lock_timeout = '3s';`);
+    expect(content).toContain(`RESET lock_timeout;`);
+    expect(content).toContain(`ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'BRANCH_ADMIN';`);
+    expect(content).toContain('CREATE TABLE IF NOT EXISTS "UserBranchAccess"');
+    expect(content).toContain('"UserBranchAccess_companyId_userId_branchId_key"');
+    expect(content).toContain('"UserBranchAccess_companyId_userId_single_primary_key"');
+    expect(content).toContain('WHERE "isPrimary" = true;');
+    expect(content).toContain('"UserBranchAccess_companyId_fkey"');
+    expect(content).toContain('"UserBranchAccess_userId_companyId_fkey"');
+    expect(content).toContain('"UserBranchAccess_branchId_companyId_fkey"');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('BRANCH_ADMIN');
+    expect(schemaContent).toContain('model UserBranchAccess');
+    expect(schemaContent).toContain('@@unique([companyId, userId, branchId])');
+    expect(schemaContent).toContain('UserBranchAccess_companyId_userId_single_primary_key');
+  });
+
+  it('should include additive Phase 4A Accounting Branch Foundation migration (20261229120000_phase4a_accounting_branch_foundation)', () => {
+    const dir = path.join(migrationsDir, '20261229120000_phase4a_accounting_branch_foundation');
+    expect(fs.existsSync(dir)).toBe(true);
+
+    const sqlPath = path.join(dir, 'migration.sql');
+    expect(fs.existsSync(sqlPath)).toBe(true);
+
+    const content = fs.readFileSync(sqlPath, 'utf-8');
+    expect(content).toContain(`SET lock_timeout = '3s';`);
+    expect(content).toContain(`RESET lock_timeout;`);
+
+    for (const table of [
+      'AccountLedger',
+      'JournalEntry',
+      'JournalLine',
+      'CompanyBankAccount',
+      'DocumentNumberSequence',
+      'Customer',
+      'Quotation',
+      'Invoice',
+      'CustomerReceipt',
+      'ExpenseClaim',
+      'PaymentVoucher',
+    ]) {
+      expect(content).toContain(`ALTER TABLE "${table}"`);
+      expect(content).toContain(`"${table}_branchId_companyId_fkey"`);
+    }
+
+    expect(content).toContain('"CompanyBankAccount_companyId_default_unique"');
+    expect(content).toContain('WHERE "branchId" IS NULL AND "isDefault" = true AND "isActive" = true');
+    expect(content).toContain('"CompanyBankAccount_companyId_branchId_default_unique"');
+    expect(content).toContain('WHERE "branchId" IS NOT NULL AND "isDefault" = true AND "isActive" = true');
+    expect(content).toContain('"DocumentNumberSequence_companyId_shared_key"');
+    expect(content).toContain('"DocumentNumberSequence_companyId_branchId_key"');
+    expect(content).toContain('ON DELETE RESTRICT');
+    expect(content).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(content).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|TRUNCATE|DROP TABLE|DROP COLUMN)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('CompanyBankAccount_companyId_branchId_default_unique');
+    expect(schemaContent).toContain('DocumentNumberSequence_companyId_shared_key');
+    expect(schemaContent).toContain('DocumentNumberSequence_companyId_branchId_key');
+  });
 });
 
 

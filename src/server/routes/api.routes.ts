@@ -42,6 +42,7 @@ import {
   requirePermission,
   requireAnyPermission,
   requirePublicMutationOrigin,
+  enforceBranchScope,
 } from '../middleware/auth.middleware.js';
 import {
   requireLiveSuperAdmin,
@@ -94,16 +95,16 @@ apiRouter.post('/users/:id/reset-password', requireAuth, requirePermission('USER
 // 5. Company Administration Endpoints
 apiRouter.get('/company/profile', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getProfile);
 apiRouter.patch('/company/profile', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateProfile);
-apiRouter.get('/company/print-settings', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getPrintSettings);
+apiRouter.get('/company/print-settings', requireAuth, requirePermission('COMPANY', 'VIEW'), enforceBranchScope({ requireCompanyWide: true }), CompanyController.getPrintSettings);
 apiRouter.put('/company/print-settings', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updatePrintSettings);
-apiRouter.get('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getDefaultEmployeeLedgerGroup);
+apiRouter.get('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'VIEW'), enforceBranchScope({ requireCompanyWide: true }), CompanyController.getDefaultEmployeeLedgerGroup);
 apiRouter.put('/company/employee-ledger-group', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateDefaultEmployeeLedgerGroup);
 apiRouter.get('/company/financial-controls', requireAuth, requirePermission('ACCOUNTING', 'VIEW'), CompanyController.getFinancialControls);
 apiRouter.put('/company/financial-controls', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.updateFinancialControls);
-apiRouter.get('/company/change-requests', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.listChangeRequests);
+apiRouter.get('/company/change-requests', requireAuth, requirePermission('COMPANY', 'VIEW'), enforceBranchScope({ requireCompanyWide: true }), CompanyController.listChangeRequests);
 apiRouter.post('/company/change-requests/:id/approve', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.approveChangeRequest);
 apiRouter.post('/company/change-requests/:id/reject', requireAuth, requirePermission('COMPANY', 'APPROVE'), CompanyController.rejectChangeRequest);
-apiRouter.get('/company/sequences', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getSequences);
+apiRouter.get('/company/sequences', requireAuth, requirePermission('COMPANY', 'VIEW'), enforceBranchScope({ requireCompanyWide: true }), CompanyController.getSequences);
 apiRouter.get('/company/branding', requireAuth, requirePermission('COMPANY', 'VIEW'), CompanyController.getBrandingAssets);
 apiRouter.post('/company/branding/upload', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.uploadBrandingAsset);
 apiRouter.post('/company/branding/:assetType', requireAuth, requirePermission('COMPANY', 'EDIT'), CompanyController.uploadBrandingAsset);
@@ -293,14 +294,54 @@ apiRouter.patch('/designations/:id', requireAuth, requirePermission('DESIGNATION
 apiRouter.post('/designations/:id/deactivate', requireAuth, requirePermission('DESIGNATION', 'DEACTIVATE'), DesignationController.deactivate);
 
 // 15. Employee Management & Salary Structure Endpoints (Phase 6)
-apiRouter.get('/employees', requireAuth, requirePermission('EMPLOYEE', 'VIEW'), EmployeeController.list);
-apiRouter.get('/employees/biometric-options', requireAuth, requirePermission('EMPLOYEE', 'VIEW'), EmployeeController.getBiometricOptions);
+apiRouter.get(
+  '/employees',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'VIEW'),
+  enforceBranchScope({
+    mode: 'read',
+    validationErrorCode: 'VALIDATION_ERROR',
+    forbidEmployeeWithCode: 'FORBIDDEN',
+  }),
+  EmployeeController.list
+);
+apiRouter.get(
+  '/employees/biometric-options',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'VIEW'),
+  enforceBranchScope({ mode: 'read', forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeController.getBiometricOptions
+);
 apiRouter.get('/employees/self', requireAuth, EmployeeController.getSelf);
+apiRouter.get('/employees/self/salaries', requireAuth, EmployeeController.listSelfSalaries);
 apiRouter.get('/employees/self/statement', requireAuth, EmployeeController.getSelfStatement);
 apiRouter.get('/employees/:id', requireAuth, EmployeeController.getById);
 apiRouter.get('/employees/:id/statement', requireAuth, EmployeeController.getStatement);
-apiRouter.post('/employees', requireAuth, requirePermission('EMPLOYEE', 'CREATE'), EmployeeController.create);
-apiRouter.patch('/employees/:id', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.update);
+apiRouter.post(
+  '/employees',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'CREATE'),
+  enforceBranchScope({
+    mode: 'write',
+    validationErrorCode: 'VALIDATION_ERROR',
+    rejectEmptyStringBranchId: true,
+    forbidEmployeeWithCode: 'FORBIDDEN',
+  }),
+  EmployeeController.create
+);
+apiRouter.patch(
+  '/employees/:id',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'EDIT'),
+  enforceBranchScope({
+    mode: 'write',
+    allowUndefinedOnPatch: true,
+    validationErrorCode: 'VALIDATION_ERROR',
+    rejectEmptyStringBranchId: true,
+    forbidEmployeeWithCode: 'FORBIDDEN',
+  }),
+  EmployeeController.update
+);
 apiRouter.post('/employees/:id/activate', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.activate);
 apiRouter.put('/employees/:id/biometric-mappings', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.updateBiometricMappings);
 apiRouter.post('/employees/:id/deactivate', requireAuth, requirePermission('EMPLOYEE', 'DEACTIVATE'), EmployeeController.deactivate);
@@ -315,15 +356,27 @@ apiRouter.post('/employees/:id/work-policies', requireAuth, requirePermission('E
 // 16. Shift Management Endpoints (Phase 7.2)
 apiRouter.get('/shifts', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), ShiftController.list);
 apiRouter.get('/shifts/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), ShiftController.getById);
-apiRouter.post('/shifts', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), ShiftController.create);
-apiRouter.patch('/shifts/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), ShiftController.update);
-apiRouter.post('/shifts/:id/deactivate', requireAuth, requirePermission('ATTENDANCE', 'DEACTIVATE'), ShiftController.deactivate);
+apiRouter.post('/shifts', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), enforceBranchScope({ requireCompanyWide: true }), ShiftController.create);
+apiRouter.patch('/shifts/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), enforceBranchScope({ requireCompanyWide: true }), ShiftController.update);
+apiRouter.post('/shifts/:id/deactivate', requireAuth, requirePermission('ATTENDANCE', 'DEACTIVATE'), enforceBranchScope({ requireCompanyWide: true }), ShiftController.deactivate);
 
 // 17. Attendance Management Endpoints (Phase 7.2 & Stage 1.4)
-apiRouter.get('/attendance/logout-summary', requireAuth, AttendanceController.getWorkingHoursSummary);
+apiRouter.get('/attendance/logout-summary', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.getWorkingHoursSummary);
 apiRouter.get('/attendance/admin-notifications', requireAuth, AttendanceController.getAdminNotifications);
-apiRouter.get('/attendance/online', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.listOnline);
-apiRouter.get('/attendance', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.list);
+apiRouter.get(
+  '/attendance/online',
+  requireAuth,
+  requirePermission('ATTENDANCE', 'VIEW'),
+  enforceBranchScope({ mode: 'read', forbidEmployeeWithCode: 'FORBIDDEN_PERMISSION_DENIED' }),
+  AttendanceController.listOnline
+);
+apiRouter.get(
+  '/attendance',
+  requireAuth,
+  requirePermission('ATTENDANCE', 'VIEW'),
+  enforceBranchScope({ mode: 'read', allowEmployeeSelfService: true }),
+  AttendanceController.list
+);
 apiRouter.get('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), AttendanceController.getById);
 apiRouter.post('/attendance', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), AttendanceController.create);
 apiRouter.patch('/attendance/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), AttendanceController.update);
@@ -337,10 +390,23 @@ apiRouter.get(
     { module: 'ATTENDANCE', action: 'VIEW' },
     { module: 'EMPLOYEE', action: 'VIEW' },
   ]),
+  enforceBranchScope({ mode: 'read', forbidEmployeeWithCode: 'FORBIDDEN_PERMISSION_DENIED' }),
   BranchController.list
 );
-apiRouter.post('/branches', requireAuth, requirePermission('BIOMETRIC', 'CREATE'), BranchController.create);
-apiRouter.patch('/branches/:id', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BranchController.update);
+apiRouter.post(
+  '/branches',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'CREATE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  BranchController.create
+);
+apiRouter.patch(
+  '/branches/:id',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'EDIT'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  BranchController.update
+);
 
 // 17B. Unified Persistent In-App Notification Endpoints (Phase 12B Batch 1)
 apiRouter.get('/notifications', requireAuth, NotificationController.list);
@@ -385,13 +451,19 @@ apiRouter.post(
 // Leave Types
 apiRouter.get('/leave/types', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), LeaveController.listTypes);
 apiRouter.get('/leave/types/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), LeaveController.getTypeById);
-apiRouter.post('/leave/types', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), LeaveController.createType);
-apiRouter.patch('/leave/types/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), LeaveController.updateType);
-apiRouter.post('/leave/types/:id/deactivate', requireAuth, requirePermission('ATTENDANCE', 'DEACTIVATE'), LeaveController.deactivateType);
+apiRouter.post('/leave/types', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), enforceBranchScope({ requireCompanyWide: true }), LeaveController.createType);
+apiRouter.patch('/leave/types/:id', requireAuth, requirePermission('ATTENDANCE', 'EDIT'), enforceBranchScope({ requireCompanyWide: true }), LeaveController.updateType);
+apiRouter.post('/leave/types/:id/deactivate', requireAuth, requirePermission('ATTENDANCE', 'DEACTIVATE'), enforceBranchScope({ requireCompanyWide: true }), LeaveController.deactivateType);
 
 // Leave Requests
 apiRouter.get('/leave/summary', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), LeaveController.getSummary);
-apiRouter.get('/leave/requests', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), LeaveController.listRequests);
+apiRouter.get(
+  '/leave/requests',
+  requireAuth,
+  requirePermission('ATTENDANCE', 'VIEW'),
+  enforceBranchScope({ mode: 'read', allowEmployeeSelfService: true }),
+  LeaveController.listRequests
+);
 apiRouter.get('/leave/requests/:id', requireAuth, requirePermission('ATTENDANCE', 'VIEW'), LeaveController.getRequestById);
 apiRouter.post('/leave/requests', requireAuth, requirePermission('ATTENDANCE', 'CREATE'), LeaveController.submitRequest);
 apiRouter.post('/leave/requests/:id/approve', requireAuth, requirePermission('ATTENDANCE', 'APPROVE'), LeaveController.approveRequest);
@@ -413,9 +485,27 @@ apiRouter.get('/payroll/payslips/:id', requireAuth, requirePermission('PAYROLL',
 apiRouter.get('/payroll/my-payslips', requireAuth, PayrollController.listMyPayslips);
 
 // 21. Biometric Hardware LAN Bridge & Terminal Management Endpoints (Phase 8.1)
-apiRouter.get('/biometric/devices', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.list);
-apiRouter.post('/biometric/devices', requireAuth, requirePermission('BIOMETRIC', 'CREATE'), BiometricController.create);
-apiRouter.patch('/biometric/devices/:id', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.update);
+apiRouter.get(
+  '/biometric/devices',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  BiometricController.list
+);
+apiRouter.post(
+  '/biometric/devices',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'CREATE'),
+  enforceBranchScope({ mode: 'write' }),
+  BiometricController.create
+);
+apiRouter.patch(
+  '/biometric/devices/:id',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'EDIT'),
+  enforceBranchScope({ mode: 'write', allowUndefinedOnPatch: true }),
+  BiometricController.update
+);
 apiRouter.post('/biometric/devices/:id/deactivate', requireAuth, requirePermission('BIOMETRIC', 'DEACTIVATE'), BiometricController.deactivate);
 apiRouter.post('/biometric/devices/:id/rotate-key', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.rotateKey);
 apiRouter.post('/biometric/devices/:id/test-connection', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.testConnection);
@@ -430,12 +520,48 @@ apiRouter.post('/biometric/users', requireDeviceAuth, BiometricController.ingest
 apiRouter.post('/biometric/punches', requireDeviceAuth, BiometricController.ingestPunches);
 
 // 22. Biometric Punch Reconciliation & Sync Endpoints (Phase 8.2)
-apiRouter.get('/biometric/multi-branch/summary', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BranchController.getMultiBranchSummary);
-apiRouter.get('/biometric/enrollments', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.listEnrollments);
-apiRouter.get('/biometric/punches', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.listPunches);
-apiRouter.post('/biometric/sync', requireAuth, requirePermission('BIOMETRIC', 'EDIT'), BiometricController.triggerSync);
-apiRouter.get('/biometric/sync/summary', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.getSummary);
-apiRouter.get('/biometric/health', requireAuth, requirePermission('BIOMETRIC', 'VIEW'), BiometricController.getHealth);
+apiRouter.get(
+  '/biometric/multi-branch/summary',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  BranchController.getMultiBranchSummary
+);
+apiRouter.get(
+  '/biometric/enrollments',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  BiometricController.listEnrollments
+);
+apiRouter.get(
+  '/biometric/punches',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  BiometricController.listPunches
+);
+apiRouter.post(
+  '/biometric/sync',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'EDIT'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  BiometricController.triggerSync
+);
+apiRouter.get(
+  '/biometric/sync/summary',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  BiometricController.getSummary
+);
+apiRouter.get(
+  '/biometric/health',
+  requireAuth,
+  requirePermission('BIOMETRIC', 'VIEW'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  BiometricController.getHealth
+);
 
 // 23. Employee Expense Claims & Reimbursements Endpoints (Stage 2.2)
 apiRouter.get('/expenses/capabilities', requireAuth, requirePermission('EXPENSE', 'VIEW'), ExpenseClaimController.getCapabilities);

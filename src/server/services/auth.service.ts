@@ -7,6 +7,7 @@ import { CompanyService } from './company.service.js';
 import { PermissionService } from './permission.service.js';
 import { PushSubscriptionService } from './push-subscription.service.js';
 import { getConfig } from '../config/env.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 export interface SessionPayload {
   userId: string;
@@ -61,7 +62,7 @@ export const SESSION_DURATION_SECONDS = 24 * 60 * 60; // 24 hours
 // Key: email:ip -> { attempts: number, lastAttempt: number }
 const loginAttemptMap = new Map<string, { attempts: number; resetAt: number }>();
 
-const VALID_ROLES = new Set<Role>(['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE']);
+const VALID_ROLES = new Set<Role>(['SUPER_ADMIN', 'ADMIN', 'BRANCH_ADMIN', 'VICE_ADMIN', 'EMPLOYEE']);
 
 function truncateString(value: string | undefined, maxLength: number): string | undefined {
   if (!value) return undefined;
@@ -450,10 +451,10 @@ export class AuthService {
       });
     }
 
-    const effectivePermissions = await PermissionService.getEffectivePermissionsForRole(
-      user.companyId,
-      user.role
-    );
+    const [effectivePermissions, branchContext] = await Promise.all([
+      PermissionService.getEffectivePermissionsForRole(user.companyId, user.role),
+      BranchScopePolicy.resolveUserBranchContextFromDb(user.companyId, user.id, user.role),
+    ]);
 
     const authUser: AuthUser = {
       id: user.id,
@@ -466,6 +467,9 @@ export class AuthService {
       lastLoginAt: loginTimestamp.toISOString(),
       tokenVersion: user.tokenVersion,
       effectivePermissions,
+      allowedBranchIds: branchContext.allowedBranchIds,
+      defaultBranchId: branchContext.defaultBranchId,
+      isCompanyWide: branchContext.isCompanyWide,
     };
 
     const companyProfile: CompanyProfile = await CompanyService.getProfile(user.companyId).catch(
@@ -706,10 +710,10 @@ export class AuthService {
       if (user.companyId !== snapshot.companyId) return null; // Strict tenant isolation check
       if (user.tokenVersion !== snapshot.tokenVersion) return null; // Stale or revoked session
 
-      const effectivePermissions = await PermissionService.getEffectivePermissionsForRole(
-        user.companyId,
-        user.role
-      );
+      const [effectivePermissions, branchContext] = await Promise.all([
+        PermissionService.getEffectivePermissionsForRole(user.companyId, user.role),
+        BranchScopePolicy.resolveUserBranchContextFromDb(user.companyId, user.id, user.role),
+      ]);
 
       const authenticatedUser: AuthUser = Object.freeze({
         id: user.id,
@@ -722,7 +726,12 @@ export class AuthService {
         lastLoginAt: user.lastLoginAt ? user.lastLoginAt.toISOString() : null,
         tokenVersion: user.tokenVersion,
         effectivePermissions,
+        allowedBranchIds: branchContext.allowedBranchIds,
+        defaultBranchId: branchContext.defaultBranchId,
+        isCompanyWide: branchContext.isCompanyWide,
       });
+
+      BranchScopePolicy.registerVerifiedActorBranchContext(authenticatedUser, branchContext);
 
       authenticatedActorRegistry.set(
         authenticatedUser,

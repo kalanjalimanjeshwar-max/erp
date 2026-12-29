@@ -12,6 +12,7 @@ import {
 import { AuthUser, BiometricTerminalStatus } from '../../shared/types.js';
 import { redactSensitiveText } from '../../shared/biometric.js';
 import { AuthenticatedDeviceRequest } from '../middleware/device-auth.middleware.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const CALENDAR_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_DATETIME_WITH_TZ_REGEX =
@@ -43,18 +44,22 @@ export class BiometricController {
     try {
       const actor = req.user as AuthUser;
       const { status, includeInactive } = req.query;
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, req.query.branchId);
 
       const terminals = await BiometricService.listTerminals(actor.companyId, {
         status: typeof status === 'string' ? (status as BiometricTerminalStatus) : undefined,
         includeInactive: includeInactive === 'true',
+        branchIds: scope.scopedBranchIds ?? undefined,
       });
 
       res.json(terminals);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BIOMETRIC_DEVICE_LIST_FAILED',
+          code: explicitCode || 'BIOMETRIC_DEVICE_LIST_FAILED',
           message: (err as Error).message,
         },
       });
@@ -119,6 +124,13 @@ export class BiometricController {
   static async deactivate(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      if (!actor || actor.role !== 'SUPER_ADMIN') {
+        throw createControllerError(
+          'Access denied: only SUPER_ADMIN is authorized to deactivate biometric devices.',
+          403,
+          'FORBIDDEN_SUPER_ADMIN_REQUIRED'
+        );
+      }
       const { id } = req.params;
       const terminal = await BiometricService.deactivateTerminal(actor, id, req.correlationId);
       res.status(200).json({
@@ -127,9 +139,10 @@ export class BiometricController {
       });
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TERMINAL_DEACTIVATE_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TERMINAL_DEACTIVATE_FAILED'),
           message: (err as Error).message || 'Failed to deactivate biometric terminal.',
         },
       });
@@ -152,9 +165,10 @@ export class BiometricController {
       });
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_KEY_ROTATE_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_KEY_ROTATE_FAILED'),
           message: (err as Error).message || 'Failed to rotate biometric terminal API key.',
         },
       });
@@ -173,9 +187,10 @@ export class BiometricController {
       res.status(200).json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TEST_CONNECTION_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TEST_CONNECTION_FAILED'),
           message: (err as Error).message || 'Failed to test terminal connectivity.',
         },
       });
@@ -455,9 +470,10 @@ export class BiometricController {
       res.status(200).json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TERMINAL_USER_SYNC_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_TERMINAL_USER_SYNC_FAILED'),
           message: (err as Error).message || 'Failed to queue hardware user sync.',
         },
       });
@@ -472,13 +488,14 @@ export class BiometricController {
     try {
       const actor = req.user as AuthUser;
       const { id } = req.params;
-      const status = await BiometricService.getTerminalUserSyncStatus(actor.companyId, id);
+      const status = await BiometricService.getTerminalUserSyncStatus(actor.companyId, id, actor);
       res.json(status);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_USER_SYNC_STATUS_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_USER_SYNC_STATUS_FAILED'),
           message: (err as Error).message || 'Failed to load hardware user sync status.',
         },
       });
@@ -493,13 +510,14 @@ export class BiometricController {
     try {
       const actor = req.user as AuthUser;
       const { id } = req.params;
-      const users = await BiometricService.getTerminalDeviceUsers(actor.companyId, id);
+      const users = await BiometricService.getTerminalDeviceUsers(actor.companyId, id, actor);
       res.json(users);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_DEVICE_USERS_LIST_FAILED',
+          code: explicitCode || (status === 404 ? 'TERMINAL_NOT_FOUND' : 'BIOMETRIC_DEVICE_USERS_LIST_FAILED'),
           message: (err as Error).message || 'Failed to load synced device users.',
         },
       });
@@ -622,7 +640,53 @@ export class BiometricController {
   static async listPunches(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const { syncStatus, terminalId, matchedEmployeeId, userEnrollmentId, startDate, endDate, page, limit } = req.query;
+      const {
+        syncStatus,
+        terminalId,
+        matchedEmployeeId,
+        userEnrollmentId,
+        branchId,
+        startDate,
+        endDate,
+        page,
+        limit,
+      } = req.query;
+
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, branchId);
+
+      const requestedTerminalId = typeof terminalId === 'string' && terminalId.trim() ? terminalId.trim() : undefined;
+      const requestedEmployeeId =
+        typeof matchedEmployeeId === 'string' && matchedEmployeeId.trim()
+          ? matchedEmployeeId.trim()
+          : undefined;
+
+      if (!scope.isCompanyWide) {
+        if (requestedTerminalId) {
+          const targetTerm = await prisma.biometricTerminal.findFirst({
+            where: { id: requestedTerminalId, companyId: actor.companyId },
+            select: { id: true, branchId: true },
+          });
+          if (targetTerm) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetTerm.branchId, {
+              action: 'READ',
+              resourceName: 'biometric terminal punches',
+            });
+          }
+        }
+        if (requestedEmployeeId) {
+          const targetEmp = await prisma.employee.findFirst({
+            where: { id: requestedEmployeeId, companyId: actor.companyId },
+            select: { id: true, branchId: true },
+          });
+          if (targetEmp) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+              action: 'READ',
+              resourceName: 'employee biometric punches',
+            });
+          }
+        }
+      }
 
       const trimmedStart = typeof startDate === 'string' ? startDate.trim() : undefined;
       const trimmedEnd = typeof endDate === 'string' ? endDate.trim() : undefined;
@@ -647,11 +711,12 @@ export class BiometricController {
         actor.companyId,
         {
           syncStatus: typeof syncStatus === 'string' ? (syncStatus as any) : undefined,
-          terminalId: typeof terminalId === 'string' ? terminalId : undefined,
-          matchedEmployeeId: typeof matchedEmployeeId === 'string' ? matchedEmployeeId : undefined,
+          terminalId: requestedTerminalId,
+          matchedEmployeeId: requestedEmployeeId,
           userEnrollmentId: typeof userEnrollmentId === 'string' && userEnrollmentId.trim() ? userEnrollmentId.trim() : undefined,
           startDate: resolvedStartDate,
           endDate: resolvedEndDate,
+          branchIds: scope.scopedBranchIds ?? undefined,
         },
         {
           page: page ? parseInt(page as string, 10) : undefined,
@@ -679,17 +744,52 @@ export class BiometricController {
   static async listEnrollments(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const { terminalId, employeeId } = req.query;
+      const { terminalId, employeeId, branchId } = req.query;
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, branchId);
+
+      const requestedTerminalId = typeof terminalId === 'string' && terminalId.trim() ? terminalId.trim() : undefined;
+      const requestedEmployeeId = typeof employeeId === 'string' && employeeId.trim() ? employeeId.trim() : undefined;
+
+      if (!scope.isCompanyWide) {
+        if (requestedTerminalId) {
+          const targetTerm = await prisma.biometricTerminal.findFirst({
+            where: { id: requestedTerminalId, companyId: actor.companyId },
+            select: { id: true, branchId: true },
+          });
+          if (targetTerm) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetTerm.branchId, {
+              action: 'READ',
+              resourceName: 'biometric terminal enrollments',
+            });
+          }
+        }
+        if (requestedEmployeeId) {
+          const targetEmp = await prisma.employee.findFirst({
+            where: { id: requestedEmployeeId, companyId: actor.companyId },
+            select: { id: true, branchId: true },
+          });
+          if (targetEmp) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+              action: 'READ',
+              resourceName: 'employee biometric enrollments',
+            });
+          }
+        }
+      }
+
       const enrollments = await BiometricMappingService.listCompanyMappings(actor.companyId, {
-        terminalId: typeof terminalId === 'string' ? terminalId : undefined,
-        employeeId: typeof employeeId === 'string' ? employeeId : undefined,
+        terminalId: requestedTerminalId,
+        employeeId: requestedEmployeeId,
+        branchIds: scope.scopedBranchIds ?? undefined,
       });
       res.json(enrollments);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BIOMETRIC_ENROLLMENTS_LIST_FAILED',
+          code: explicitCode || 'BIOMETRIC_ENROLLMENTS_LIST_FAILED',
           message: (err as Error).message,
         },
       });
@@ -703,6 +803,10 @@ export class BiometricController {
   static async triggerSync(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
+      BranchScopePolicy.assertCompanyWideOnly(
+        actor,
+        'trigger company-wide biometric punch reconciliation'
+      );
       BiometricController.rejectHistoricalQueryOverrides(req.query);
       const body = BiometricController.parseSyncRequestBody(req.body);
       const {
@@ -773,6 +877,7 @@ export class BiometricController {
           fromPunchTime: parsedFromPunchTime,
           toPunchTime: parsedToPunchTime,
           allowHistorical: parsedAllowHistorical,
+          requireCompanyWide: true,
         },
         actor,
         req.correlationId
@@ -806,13 +911,19 @@ export class BiometricController {
   static async getSummary(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const result = await PunchReconciliationService.getSyncSummary(actor.companyId);
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, req.query.branchId);
+      const result = await PunchReconciliationService.getSyncSummary(
+        actor.companyId,
+        scope.scopedBranchIds ?? undefined
+      );
       res.json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BIOMETRIC_SUMMARY_FAILED',
+          code: explicitCode || 'BIOMETRIC_SUMMARY_FAILED',
           message: (err as Error).message,
         },
       });
@@ -827,7 +938,8 @@ export class BiometricController {
   static async getHealth(req: Request, res: Response): Promise<void> {
     try {
       const actor = req.user as AuthUser;
-      const result = await BiometricService.getBiometricHealthDiagnostics(actor.companyId);
+      BranchScopePolicy.assertCompanyWideOnly(actor, 'view biometric health diagnostics');
+      const result = await BiometricService.getBiometricHealthDiagnostics(actor.companyId, actor);
       const isUnavailable =
         result.overallHealthState === 'Blocked' ||
         result.overallHealthState === 'Disconnected' ||
@@ -836,9 +948,10 @@ export class BiometricController {
       res.status(isUnavailable ? 503 : 200).json(result);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BIOMETRIC_HEALTH_FAILED',
+          code: explicitCode || 'BIOMETRIC_HEALTH_FAILED',
           message: redactSensitiveText((err as Error).message || 'Biometric health diagnostics failed.'),
         },
       });

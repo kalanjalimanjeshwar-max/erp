@@ -59,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onCloseMobile?.();
   };
   const isEmployee = currentUser?.role === 'EMPLOYEE';
+  const isBranchAdmin = currentUser?.role === 'BRANCH_ADMIN';
   const canManageUsers = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
 
   const canViewAuditTrail =
@@ -79,7 +80,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           ? [{ id: 'backups', label: 'Backup & Restore', icon: DatabaseBackup }]
           : []),
       ]
-    : !isEmployee
+    : !isEmployee && !isBranchAdmin
     ? [
         { id: 'users', label: 'User Directory', icon: Users },
         { id: 'permissions', label: 'Permission Matrix', icon: Sliders },
@@ -110,7 +111,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return !isEmployee;
   })();
 
-  const salesNav = isEmployee
+  const salesNav = isBranchAdmin
+    ? []
+    : isEmployee
     ? [
         ...(canViewQuotations ? [{ id: 'quotations', label: 'Quotations', icon: FileCheck }] : []),
         ...(canViewPaymentVouchers
@@ -140,6 +143,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'leave', label: 'Leave Applications', icon: FileText },
         { id: 'expenses', label: 'Expense Claims', icon: Receipt },
         { id: 'payroll', label: 'My Payslips', icon: DollarSign },
+      ]
+    : isBranchAdmin
+    ? [
+        { id: 'self-service', label: 'My Self-Service (ESS)', icon: UserCheck },
+        { id: 'my-profile', label: 'My Profile & Salary', icon: Users },
+        { id: 'employees', label: 'Employee Directory', icon: Users },
+        { id: 'departments', label: 'Departments & Designations', icon: Building2 },
+        { id: 'attendance', label: 'Time & Attendance', icon: CalendarCheck },
+        ...(canOnlineEmployees
+          ? [{ id: 'online-employees', label: 'Online Employees', icon: Radio }]
+          : []),
+        { id: 'biometric', label: 'Biometric Terminals', icon: Fingerprint },
+        ...(canMultiBranchBiometric
+          ? [{ id: 'biometric-branches', label: 'Multi-Branch Biometric', icon: Network }]
+          : []),
+        { id: 'leave', label: 'Leave Management', icon: FileText },
       ]
     : [
         { id: 'self-service', label: 'My Self-Service (ESS)', icon: UserCheck },
@@ -354,7 +373,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
 
         {/* Accounting Core Section */}
-        {!isEmployee && (
+        {!isEmployee && !isBranchAdmin && (
           <div>
             <div className="px-3 mb-2 text-[11px] font-semibold uppercase tracking-wider text-indigo-400 flex items-center justify-between">
               <span>Core Accounting</span>

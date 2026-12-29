@@ -23,6 +23,7 @@ import {
 import { api, ApiError } from '../services/api.ts';
 import { LoadingSpinner } from '../components/common/LoadingSpinner.tsx';
 import { EmptyState } from '../components/common/EmptyState.tsx';
+import { AccessDenied } from '../components/common/AccessDenied.tsx';
 import { ConfirmDialog, executeConfirmedAction } from '../components/common/ConfirmDialog.tsx';
 import {
   AuthUser,
@@ -381,6 +382,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   onNavigateToJournals,
 }) => {
   const isEmployee = currentUser.role === 'EMPLOYEE';
+  const isBranchAdmin = currentUser.role === 'BRANCH_ADMIN';
   const baseCurrency = companyProfile?.currency;
   const roundingPrecision = companyProfile?.roundingPrecision;
   const timezone = companyProfile?.timezone;
@@ -488,7 +490,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
 
   // Load Payroll Periods (Manager View)
   const loadPeriods = useCallback(async () => {
-    if (isEmployee) return;
+    if (isEmployee || isBranchAdmin) return;
     setIsLoadingPeriods(true);
     setPeriodsError(null);
 
@@ -545,7 +547,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
 
   // Load ledgers for optional posting overrides
   const loadLedgers = useCallback(async () => {
-    if (isEmployee) return;
+    if (isEmployee || isBranchAdmin) return;
 
     if (currentUser?.isPreview) {
       setLedgers(PREVIEW_ACCOUNT_LEDGERS);
@@ -558,7 +560,7 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
     } catch {
       // Safe fallback
     }
-  }, [currentUser?.isPreview, isEmployee]);
+  }, [currentUser?.isPreview, isEmployee, isBranchAdmin]);
 
   useEffect(() => {
     const sync = syncCompanyTimezoneYearMonth({
@@ -573,13 +575,16 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
   }, [timezone]);
 
   useEffect(() => {
+    if (isBranchAdmin) {
+      return;
+    }
     if (isEmployee) {
       loadMyPayslips();
     } else {
       loadPeriods();
       loadLedgers();
     }
-  }, [isEmployee, loadMyPayslips, loadPeriods, loadLedgers]);
+  }, [isEmployee, isBranchAdmin, loadMyPayslips, loadPeriods, loadLedgers]);
 
   // Select period
   const handleSelectPeriod = (period: PayrollPeriodItem) => {
@@ -799,6 +804,19 @@ export const PayrollPage: React.FC<PayrollPageProps> = ({
         return 'text-slate-400';
     }
   };
+
+  if (isBranchAdmin) {
+    return (
+      <AccessDenied
+        onBackToDashboard={() => {
+          if (typeof window !== 'undefined') {
+            window.location.hash = '#/dashboard';
+          }
+        }}
+        requiredRole="ADMIN"
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">

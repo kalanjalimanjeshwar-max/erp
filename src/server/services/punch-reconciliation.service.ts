@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../db/client.js';
 import {
+  AuthUser,
   PunchSyncStatus,
   RawPunchLogItem,
   PunchReconciliationOptions,
@@ -11,6 +12,7 @@ import {
   PunchInOutMode,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { BiometricMappingService } from './biometric-mapping.service.js';
 import { NotificationService } from './notification.service.js';
 import { WebPushDeliveryService } from './web-push-delivery.service.js';
@@ -45,6 +47,7 @@ import {
   validateReconciliationRequestPreDb,
   VerifiedTrustedReconciliationWindow,
 } from './biometric-safety.js';
+import { BranchScopeError } from '../security/branch-scope.policy.js';
 
 const DEBOUNCE_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 const UUID_REGEX =
@@ -365,6 +368,11 @@ function mintScopedTrustedWindow(
   const boundedMaxUses = Math.min(serverMaxCap, maxUses);
   const expiresAtMs = evaluated.issuedAtMs + TRUSTED_WINDOW_TTL_MS;
 
+  const normalizedAllowedBranchIds =
+    evaluated.isCompanyWide === false
+      ? Object.freeze([...(evaluated.allowedBranchIds ?? [])])
+      : undefined;
+
   const windowObj: ResolvedReconciliationTimeWindow = Object.freeze({
     companyId: evaluated.companyId,
     mode: evaluated.mode,
@@ -380,6 +388,8 @@ function mintScopedTrustedWindow(
     expiresAt: new Date(expiresAtMs),
     scope: normalizedScope,
     maxUses: boundedMaxUses,
+    isCompanyWide: evaluated.isCompanyWide,
+    allowedBranchIds: normalizedAllowedBranchIds,
   });
 
   if (!evaluated.emptyWindow) {
@@ -396,6 +406,8 @@ function mintScopedTrustedWindow(
       effectiveToMs: evaluated.effectiveTo.getTime(),
       scope: normalizedScope,
       maxUses: boundedMaxUses,
+      isCompanyWide: evaluated.isCompanyWide,
+      allowedBranchIds: normalizedAllowedBranchIds,
       usedCount: 0,
     });
   }
@@ -497,6 +509,8 @@ function verifyTrustedReconciliationTimeWindow(
     effectiveToMs: entry.effectiveToMs,
     scope: entry.scope,
     maxUses: entry.maxUses,
+    isCompanyWide: entry.isCompanyWide,
+    allowedBranchIds: entry.allowedBranchIds,
   });
 }
 
@@ -862,7 +876,7 @@ export class PunchReconciliationService {
         where: { id: punchId },
         include: {
           company: { select: { id: true, timezone: true } },
-          terminal: { select: { id: true, name: true, location: true } },
+          terminal: { select: { id: true, name: true, location: true, branchId: true } },
           matchedEmployee: {
             include: {
               shift: true,
@@ -957,6 +971,26 @@ export class PunchReconciliationService {
         const now = new Date();
         effectiveMinMs = computeCurrentLocalDayStartUtc(resolvedCompanyTimezone, now).getTime();
         effectiveMaxMs = computeCurrentDayUpperBoundUtc(resolvedCompanyTimezone, now).getTime();
+      }
+
+      const allowedBranchSet =
+        verifiedTrustedWindow?.isCompanyWide === false
+          ? new Set(verifiedTrustedWindow.allowedBranchIds ?? [])
+          : null;
+
+      if (allowedBranchSet) {
+        const termBranchId = punch.terminal?.branchId ?? null;
+        if (!termBranchId || !allowedBranchSet.has(termBranchId)) {
+          return {
+            punchId: punch.id,
+            userEnrollmentId: punch.userEnrollmentId,
+            matchedEmployeeId: punch.matchedEmployeeId,
+            workDate: null,
+            status: punch.syncStatus,
+            message:
+              'Punch terminal falls outside the authorized branch scope and was left untouched.',
+          };
+        }
       }
 
       if (parsedEnforcedWindow) {
@@ -1105,6 +1139,22 @@ export class PunchReconciliationService {
           };
         }
 
+        // Stage 2.0A: Enforce home-branch isolation BEFORE mutating matchedEmployeeId or Attendance
+        if (allowedBranchSet) {
+          const foundBranchId = (foundEmployee as { branchId?: string | null }).branchId ?? null;
+          if (!foundBranchId || !allowedBranchSet.has(foundBranchId)) {
+            return {
+              punchId: punch.id,
+              userEnrollmentId: punch.userEnrollmentId,
+              matchedEmployeeId: punch.matchedEmployeeId,
+              workDate: null,
+              status: punch.syncStatus,
+              message:
+                'Resolved employee belongs to an unauthorized branch and punch was left untouched.',
+            };
+          }
+        }
+
         // Link matched employee for audit traceability
         await tx.rawPunchLog.update({
           where: { id: punch.id },
@@ -1139,6 +1189,20 @@ export class PunchReconciliationService {
           status: punch.syncStatus,
           message:
             'Punch falls outside the authorized reconciliation scope and was left untouched.',
+        };
+      } else if (
+        allowedBranchSet &&
+        (!(employee as { branchId?: string | null }).branchId ||
+          !allowedBranchSet.has((employee as { branchId?: string | null }).branchId!))
+      ) {
+        return {
+          punchId: punch.id,
+          userEnrollmentId: punch.userEnrollmentId,
+          matchedEmployeeId: punch.matchedEmployeeId,
+          workDate: null,
+          status: punch.syncStatus,
+          message:
+            'Matched employee belongs to an unauthorized branch and punch was left untouched.',
         };
       } else {
         // FIND-1 pre-matched fail-closed verification: reconciliation may continue ONLY if
@@ -1963,6 +2027,23 @@ export class PunchReconciliationService {
     return result;
   }
 
+  static async reconcileCompanyWidePunches(
+    actor: AuthUser,
+    options?: Omit<PunchReconciliationOptions, 'requireCompanyWide'>,
+    correlationId?: string
+  ): Promise<PunchReconciliationResponse> {
+    BranchScopePolicy.assertCompanyWideOnly(
+      actor,
+      'trigger company-wide biometric punch reconciliation'
+    );
+    return this.reconcilePendingPunches(
+      actor.companyId,
+      { ...options, requireCompanyWide: true },
+      actor,
+      correlationId
+    );
+  }
+
   /**
    * Bounded synchronization operation for pending raw biometric punches.
    * Prevents unbounded loops, enforces idempotency, and respects batch limits.
@@ -1973,6 +2054,15 @@ export class PunchReconciliationService {
     actorOrUserId?: ReconciliationActorInput,
     correlationId?: string
   ): Promise<PunchReconciliationResponse> {
+    if (options?.requireCompanyWide) {
+      BranchScopePolicy.assertCompanyWideOnly(
+        typeof actorOrUserId === 'object' && actorOrUserId !== null
+          ? (actorOrUserId as AuthUser)
+          : null,
+        'reconcile company-wide biometric punches'
+      );
+    }
+
     if (options?.punchId !== undefined && (typeof options.punchId !== 'string' || !options.punchId.trim())) {
       const err = new Error('Targeted punchId filter cannot be empty.');
       (err as { statusCode?: number }).statusCode = 400;
@@ -2018,6 +2108,19 @@ export class PunchReconciliationService {
     const effectiveToIso = evaluated.effectiveTo.toISOString();
     const isHistoricalMode = evaluated.mode === 'HISTORICAL';
 
+    const isBranchRestricted = evaluated.isCompanyWide === false;
+    const allowedBranchIds = isBranchRestricted
+      ? (evaluated.allowedBranchIds ?? [])
+      : undefined;
+    if (isBranchRestricted && allowedBranchIds!.length === 0) {
+      throw new BranchScopeError(
+        'Access denied: no active branch access is assigned to your account.',
+        403,
+        'BRANCH_ACCESS_MISSING'
+      );
+    }
+    const allowedBranchSet = allowedBranchIds ? new Set(allowedBranchIds) : null;
+
     // 2. Strictly validate batchSize (positive finite integer only, fail-closed 400 VALIDATION_ERROR)
     //    and enforce server-side maximum batch cap independently of caller batchSize (AUDIT-5).
     const maxBatchLimit = isHistoricalMode
@@ -2031,35 +2134,19 @@ export class PunchReconciliationService {
     );
     const batchLimit = targetPunchId ? 1 : validatedBatchLimit;
 
-    if (evaluated.emptyWindow) {
-      return {
-        success: true,
-        totalEvaluated: 0,
-        processed: 0,
-        pending: 0,
-        ignored: 0,
-        errors: 0,
-        effectiveCutoffIso,
-        effectiveToIso,
-        companyTimezone: evaluated.companyTimezone,
-        historicalMode: false,
-        results: [],
-      };
-    }
-
     // 3. Validate explicit target entities (terminal, employee, punch, enrollment) strictly BEFORE
     //    writing any BIOMETRIC_HISTORICAL_RECONCILE audit record or minting a trusted window.
-    if (isHistoricalMode && targetTerminalId) {
+    if ((isHistoricalMode || isBranchRestricted) && targetTerminalId) {
       if (typeof prisma.biometricTerminal?.findFirst !== 'function') {
         throw createBiometricSafetyError(
-          'Terminal validation store is unavailable for historical reconciliation (fail-closed).',
+          'Terminal validation store is unavailable for reconciliation (fail-closed).',
           503,
           'BIOMETRIC_TARGET_VALIDATION_UNAVAILABLE'
         );
       }
       const targetTerminal = await prisma.biometricTerminal.findFirst({
         where: { id: targetTerminalId, companyId },
-        select: { id: true, companyId: true },
+        select: { id: true, companyId: true, branchId: true },
       });
       if (!targetTerminal || (targetTerminal.companyId && targetTerminal.companyId !== companyId)) {
         throw createBiometricSafetyError(
@@ -2068,12 +2155,23 @@ export class PunchReconciliationService {
           'TERMINAL_NOT_FOUND'
         );
       }
+      if (
+        allowedBranchSet &&
+        (!targetTerminal.branchId || !allowedBranchSet.has(targetTerminal.branchId))
+      ) {
+        throw new BranchScopeError(
+          'Access denied: biometric terminal falls outside your assigned branch scope.',
+          403,
+          'CROSS_BRANCH_ACCESS_FORBIDDEN'
+        );
+      }
     }
 
     let employeeOrConditions: Array<Record<string, unknown>> | undefined;
     let validatedEmployee: {
       id: string;
       companyId: string;
+      branchId?: string | null;
       biometricDeviceId: string | null;
     } | null = null;
 
@@ -2082,7 +2180,7 @@ export class PunchReconciliationService {
         typeof prisma.employee?.findFirst === 'function'
           ? await prisma.employee.findFirst({
               where: { id: targetEmployeeId, companyId },
-              select: { id: true, companyId: true, biometricDeviceId: true },
+              select: { id: true, companyId: true, branchId: true, biometricDeviceId: true },
             })
           : null;
 
@@ -2091,6 +2189,17 @@ export class PunchReconciliationService {
           'Selected employee record not found in this company.',
           404,
           'BIOMETRIC_TARGET_NOT_FOUND'
+        );
+      }
+
+      if (
+        allowedBranchSet &&
+        (!targetEmployee.branchId || !allowedBranchSet.has(targetEmployee.branchId))
+      ) {
+        throw new BranchScopeError(
+          'Access denied: selected employee belongs to a branch outside your assigned branch scope.',
+          403,
+          'CROSS_BRANCH_ACCESS_FORBIDDEN'
         );
       }
 
@@ -2201,7 +2310,7 @@ export class PunchReconciliationService {
       employeeOrConditions = conditions;
     }
 
-    if (isHistoricalMode && targetPunchId) {
+    if ((isHistoricalMode || isBranchRestricted) && targetPunchId) {
       const targetPunch =
         typeof prisma.rawPunchLog?.findUnique === 'function'
           ? await prisma.rawPunchLog.findUnique({
@@ -2212,6 +2321,8 @@ export class PunchReconciliationService {
                 terminalId: true,
                 userEnrollmentId: true,
                 matchedEmployeeId: true,
+                terminal: { select: { id: true, branchId: true } },
+                matchedEmployee: { select: { id: true, branchId: true } },
               },
             })
           : null;
@@ -2222,6 +2333,17 @@ export class PunchReconciliationService {
           404,
           'BIOMETRIC_TARGET_NOT_FOUND'
         );
+      }
+
+      if (allowedBranchSet) {
+        const termBranchId = targetPunch.terminal?.branchId ?? null;
+        if (!termBranchId || !allowedBranchSet.has(termBranchId)) {
+          throw new BranchScopeError(
+            'Access denied: target biometric punch terminal is outside your assigned branch scope.',
+            403,
+            'CROSS_BRANCH_ACCESS_FORBIDDEN'
+          );
+        }
       }
 
       if (targetTerminalId && targetPunch.terminalId !== targetTerminalId) {
@@ -2239,6 +2361,17 @@ export class PunchReconciliationService {
         );
       }
       if (targetPunch.matchedEmployeeId) {
+        if (allowedBranchSet) {
+          const empBranchId = targetPunch.matchedEmployee?.branchId ?? null;
+          if (!empBranchId || !allowedBranchSet.has(empBranchId)) {
+            throw new BranchScopeError(
+              'Access denied: target biometric punch belongs to an employee outside your assigned branch scope.',
+              403,
+              'CROSS_BRANCH_ACCESS_FORBIDDEN'
+            );
+          }
+        }
+
         if (validatedEmployee && targetPunch.matchedEmployeeId !== validatedEmployee.id) {
           throw createBiometricSafetyError(
             'Target punchId does not belong to the selected employee.',
@@ -2247,31 +2380,33 @@ export class PunchReconciliationService {
           );
         }
 
-        const punchResolution = await BiometricMappingService.resolveEmployeeForPunch(
-          companyId,
-          targetPunch.terminalId,
-          targetPunch.userEnrollmentId
-        );
+        if (isHistoricalMode) {
+          const punchResolution = await BiometricMappingService.resolveEmployeeForPunch(
+            companyId,
+            targetPunch.terminalId,
+            targetPunch.userEnrollmentId
+          );
 
-        if (
-          !this.isAuthoritativePreMatchValid(
-            punchResolution,
-            targetPunch.matchedEmployeeId,
-            companyId
-          )
-        ) {
-          if (punchResolution.ambiguous) {
+          if (
+            !this.isAuthoritativePreMatchValid(
+              punchResolution,
+              targetPunch.matchedEmployeeId,
+              companyId
+            )
+          ) {
+            if (punchResolution.ambiguous) {
+              throw createBiometricSafetyError(
+                `Ambiguous legacy biometric enrollment mapping: Multiple employees share biometricDeviceId '${targetPunch.userEnrollmentId}' in this company. Configure explicit terminal enrollment mappings before reconciling.`,
+                400,
+                'BIOMETRIC_AMBIGUOUS_LEGACY_MAPPING'
+              );
+            }
             throw createBiometricSafetyError(
-              `Ambiguous legacy biometric enrollment mapping: Multiple employees share biometricDeviceId '${targetPunch.userEnrollmentId}' in this company. Configure explicit terminal enrollment mappings before reconciling.`,
+              `Biometric enrollment mapping mismatch: Target punchId pre-matched employee '${targetPunch.matchedEmployeeId}' is no longer authoritatively resolved for enrollment '${targetPunch.userEnrollmentId}'. Configure explicit terminal enrollment mappings before reconciling.`,
               400,
-              'BIOMETRIC_AMBIGUOUS_LEGACY_MAPPING'
+              'BIOMETRIC_MAPPING_MISMATCH'
             );
           }
-          throw createBiometricSafetyError(
-            `Biometric enrollment mapping mismatch: Target punchId pre-matched employee '${targetPunch.matchedEmployeeId}' is no longer authoritatively resolved for enrollment '${targetPunch.userEnrollmentId}'. Configure explicit terminal enrollment mappings before reconciling.`,
-            400,
-            'BIOMETRIC_MAPPING_MISMATCH'
-          );
         }
       } else {
         // AUDIT-3 & FIND-1: When matchedEmployeeId is null, resolve authoritative ownership via
@@ -2281,14 +2416,26 @@ export class PunchReconciliationService {
           targetPunch.terminalId,
           targetPunch.userEnrollmentId
         );
-        if (punchResolution.ambiguous) {
+        if (
+          allowedBranchSet &&
+          punchResolution.employee &&
+          (!punchResolution.employee.branchId ||
+            !allowedBranchSet.has(punchResolution.employee.branchId))
+        ) {
+          throw new BranchScopeError(
+            'Access denied: target biometric punch resolves to an employee outside your assigned branch scope.',
+            403,
+            'CROSS_BRANCH_ACCESS_FORBIDDEN'
+          );
+        }
+        if (isHistoricalMode && punchResolution.ambiguous) {
           throw createBiometricSafetyError(
             `Ambiguous legacy biometric enrollment mapping: Multiple employees share biometricDeviceId '${targetPunch.userEnrollmentId}' in this company. Configure explicit terminal enrollment mappings before reconciling.`,
             400,
             'BIOMETRIC_AMBIGUOUS_LEGACY_MAPPING'
           );
         }
-        if (validatedEmployee) {
+        if (isHistoricalMode && validatedEmployee) {
           if (!punchResolution.employee) {
             throw createBiometricSafetyError(
               'Target punchId is unmapped and does not belong to the selected employee.',
@@ -2307,6 +2454,25 @@ export class PunchReconciliationService {
             );
           }
         }
+      }
+    }
+
+    if (isBranchRestricted && targetEnrollmentId && !targetPunchId && !validatedEmployee) {
+      const resolution = await BiometricMappingService.resolveEmployeeForPunch(
+        companyId,
+        targetTerminalId,
+        targetEnrollmentId
+      );
+      if (
+        allowedBranchSet &&
+        resolution.employee &&
+        (!resolution.employee.branchId || !allowedBranchSet.has(resolution.employee.branchId))
+      ) {
+        throw new BranchScopeError(
+          'Access denied: target enrollment resolves to an employee outside your assigned branch scope.',
+          403,
+          'CROSS_BRANCH_ACCESS_FORBIDDEN'
+        );
       }
     }
 
@@ -2389,6 +2555,22 @@ export class PunchReconciliationService {
       }
     }
 
+    if (evaluated.emptyWindow) {
+      return {
+        success: true,
+        totalEvaluated: 0,
+        processed: 0,
+        pending: 0,
+        ignored: 0,
+        errors: 0,
+        effectiveCutoffIso,
+        effectiveToIso,
+        companyTimezone: evaluated.companyTimezone,
+        historicalMode: false,
+        results: [],
+      };
+    }
+
     const validatedScope = normalizeReconciliationScope({
       punchId: targetPunchId,
       terminalId: targetTerminalId,
@@ -2445,10 +2627,12 @@ export class PunchReconciliationService {
         companyId: string;
         syncStatus: PunchSyncStatus | { in: PunchSyncStatus[] };
         terminalId?: string;
+        terminal?: Record<string, unknown>;
         userEnrollmentId?: string;
         matchedEmployeeId?: { not: null };
         punchTime: { gte: Date; lte: Date };
         OR?: Array<Record<string, unknown>>;
+        AND?: Array<Record<string, unknown>>;
       } = {
         companyId,
         syncStatus: options?.retryErrors
@@ -2474,6 +2658,20 @@ export class PunchReconciliationService {
       }
       if (employeeOrConditions) {
         where.OR = employeeOrConditions;
+      }
+      if (allowedBranchIds && allowedBranchIds.length > 0) {
+        const branchFilterValue =
+          allowedBranchIds.length === 1 ? allowedBranchIds[0] : { in: [...allowedBranchIds] };
+        where.terminal = { branchId: branchFilterValue };
+        where.AND = [
+          ...(where.AND ?? []),
+          {
+            OR: [
+              { matchedEmployeeId: null },
+              { matchedEmployee: { branchId: branchFilterValue } },
+            ],
+          },
+        ];
       }
 
       const fetchedPendingPunches = await prisma.rawPunchLog.findMany({
@@ -2884,6 +3082,7 @@ export class PunchReconciliationService {
       userEnrollmentId?: string;
       startDate?: string;
       endDate?: string;
+      branchIds?: readonly string[];
     },
     pagination?: { page?: number; limit?: number }
   ): Promise<{ items: RawPunchLogItem[]; total: number; page: number; limit: number }> {
@@ -2898,7 +3097,25 @@ export class PunchReconciliationService {
       matchedEmployeeId?: string;
       userEnrollmentId?: string;
       punchTime?: { gte?: Date; lte?: Date };
+      terminal?: { branchId: string | { in: string[] } };
+      AND?: Array<Record<string, unknown>>;
     } = { companyId };
+
+    if (filters?.branchIds !== undefined) {
+      const branchFilter: string | { in: string[] } =
+        filters.branchIds.length === 1
+          ? filters.branchIds[0]
+          : { in: [...filters.branchIds] };
+      where.terminal = { branchId: branchFilter };
+      where.AND = [
+        {
+          OR: [
+            { matchedEmployeeId: null },
+            { matchedEmployee: { branchId: branchFilter } },
+          ],
+        },
+      ];
+    }
 
     if (filters?.syncStatus) {
       where.syncStatus = filters.syncStatus;
@@ -2970,17 +3187,48 @@ export class PunchReconciliationService {
   }
 
   /**
-   * Retrieves summary telemetry of pending/processed/error punches across company
+   * Retrieves summary telemetry of pending/processed/error punches across company (or scoped branches)
    */
-  static async getSyncSummary(companyId: string): Promise<PunchSyncSummaryResponse> {
+  static async getSyncSummary(
+    companyId: string,
+    branchIds?: readonly string[]
+  ): Promise<PunchSyncSummaryResponse> {
+    const branchFilter: string | { in: string[] } | undefined =
+      branchIds === undefined
+        ? undefined
+        : branchIds.length === 1
+          ? branchIds[0]
+          : { in: [...branchIds] };
+
+    const basePunchWhere: Record<string, unknown> = { companyId };
+    if (branchFilter !== undefined) {
+      basePunchWhere.terminal = { branchId: branchFilter };
+      basePunchWhere.AND = [
+        {
+          OR: [
+            { matchedEmployeeId: null },
+            { matchedEmployee: { branchId: branchFilter } },
+          ],
+        },
+      ];
+    }
+
+    const terminalWhere: Record<string, unknown> = {
+      companyId,
+      lastSyncAt: { not: null },
+    };
+    if (branchFilter !== undefined) {
+      terminalWhere.branchId = branchFilter;
+    }
+
     const [pending, processed, ignored, error, total, terminal] = await Promise.all([
-      prisma.rawPunchLog.count({ where: { companyId, syncStatus: 'PENDING' } }),
-      prisma.rawPunchLog.count({ where: { companyId, syncStatus: 'PROCESSED' } }),
-      prisma.rawPunchLog.count({ where: { companyId, syncStatus: 'IGNORED' } }),
-      prisma.rawPunchLog.count({ where: { companyId, syncStatus: 'ERROR' } }),
-      prisma.rawPunchLog.count({ where: { companyId } }),
+      prisma.rawPunchLog.count({ where: { ...basePunchWhere, syncStatus: 'PENDING' } }),
+      prisma.rawPunchLog.count({ where: { ...basePunchWhere, syncStatus: 'PROCESSED' } }),
+      prisma.rawPunchLog.count({ where: { ...basePunchWhere, syncStatus: 'IGNORED' } }),
+      prisma.rawPunchLog.count({ where: { ...basePunchWhere, syncStatus: 'ERROR' } }),
+      prisma.rawPunchLog.count({ where: basePunchWhere }),
       prisma.biometricTerminal.findFirst({
-        where: { companyId, lastSyncAt: { not: null } },
+        where: terminalWhere,
         orderBy: { lastSyncAt: 'desc' },
         select: { lastSyncAt: true },
       }),

@@ -49,8 +49,29 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     PAYROLL: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'],
-    BIOMETRIC: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
+    BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'],
     EXPENSE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
+  },
+  BRANCH_ADMIN: {
+    COMPANY: ['VIEW'], // Read-only company profile/branding; admin settings routes require company-wide role
+    USER: [], // Cannot view or administer company users or assign roles
+    ROLE_PERMISSION: [], // Cannot view or modify permission matrix
+    AUDIT_LOG: [], // Company-wide audit logs remain restricted in Phase 1A
+    FISCAL_PERIOD: [], // Company-wide accounting fiscal periods deferred to Phase 1C (fail closed)
+    CURRENCY: [], // Company-wide currency settings deferred to Phase 1C (fail closed)
+    ACCOUNTING: ['VIEW', 'CREATE', 'EDIT'], // Branch-scoped chart of accounts and bank accounts
+    QUOTATION: [], // Deferred to Phase 1B (branch-scoped CRM/sales)
+    CUSTOMER: [], // Deferred to Phase 1B
+    INVOICE: [], // Deferred to Phase 1B
+    RECEIPT: [], // Deferred to Phase 1B
+    PAYMENT_VOUCHER: [], // Deferred to Phase 1B
+    EMPLOYEE: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'], // Branch-scoped via BranchScopePolicy
+    DEPARTMENT: ['VIEW'],
+    DESIGNATION: ['VIEW'],
+    PAYROLL: [], // Deferred to Phase 1B/1C
+    ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'], // Branch-scoped
+    BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'], // Branch-scoped device registration/edit/sync; deactivation is SUPER_ADMIN only
+    EXPENSE: [], // Deferred to Phase 1B
   },
   VICE_ADMIN: {
     COMPANY: ['VIEW'],
@@ -98,6 +119,55 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
 
 export class PermissionService {
   /**
+   * Hard server-side privilege-escalation ceiling for non-SUPER_ADMIN roles and BRANCH_ADMIN.
+   * Even if a misconfigured database override row exists, non-SUPER_ADMIN roles can NEVER be
+   * granted BIOMETRIC:DEACTIVATE, and BRANCH_ADMIN can NEVER be granted user/role administration,
+   * permission matrix administration, audit logs, or un-scoped financial/company mutations.
+   */
+  static isPrivilegeEscalationForbiddenForRole(
+    role: Role,
+    module: AppModule,
+    action: AppAction
+  ): boolean {
+    if (module === 'BIOMETRIC' && action === 'DEACTIVATE' && role !== 'SUPER_ADMIN') {
+      return true;
+    }
+
+    if (role !== 'BRANCH_ADMIN') {
+      return false;
+    }
+
+    if (
+      module === 'USER' ||
+      module === 'ROLE_PERMISSION' ||
+      module === 'AUDIT_LOG' ||
+      // Phase 1A fail-closed ceiling: modules not yet branch-scoped cannot be granted via DB override
+      module === 'FISCAL_PERIOD' ||
+      module === 'CURRENCY' ||
+      module === 'PAYROLL' ||
+      module === 'CUSTOMER' ||
+      module === 'QUOTATION' ||
+      module === 'INVOICE' ||
+      module === 'RECEIPT' ||
+      module === 'PAYMENT_VOUCHER' ||
+      module === 'EXPENSE'
+    ) {
+      return true;
+    }
+
+    if (
+      (module === 'COMPANY' ||
+        module === 'DEPARTMENT' ||
+        module === 'DESIGNATION') &&
+      action !== 'VIEW'
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
    * Checks whether a role has permission for a specific module and action
    * Combines baseline rules with company-specific RolePermission overrides
    */
@@ -110,6 +180,11 @@ export class PermissionService {
     // SUPER_ADMIN has full access to all granted operations
     if (role === 'SUPER_ADMIN') {
       return true;
+    }
+
+    // Hard server-side privilege-escalation ceiling (cannot be bypassed by DB overrides)
+    if (this.isPrivilegeEscalationForbiddenForRole(role, module, action)) {
+      return false;
     }
 
     // Check company-specific database override if available
@@ -148,7 +223,7 @@ export class PermissionService {
 
   /**
    * Evaluates if actor is authorized to assign targetRole to a user
-   * Strictly prevents self-escalation and unauthorized SUPER_ADMIN granting
+   * Strictly prevents self-escalation, BRANCH_ADMIN role escalation, and unauthorized SUPER_ADMIN granting
    */
   static canAssignRole(actorRole: Role, targetRole: Role): boolean {
     if (actorRole === 'SUPER_ADMIN') {
@@ -156,11 +231,11 @@ export class PermissionService {
     }
 
     if (actorRole === 'ADMIN') {
-      // ADMIN can only manage ADMIN, VICE_ADMIN, EMPLOYEE - NEVER SUPER_ADMIN
+      // ADMIN can manage ADMIN, BRANCH_ADMIN, VICE_ADMIN, EMPLOYEE - NEVER SUPER_ADMIN
       return targetRole !== 'SUPER_ADMIN';
     }
 
-    // VICE_ADMIN and EMPLOYEE cannot assign or change roles
+    // BRANCH_ADMIN, VICE_ADMIN, and EMPLOYEE cannot assign or change roles
     return false;
   }
 
@@ -252,6 +327,9 @@ export class PermissionService {
     }
 
     return buildFrozenMap((mod, act) => {
+      if (this.isPrivilegeEscalationForbiddenForRole(role, mod, act)) {
+        return false;
+      }
       const key = `${mod}:${act}`;
       if (overrideLookup.has(key)) {
         return overrideLookup.get(key)!;
@@ -265,7 +343,7 @@ export class PermissionService {
    * Returns complete permission matrix for a company across all roles
    */
   static async getCompanyPermissionMatrix(companyId: string) {
-    const roles: Role[] = ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE'];
+    const roles: Role[] = ['SUPER_ADMIN', 'ADMIN', 'BRANCH_ADMIN', 'VICE_ADMIN', 'EMPLOYEE'];
     const modules: AppModule[] = [
       'COMPANY',
       'USER',
@@ -297,6 +375,7 @@ export class PermissionService {
     const matrix: Record<Role, Record<AppModule, Record<AppAction, boolean>>> = {
       SUPER_ADMIN: {} as Record<AppModule, Record<AppAction, boolean>>,
       ADMIN: {} as Record<AppModule, Record<AppAction, boolean>>,
+      BRANCH_ADMIN: {} as Record<AppModule, Record<AppAction, boolean>>,
       VICE_ADMIN: {} as Record<AppModule, Record<AppAction, boolean>>,
       EMPLOYEE: {} as Record<AppModule, Record<AppAction, boolean>>,
     };
@@ -306,6 +385,11 @@ export class PermissionService {
       for (const mod of modules) {
         matrix[role][mod] = {} as Record<AppAction, boolean>;
         for (const act of actions) {
+          if (this.isPrivilegeEscalationForbiddenForRole(role, mod, act)) {
+            matrix[role][mod][act] = false;
+            continue;
+          }
+
           const custom = overrides.find(
             (o) => o.role === role && o.module === mod && o.action === act
           );

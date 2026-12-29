@@ -230,7 +230,11 @@ export function canViewOnlineEmployees(
   if (currentUser.role === 'SUPER_ADMIN') return true;
   if (currentUser.role === 'EMPLOYEE') return false;
   if (currentUser.effectivePermissions?.ATTENDANCE?.VIEW === false) return false;
-  return currentUser.role === 'ADMIN' || currentUser.role === 'VICE_ADMIN';
+  return (
+    currentUser.role === 'ADMIN' ||
+    currentUser.role === 'VICE_ADMIN' ||
+    currentUser.role === 'BRANCH_ADMIN'
+  );
 }
 
 /**
@@ -245,7 +249,29 @@ export function canViewMultiBranchBiometric(
   if (currentUser.role === 'SUPER_ADMIN') return true;
   if (currentUser.role === 'EMPLOYEE') return false;
   if (currentUser.effectivePermissions?.BIOMETRIC?.VIEW === false) return false;
-  return currentUser.role === 'ADMIN' || currentUser.role === 'VICE_ADMIN';
+  return (
+    currentUser.role === 'ADMIN' ||
+    currentUser.role === 'VICE_ADMIN' ||
+    currentUser.role === 'BRANCH_ADMIN'
+  );
+}
+
+/**
+ * Only SUPER_ADMIN can deactivate biometric devices.
+ */
+export function canDeactivateBiometricDevices(currentUser: AuthUser | null): boolean {
+  return currentUser?.role === 'SUPER_ADMIN';
+}
+
+/**
+ * Branch creation/administration is restricted to company-wide admin roles.
+ */
+export function canManageBranches(currentUser: AuthUser | null): boolean {
+  return (
+    currentUser?.role === 'SUPER_ADMIN' ||
+    currentUser?.role === 'ADMIN' ||
+    currentUser?.role === 'VICE_ADMIN'
+  );
 }
 
 /**

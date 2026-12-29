@@ -3,8 +3,8 @@ import { Prisma } from '@prisma/client';
 /**
  * CoreERP Canonical Backup Schema Registry & Serializer (Phase 11B)
  *
- * Explicitly accounts for EVERY model in `prisma/schema.prisma` (48 total):
- * - 46 company-scoped models in strict topological foreign-key dependency order
+ * Explicitly accounts for EVERY model in `prisma/schema.prisma` (49 total):
+ * - 47 company-scoped models in strict topological foreign-key dependency order
  *   (forward = safe insert order; reverse = safe delete order).
  * - 1 platform-global model (`SystemSetting`) explicitly excluded from company backups.
  * - 1 environment-ephemeral company model (`PushSubscription`) explicitly excluded from
@@ -25,8 +25,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261228000000_multi_branch_biometric_foundation';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 30;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261229120000_phase4a_accounting_branch_foundation';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 32;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -57,7 +57,7 @@ export interface ExcludedEphemeralCompanyModelDescriptor {
 }
 
 /**
- * All 46 company-scoped Prisma models in exact topological FK dependency order.
+ * All 47 company-scoped Prisma models in exact topological FK dependency order.
  */
 export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'Company', delegateName: 'company', scope: 'company_root' },
@@ -67,6 +67,7 @@ export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'FiscalPeriod', delegateName: 'fiscalPeriod', scope: 'direct_company_id', orderBy: [{ fiscalYear: 'asc' }, { periodNumber: 'asc' }] },
   { modelName: 'CompanySetting', delegateName: 'companySetting', scope: 'direct_company_id', orderBy: [{ key: 'asc' }] },
   { modelName: 'CompanySettingsChangeRequest', delegateName: 'companySettingsChangeRequest', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+  { modelName: 'Branch', delegateName: 'branch', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
   { modelName: 'DocumentNumberSequence', delegateName: 'documentNumberSequence', scope: 'direct_company_id', orderBy: [{ documentType: 'asc' }, { fiscalYear: 'asc' }, { prefix: 'asc' }] },
   { modelName: 'AccountGroup', delegateName: 'accountGroup', scope: 'direct_company_id', orderBy: [{ code: 'asc' }, { id: 'asc' }] },
   { modelName: 'AccountLedger', delegateName: 'accountLedger', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
@@ -100,7 +101,7 @@ export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'Department', delegateName: 'department', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
   { modelName: 'Designation', delegateName: 'designation', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
   { modelName: 'Shift', delegateName: 'shift', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
-  { modelName: 'Branch', delegateName: 'branch', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
+  { modelName: 'UserBranchAccess', delegateName: 'userBranchAccess', scope: 'direct_company_id', orderBy: [{ userId: 'asc' }, { branchId: 'asc' }] },
   { modelName: 'Employee', delegateName: 'employee', scope: 'direct_company_id', orderBy: [{ employeeCode: 'asc' }, { id: 'asc' }] },
   { modelName: 'EmployeeWorkPolicyRevision', delegateName: 'employeeWorkPolicyRevision', scope: 'direct_company_id', orderBy: [{ employeeId: 'asc' }, { effectiveFrom: 'asc' }] },
   { modelName: 'SalaryRevision', delegateName: 'salaryRevision', scope: 'direct_company_id', orderBy: [{ employeeId: 'asc' }, { effectiveFrom: 'asc' }] },

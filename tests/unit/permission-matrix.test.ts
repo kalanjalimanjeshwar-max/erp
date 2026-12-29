@@ -110,11 +110,11 @@ describe('Phase 3 Permission Matrix & RBAC Hierarchy Tests', () => {
     expect(await PermissionService.hasPermission(dummyCompanyId, 'SUPER_ADMIN', 'BIOMETRIC', 'EDIT')).toBe(true);
     expect(await PermissionService.hasPermission(dummyCompanyId, 'SUPER_ADMIN', 'BIOMETRIC', 'DEACTIVATE')).toBe(true);
 
-    // ADMIN has operational device management
+    // ADMIN has operational device management, except DEACTIVATE (SUPER_ADMIN only)
     expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'VIEW')).toBe(true);
     expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'CREATE')).toBe(true);
     expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'EDIT')).toBe(true);
-    expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'DEACTIVATE')).toBe(true);
+    expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'DEACTIVATE')).toBe(false);
     expect(await PermissionService.hasPermission(dummyCompanyId, 'ADMIN', 'BIOMETRIC', 'DELETE')).toBe(false);
 
     // VICE_ADMIN has view only

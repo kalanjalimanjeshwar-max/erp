@@ -111,9 +111,11 @@ export class SetupRecoveryController {
 
       await staged.setPhase('VERIFYING');
       const summary = await RestoreService.validateBackupForRestore({
+        mode: 'FRESH_INSTALL',
         archivePath: staged.tempFilePath,
         passphrase,
         requireActiveSuperAdmin: true,
+        prismaClient: db,
       });
 
       responseBody = {

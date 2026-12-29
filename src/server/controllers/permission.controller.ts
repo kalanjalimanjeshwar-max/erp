@@ -43,6 +43,33 @@ export class PermissionController {
         return;
       }
 
+      // Only SUPER_ADMIN and ADMIN may modify company permission overrides
+      if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'ADMIN') {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: `Role "${actor.role}" is not permitted to modify role permissions.`,
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
+      // Enforce hard privilege-escalation ceiling for BRANCH_ADMIN even via override API
+      if (
+        Boolean(isGranted) &&
+        PermissionService.isPrivilegeEscalationForbiddenForRole(role, module, action)
+      ) {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN_PRIVILEGE_ESCALATION',
+            message: `Permission "${module}:${action}" cannot be granted to role "${role}" due to multi-branch privilege boundary policy.`,
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+
       // ADMIN cannot modify SUPER_ADMIN permissions or grant permissions beyond their own ceiling
       if (actor.role === 'ADMIN') {
         if (role === 'SUPER_ADMIN') {

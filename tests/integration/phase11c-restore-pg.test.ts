@@ -964,7 +964,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     const backupRes = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: companyA.id, userId: superAdmin.id },
+      actor: { companyId: companyA.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_TEST_KDF,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: testPrisma,
@@ -1121,7 +1121,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     const baselineBackup = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: companyA.id, userId: superAdminA.id },
+      actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_TEST_KDF,
       storageConfig: { storageRoot: testStorageRoot },
       prismaClient: testPrisma,
@@ -1420,7 +1420,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     const baselineBackup = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: companyA.id, userId: superAdminA.id },
+      actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_TEST_KDF,
       storageConfig: { storageRoot: testStorageRoot },
       prismaClient: testPrisma,
@@ -1516,7 +1516,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       BackupService.createBackup({
         companyId: companyA.id,
         passphrase: BACKUP_PASSPHRASE,
-        actor: { companyId: companyA.id, userId: superAdminA.id },
+        actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
         storageConfig: { storageRoot: testStorageRoot },
         prismaClient: testPrisma,
@@ -1572,7 +1572,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
     const cleanArchive = await BackupService.createBackup({
       companyId: companyA.id,
       passphrase: BACKUP_PASSPHRASE,
-      actor: { companyId: companyA.id, userId: superAdminA.id },
+      actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
       kdfParamsOverride: FAST_TEST_KDF,
       storageConfig: { storageRoot: crashStorageRoot },
       prismaClient: testPrisma,
@@ -1683,7 +1683,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       BackupService.createBackup({
         companyId: companyA.id,
         passphrase: BACKUP_PASSPHRASE,
-        actor: { companyId: companyA.id, userId: superAdminA.id },
+        actor: { companyId: companyA.id, userId: superAdminA.id, role: 'SUPER_ADMIN' },
         kdfParamsOverride: FAST_TEST_KDF,
         storageConfig: { storageRoot: crashStorageRoot },
         prismaClient: testPrisma,
@@ -1956,7 +1956,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       storageConfig,
       prismaClient: testPrisma,
       kdfParamsOverride: FAST_TEST_KDF,
-      actor: { companyId: company.id, userId: admin.id },
+      actor: { companyId: company.id, userId: admin.id, role: 'SUPER_ADMIN' },
     });
 
     // --- LOW-1: Two-connection PG16 advisory-lock contention on deleteBackup() & pruneRetention() ---
@@ -1989,7 +1989,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
           backupId: backup.backup.backupId,
           storageConfig,
           prismaClient: testPrisma,
-          actor: { companyId: company.id, userId: admin.id },
+          actor: { companyId: company.id, userId: admin.id, role: 'SUPER_ADMIN' },
         })
       ).rejects.toMatchObject({ code: 'BACKUP_IN_PROGRESS', statusCode: 409 });
 
@@ -1999,7 +1999,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
           policy: { maxCount: 1, minKeepCount: 1 },
           storageConfig,
           prismaClient: testPrisma,
-          actor: { companyId: company.id, userId: admin.id },
+          actor: { companyId: company.id, userId: admin.id, role: 'SUPER_ADMIN' },
         })
       ).rejects.toMatchObject({ code: 'BACKUP_IN_PROGRESS', statusCode: 409 });
     } finally {
@@ -2145,7 +2145,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
       allowPinned: true,
       storageConfig,
       prismaClient: testPrisma,
-      actor: { companyId: company.id, userId: admin.id },
+      actor: { companyId: company.id, userId: admin.id, role: 'SUPER_ADMIN' },
     });
     expect(del.deleted).toBe(true);
     } finally {
@@ -2312,7 +2312,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         storageConfig,
         prismaClient: testPrisma,
         kdfParamsOverride: FAST_TEST_KDF,
-        actor: { companyId: company.id, userId: superAdmin.id },
+        actor: { companyId: company.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       });
 
       const uploadedCopyPath = path.join(rtStorageRoot, 'simulated-upload.cebk');
@@ -2338,7 +2338,7 @@ describe('PostgreSQL 16 Integration Test: Phase 11C Atomic Restore Engine & Fres
         allowPinned: true,
         storageConfig,
         prismaClient: testPrisma,
-        actor: { companyId: company.id, userId: superAdmin.id },
+        actor: { companyId: company.id, userId: superAdmin.id, role: 'SUPER_ADMIN' },
       });
     } finally {
       if (prevStorageRoot === undefined) {

@@ -47,6 +47,7 @@ import {
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const VALID_EMPLOYEE_STATUSES: EmployeeStatus[] = ['ACTIVE', 'INACTIVE', 'EXITED'];
 
@@ -104,7 +105,8 @@ export class EmployeeService {
     e: any,
     biometricMappings: EmployeeItem['biometricMappings'],
     policyRevisions: WorkPolicyRevisionRecord[],
-    todayStr: string
+    todayStr: string,
+    options?: { redactFinancials?: boolean }
   ): EmployeeItem {
     const resolvedPolicy = WorkPolicyService.resolvePolicyForDate({
       date: todayStr,
@@ -112,6 +114,7 @@ export class EmployeeService {
       revisions: policyRevisions,
     });
     const effectiveShift = resolvedPolicy.shift || null;
+    const redactFinancials = options?.redactFinancials === true;
 
     return {
       id: e.id,
@@ -139,13 +142,15 @@ export class EmployeeService {
       userId: e.userId,
       userEmail: e.user?.email || null,
       userActive: e.user?.isActive ?? false,
-      ledgerId: e.ledgerId,
-      ledgerCode: e.ledger?.code || null,
-      ledgerName: e.ledger?.name || null,
-      currentSalary: e.salaryRevisions?.[0]
+      ledgerId: redactFinancials ? null : e.ledgerId,
+      ledgerCode: redactFinancials ? null : e.ledger?.code || null,
+      ledgerName: redactFinancials ? null : e.ledger?.name || null,
+      currentSalary: redactFinancials
+        ? null
+        : e.salaryRevisions?.[0]
         ? AccountingMath.format(e.salaryRevisions[0].fixedSalary, 2)
         : null,
-      salaryRevisionsCount: e._count?.salaryRevisions ?? 0,
+      salaryRevisionsCount: redactFinancials ? 0 : e._count?.salaryRevisions ?? 0,
       shiftId: resolvedPolicy.shiftId || null,
       shiftName: effectiveShift?.name || null,
       shiftStartTime: effectiveShift?.startTime || null,
@@ -202,16 +207,26 @@ export class EmployeeService {
       departmentId?: string;
       designationId?: string;
       branchId?: string;
+      branchIds?: readonly string[];
       status?: EmployeeStatus;
       search?: string;
       fromJoiningDate?: string;
       toJoiningDate?: string;
+      redactFinancials?: boolean;
     },
     pagination?: {
       page?: number;
       limit?: number;
+    },
+    options?: {
+      actor?: AuthUser;
+      redactFinancials?: boolean;
     }
   ): Promise<{ items: EmployeeItem[]; total: number; page: number; limit: number }> {
+    const redactFinancials =
+      options?.redactFinancials === true ||
+      options?.actor?.role === 'BRANCH_ADMIN' ||
+      filters?.redactFinancials === true;
     const page = Math.max(1, pagination?.page || 1);
     const limit = Math.min(100, Math.max(1, pagination?.limit || 20));
     const skip = (page - 1) * limit;
@@ -220,7 +235,7 @@ export class EmployeeService {
       companyId: string;
       departmentId?: string;
       designationId?: string;
-      branchId?: string;
+      branchId?: string | { in: string[] };
       status?: EmployeeStatus;
       dateOfJoining?: { gte?: Date; lte?: Date };
       OR?: Array<{
@@ -233,7 +248,14 @@ export class EmployeeService {
 
     if (filters?.departmentId) where.departmentId = filters.departmentId;
     if (filters?.designationId) where.designationId = filters.designationId;
-    if (filters?.branchId) where.branchId = filters.branchId;
+    if (filters?.branchId) {
+      where.branchId = filters.branchId;
+    } else if (filters?.branchIds) {
+      where.branchId =
+        filters.branchIds.length === 1
+          ? filters.branchIds[0]
+          : { in: [...filters.branchIds] };
+    }
     if (filters?.status) where.status = filters.status;
 
     if (filters?.fromJoiningDate || filters?.toJoiningDate) {
@@ -269,14 +291,18 @@ export class EmployeeService {
           branch: { select: { id: true, code: true, name: true } },
           shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
           user: { select: { email: true, isActive: true } },
-          ledger: { select: { code: true, name: true } },
-          salaryRevisions: {
-            where: { effectiveFrom: { lte: todayDate } },
-            orderBy: { effectiveFrom: 'desc' },
-            take: 1,
-            select: { fixedSalary: true },
-          },
-          _count: { select: { salaryRevisions: true } },
+          ...(redactFinancials
+            ? {}
+            : {
+                ledger: { select: { code: true, name: true } },
+                salaryRevisions: {
+                  where: { effectiveFrom: { lte: todayDate } },
+                  orderBy: { effectiveFrom: 'desc' },
+                  take: 1,
+                  select: { fixedSalary: true },
+                },
+                _count: { select: { salaryRevisions: true } },
+              }),
         },
       }),
     ]);
@@ -293,7 +319,9 @@ export class EmployeeService {
     ]);
 
     const items: EmployeeItem[] = records.map((e) =>
-      this.mapEmployeeToItem(e, mappingsMap.get(e.id) || [], policyRevsMap.get(e.id) || [], todayStr)
+      this.mapEmployeeToItem(e, mappingsMap.get(e.id) || [], policyRevsMap.get(e.id) || [], todayStr, {
+        redactFinancials,
+      })
     );
 
     return { items, total, page, limit };
@@ -302,7 +330,16 @@ export class EmployeeService {
   /**
    * Gets single employee by ID
    */
-  static async getEmployeeById(companyId: string, id: string): Promise<EmployeeItem> {
+  static async getEmployeeById(
+    companyId: string,
+    id: string,
+    options?: {
+      actor?: AuthUser;
+      redactFinancials?: boolean;
+    }
+  ): Promise<EmployeeItem> {
+    const redactFinancials =
+      options?.redactFinancials === true || options?.actor?.role === 'BRANCH_ADMIN';
     const timezone = await WorkPolicyService.resolveCompanyTimezone(companyId);
     const todayStr = getLocalCalendarDateStr(timezone);
     const todayDate = parseUtcDateOnly(todayStr);
@@ -315,14 +352,18 @@ export class EmployeeService {
         branch: { select: { id: true, code: true, name: true } },
         shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
         user: { select: { email: true, isActive: true } },
-        ledger: { select: { code: true, name: true } },
-        salaryRevisions: {
-          where: { effectiveFrom: { lte: todayDate } },
-          orderBy: { effectiveFrom: 'desc' },
-          take: 1,
-          select: { fixedSalary: true },
-        },
-        _count: { select: { salaryRevisions: true } },
+        ...(redactFinancials
+          ? {}
+          : {
+              ledger: { select: { code: true, name: true } },
+              salaryRevisions: {
+                where: { effectiveFrom: { lte: todayDate } },
+                orderBy: { effectiveFrom: 'desc' },
+                take: 1,
+                select: { fixedSalary: true },
+              },
+              _count: { select: { salaryRevisions: true } },
+            }),
       },
     });
 
@@ -337,7 +378,9 @@ export class EmployeeService {
       WorkPolicyService.listRevisionsForEmployee(companyId, e.id),
     ]);
 
-    return this.mapEmployeeToItem(e, biometricMappings, policyRevisions, todayStr);
+    return this.mapEmployeeToItem(e, biometricMappings, policyRevisions, todayStr, {
+      redactFinancials,
+    });
   }
 
   /**
@@ -390,6 +433,18 @@ export class EmployeeService {
     input: CreateEmployeeRequest,
     correlationId?: string
   ): Promise<EmployeeItem> {
+    if (
+      actor.role === 'BRANCH_ADMIN' &&
+      input.initialSalary !== undefined &&
+      input.initialSalary !== null &&
+      String(input.initialSalary).trim() !== ''
+    ) {
+      const err = new Error('Branch Admins are not authorized to set initialSalary when creating employees.');
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const trimmedCode = input.employeeCode.trim().toUpperCase();
     const trimmedName = input.fullName.trim();
 
@@ -481,17 +536,13 @@ export class EmployeeService {
       }
     }
 
-    // Validate optional branch reference belongs to company
+    // Validate and enforce branch scope (branch-scoped roles must target an authorized branch)
+    const scopedWriteBranchId = BranchScopePolicy.resolveWriteBranchId(actor, input.branchId, {
+      allowNullForCompanyWide: true,
+    });
     let branchIdToAssign: string | null = null;
-    if (input.branchId !== undefined && input.branchId !== null) {
-      if (typeof input.branchId !== 'string' || !input.branchId.trim() || !isCanonicalUuid(input.branchId.trim())) {
-        const err = new Error("Invalid 'branchId': must be a valid canonical UUID.");
-        (err as { statusCode?: number; code?: string }).statusCode = 400;
-        (err as { statusCode?: number; code?: string }).code = 'INVALID_BRANCH_ID';
-        throw err;
-      }
-      const trimmedBranchId = input.branchId.trim();
-      const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+    if (scopedWriteBranchId) {
+      const branch = await prisma.branch.findUnique({ where: { id: scopedWriteBranchId } });
       if (!branch || branch.companyId !== actor.companyId) {
         const err = new Error('Referenced branch is invalid or belongs to another company.');
         (err as { statusCode?: number }).statusCode = 400;
@@ -771,7 +822,10 @@ export class EmployeeService {
       throw err;
     }
 
-    const employeeItem = await this.getEmployeeById(actor.companyId, created.id);
+    const employeeItem = await this.getEmployeeById(actor.companyId, created.id, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
 
     // Trigger targeted punch reconciliation only for the newly mapped (terminalId, enrollmentId) pairs if ACTIVE
     if (employeeItem.status === 'ACTIVE' && employeeItem.biometricMappings?.length) {
@@ -802,6 +856,12 @@ export class EmployeeService {
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
+
+    // Enforce existing record branch scope before permitting mutations
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, existing.branchId, {
+      action: 'WRITE',
+      resourceName: 'employee',
+    });
 
     const isDeactivationTransition =
       input.status !== undefined &&
@@ -943,17 +1003,14 @@ export class EmployeeService {
     }
 
     if (input.branchId !== undefined) {
-      if (input.branchId === null) {
+      const resolvedTargetBranchId = BranchScopePolicy.resolveWriteBranchId(actor, input.branchId, {
+        allowNullForCompanyWide: true,
+        allowUndefinedOnPatch: true,
+      });
+      if (resolvedTargetBranchId === null) {
         updateData.branchId = null;
-      } else {
-        if (typeof input.branchId !== 'string' || !input.branchId.trim() || !isCanonicalUuid(input.branchId.trim())) {
-          const err = new Error("Invalid 'branchId': must be a valid canonical UUID.");
-          (err as { statusCode?: number; code?: string }).statusCode = 400;
-          (err as { statusCode?: number; code?: string }).code = 'INVALID_BRANCH_ID';
-          throw err;
-        }
-        const trimmedBranchId = input.branchId.trim();
-        const branch = await prisma.branch.findUnique({ where: { id: trimmedBranchId } });
+      } else if (resolvedTargetBranchId) {
+        const branch = await prisma.branch.findUnique({ where: { id: resolvedTargetBranchId } });
         if (!branch || branch.companyId !== actor.companyId) {
           const err = new Error('Referenced branch is invalid or belongs to another company.');
           (err as { statusCode?: number }).statusCode = 400;
@@ -1106,7 +1163,10 @@ export class EmployeeService {
       },
     });
 
-    const updatedEmployee = await this.getEmployeeById(actor.companyId, id);
+    const updatedEmployee = await this.getEmployeeById(actor.companyId, id, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
 
     // If employee is ACTIVE and either newly activated OR biometric mappings were updated,
     // reconcile eligible punches ONLY for this employee's exact mapped (terminalId, enrollmentId) pairs.
@@ -1193,7 +1253,10 @@ export class EmployeeService {
       syncEmployeeBiometricField: true,
     });
 
-    const employee = await this.getEmployeeById(actor.companyId, id);
+    const employee = await this.getEmployeeById(actor.companyId, id, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
     const reconciliation = await this.reconcileMappingsForEmployee(actor, employee, correlationId);
     return { employee, reconciliation };
   }
@@ -1308,7 +1371,10 @@ export class EmployeeService {
       details: { email: trimmedEmail, role: targetRole },
     });
 
-    return this.getEmployeeById(actor.companyId, employeeId);
+    return this.getEmployeeById(actor.companyId, employeeId, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
   }
 
   /**
@@ -1386,7 +1452,10 @@ export class EmployeeService {
       details: { userId: employee.userId, isActive },
     });
 
-    return this.getEmployeeById(actor.companyId, employeeId);
+    return this.getEmployeeById(actor.companyId, employeeId, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
   }
 
   /**
@@ -2674,7 +2743,10 @@ export class EmployeeService {
       throw err;
     }
 
-    return this.getEmployeeById(actor.companyId, employeeId);
+    return this.getEmployeeById(actor.companyId, employeeId, {
+      actor,
+      redactFinancials: actor.role === 'BRANCH_ADMIN',
+    });
   }
 
   /**
@@ -2682,8 +2754,16 @@ export class EmployeeService {
    */
   static async listSalaryRevisions(
     companyId: string,
-    employeeId: string
+    employeeId: string,
+    actor?: AuthUser
   ): Promise<SalaryRevisionItem[]> {
+    if (actor?.role === 'BRANCH_ADMIN') {
+      const err = new Error('Branch Admins cannot access employee salary revisions via directory endpoints.');
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
     if (!employee || employee.companyId !== companyId) {
       const err = new Error('Employee not found in this company.');
@@ -2715,6 +2795,48 @@ export class EmployeeService {
   }
 
   /**
+   * Lists salary revisions for the authenticated user's own linked employee record
+   */
+  static async listSelfSalaryRevisions(
+    companyId: string,
+    userId: string
+  ): Promise<SalaryRevisionItem[]> {
+    const employee = await prisma.employee.findUnique({
+      where: { userId },
+      select: { id: true, companyId: true },
+    });
+
+    if (!employee || employee.companyId !== companyId) {
+      const err = new Error('No employee record is linked to your user account.');
+      (err as { statusCode?: number; code?: string }).statusCode = 404;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_SELF_NOT_FOUND';
+      throw err;
+    }
+
+    const revisions = await prisma.salaryRevision.findMany({
+      where: { companyId, employeeId: employee.id },
+      orderBy: { effectiveFrom: 'desc' },
+      include: {
+        createdByUser: { select: { fullName: true } },
+      },
+    });
+
+    return revisions.map((r) => ({
+      id: r.id,
+      companyId: r.companyId,
+      employeeId: r.employeeId,
+      fixedSalary: AccountingMath.format(r.fixedSalary, 2),
+      effectiveFrom: r.effectiveFrom.toISOString().split('T')[0],
+      effectiveTo: r.effectiveTo ? r.effectiveTo.toISOString().split('T')[0] : null,
+      revisionReason: r.revisionReason,
+      notes: r.notes,
+      createdByUserId: r.createdByUserId,
+      createdByUserName: r.createdByUser.fullName,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
+  /**
    * Creates a new salary revision with effective-dating and non-overlapping rule
    * Preserves all historical revisions; does NOT create journal entries
    */
@@ -2724,12 +2846,28 @@ export class EmployeeService {
     input: CreateSalaryRevisionRequest,
     correlationId?: string
   ): Promise<SalaryRevisionItem> {
+    if (actor.role === 'EMPLOYEE' || actor.role === 'BRANCH_ADMIN') {
+      const err = new Error(
+        actor.role === 'BRANCH_ADMIN'
+          ? 'Branch Admins are not authorized to create or modify employee salary structures.'
+          : 'Employees cannot create or alter salary structure.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
     if (!employee || employee.companyId !== actor.companyId) {
       const err = new Error('Employee not found in this company.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+      action: 'WRITE',
+      resourceName: 'employee salary revision',
+    });
 
     const salaryDecimal = AccountingMath.from(input.fixedSalary);
     if (AccountingMath.lt(salaryDecimal, 0)) {
@@ -2871,7 +3009,7 @@ export class EmployeeService {
   ): Promise<EmployeeWorkPolicyRevisionItem[]> {
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, companyId: true, userId: true },
+      select: { id: true, companyId: true, userId: true, branchId: true },
     });
 
     if (!employee || employee.companyId !== actor.companyId) {
@@ -2884,6 +3022,16 @@ export class EmployeeService {
       const err = new Error('Employees are only permitted to view their own work policy history.');
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
+    }
+
+    if (
+      actor.role !== 'EMPLOYEE' &&
+      employee.userId !== (actor.userId || actor.id)
+    ) {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+        action: 'READ',
+        resourceName: 'employee work policy history',
+      });
     }
 
     const revisions = await WorkPolicyService.listRevisionsForEmployee(actor.companyId, employeeId);
@@ -2917,6 +3065,11 @@ export class EmployeeService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+      action: 'WRITE',
+      resourceName: 'employee work policy revision',
+    });
 
     let nextShiftIdParam: string | null | undefined = undefined;
     if (input.shiftId !== undefined) {

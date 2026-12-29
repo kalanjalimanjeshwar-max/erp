@@ -1,6 +1,7 @@
 import { prisma } from '../db/client.js';
 import { AuthUser, ShiftItem, CreateShiftRequest, UpdateShiftRequest } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const TIME_FORMAT_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -90,6 +91,7 @@ export class ShiftService {
     input: CreateShiftRequest,
     correlationId?: string
   ): Promise<ShiftItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'create company shift masters');
     const trimmedCode = (input.code || '').trim().toUpperCase();
     const trimmedName = (input.name || '').trim();
 
@@ -202,6 +204,7 @@ export class ShiftService {
     input: UpdateShiftRequest,
     correlationId?: string
   ): Promise<ShiftItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'update company shift masters');
     const existing = await prisma.shift.findUnique({
       where: { id },
     });
@@ -348,6 +351,7 @@ export class ShiftService {
     id: string,
     correlationId?: string
   ): Promise<ShiftItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'deactivate company shift masters');
     const existing = await prisma.shift.findUnique({
       where: { id },
     });

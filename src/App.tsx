@@ -656,6 +656,7 @@ export default function App() {
 
   // Helper check for role restrictions (safe when currentUser is null; fail-closed on loading/missing permissions)
   const isEmployee = currentUser?.role === 'EMPLOYEE';
+  const isBranchAdmin = currentUser?.role === 'BRANCH_ADMIN';
   const effectiveIsPermissionsLoading = isPermissionsLoading || isAwaitingPermissionHydration;
   const paymentVoucherAccess = resolvePaymentVoucherAccessState(
     currentUser,
@@ -704,7 +705,7 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
-          ) : isEmployee ? (
+          ) : isEmployee || isBranchAdmin ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <UserAdminPage
@@ -726,7 +727,7 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
-          ) : isEmployee ? (
+          ) : isEmployee || isBranchAdmin ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <CompanyAdminPage currentUser={currentUser} onProfileUpdated={(p) => setCompanyProfile(p)} />
@@ -764,7 +765,7 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
-          ) : isEmployee ? (
+          ) : isEmployee || isBranchAdmin ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <PermissionMatrixPage
@@ -786,6 +787,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <CustomersPage
               currentUser={currentUser!}
@@ -811,10 +814,11 @@ export default function App() {
             <div className="min-h-[40vh] flex items-center justify-center">
               <LoadingSpinner message="Verifying Quotation permissions..." size="md" />
             </div>
-          ) : currentUser.role !== 'SUPER_ADMIN' &&
-            (currentUser.effectivePermissions?.QUOTATION?.VIEW === false ||
-              (currentUser.effectivePermissions?.QUOTATION?.VIEW === undefined &&
-                isEmployee)) ? (
+          ) : isBranchAdmin ||
+            (currentUser.role !== 'SUPER_ADMIN' &&
+              (currentUser.effectivePermissions?.QUOTATION?.VIEW === false ||
+                (currentUser.effectivePermissions?.QUOTATION?.VIEW === undefined &&
+                  isEmployee))) ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <QuotationsPage
@@ -838,6 +842,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <InvoicesPage
               currentUser={currentUser!}
@@ -865,6 +871,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <ReceiptsPage
               currentUser={currentUser!}
@@ -892,7 +900,7 @@ export default function App() {
             <div className="min-h-[40vh] flex items-center justify-center">
               <LoadingSpinner message="Verifying Payment Voucher permissions..." size="md" />
             </div>
-          ) : !paymentVoucherAccess.canView ? (
+          ) : isBranchAdmin || !paymentVoucherAccess.canView ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <PaymentVouchersPage
@@ -1079,6 +1087,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <PayrollPage
               currentUser={currentUser!}
@@ -1130,6 +1140,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <ChartOfAccountsPage
               currentUser={currentUser}
@@ -1151,6 +1163,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <ContraEntriesPage
               currentUser={currentUser}
@@ -1173,6 +1187,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <JournalEntriesPage
               currentUser={currentUser}
@@ -1193,7 +1209,7 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
-          ) : isEmployee ? (
+          ) : isEmployee || isBranchAdmin ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <FiscalPeriodsPage currentUser={currentUser} companyProfile={companyProfile} />
@@ -1210,6 +1226,8 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
+          ) : isBranchAdmin ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <FinancialReportsPage
               currentUser={currentUser}
@@ -1229,7 +1247,7 @@ export default function App() {
               onNavigateToDiagnostics={() => setCurrentTab('health')}
               onNavigateToLogin={() => setCurrentTab('login')}
             />
-          ) : isEmployee ? (
+          ) : isEmployee || isBranchAdmin ? (
             <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
           ) : (
             <AuditLogPage companyProfile={companyProfile} />

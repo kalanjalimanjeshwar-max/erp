@@ -445,6 +445,69 @@ export function resolveVitestCliPath() {
   return cliPath;
 }
 
+const VALUE_TAKING_VITEST_FLAGS = new Set([
+  '-c',
+  '--config',
+  '-r',
+  '--root',
+  '--dir',
+  '--mode',
+  '--reporter',
+  '--outputFile',
+  '--testNamePattern',
+  '-t',
+  '--pool',
+  '--maxWorkers',
+  '--minWorkers',
+  '--testTimeout',
+  '--hookTimeout',
+  '--teardownTimeout',
+  '--bail',
+  '--retry',
+  '--shard',
+  '--project',
+  '--environment',
+  '--exclude',
+]);
+
+const isDefaultIntegrationDirArg = (value) =>
+  typeof value === 'string' &&
+  value.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '') === 'tests/integration';
+
+/**
+ * Resolves Vitest targets for integration tests cleanly:
+ * - No positional test targets (e.g. `npm run test:integration` or flag-only args) -> defaults to `tests/integration`.
+ * - One or more explicit positional targets -> forwards only the requested files/paths.
+ * - Backward compatibility: if `tests/integration` precedes explicit sub-targets, strips only the redundant directory argument.
+ */
+export function resolveIntegrationVitestTargets(targetArgs = []) {
+  const normalizedArgs = (Array.isArray(targetArgs) ? targetArgs : []).filter(
+    (arg) => typeof arg === 'string' && arg.length > 0
+  );
+  const positionalIndices = [];
+  for (let i = 0; i < normalizedArgs.length; i += 1) {
+    const arg = normalizedArgs[i];
+    if (arg === '--') {
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      if (!arg.includes('=') && VALUE_TAKING_VITEST_FLAGS.has(arg)) {
+        i += 1;
+      }
+      continue;
+    }
+    positionalIndices.push(i);
+  }
+  if (positionalIndices.length === 0) {
+    return ['tests/integration', ...normalizedArgs];
+  }
+  const firstPositionalIndex = positionalIndices[0];
+  if (isDefaultIntegrationDirArg(normalizedArgs[firstPositionalIndex]) && positionalIndices.length > 1) {
+    return normalizedArgs.filter((_arg, idx) => idx !== firstPositionalIndex);
+  }
+  return [...normalizedArgs];
+}
+
 /**
  * Executes the complete integration test lifecycle directly via process.execPath:
  * 1. Validates TEST_DATABASE_URL strictly against localhost/127.0.0.1:5434/core_erp_integration_test
@@ -512,7 +575,7 @@ export function runIntegrationTests(targetArgs = [], options = {}) {
     return 1;
   }
 
-  const targets = targetArgs.length > 0 ? targetArgs : ['tests/integration'];
+  const targets = resolveIntegrationVitestTargets(targetArgs);
   const args = [resolvedVitestCli, 'run', '--no-file-parallelism', ...targets];
 
   const result = spawnFn(execPath, args, {

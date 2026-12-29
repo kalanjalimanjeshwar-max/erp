@@ -76,11 +76,11 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
 
     // Verify PushSubscription is explicitly in EXCLUDED_EPHEMERAL_COMPANY_MODELS and NOT in BACKUP_COMPANY_MODELS or EXCLUDED_GLOBAL_MODELS
     expect(EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)).toEqual(['PushSubscription']);
-    expect(BACKUP_COMPANY_MODELS).toHaveLength(46);
+    expect(BACKUP_COMPANY_MODELS).toHaveLength(47);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261228000000_multi_branch_biometric_foundation');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(30);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261229120000_phase4a_accounting_branch_foundation');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(32);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');
@@ -112,8 +112,21 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(idx('Department')).toBeLessThan(idx('Employee'));
     expect(idx('Designation')).toBeLessThan(idx('Employee'));
     expect(idx('Shift')).toBeLessThan(idx('Employee'));
+    expect(idx('Branch')).toBeLessThan(idx('UserBranchAccess'));
+    expect(idx('User')).toBeLessThan(idx('UserBranchAccess'));
     expect(idx('Branch')).toBeLessThan(idx('Employee'));
     expect(idx('Branch')).toBeLessThan(idx('BiometricTerminal'));
+    expect(idx('Branch')).toBeLessThan(idx('DocumentNumberSequence'));
+    expect(idx('Branch')).toBeLessThan(idx('AccountLedger'));
+    expect(idx('Branch')).toBeLessThan(idx('CompanyBankAccount'));
+    expect(idx('Branch')).toBeLessThan(idx('JournalEntry'));
+    expect(idx('Branch')).toBeLessThan(idx('JournalLine'));
+    expect(idx('Branch')).toBeLessThan(idx('Customer'));
+    expect(idx('Branch')).toBeLessThan(idx('Quotation'));
+    expect(idx('Branch')).toBeLessThan(idx('Invoice'));
+    expect(idx('Branch')).toBeLessThan(idx('CustomerReceipt'));
+    expect(idx('Branch')).toBeLessThan(idx('ExpenseClaim'));
+    expect(idx('Branch')).toBeLessThan(idx('PaymentVoucher'));
     expect(idx('Employee')).toBeLessThan(idx('EmployeeWorkPolicyRevision'));
     expect(idx('BiometricTerminal')).toBeLessThan(idx('RawPunchLog'));
     expect(idx('RawPunchLog')).toBeLessThan(idx('AttendancePunchEvent'));

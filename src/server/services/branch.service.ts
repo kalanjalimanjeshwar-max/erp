@@ -10,6 +10,7 @@ import {
   DevicePunchHistoryItem,
   MultiBranchBiometricDevice,
   MultiBranchSummaryResponse,
+  PunchInOutMode,
   UpdateBranchRequest,
 } from '../../shared/types.js';
 import { formatDateInTimezone, isValidTimeZone, localDateTimeToUtcIso } from '../../shared/timezone.js';
@@ -23,6 +24,7 @@ import {
 import { AttendanceService } from './attendance.service.js';
 import { WorkPolicyService, canUsePrismaDelegate } from './work-policy.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const CALENDAR_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 export const SUMMARY_PUNCH_HISTORY_LIMIT = 200;
@@ -52,11 +54,18 @@ function mapBranchToItem(b: any): CompanyBranchItem {
 export class BranchService {
   static async listBranches(
     companyId: string,
-    options?: { includeInactive?: boolean }
+    options?: { includeInactive?: boolean; branchIds?: readonly string[] }
   ): Promise<CompanyBranchItem[]> {
-    const where: { companyId: string; isActive?: boolean } = { companyId };
+    if (options?.branchIds && options.branchIds.length === 0) {
+      return [];
+    }
+
+    const where: { companyId: string; isActive?: boolean; id?: { in: string[] } } = { companyId };
     if (!options?.includeInactive) {
       where.isActive = true;
+    }
+    if (options?.branchIds && options.branchIds.length > 0) {
+      where.id = { in: [...options.branchIds] };
     }
 
     const branches = await prisma.branch.findMany({
@@ -72,6 +81,7 @@ export class BranchService {
     input: CreateBranchRequest,
     correlationId?: string
   ): Promise<CompanyBranchItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'create company branches');
     const code = (input.code || '').trim().toUpperCase();
     const name = (input.name || '').trim();
     const city = input.city?.trim() || null;
@@ -159,6 +169,7 @@ export class BranchService {
     input: UpdateBranchRequest,
     correlationId?: string
   ): Promise<CompanyBranchItem> {
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'update company branches');
     const trimmedBranchId = typeof branchId === 'string' ? branchId.trim() : '';
     if (!trimmedBranchId || !isCanonicalUuid(trimmedBranchId)) {
       throw createServiceError(
@@ -271,6 +282,12 @@ export class BranchService {
     actor: AuthUser,
     options?: { reportDate?: string; branchId?: string }
   ): Promise<MultiBranchSummaryResponse> {
+    const scope = BranchScopePolicy.resolveReadScope(actor, options?.branchId);
+    const branchFilterValue = BranchScopePolicy.buildBranchIdFilterValue(scope);
+    const allowedScopeSet =
+      scope.scopedBranchIds !== null ? new Set(scope.scopedBranchIds) : null;
+    const isUnrestrictedCompanyWide = scope.isCompanyWide && scope.scopedBranchIds === null;
+
     const companyId = actor.companyId;
     const timezone = await resolveStrictCompanyTimezone(companyId);
     const todayDate = formatDateInTimezone(new Date(), timezone);
@@ -283,6 +300,18 @@ export class BranchService {
     const dayEndUtc = computeLocalDateEndUtc(reportDate, timezone);
     const hasAuditFindMany = canUsePrismaDelegate(prisma, 'auditLog', 'findMany');
 
+    const rawPunchWhere: Record<string, unknown> = {
+      companyId,
+      punchTime: {
+        gte: dayStartUtc,
+        lte: dayEndUtc,
+      },
+    };
+
+    if (branchFilterValue !== undefined) {
+      rawPunchWhere.terminal = { branchId: branchFilterValue };
+    }
+
     const [
       dbBranches,
       terminalItems,
@@ -290,12 +319,21 @@ export class BranchService {
       dayAttendances,
       dayPunches,
       onlineSnapshot,
-      biometricAuditLogs,
     ] = await Promise.all([
-      this.listBranches(companyId, { includeInactive: false }),
-      BiometricService.listTerminals(companyId, { includeInactive: true }),
+      this.listBranches(companyId, {
+        includeInactive: false,
+        branchIds: scope.scopedBranchIds ?? undefined,
+      }),
+      BiometricService.listTerminals(companyId, {
+        includeInactive: true,
+        branchIds: scope.scopedBranchIds ?? undefined,
+      }),
       prisma.employee.findMany({
-        where: { companyId, status: 'ACTIVE' },
+        where: {
+          companyId,
+          status: 'ACTIVE',
+          ...(branchFilterValue !== undefined ? { branchId: branchFilterValue } : {}),
+        },
         select: {
           id: true,
           branchId: true,
@@ -323,6 +361,14 @@ export class BranchService {
             gte: new Date(`${reportDate}T00:00:00.000Z`),
             lte: new Date(`${reportDate}T23:59:59.999Z`),
           },
+          ...(branchFilterValue !== undefined
+            ? {
+                employee: {
+                  companyId,
+                  branchId: branchFilterValue,
+                },
+              }
+            : {}),
         },
         select: {
           employeeId: true,
@@ -330,6 +376,7 @@ export class BranchService {
           checkIn: true,
           checkOut: true,
           shiftId: true,
+          employee: { select: { branchId: true } },
           shift: {
             select: {
               id: true,
@@ -344,13 +391,7 @@ export class BranchService {
         },
       }),
       prisma.rawPunchLog.findMany({
-        where: {
-          companyId,
-          punchTime: {
-            gte: dayStartUtc,
-            lte: dayEndUtc,
-          },
-        },
+        where: rawPunchWhere,
         orderBy: [{ punchTime: 'desc' }],
         select: {
           id: true,
@@ -367,9 +408,16 @@ export class BranchService {
           attendanceEvent: { select: { inOutMode: true } },
         },
       }),
-      AttendanceService.listOnlineBiometricEmployees(actor),
-      hasAuditFindMany
-        ? prisma.auditLog.findMany({
+      AttendanceService.listOnlineBiometricEmployees(actor, { branchId: options?.branchId }),
+    ]);
+
+    const authorizedTerminalIds = terminalItems.map((t) => t.id);
+    const scopedBranchList = scope.scopedBranchIds ? [...scope.scopedBranchIds] : [];
+
+    const biometricAuditLogs = hasAuditFindMany
+      ? !isUnrestrictedCompanyWide && scopedBranchList.length === 0
+        ? []
+        : await prisma.auditLog.findMany({
             where: {
               companyId,
               action: {
@@ -387,12 +435,22 @@ export class BranchService {
                 gte: dayStartUtc,
                 lte: dayEndUtc,
               },
+              ...(branchFilterValue !== undefined
+                ? {
+                    OR: [
+                      ...(authorizedTerminalIds.length > 0 || scopedBranchList.length > 0
+                        ? [{ entityId: { in: [...authorizedTerminalIds, ...scopedBranchList] } }]
+                        : []),
+                      ...authorizedTerminalIds.map((tid) => ({ details: { contains: tid } })),
+                      ...scopedBranchList.map((bid) => ({ details: { contains: bid } })),
+                    ],
+                  }
+                : {}),
             },
             orderBy: [{ createdAt: 'desc' }],
             take: 100,
           })
-        : Promise.resolve([]),
-    ]);
+      : [];
 
     const branchById = new Map<string, CompanyBranchItem>();
     for (const b of dbBranches) {
@@ -405,7 +463,10 @@ export class BranchService {
     const unassignedBranchId = 'UNASSIGNED';
 
     const branches: CompanyBranchItem[] = [...dbBranches];
-    if (hasUnassignedTerminals || hasUnassignedEmployees || branches.length === 0) {
+    if (
+      isUnrestrictedCompanyWide &&
+      (hasUnassignedTerminals || hasUnassignedEmployees || branches.length === 0)
+    ) {
       const unassignedBucket: CompanyBranchItem = {
         id: unassignedBranchId,
         companyId,
@@ -426,8 +487,11 @@ export class BranchService {
     const employeeBranchMap = new Map<string, string>();
     const assignedCountByBranch = new Map<string, number>();
     for (const emp of employees as any[]) {
-      employeeById.set(emp.id, emp);
       const resolvedBranchId = emp.branchId && branchById.has(emp.branchId) ? emp.branchId : unassignedBranchId;
+      if (!isUnrestrictedCompanyWide && resolvedBranchId === unassignedBranchId) {
+        continue;
+      }
+      employeeById.set(emp.id, emp);
       employeeBranchMap.set(emp.id, resolvedBranchId);
       assignedCountByBranch.set(resolvedBranchId, (assignedCountByBranch.get(resolvedBranchId) || 0) + 1);
     }
@@ -438,8 +502,11 @@ export class BranchService {
     const bridgeMap = new Map<string, BranchBridgeAgentItem>();
 
     for (const term of terminalItems) {
-      terminalById.set(term.id, term);
       const resolvedBranchId = term.branchId && branchById.has(term.branchId) ? term.branchId : unassignedBranchId;
+      if (!isUnrestrictedCompanyWide && resolvedBranchId === unassignedBranchId) {
+        continue;
+      }
+      terminalById.set(term.id, term);
       const branch = branchById.get(resolvedBranchId)!;
       terminalBranchMap.set(term.id, resolvedBranchId);
       const agentId = `bridge-${resolvedBranchId}`;
@@ -524,7 +591,19 @@ export class BranchService {
     // Build genuine historical sync logs strictly from persisted AuditLog records (never synthesize fake logs)
     const syncLogs: BranchBridgeSyncLogItem[] = [];
     for (const log of (biometricAuditLogs || []) as any[]) {
-      const details = (log.details && typeof log.details === 'object' ? log.details : {}) as Record<string, any>;
+      let details: Record<string, any> = {};
+      if (log.details && typeof log.details === 'object') {
+        details = log.details as Record<string, any>;
+      } else if (typeof log.details === 'string' && log.details.trim()) {
+        try {
+          const parsed = JSON.parse(log.details);
+          if (parsed && typeof parsed === 'object') {
+            details = parsed as Record<string, any>;
+          }
+        } catch {
+          details = {};
+        }
+      }
       const logTerminalId =
         typeof details.terminalId === 'string'
           ? details.terminalId
@@ -537,11 +616,24 @@ export class BranchService {
           continue;
         }
       }
+      if (!isUnrestrictedCompanyWide) {
+        if (typeof details.branchId === 'string' && !branchById.has(details.branchId)) {
+          continue;
+        }
+        if (logTerminalId && !terminalBranchMap.has(logTerminalId)) {
+          continue;
+        }
+      }
       const resolvedBranchId =
         (typeof details.branchId === 'string' && branchById.has(details.branchId) ? details.branchId : null) ||
         (logTerminalId ? terminalBranchMap.get(logTerminalId) : null) ||
-        (activeTerminals.length === 1 ? terminalBranchMap.get(activeTerminals[0].id) : null) ||
+        (isUnrestrictedCompanyWide && activeTerminals.length === 1
+          ? terminalBranchMap.get(activeTerminals[0].id)
+          : null) ||
         unassignedBranchId;
+      if (!isUnrestrictedCompanyWide && resolvedBranchId === unassignedBranchId) {
+        continue;
+      }
       const branch = branchById.get(resolvedBranchId) || branchById.get(unassignedBranchId);
       const createdIso =
         log.createdAt instanceof Date
@@ -599,15 +691,61 @@ export class BranchService {
       });
     }
 
-    const punchHistory: DevicePunchHistoryItem[] = dayPunches.map((p: any) => {
-      const resolvedBranchId =
+    const punchHistory: DevicePunchHistoryItem[] = [];
+    const inScopeChronologicalPunches: Array<{
+      employeeId: string;
+      inOutMode: PunchInOutMode;
+      syncStatus: string;
+      punchTimeIso: string;
+    }> = [];
+    let countedAuthorizedTerminalPunches = 0;
+
+    for (const p of dayPunches as any[]) {
+      const resolvedTerminalBranchId =
         terminalBranchMap.get(p.terminalId) ||
-        (p.terminal?.branchId && branchById.has(p.terminal.branchId) ? p.terminal.branchId : unassignedBranchId);
-      const branch = branchById.get(resolvedBranchId);
-      return {
+        (p.terminal?.branchId && branchById.has(p.terminal.branchId)
+          ? p.terminal.branchId
+          : unassignedBranchId);
+
+      if (allowedScopeSet && !allowedScopeSet.has(resolvedTerminalBranchId)) {
+        continue;
+      }
+
+      countedAuthorizedTerminalPunches++;
+
+      const empHomeBranchId =
+        p.matchedEmployee?.branchId ??
+        (p.matchedEmployeeId ? employeeBranchMap.get(p.matchedEmployeeId) ?? null : null);
+
+      if (
+        p.matchedEmployeeId &&
+        !employeeBranchMap.has(p.matchedEmployeeId) &&
+        empHomeBranchId &&
+        branchById.has(empHomeBranchId)
+      ) {
+        employeeBranchMap.set(p.matchedEmployeeId, empHomeBranchId);
+      }
+
+      const inOutMode: PunchInOutMode = p.attendanceEvent?.inOutMode ?? p.inOutMode;
+      const punchIso = p.punchTime instanceof Date ? p.punchTime.toISOString() : new Date(p.punchTime).toISOString();
+
+      // Policy #1 & PII Safety: Visiting-branch administrators (and branch-scoped views) must NEVER
+      // receive visiting/unassigned employees' ID, code, name, photo, phone, or enrollment ID.
+      if (!scope.isCompanyWide) {
+        if (
+          !p.matchedEmployeeId ||
+          !empHomeBranchId ||
+          !allowedScopeSet?.has(empHomeBranchId)
+        ) {
+          continue;
+        }
+      }
+
+      const branch = branchById.get(resolvedTerminalBranchId);
+      punchHistory.push({
         id: p.id,
         companyId,
-        branchId: resolvedBranchId,
+        branchId: resolvedTerminalBranchId,
         branchName: branch?.name || 'Unassigned / Main Location',
         deviceId: p.terminalId,
         deviceName: p.terminal?.name || 'Biometric Terminal',
@@ -615,29 +753,40 @@ export class BranchService {
         employeeCode: p.matchedEmployee?.employeeCode ?? null,
         employeeName: p.matchedEmployee?.fullName ?? null,
         userEnrollmentId: p.userEnrollmentId,
-        punchTime: p.punchTime.toISOString(),
-        inOutMode: p.attendanceEvent?.inOutMode ?? p.inOutMode,
+        punchTime: punchIso,
+        inOutMode,
         verifyType: p.verifyType,
         syncStatus: p.syncStatus,
         idempotencyKey: p.idempotencyKey,
-      };
-    });
+      });
 
-    // Resolve single canonical report-date branch + check-in/out + earliest check-in instant per unique employee
-    // to prevent double-counting when assigned branch and punch terminal branch differ.
-    const attendanceByEmployeeId = new Map<string, any>();
-    for (const att of dayAttendances as any[]) {
-      if (!att.employeeId) continue;
-      attendanceByEmployeeId.set(att.employeeId, att);
+      if (p.matchedEmployeeId && p.syncStatus !== 'IGNORED' && p.syncStatus !== 'ERROR') {
+        inScopeChronologicalPunches.push({
+          employeeId: p.matchedEmployeeId,
+          inOutMode,
+          syncStatus: p.syncStatus,
+          punchTimeIso: punchIso,
+        });
+      }
     }
 
+    // Resolve single canonical report-date branch + check-in/out + earliest check-in instant per unique employee
+    // strictly by the employee's HOME branch (`employeeBranchMap`), never re-attributing to a visited terminal branch.
+    const attendanceByEmployeeId = new Map<string, any>();
     const earliestCheckInByEmp = new Map<string, Date>();
     const checkedInEmployeeIds = new Set<string>();
     const checkedOutEmployeeIds = new Set<string>();
-    const punchBranchByEmp = new Map<string, string>();
 
     for (const att of dayAttendances as any[]) {
       if (!att.employeeId) continue;
+      if (!employeeBranchMap.has(att.employeeId) && att.employee?.branchId && branchById.has(att.employee.branchId)) {
+        employeeBranchMap.set(att.employeeId, att.employee.branchId);
+      }
+      const homeBranch = employeeBranchMap.get(att.employeeId);
+      if (allowedScopeSet && (!homeBranch || !allowedScopeSet.has(homeBranch))) {
+        continue;
+      }
+      attendanceByEmployeeId.set(att.employeeId, att);
       if (att.checkIn) {
         checkedInEmployeeIds.add(att.employeeId);
         const dt = new Date(att.checkIn);
@@ -651,38 +800,33 @@ export class BranchService {
       }
     }
 
-    // Iterate chronological order (oldest -> newest) so earliest check-in terminal branch is captured deterministically
-    const chronologicalPunches = [...punchHistory].reverse();
-    for (const p of chronologicalPunches) {
-      if (!p.employeeId || p.syncStatus === 'IGNORED' || p.syncStatus === 'ERROR') continue;
-      const punchTimeDate = new Date(p.punchTime);
+    // Iterate chronological order (oldest -> newest) for in-scope employees only
+    for (let i = inScopeChronologicalPunches.length - 1; i >= 0; i--) {
+      const p = inScopeChronologicalPunches[i];
+      if (allowedScopeSet) {
+        const homeBranch = employeeBranchMap.get(p.employeeId);
+        if (!homeBranch || !allowedScopeSet.has(homeBranch)) {
+          continue;
+        }
+      }
+      const punchTimeDate = new Date(p.punchTimeIso);
       if (p.inOutMode === 'CHECK_IN' || p.inOutMode === 'BREAK_IN') {
         checkedInEmployeeIds.add(p.employeeId);
-        if (!punchBranchByEmp.has(p.employeeId)) {
-          punchBranchByEmp.set(p.employeeId, p.branchId);
-        }
         const prev = earliestCheckInByEmp.get(p.employeeId);
         if (!prev || punchTimeDate.getTime() < prev.getTime()) {
           earliestCheckInByEmp.set(p.employeeId, punchTimeDate);
         }
       } else if (p.inOutMode === 'CHECK_OUT') {
         checkedOutEmployeeIds.add(p.employeeId);
-        if (!punchBranchByEmp.has(p.employeeId)) {
-          punchBranchByEmp.set(p.employeeId, p.branchId);
-        }
       }
     }
 
     const resolveEmployeeReportBranch = (empId: string): string => {
-      const punchBranch = punchBranchByEmp.get(empId);
-      if (punchBranch && punchBranch !== unassignedBranchId && branchById.has(punchBranch)) {
-        return punchBranch;
-      }
       const empBranch = employeeBranchMap.get(empId);
       if (empBranch && branchById.has(empBranch)) {
         return empBranch;
       }
-      return punchBranch || unassignedBranchId;
+      return unassignedBranchId;
     };
 
     const checkedInIdsByBranch = new Map<string, Set<string>>();
@@ -691,11 +835,15 @@ export class BranchService {
 
     for (const empId of checkedInEmployeeIds) {
       const bId = resolveEmployeeReportBranch(empId);
+      if (!isUnrestrictedCompanyWide && bId === unassignedBranchId) continue;
+      if (allowedScopeSet && !allowedScopeSet.has(bId)) continue;
       if (!checkedInIdsByBranch.has(bId)) checkedInIdsByBranch.set(bId, new Set());
       checkedInIdsByBranch.get(bId)!.add(empId);
     }
     for (const empId of checkedOutEmployeeIds) {
       const bId = resolveEmployeeReportBranch(empId);
+      if (!isUnrestrictedCompanyWide && bId === unassignedBranchId) continue;
+      if (allowedScopeSet && !allowedScopeSet.has(bId)) continue;
       if (!checkedOutIdsByBranch.has(bId)) checkedOutIdsByBranch.set(bId, new Set());
       checkedOutIdsByBranch.get(bId)!.add(empId);
     }
@@ -747,6 +895,8 @@ export class BranchService {
 
       if (earliestCheckIn.getTime() > graceDeadlineMs) {
         const bId = resolveEmployeeReportBranch(empId);
+        if (!isUnrestrictedCompanyWide && bId === unassignedBranchId) continue;
+        if (allowedScopeSet && !allowedScopeSet.has(bId)) continue;
         if (!lateIdsByBranch.has(bId)) lateIdsByBranch.set(bId, new Set());
         lateIdsByBranch.get(bId)!.add(empId);
       }
@@ -774,30 +924,42 @@ export class BranchService {
       };
     });
 
-    const filterBranchId = options?.branchId && options.branchId !== 'ALL' ? options.branchId : undefined;
+    const inScope = (branchId: string | null | undefined): boolean => {
+      if (!allowedScopeSet) return true;
+      return typeof branchId === 'string' && allowedScopeSet.has(branchId);
+    };
+
+    const scopedBranches = allowedScopeSet
+      ? branches.filter((b) => inScope(b.id))
+      : branches;
+
     const matchingPunchHistory = (
-      filterBranchId ? punchHistory.filter((p) => p.branchId === filterBranchId) : punchHistory
+      allowedScopeSet ? punchHistory.filter((p) => inScope(p.branchId)) : punchHistory
     ).sort((a, b) => new Date(b.punchTime).getTime() - new Date(a.punchTime).getTime());
+
+    const punchHistoryTotal = !scope.isCompanyWide
+      ? countedAuthorizedTerminalPunches
+      : matchingPunchHistory.length;
 
     return {
       companyId,
       timezone,
       reportDate,
-      branches,
-      devices: filterBranchId ? devices.filter((d) => d.branchId === filterBranchId) : devices,
-      bridgeAgents: filterBranchId
-        ? Array.from(bridgeMap.values()).filter((a) => a.branchId === filterBranchId)
+      branches: scopedBranches,
+      devices: allowedScopeSet ? devices.filter((d) => inScope(d.branchId)) : devices,
+      bridgeAgents: allowedScopeSet
+        ? Array.from(bridgeMap.values()).filter((a) => inScope(a.branchId))
         : Array.from(bridgeMap.values()),
-      syncLogs: (filterBranchId ? syncLogs.filter((l) => l.branchId === filterBranchId) : syncLogs).sort(
+      syncLogs: (allowedScopeSet ? syncLogs.filter((l) => inScope(l.branchId)) : syncLogs).sort(
         (a, b) => new Date(b.punchTimeIso).getTime() - new Date(a.punchTimeIso).getTime()
       ),
       punchHistory: matchingPunchHistory.slice(0, SUMMARY_PUNCH_HISTORY_LIMIT),
-      punchHistoryTotal: matchingPunchHistory.length,
-      onlineEmployees: filterBranchId
-        ? onlineSnapshot.items.filter((e) => e.branchId === filterBranchId)
+      punchHistoryTotal,
+      onlineEmployees: allowedScopeSet
+        ? onlineSnapshot.items.filter((e) => inScope(e.branchId))
         : onlineSnapshot.items,
-      attendanceReports: filterBranchId
-        ? attendanceReports.filter((r) => r.branchId === filterBranchId)
+      attendanceReports: allowedScopeSet
+        ? attendanceReports.filter((r) => inScope(r.branchId))
         : attendanceReports,
       loadedAtIso: new Date().toISOString(),
     };

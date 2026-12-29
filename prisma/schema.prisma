@@ -12,6 +12,7 @@ generator client {
 enum Role {
   SUPER_ADMIN
   ADMIN
+  BRANCH_ADMIN
   VICE_ADMIN
   EMPLOYEE
 }
@@ -155,6 +156,7 @@ model Company {
 
   // Phase 8: Biometric Hardware LAN Bridge & Multi-Branch Relations
   branches           Branch[]
+  userBranchAccesses UserBranchAccess[]
   biometricTerminals BiometricTerminal[]
   rawPunchLogs       RawPunchLog[]
 
@@ -248,6 +250,9 @@ model User {
   paymentVouchersApproved PaymentVoucher[] @relation("PaymentVoucherApprovedByUser")
   paymentVouchersPosted   PaymentVoucher[] @relation("PaymentVoucherPostedByUser")
   paymentVouchersReversed PaymentVoucher[] @relation("PaymentVoucherReversedByUser")
+
+  // Multi-Branch Phase 1A: User-to-Branch Access Assignments
+  branchAccesses UserBranchAccess[]
 
   @@unique([companyId, email])
   @@unique([id, companyId])
@@ -353,6 +358,8 @@ model AccountLedger {
   description           String?                      @db.Text
   currency              String                       @default("USD") @db.VarChar(3)
   isActive              Boolean                      @default(true)
+  branchId              String?                      @db.Uuid
+  branch                Branch?                      @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   openingBalance        Decimal                      @default(0.0000) @db.Decimal(18, 4)
   openingBalanceType    BalanceType                  @default(DEBIT)
   employeeId            String?                      @db.Uuid // Future employee linkage safeguard
@@ -394,6 +401,8 @@ model AccountLedger {
   @@unique([companyId, code])
   @@unique([companyId, employeeId])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId])
   @@index([groupId])
   @@index([isActive])
   @@index([companyId, paymentClassification])
@@ -404,6 +413,8 @@ model JournalEntry {
   id               String        @id @default(uuid()) @db.Uuid
   companyId        String        @db.Uuid
   company          Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId         String?       @db.Uuid
+  branch           Branch?       @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   voucherNumber    String        @db.VarChar(64)
   idempotencyKey   String?       @db.VarChar(64)
   entryDate        DateTime      @db.Date
@@ -446,6 +457,8 @@ model JournalEntry {
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, status, entryDate])
   @@index([entryDate])
   @@index([status])
   @@index([fiscalPeriodId])
@@ -458,6 +471,8 @@ model JournalLine {
   journal     JournalEntry  @relation(fields: [journalId], references: [id], onDelete: Cascade)
   companyId   String        @db.Uuid
   company     Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId    String?       @db.Uuid
+  branch      Branch?       @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   ledgerId    String        @db.Uuid
   ledger      AccountLedger @relation(fields: [ledgerId], references: [id], onDelete: Restrict)
   lineNumber  Int
@@ -469,6 +484,8 @@ model JournalLine {
   @@unique([journalId, lineNumber])
   @@index([journalId])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, ledgerId])
   @@index([ledgerId])
 }
 
@@ -517,18 +534,23 @@ enum DocumentNumberType {
   PAYMENT_VOUCHER
 }
 
-/// Phase 2.1: Multiple company bank accounts foundation with active default account designation
+/// Phase 2.1 & Phase 4A: Multiple company bank accounts with active HQ and per-branch defaults
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINT MANAGED IN MIGRATION `20261105000000_phase2_1_company_settings_foundations`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINT MANAGED IN MIGRATION `20261105000000_phase2_1_company_settings_foundations`
+/// AND UPDATED IN PHASE 4A MIGRATION `20261229120000_phase4a_accounting_branch_foundation`:
 /// Prisma schema syntax cannot represent PostgreSQL partial unique indexes directly.
-/// The following database constraint exists in PostgreSQL and MUST be preserved in all future migrations:
+/// The following database constraints exist in PostgreSQL and MUST be preserved in all future migrations:
 ///   1. Partial Unique Index `CompanyBankAccount_companyId_default_unique`
-///      ON "CompanyBankAccount"("companyId") WHERE "isDefault" = true AND "isActive" = true
-/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop this index.
+///      ON "CompanyBankAccount"("companyId") WHERE "branchId" IS NULL AND "isDefault" = true AND "isActive" = true
+///   2. Partial Unique Index `CompanyBankAccount_companyId_branchId_default_unique`
+///      ON "CompanyBankAccount"("companyId", "branchId") WHERE "branchId" IS NOT NULL AND "isDefault" = true AND "isActive" = true
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes.
 model CompanyBankAccount {
   id                String         @id @default(uuid()) @db.Uuid
   companyId         String         @db.Uuid
   company           Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId          String?        @db.Uuid
+  branch            Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   bankName          String         @db.VarChar(128)
   accountHolderName String         @db.VarChar(128)
   accountNumber     String         @db.VarChar(255)
@@ -552,7 +574,9 @@ model CompanyBankAccount {
   paymentVouchers PaymentVoucher[] @relation("PaymentVoucherBankAccount")
 
   @@index([companyId])
+  @@index([branchId])
   @@index([companyId, isActive])
+  @@index([companyId, branchId, isActive])
   @@index([companyId, ledgerId])
 }
 
@@ -579,11 +603,21 @@ model CompanySettingsChangeRequest {
   @@index([reviewedById])
 }
 
-/// Phase 2.1 & Phase 2.2: Concurrency-safe document numbering sequences with configurable prefixes & FY format
+/// Phase 2.1, Phase 2.2 & Phase 4A: Concurrency-safe document numbering sequences with configurable prefixes & FY format
+///
+/// DRIFT GUARD — SQL-ONLY PARTIAL UNIQUE INDEXES MANAGED IN MIGRATION `20261229120000_phase4a_accounting_branch_foundation`:
+/// Prisma schema syntax cannot represent PostgreSQL partial unique indexes directly.
+///   1. `DocumentNumberSequence_companyId_shared_key`:
+///      UNIQUE ("companyId", "documentType", "prefix", "fiscalYear") WHERE "branchId" IS NULL
+///   2. `DocumentNumberSequence_companyId_branchId_key`:
+///      UNIQUE ("companyId", "branchId", "documentType", "prefix", "fiscalYear") WHERE "branchId" IS NOT NULL
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes.
 model DocumentNumberSequence {
   id            String             @id @default(uuid()) @db.Uuid
   companyId     String             @db.Uuid
   company       Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId      String?            @db.Uuid
+  branch        Branch?            @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   documentType  DocumentNumberType
   prefix        String             @db.VarChar(32)
   fiscalYear    String             @db.VarChar(16) // e.g. "2026" or "2026-2027"
@@ -592,9 +626,10 @@ model DocumentNumberSequence {
   createdAt     DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt     DateTime           @updatedAt @db.Timestamptz(6)
 
-  @@unique([companyId, documentType, prefix, fiscalYear])
   @@index([companyId])
+  @@index([branchId])
   @@index([companyId, documentType])
+  @@index([companyId, branchId, documentType])
 }
 
 /// Audit log for tamper-evident tracking with tenant isolation and request correlation
@@ -661,11 +696,13 @@ enum ReceiptLineType {
   OTHER_LEDGER
 }
 
-/// Company-scoped Customer entity
+/// Company-scoped Customer entity (branchId = NULL represents shared company-wide customer)
 model Customer {
   id                 String         @id @default(uuid()) @db.Uuid
   companyId          String         @db.Uuid
   company            Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId           String?        @db.Uuid
+  branch             Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   code               String         @db.VarChar(32)
   name               String         @db.VarChar(128)
   email              String?        @db.VarChar(255)
@@ -687,6 +724,8 @@ model Customer {
   @@unique([companyId, code])
   @@unique([companyId, name])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, isActive])
   @@index([isActive])
 }
 
@@ -695,6 +734,8 @@ model Quotation {
   id                       String          @id @default(uuid()) @db.Uuid
   companyId                String          @db.Uuid
   company                  Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId                 String?         @db.Uuid
+  branch                   Branch?         @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   quotationNumber          String          @db.VarChar(64)
   customerId               String?         @db.Uuid
   customer                 Customer?       @relation(fields: [customerId], references: [id], onDelete: Restrict)
@@ -730,6 +771,8 @@ model Quotation {
 
   @@unique([companyId, quotationNumber])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, quotationDate])
   @@index([companyId, deletedAt])
   @@index([status])
   @@index([quotationDate])
@@ -760,6 +803,8 @@ model Invoice {
   id              String        @id @default(uuid()) @db.Uuid
   companyId       String        @db.Uuid
   company         Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId        String?       @db.Uuid
+  branch          Branch?       @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   invoiceNumber   String        @db.VarChar(64)
   quotationId     String?       @db.Uuid
   quotation       Quotation?    @relation(fields: [quotationId], references: [id], onDelete: SetNull)
@@ -802,6 +847,8 @@ model Invoice {
 
   @@unique([companyId, invoiceNumber])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, status, invoiceDate])
   @@index([status])
   @@index([invoiceDate])
   @@index([dueDate])
@@ -836,6 +883,8 @@ model CustomerReceipt {
   id                 String         @id @default(uuid()) @db.Uuid
   companyId          String         @db.Uuid
   company            Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId           String?        @db.Uuid
+  branch             Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   receiptNumber      String         @db.VarChar(64)
   receiptDate        DateTime       @db.Date
   customerId         String         @db.Uuid
@@ -868,6 +917,8 @@ model CustomerReceipt {
 
   @@unique([companyId, receiptNumber])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, receiptDate])
   @@index([customerId])
   @@index([receiptDate])
   @@index([status])
@@ -988,14 +1039,48 @@ model Branch {
   createdAt      DateTime @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime @updatedAt @db.Timestamptz(6)
 
-  employees          Employee[]
-  biometricTerminals BiometricTerminal[]
+  employees               Employee[]
+  biometricTerminals      BiometricTerminal[]
+  userAccesses            UserBranchAccess[]
+  accountLedgers          AccountLedger[]
+  companyBankAccounts     CompanyBankAccount[]
+  documentNumberSequences DocumentNumberSequence[]
+  customers               Customer[]
+  quotations              Quotation[]
+  invoices                Invoice[]
+  customerReceipts        CustomerReceipt[]
+  paymentVouchers         PaymentVoucher[]
+  journalEntries          JournalEntry[]
+  journalLines            JournalLine[]
+  expenseClaims           ExpenseClaim[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
   @@unique([id, companyId])
   @@index([companyId])
   @@index([isActive])
+}
+
+/// Company-scoped User-to-Branch access assignment for Multi-Branch RBAC (Phase 1A)
+/// DRIFT GUARD (SQL-only partial unique index in migration 20261228120000_phase1a_branch_admin_and_user_branch_access):
+///   - UserBranchAccess_companyId_userId_single_primary_key: UNIQUE ("companyId", "userId") WHERE "isPrimary" = true
+model UserBranchAccess {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId, companyId], references: [id, companyId], onDelete: Restrict)
+  branchId  String   @db.Uuid
+  branch    Branch   @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  isPrimary Boolean  @default(false)
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([companyId, userId, branchId])
+  @@index([companyId])
+  @@index([companyId, userId])
+  @@index([companyId, branchId])
+  @@index([companyId, userId, isPrimary])
 }
 
 /// Company-scoped Employee Record
@@ -1646,6 +1731,8 @@ model ExpenseClaim {
   id                    String                @id @default(uuid()) @db.Uuid
   companyId             String                @db.Uuid
   company               Company               @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId              String?               @db.Uuid
+  branch                Branch?               @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   claimNumber           String                @db.VarChar(64)
   employeeId            String                @db.Uuid
   employee              Employee              @relation("EmployeeExpenseClaims", fields: [employeeId], references: [id], onDelete: Restrict)
@@ -1689,6 +1776,8 @@ model ExpenseClaim {
 
   @@unique([companyId, claimNumber])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, status, originalExpenseDate])
   @@index([employeeId])
   @@index([managerId])
   @@index([status])
@@ -1822,6 +1911,8 @@ model PaymentVoucher {
   id                         String                 @id @default(uuid()) @db.Uuid
   companyId                  String                 @db.Uuid
   company                    Company                @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId                   String?                @db.Uuid
+  branch                     Branch?                @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   voucherNumber              String                 @db.VarChar(64)
   voucherDate                DateTime               @db.Date
   category                   PaymentVoucherCategory
@@ -1870,6 +1961,8 @@ model PaymentVoucher {
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
   @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, voucherDate])
   @@index([companyId, status])
   @@index([companyId, category])
   @@index([companyId, voucherDate])

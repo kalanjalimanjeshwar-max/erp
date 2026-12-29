@@ -46,6 +46,7 @@ import {
 } from '../../shared/timezone.ts';
 import { buildCsvString } from '../../shared/export/csv-builder.ts';
 import {
+  canManageBranches,
   canViewMultiBranchBiometric,
   canViewOnlineEmployees,
 } from '../utils/authSessionState.ts';
@@ -83,6 +84,7 @@ export const MultiBranchBiometricPage: React.FC<MultiBranchBiometricPageProps> =
   const timezone = getEffectiveTimeZone(companyProfile?.timezone);
   const isAuthorized = canViewMultiBranchBiometric(currentUser);
   const canViewOnline = canViewOnlineEmployees(currentUser);
+  const canAddBranch = canManageBranches(currentUser);
   const canCreateBiometric =
     currentUser.role === 'SUPER_ADMIN' || currentUser.effectivePermissions?.BIOMETRIC?.CREATE !== false;
   const isPreviewSession = Boolean(currentUser.isPreview);
@@ -918,30 +920,34 @@ export const MultiBranchBiometricPage: React.FC<MultiBranchBiometricPageProps> =
           {/* TAB 2: BRANCHES & MULTI-MODEL BIOMETRIC DEVICES */}
           {activeTab === 'devices' && (
             <div className="space-y-4">
-              {(usePreviewSandbox || canCreateBiometric) && (
+              {(canAddBranch || usePreviewSandbox || canCreateBiometric) && (
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBranchFormError(null);
-                      setIsBranchModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>{usePreviewSandbox ? 'Add Branch (Preview)' : 'Add Branch'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeviceFormError(null);
-                      setIsDeviceModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg cursor-pointer shadow-sm"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>{usePreviewSandbox ? 'Register Device (Multi-Model)' : 'Register Device'}</span>
-                  </button>
+                  {canAddBranch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBranchFormError(null);
+                        setIsBranchModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>{usePreviewSandbox ? 'Add Branch (Preview)' : 'Add Branch'}</span>
+                    </button>
+                  )}
+                  {(usePreviewSandbox || canCreateBiometric) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeviceFormError(null);
+                        setIsDeviceModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg cursor-pointer shadow-sm"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{usePreviewSandbox ? 'Register Device (Multi-Model)' : 'Register Device'}</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1414,7 +1420,7 @@ export const MultiBranchBiometricPage: React.FC<MultiBranchBiometricPageProps> =
       )}
 
       {/* MODAL: ADD BRANCH */}
-      {isBranchModalOpen && (
+      {isBranchModalOpen && canAddBranch && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">

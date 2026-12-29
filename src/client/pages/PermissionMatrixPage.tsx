@@ -15,7 +15,43 @@ interface PermissionMatrixPageProps {
   onPermissionsUpdated?: () => void;
 }
 
-const ROLES: Role[] = ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE'];
+const ROLES: Role[] = ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'BRANCH_ADMIN', 'EMPLOYEE'];
+
+function isPermissionCeilingLocked(role: Role, module: AppModule, action: AppAction): boolean {
+  if (role === 'SUPER_ADMIN') {
+    return true;
+  }
+  if (module === 'BIOMETRIC' && action === 'DEACTIVATE') {
+    return true;
+  }
+  if (role !== 'BRANCH_ADMIN') {
+    return false;
+  }
+  if (
+    module === 'USER' ||
+    module === 'ROLE_PERMISSION' ||
+    module === 'AUDIT_LOG' ||
+    module === 'FISCAL_PERIOD' ||
+    module === 'CURRENCY' ||
+    module === 'ACCOUNTING' ||
+    module === 'PAYROLL' ||
+    module === 'CUSTOMER' ||
+    module === 'QUOTATION' ||
+    module === 'INVOICE' ||
+    module === 'RECEIPT' ||
+    module === 'PAYMENT_VOUCHER' ||
+    module === 'EXPENSE'
+  ) {
+    return true;
+  }
+  if (
+    (module === 'COMPANY' || module === 'DEPARTMENT' || module === 'DESIGNATION') &&
+    action !== 'VIEW'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const MODULES: { id: AppModule; label: string; desc: string }[] = [
   { id: 'COMPANY', label: 'Company Settings', desc: 'Corporate profile, branding, contacts' },
@@ -215,20 +251,24 @@ export const PermissionMatrixPage: React.FC<PermissionMatrixPageProps> = ({
                     </td>
 
                     {ACTIONS.map((a) => {
+                      const isCeilingLocked = isPermissionCeilingLocked(selectedRole, m.id, a);
+                      const cellEditable = canEditOverride && !isCeilingLocked;
                       const isGranted = matrix?.[selectedRole]?.[m.id]?.[a] ?? false;
 
                       return (
                         <td key={a} className="px-3 py-3.5 text-center">
                           <button
-                            disabled={!canEditOverride}
+                            disabled={!cellEditable}
                             onClick={() => handleToggle(m.id, a, isGranted)}
                             title={
-                              canEditOverride
+                              cellEditable
                                 ? `Click to ${isGranted ? 'revoke' : 'grant'} ${a} on ${m.id} for ${selectedRole}`
+                                : isCeilingLocked && selectedRole !== 'SUPER_ADMIN'
+                                ? `${a} on ${m.id} is locked by system security policy for ${selectedRole}`
                                 : 'Permission is fixed or immutable'
                             }
                             className={`inline-flex items-center justify-center w-7 h-7 rounded-lg border transition ${
-                              canEditOverride ? 'cursor-pointer hover:scale-105' : 'cursor-default'
+                              cellEditable ? 'cursor-pointer hover:scale-105' : 'cursor-not-allowed opacity-70'
                             } ${
                               isGranted
                                 ? 'bg-emerald-950/50 border-emerald-800/50 text-emerald-400'

@@ -299,6 +299,7 @@ describe('Step 3 Scope 5 — Biometric Sync Controller Validation & Tenant Isola
           fromPunchTime: new Date('2026-05-01T00:00:00.000Z'),
           toPunchTime: undefined,
           allowHistorical: undefined,
+          requireCompanyWide: true,
         },
         expect.objectContaining({ userId: 'user-admin-1', role: 'ADMIN' }),
         'corr-scope5-test'

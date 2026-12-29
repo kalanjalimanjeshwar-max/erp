@@ -972,7 +972,18 @@ describe('CoreERP Permanent Biometric & Attendance System Fix — Regression Sui
         .mockResolvedValueOnce(0) // tErrors
         .mockResolvedValueOnce(0); // tProcessed
 
-      const blockedReport = await BiometricService.getBiometricHealthDiagnostics('comp-1');
+      const diagActor = {
+        id: 'sa-1',
+        userId: 'sa-1',
+        companyId: 'comp-1',
+        email: 'sa@test.local',
+        fullName: 'Super Admin',
+        role: 'SUPER_ADMIN' as const,
+        isActive: true,
+        tokenVersion: 1,
+      };
+
+      const blockedReport = await BiometricService.getBiometricHealthDiagnostics('comp-1', diagActor);
       expect(blockedReport.overallHealthState).toBe('Blocked');
       expect(blockedReport.summary.historicalPendingIgnoredCount).toBe(2226);
       expect(blockedReport.terminals[0].punchPollingEnabled).toBe(false);
@@ -999,7 +1010,7 @@ describe('CoreERP Permanent Biometric & Attendance System Fix — Regression Sui
         .mockResolvedValueOnce(1) // tErrors = 1
         .mockResolvedValueOnce(2); // tProcessed = 2
 
-      const failedReport = await BiometricService.getBiometricHealthDiagnostics('comp-1');
+      const failedReport = await BiometricService.getBiometricHealthDiagnostics('comp-1', diagActor);
       expect(failedReport.overallHealthState).toBe('Reconciliation Failed');
       expect(failedReport.summary.currentDayRawPunchesErrors).toBe(1);
 
@@ -1025,7 +1036,7 @@ describe('CoreERP Permanent Biometric & Attendance System Fix — Regression Sui
         .mockResolvedValueOnce(0)
         .mockResolvedValueOnce(2);
 
-      const healthyReport = await BiometricService.getBiometricHealthDiagnostics('comp-1');
+      const healthyReport = await BiometricService.getBiometricHealthDiagnostics('comp-1', diagActor);
       expect(healthyReport.overallHealthState).toBe('Healthy');
       expect(healthyReport.summary.healthyTerminals).toBe(1);
       expect(healthyReport.autoCheckoutScheduler).toBeDefined();

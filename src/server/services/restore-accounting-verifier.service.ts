@@ -111,7 +111,10 @@ export class RestoreAccountingVerifier {
       { findMany?: (args: Record<string, unknown>) => Promise<unknown[]> } | undefined
     >;
 
+    const hasBranchDelegate = Boolean(txAny.branch && typeof txAny.branch.findMany === 'function');
+
     const [
+      branches,
       accountGroups,
       accountLedgers,
       companyBankAccounts,
@@ -133,22 +136,27 @@ export class RestoreAccountingVerifier {
       paymentVoucherLines,
       documentSequences,
     ] = await Promise.all([
+      safeFindMany<{ id: string }>(txAny.branch, {
+        where: { companyId },
+        select: { id: true },
+      }),
       tx.accountGroup.findMany({
         where: { companyId },
         select: { id: true, code: true, parentGroupId: true },
       }),
       tx.accountLedger.findMany({
         where: { companyId },
-        select: { id: true, name: true, groupId: true, employeeId: true },
+        select: { id: true, name: true, branchId: true, groupId: true, employeeId: true },
       }),
       tx.companyBankAccount.findMany({
         where: { companyId },
-        select: { id: true, ledgerId: true },
+        select: { id: true, branchId: true, ledgerId: true },
       }),
       tx.journalEntry.findMany({
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           voucherNumber: true,
           status: true,
           totalDebit: true,
@@ -160,6 +168,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           journalId: true,
           ledgerId: true,
           debit: true,
@@ -168,22 +177,26 @@ export class RestoreAccountingVerifier {
       }),
       tx.customer.findMany({
         where: { companyId },
-        select: { id: true, code: true, receivableLedgerId: true },
+        select: { id: true, branchId: true, code: true, receivableLedgerId: true },
       }),
       safeFindMany<{
         id: string;
+        branchId?: string | null;
         quotationNumber: string;
         status: string;
         subtotal: Prisma.Decimal;
         discountTotal: Prisma.Decimal;
         taxTotal: Prisma.Decimal;
         total: Prisma.Decimal;
+        customerId?: string | null;
       }>(txAny.quotation, {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           quotationNumber: true,
           status: true,
+          customerId: true,
           subtotal: true,
           discountTotal: true,
           taxTotal: true,
@@ -206,6 +219,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           invoiceNumber: true,
           status: true,
           customerId: true,
@@ -234,6 +248,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           receiptNumber: true,
           status: true,
           customerId: true,
@@ -296,6 +311,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           claimNumber: true,
           status: true,
           totalAmount: true,
@@ -323,6 +339,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           voucherNumber: true,
           status: true,
           amount: true,
@@ -352,6 +369,7 @@ export class RestoreAccountingVerifier {
         where: { companyId },
         select: {
           id: true,
+          branchId: true,
           documentType: true,
           prefix: true,
           fiscalYear: true,
@@ -361,16 +379,21 @@ export class RestoreAccountingVerifier {
       }),
     ]);
 
+    const branchIds = new Set(branches.map((b) => b.id));
     const groupIds = new Set(accountGroups.map((g) => g.id));
     const ledgerById = new Map(accountLedgers.map((l) => [l.id, l]));
+    const bankById = new Map(companyBankAccounts.map((b) => [b.id, b]));
     const bankAccountIds = new Set(companyBankAccounts.map((b) => b.id));
     const journalById = new Map(journalEntries.map((j) => [j.id, j]));
+    const customerById = new Map(customers.map((c) => [c.id, c]));
     const customerIds = new Set(customers.map((c) => c.id));
     const quotationIds = new Set(quotations.map((q) => q.id));
+    const invoiceById = new Map(invoices.map((i) => [i.id, i]));
     const invoiceIds = new Set(invoices.map((i) => i.id));
     const receiptById = new Map(customerReceipts.map((r) => [r.id, r]));
     const employeeById = new Map(employees.map((e) => [e.id, e]));
     const claimIds = new Set(expenseClaims.map((c) => c.id));
+    const voucherById = new Map(paymentVouchers.map((v) => [v.id, v]));
     const voucherIds = new Set(paymentVouchers.map((v) => v.id));
 
     // 1. AccountGroup & AccountLedger & CompanyBankAccount structural links
@@ -1002,6 +1025,295 @@ export class RestoreAccountingVerifier {
         violations.push(
           `DocumentNumberSequence ${seq.documentType}/${seq.prefix}/${seq.fiscalYear} has invalid paddingZeros ${seq.paddingZeros}`
         );
+      }
+    }
+
+    // 7. Phase 4A Branch Ownership & Cross-Entity Accounting Branch Consistency (D3-A / D5-B)
+    const verifyBranchExistsIfPresent = (model: string, label: string, bId?: string | null) => {
+      if (hasBranchDelegate && bId && !branchIds.has(bId)) {
+        violations.push(`${model} ${label} references missing company branchId ${bId}`);
+      }
+    };
+    const checkBranchCompat = (
+      leftLabel: string,
+      leftBranchId: string | null | undefined,
+      rightLabel: string,
+      rightBranchId: string | null | undefined
+    ) => {
+      if (leftBranchId && rightBranchId && leftBranchId !== rightBranchId) {
+        violations.push(
+          `Cross-branch mismatch: ${leftLabel} (branchId=${leftBranchId}) conflicts with ${rightLabel} (branchId=${rightBranchId})`
+        );
+      }
+    };
+
+    for (const ledger of accountLedgers) {
+      verifyBranchExistsIfPresent('AccountLedger', `"${ledger.name}"`, (ledger as { branchId?: string | null }).branchId);
+    }
+    for (const bank of companyBankAccounts) {
+      const bankBranch = (bank as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('CompanyBankAccount', bank.id, bankBranch);
+      if (bank.ledgerId) {
+        const ledger = ledgerById.get(bank.ledgerId);
+        if (ledger) {
+          checkBranchCompat(
+            `CompanyBankAccount ${bank.id}`,
+            bankBranch,
+            `AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const seq of documentSequences) {
+      verifyBranchExistsIfPresent(
+        'DocumentNumberSequence',
+        `${seq.documentType}/${seq.prefix}/${seq.fiscalYear}`,
+        (seq as { branchId?: string | null }).branchId
+      );
+    }
+    for (const customer of customers) {
+      const custBranch = (customer as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('Customer', customer.code, custBranch);
+      if (customer.receivableLedgerId) {
+        const ledger = ledgerById.get(customer.receivableLedgerId);
+        if (ledger) {
+          checkBranchCompat(
+            `Customer ${customer.code}`,
+            custBranch,
+            `AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const q of quotations) {
+      verifyBranchExistsIfPresent('Quotation', q.quotationNumber, q.branchId);
+      if (q.customerId) {
+        const cust = customerById.get(q.customerId);
+        if (cust) {
+          checkBranchCompat(
+            `Quotation ${q.quotationNumber}`,
+            q.branchId,
+            `Customer ${cust.code}`,
+            (cust as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const invoice of invoices) {
+      const invBranch = (invoice as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('Invoice', invoice.invoiceNumber, invBranch);
+      if (invoice.customerId) {
+        const cust = customerById.get(invoice.customerId);
+        if (cust) {
+          checkBranchCompat(
+            `Invoice ${invoice.invoiceNumber}`,
+            invBranch,
+            `Customer ${cust.code}`,
+            (cust as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      if (invoice.journalEntryId) {
+        const je = journalById.get(invoice.journalEntryId);
+        if (je) {
+          checkBranchCompat(
+            `Invoice ${invoice.invoiceNumber}`,
+            invBranch,
+            `JournalEntry ${je.voucherNumber}`,
+            (je as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const receipt of customerReceipts) {
+      const recBranch = (receipt as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('CustomerReceipt', receipt.receiptNumber, recBranch);
+      const cust = customerById.get(receipt.customerId);
+      if (cust) {
+        checkBranchCompat(
+          `CustomerReceipt ${receipt.receiptNumber}`,
+          recBranch,
+          `Customer ${cust.code}`,
+          (cust as { branchId?: string | null }).branchId
+        );
+      }
+      const receivingLedger = ledgerById.get(receipt.receivingLedgerId);
+      if (receivingLedger) {
+        checkBranchCompat(
+          `CustomerReceipt ${receipt.receiptNumber}`,
+          recBranch,
+          `receiving AccountLedger "${receivingLedger.name}"`,
+          (receivingLedger as { branchId?: string | null }).branchId
+        );
+      }
+      if (receipt.receivableLedgerId) {
+        const arLedger = ledgerById.get(receipt.receivableLedgerId);
+        if (arLedger) {
+          checkBranchCompat(
+            `CustomerReceipt ${receipt.receiptNumber}`,
+            recBranch,
+            `receivable AccountLedger "${arLedger.name}"`,
+            (arLedger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      if (receipt.journalEntryId) {
+        const je = journalById.get(receipt.journalEntryId);
+        if (je) {
+          checkBranchCompat(
+            `CustomerReceipt ${receipt.receiptNumber}`,
+            recBranch,
+            `JournalEntry ${je.voucherNumber}`,
+            (je as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const alloc of receiptAllocations) {
+      const parentReceipt = receiptById.get(alloc.receiptId);
+      const targetInvoice = invoiceById.get(alloc.invoiceId);
+      if (parentReceipt && targetInvoice) {
+        checkBranchCompat(
+          `ReceiptAllocation ${alloc.id} (Receipt ${parentReceipt.receiptNumber})`,
+          (parentReceipt as { branchId?: string | null }).branchId,
+          `Invoice ${targetInvoice.invoiceNumber}`,
+          (targetInvoice as { branchId?: string | null }).branchId
+        );
+      }
+    }
+    for (const journal of journalEntries) {
+      verifyBranchExistsIfPresent(
+        'JournalEntry',
+        journal.voucherNumber,
+        (journal as { branchId?: string | null }).branchId
+      );
+    }
+    for (const line of journalLines) {
+      const lineBranch = (line as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('JournalLine', line.id, lineBranch);
+      const je = journalById.get(line.journalId);
+      const ledger = ledgerById.get(line.ledgerId);
+      const jeBranch = je ? (je as { branchId?: string | null }).branchId : undefined;
+      const ledgerBranch = ledger ? (ledger as { branchId?: string | null }).branchId : undefined;
+      if (je) {
+        checkBranchCompat(
+          `JournalEntry ${je.voucherNumber}`,
+          jeBranch,
+          `JournalLine ${line.id}`,
+          lineBranch
+        );
+        if (ledger) {
+          checkBranchCompat(
+            `JournalEntry ${je.voucherNumber}`,
+            jeBranch,
+            `AccountLedger "${ledger.name}"`,
+            ledgerBranch
+          );
+        }
+      }
+      if (ledger) {
+        checkBranchCompat(
+          `JournalLine ${line.id}`,
+          lineBranch,
+          `AccountLedger "${ledger.name}"`,
+          ledgerBranch
+        );
+      }
+    }
+    for (const voucher of paymentVouchers) {
+      const vBranch = (voucher as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('PaymentVoucher', voucher.voucherNumber, vBranch);
+      if (voucher.bankAccountId) {
+        const bank = bankById.get(voucher.bankAccountId);
+        if (bank) {
+          checkBranchCompat(
+            `PaymentVoucher ${voucher.voucherNumber}`,
+            vBranch,
+            `CompanyBankAccount ${bank.id}`,
+            (bank as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      for (const ledgerId of [voucher.paymentFromLedgerId, voucher.paidToLedgerId, voucher.advanceLedgerId]) {
+        if (!ledgerId) continue;
+        const ledger = ledgerById.get(ledgerId);
+        if (ledger) {
+          checkBranchCompat(
+            `PaymentVoucher ${voucher.voucherNumber}`,
+            vBranch,
+            `AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      for (const jeId of [voucher.journalEntryId, voucher.reversalJournalEntryId]) {
+        if (!jeId) continue;
+        const je = journalById.get(jeId);
+        if (je) {
+          checkBranchCompat(
+            `PaymentVoucher ${voucher.voucherNumber}`,
+            vBranch,
+            `JournalEntry ${je.voucherNumber}`,
+            (je as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const pvLine of paymentVoucherLines) {
+      const voucher = voucherById.get(pvLine.paymentVoucherId);
+      if (!voucher) continue;
+      const vBranch = (voucher as { branchId?: string | null }).branchId;
+      for (const lId of [pvLine.ledgerId, pvLine.advanceLedgerId]) {
+        if (!lId) continue;
+        const ledger = ledgerById.get(lId);
+        if (ledger) {
+          checkBranchCompat(
+            `PaymentVoucher ${voucher.voucherNumber}`,
+            vBranch,
+            `PaymentVoucherLine ${pvLine.id} AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const claim of expenseClaims) {
+      const cBranch = (claim as { branchId?: string | null }).branchId;
+      verifyBranchExistsIfPresent('ExpenseClaim', claim.claimNumber, cBranch);
+      if (claim.bankAccountId) {
+        const bank = bankById.get(claim.bankAccountId);
+        if (bank) {
+          checkBranchCompat(
+            `ExpenseClaim ${claim.claimNumber}`,
+            cBranch,
+            `CompanyBankAccount ${bank.id}`,
+            (bank as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      if (claim.bankLedgerId) {
+        const ledger = ledgerById.get(claim.bankLedgerId);
+        if (ledger) {
+          checkBranchCompat(
+            `ExpenseClaim ${claim.claimNumber}`,
+            cBranch,
+            `bank AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      for (const jeId of [claim.journalEntryId, claim.paymentJournalEntryId]) {
+        if (!jeId) continue;
+        const je = journalById.get(jeId);
+        if (je) {
+          checkBranchCompat(
+            `ExpenseClaim ${claim.claimNumber}`,
+            cBranch,
+            `JournalEntry ${je.voucherNumber}`,
+            (je as { branchId?: string | null }).branchId
+          );
+        }
       }
     }
 

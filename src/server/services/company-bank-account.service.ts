@@ -37,6 +37,7 @@ export class CompanyBankAccountService {
    */
   public static async canViewBankDetails(actor: AuthUser): Promise<boolean> {
     if (!actor || !actor.isActive) return false;
+    if (actor.role === 'BRANCH_ADMIN') return false;
     if (actor.role === 'SUPER_ADMIN') return true;
 
     const checks = await Promise.all([

@@ -22,6 +22,9 @@ import { requireFileSymlinkCapability } from '../helpers/symlink-capability.js';
 const COMPANY_A = '11111111-1111-4111-8111-111111111111';
 const COMPANY_B = '22222222-2222-4222-8222-222222222222';
 const USER_A = '33333333-3333-4333-8333-333333333333';
+const USER_B = '44444444-4444-4444-8444-444444444444';
+const ACTOR_A = { companyId: COMPANY_A, userId: USER_A, role: 'SUPER_ADMIN' as const };
+const ACTOR_B = { companyId: COMPANY_B, userId: USER_B, role: 'SUPER_ADMIN' as const };
 const FAST_TEST_KDF = { N: 1024, r: 8, p: 1, keyLen: 32 };
 const PASSPHRASE = 'Enterprise-Backup-Passphrase-2026!';
 
@@ -241,6 +244,14 @@ function createMockPrisma(options?: {
       }
     },
     companySetting: settingDelegateImpl,
+    user: {
+      findUnique: async ({ where }: { where: { id: string } }) => ({
+        id: where.id,
+        companyId: where.id === USER_B ? COMPANY_B : companyId,
+        role: 'SUPER_ADMIN',
+        isActive: true,
+      }),
+    },
     auditLog: {
       create: async (args: { data: Record<string, unknown> }) => {
         if (options?.failAuditAction && args.data.action === options.failAuditAction) {
@@ -390,7 +401,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const created = await BackupService.createBackup({
       companyId: COMPANY_A,
       passphrase: PASSPHRASE,
-      actor: { userId: USER_A, ipAddress: '127.0.0.1' },
+      actor: { ...ACTOR_A, ipAddress: '127.0.0.1' },
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: mock.db,
@@ -439,10 +450,12 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
 
     // listBackups scoped strictly to COMPANY_A; COMPANY_B sees 0 backups
     const listA = await BackupService.listBackups(COMPANY_A, {
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
     const listB = await BackupService.listBackups(COMPANY_B, {
+      actor: ACTOR_B,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -455,6 +468,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.getBackupStream({
         companyId: COMPANY_B,
         backupId: created.backup.backupId,
+        actor: ACTOR_B,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -465,6 +479,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
         companyId: COMPANY_B,
         backupId: created.backup.backupId,
         passphrase: PASSPHRASE,
+        actor: ACTOR_B,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -474,7 +489,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const streamRes = await BackupService.getBackupStream({
       companyId: COMPANY_A,
       backupId: created.backup.backupId,
-      actor: { userId: USER_A },
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -489,7 +504,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       companyId: COMPANY_A,
       backupId: created.backup.backupId,
       passphrase: PASSPHRASE,
-      actor: { userId: USER_A },
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -500,7 +515,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const delRes = await BackupService.deleteBackup({
       companyId: COMPANY_A,
       backupId: created.backup.backupId,
-      actor: { userId: USER_A },
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -515,6 +530,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const first = BackupService.createBackup({
       companyId: COMPANY_A,
       passphrase: PASSPHRASE,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: slowMock.db,
@@ -524,6 +540,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: slowMock.db,
@@ -539,6 +556,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: lockedMock.db,
@@ -617,6 +635,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.deleteBackup({
         companyId: COMPANY_A,
         backupId: pinnedOldId,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -627,6 +646,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.pruneRetention({
         companyId: COMPANY_A,
         policy: { minKeepCount: 0 },
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -642,7 +662,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
         minKeepCount: 1,
         now: new Date('2026-12-22T00:00:00.000Z'),
       },
-      actor: { userId: USER_A },
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -654,6 +674,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     expect(fs.existsSync(staleTmp)).toBe(false);
 
     const remaining = await BackupService.listBackups(COMPANY_A, {
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -674,6 +695,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: missingReceiptMock.db,
@@ -708,6 +730,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: missingBrandingMock.db,
@@ -726,6 +749,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: badPrefixMock.db,
@@ -746,6 +770,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: metaFailMock.db,
@@ -766,6 +791,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: auditFailMock.db,
@@ -791,6 +817,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const created = await BackupService.createBackup({
       companyId: COMPANY_A,
       passphrase: PASSPHRASE,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: mock.db,
@@ -809,6 +836,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: COMPANY_A,
         passphrase: PASSPHRASE,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: noRawSqlMock.db,
@@ -821,6 +849,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const created = await BackupService.createBackup({
       companyId: COMPANY_A,
       passphrase: PASSPHRASE,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: mock.db,
@@ -830,6 +859,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const opened = await BackupService.getBackupStream({
       companyId: COMPANY_A,
       backupId: created.backup.backupId,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -838,6 +868,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.deleteBackup({
         companyId: COMPANY_A,
         backupId: created.backup.backupId,
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -847,6 +878,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.pruneRetention({
         companyId: COMPANY_A,
         policy: { maxCount: 1, minKeepCount: 1 },
+        actor: ACTOR_A,
         storageConfig: { storageRoot: tmpStorageRoot },
         prismaClient: mock.db,
       })
@@ -872,6 +904,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
           await BackupService.deleteBackup({
             companyId: COMPANY_A,
             backupId: created.backup.backupId,
+            actor: ACTOR_A,
             storageConfig: { storageRoot: tmpStorageRoot },
             prismaClient: mock.db,
           });
@@ -890,6 +923,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       companyId: COMPANY_A,
       backupId: created.backup.backupId,
       passphrase: PASSPHRASE,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -931,6 +965,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
       BackupService.createBackup({
         companyId: missingCoId,
         passphrase: PASSPHRASE,
+        actor: { companyId: missingCoId, userId: USER_A, role: 'SUPER_ADMIN' },
         storageConfig: { storageRoot: tmpStorageRoot },
         kdfParamsOverride: FAST_TEST_KDF,
         prismaClient: missingCoMock.db,
@@ -953,6 +988,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const created = await BackupService.createBackup({
       companyId: COMPANY_A,
       passphrase: PASSPHRASE,
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       kdfParamsOverride: FAST_TEST_KDF,
       prismaClient: mock.db,
@@ -992,6 +1028,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
 
     // listBackups and pruneRetention still succeed despite the corrupt sidecar
     const listed = await BackupService.listBackups(COMPANY_A, {
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });
@@ -1000,6 +1037,7 @@ describe('BackupStorageService & BackupService (Phase 11B)', () => {
     const pruneRes = await BackupService.pruneRetention({
       companyId: COMPANY_A,
       policy: { maxCount: 5, minKeepCount: 1 },
+      actor: ACTOR_A,
       storageConfig: { storageRoot: tmpStorageRoot },
       prismaClient: mock.db,
     });

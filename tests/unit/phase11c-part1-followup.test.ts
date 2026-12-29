@@ -1003,7 +1003,22 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
 
       const makeTx = () => {
         const tx: Record<string, unknown> = {
-          $queryRaw: vi.fn(async () => [{ acquired: true }]),
+          $queryRaw: vi.fn(async (query: unknown) => {
+            const sqlText =
+              typeof query === 'object' && query !== null && 'strings' in query
+                ? (query as { strings: string[] }).strings.join(' ')
+                : String(query);
+            if (sqlText.includes('pg_indexes')) {
+              return [
+                {
+                  indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+                  indexdef:
+                    'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE ("isPrimary" = true)',
+                },
+              ];
+            }
+            return [{ acquired: true }];
+          }),
           company: { count: vi.fn().mockResolvedValue(0), create: vi.fn().mockResolvedValue({}) },
           user: { count: vi.fn().mockResolvedValue(0), createMany: vi.fn().mockResolvedValue({ count: 1 }) },
           auditLog: {

@@ -36,7 +36,7 @@
     "maintenance:backfill-bank-accounts": "tsx scripts/backfill-bank-accounts.ts",
     "maintenance:key-inventory": "tsx scripts/backfill-bank-accounts.ts --inventory",
     "pretest:integration": "prisma generate",
-    "test:integration": "node scripts/run-integration-tests.mjs tests/integration",
+    "test:integration": "node scripts/run-integration-tests.mjs",
     "pretest:integration:concurrency": "prisma generate",
     "test:integration:concurrency": "node scripts/run-integration-tests.mjs tests/integration/concurrent-bank-account-default.test.ts",
     "pretest:integration:key-rotation": "prisma generate",

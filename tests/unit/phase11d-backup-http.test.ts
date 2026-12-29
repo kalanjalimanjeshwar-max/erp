@@ -517,12 +517,16 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
     const bombBuf = await fs.promises.readFile(bombPath);
 
     // Direct validator decompression limit rejects zip bomb
+    const { fakeDb: bombCheckDb } = buildTestHarness({ storageRoot: tempDir });
     await expect(
       RestoreService.validateBackupForRestore({
+        mode: 'EXISTING_COMPANY',
         archivePath: bombPath,
         passphrase: PASSPHRASE,
         expectedCompanyId: COMPANY_A_ID,
+        actor: { companyId: COMPANY_A_ID, userId: SUPER_ADMIN_A_ID, role: 'SUPER_ADMIN' },
         limits: { maxUncompressedBytes: 64 * 1024 },
+        prismaClient: bombCheckDb,
       })
     ).rejects.toThrow();
 

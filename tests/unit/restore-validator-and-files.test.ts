@@ -1042,6 +1042,359 @@ describe('Phase 11C Sub-phase A — RestoreValidatorService', () => {
     expect(validSummary.valid).toBe(true);
     expect(validSummary.tableCounts.Notification).toBe(2);
   });
+
+  it('Phase 4A: allows simultaneous HQ (branchId: null) and per-branch active default banks, while rejecting duplicate HQ or per-branch defaults', async () => {
+    const branchAId = crypto.randomUUID();
+    const branchBId = crypto.randomUUID();
+    const bankBranchAId = crypto.randomUUID();
+    const bankBranchBId = crypto.randomUUID();
+    const dupBankId = crypto.randomUUID();
+    const ledgerHqId = LEDGER_ID;
+    const ledgerBranchAId = crypto.randomUUID();
+    const ledgerBranchBId = crypto.randomUUID();
+
+    // Valid: 1 HQ default (branchId = null) + 1 Branch A default + 1 Branch B default
+    const validDualDefaultsPath = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Branch: [
+          {
+            id: branchAId,
+            companyId: COMPANY_ID,
+            code: 'BR-A',
+            name: 'Branch Alpha',
+            isActive: true,
+            isHeadquarters: false,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: branchBId,
+            companyId: COMPANY_ID,
+            code: 'BR-B',
+            name: 'Branch Beta',
+            isActive: true,
+            isHeadquarters: false,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+        AccountLedger: [
+          {
+            id: ledgerHqId,
+            companyId: COMPANY_ID,
+            branchId: null,
+            groupId: GROUP_CHILD_ID,
+            code: '1101',
+            name: 'HQ Cash & Bank',
+            currency: 'USD',
+            isActive: true,
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+            paymentClassification: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: ledgerBranchAId,
+            companyId: COMPANY_ID,
+            branchId: branchAId,
+            groupId: GROUP_CHILD_ID,
+            code: '1102',
+            name: 'Alpha Bank Ledger',
+            currency: 'USD',
+            isActive: true,
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+            paymentClassification: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: ledgerBranchBId,
+            companyId: COMPANY_ID,
+            branchId: branchBId,
+            groupId: GROUP_CHILD_ID,
+            code: '1103',
+            name: 'Beta Bank Ledger',
+            currency: 'USD',
+            isActive: true,
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+            paymentClassification: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+        CompanyBankAccount: [
+          {
+            id: BANK_ACCOUNT_ID,
+            companyId: COMPANY_ID,
+            branchId: null,
+            bankName: 'HQ Bank',
+            accountHolderName: 'Acme HQ',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: true,
+            showOnQuotations: false,
+            ledgerId: ledgerHqId,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: bankBranchAId,
+            companyId: COMPANY_ID,
+            branchId: branchAId,
+            bankName: 'Alpha Bank',
+            accountHolderName: 'Acme Alpha',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: true,
+            showOnQuotations: false,
+            ledgerId: ledgerBranchAId,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: bankBranchBId,
+            companyId: COMPANY_ID,
+            branchId: branchBId,
+            bankName: 'Beta Bank',
+            accountHolderName: 'Acme Beta',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: true,
+            showOnQuotations: false,
+            ledgerId: ledgerBranchBId,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    const okSummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+      archivePath: validDualDefaultsPath,
+      passphrase: PASSPHRASE,
+    });
+    expect(okSummary.valid).toBe(true);
+    expect(okSummary.tableCounts.CompanyBankAccount).toBe(3);
+
+    // Invalid: Two active default banks on the SAME branch
+    const dupBranchDefaultPath = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Branch: [
+          {
+            id: branchAId,
+            companyId: COMPANY_ID,
+            code: 'BR-A',
+            name: 'Branch Alpha',
+            isActive: true,
+            isHeadquarters: false,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+        CompanyBankAccount: [
+          {
+            id: BANK_ACCOUNT_ID,
+            companyId: COMPANY_ID,
+            branchId: branchAId,
+            bankName: 'Alpha Bank 1',
+            accountHolderName: 'Acme',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: true,
+            showOnQuotations: false,
+            ledgerId: LEDGER_ID,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: dupBankId,
+            companyId: COMPANY_ID,
+            branchId: branchAId,
+            bankName: 'Alpha Bank 2',
+            accountHolderName: 'Acme',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: false,
+            showOnQuotations: false,
+            ledgerId: LEDGER_ID,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: dupBranchDefaultPath,
+        passphrase: PASSPHRASE,
+      })
+    ).rejects.toMatchObject({ code: 'UNIQUE_CONSTRAINT_VIOLATION', statusCode: 409 });
+  });
+
+  it('Phase 4A: enforces DocumentNumberSequence partial uniqueness and rejects cross-branch accounting links before restore', async () => {
+    const branchAId = crypto.randomUUID();
+    const branchBId = crypto.randomUUID();
+
+    // 1. Duplicate shared (branchId = null) DocumentNumberSequence
+    const dupSharedSeqPath = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        DocumentNumberSequence: [
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            branchId: null,
+            documentType: 'INVOICE',
+            prefix: 'INV',
+            fiscalYear: '2026',
+            currentNumber: 5,
+            paddingZeros: 5,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: crypto.randomUUID(),
+            companyId: COMPANY_ID,
+            branchId: null,
+            documentType: 'INVOICE',
+            prefix: 'INV',
+            fiscalYear: '2026',
+            currentNumber: 9,
+            paddingZeros: 5,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: dupSharedSeqPath,
+        passphrase: PASSPHRASE,
+      })
+    ).rejects.toMatchObject({ code: 'UNIQUE_CONSTRAINT_VIOLATION', statusCode: 409 });
+
+    // 2. Cross-branch CompanyBankAccount <-> AccountLedger mismatch rejected
+    const ledgerBId = crypto.randomUUID();
+    const crossBranchBankPath = await writeArchiveFixture(tempDir, {
+      rowsByModel: {
+        Branch: [
+          {
+            id: branchAId,
+            companyId: COMPANY_ID,
+            code: 'BR-A',
+            name: 'Alpha',
+            isActive: true,
+            isHeadquarters: false,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: branchBId,
+            companyId: COMPANY_ID,
+            code: 'BR-B',
+            name: 'Beta',
+            isActive: true,
+            isHeadquarters: false,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+        AccountLedger: [
+          {
+            id: ledgerBId,
+            companyId: COMPANY_ID,
+            branchId: branchBId,
+            groupId: GROUP_CHILD_ID,
+            code: '1199',
+            name: 'Beta Only Bank Ledger',
+            currency: 'USD',
+            isActive: true,
+            openingBalance: '0.0000',
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+            paymentClassification: null,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+        CompanyBankAccount: [
+          {
+            id: BANK_ACCOUNT_ID,
+            companyId: COMPANY_ID,
+            branchId: branchAId,
+            bankName: 'Alpha Bank',
+            accountHolderName: 'Acme Alpha',
+            accountNumber: `${BACKUP_SECRET_REF_PREFIX}CompanyBankAccount:${BANK_ACCOUNT_ID}:accountNumber`,
+            routingCode: null,
+            branchName: null,
+            swiftBic: null,
+            iban: null,
+            upiId: null,
+            accountType: 'CURRENT',
+            currency: 'USD',
+            isDefault: true,
+            isActive: true,
+            showOnInvoices: true,
+            showOnQuotations: false,
+            ledgerId: ledgerBId, // belongs to Branch B!
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          },
+        ],
+      },
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: crossBranchBankPath,
+        passphrase: PASSPHRASE,
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_FIELD_VALUE', statusCode: 422 });
+  });
 });
 
 describe('Phase 11C Sub-phase C — StagedCompanyFileRestore', () => {

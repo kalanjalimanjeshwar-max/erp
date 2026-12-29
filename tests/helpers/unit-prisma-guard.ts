@@ -201,6 +201,10 @@ export function installUnitPrismaGuard(options?: {
     vi.spyOn(prisma.rolePermission, 'findMany').mockResolvedValue([]);
   }
 
+  if (prisma.userBranchAccess) {
+    vi.spyOn(prisma.userBranchAccess, 'findMany').mockResolvedValue([]);
+  }
+
   const companySettingStore = new Map<string, string>();
   const makeKey = (companyId: string, key: string) => `${companyId}::${key}`;
 

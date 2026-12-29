@@ -7,6 +7,7 @@ import { PermissionService } from '../services/permission.service.js';
 import { DEFAULT_MONTHLY_LEAVE_ALLOWANCE } from '../services/work-policy.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { AuthUser, EmployeeStatus } from '../../shared/types.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 const VALID_EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] as const;
 const VALID_EMPLOYEE_STATUSES = ['ACTIVE', 'INACTIVE', 'EXITED'] as const;
@@ -419,26 +420,25 @@ export class EmployeeController {
         limit,
       } = req.query;
 
-      let normalizedBranchId: string | undefined;
-      if (branchId !== undefined) {
-        if (typeof branchId !== 'string') {
-          throw validationError(`Query parameter 'branchId' must be a UUID string.`);
-        }
-        const trimmedBranchId = branchId.trim();
-        if (trimmedBranchId) {
-          if (!isCanonicalUuid(trimmedBranchId)) {
-            throw validationError(`Invalid 'branchId': must be a valid canonical UUID.`);
-          }
-          normalizedBranchId = trimmedBranchId;
-        }
-      }
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, branchId);
+
+      const singleScopedBranchId =
+        scope.scopedBranchIds && scope.scopedBranchIds.length === 1
+          ? scope.scopedBranchIds[0]
+          : undefined;
+      const multiScopedBranchIds =
+        scope.scopedBranchIds && scope.scopedBranchIds.length > 1
+          ? scope.scopedBranchIds
+          : undefined;
 
       const result = await EmployeeService.listEmployees(
         actor.companyId,
         {
           departmentId: typeof departmentId === 'string' ? departmentId : undefined,
           designationId: typeof designationId === 'string' ? designationId : undefined,
-          branchId: normalizedBranchId,
+          branchId: singleScopedBranchId,
+          branchIds: multiScopedBranchIds,
           status: typeof status === 'string' ? (status as EmployeeStatus) : undefined,
           search: typeof search === 'string' ? search : undefined,
           fromJoiningDate: typeof fromJoiningDate === 'string' ? fromJoiningDate : undefined,
@@ -447,6 +447,10 @@ export class EmployeeController {
         {
           page: typeof page === 'string' ? parseInt(page, 10) : undefined,
           limit: typeof limit === 'string' ? parseInt(limit, 10) : undefined,
+        },
+        {
+          actor,
+          redactFinancials: actor.role === 'BRANCH_ADMIN',
         }
       );
 
@@ -473,7 +477,14 @@ export class EmployeeController {
         return;
       }
 
-      const options = await BiometricMappingService.getEnrollmentOptionsForCompany(actor.companyId);
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, req.query?.branchId);
+
+      const options = await BiometricMappingService.getEnrollmentOptionsForCompany(
+        actor.companyId,
+        undefined,
+        scope.scopedBranchIds ? { branchIds: scope.scopedBranchIds } : undefined
+      );
       res.json(options);
     } catch (err: unknown) {
       handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
@@ -505,7 +516,17 @@ export class EmployeeController {
         return;
       }
 
-      const employee = await EmployeeService.getEmployeeById(actor.companyId, req.params.id);
+      // Fail closed immediately if branch-scoped actor has zero active branch assignments
+      BranchScopePolicy.resolveReadScope(actor);
+
+      const employee = await EmployeeService.getEmployeeById(actor.companyId, req.params.id, {
+        actor,
+        redactFinancials: actor.role === 'BRANCH_ADMIN',
+      });
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+        action: 'READ',
+        resourceName: 'employee',
+      });
       res.json(employee);
     } catch (err: unknown) {
       handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
@@ -522,6 +543,24 @@ export class EmployeeController {
       const actor = req.user as AuthUser;
       const profile = await EmployeeService.getEmployeeForSelf(actor.companyId, actor.userId || actor.id);
       res.json(profile);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
+        typedErr.code || 'EMPLOYEE_SELF_NOT_FOUND'
+      );
+    }
+  }
+
+  /**
+   * Self-service salary revision history: resolves employee strictly from authenticated userId
+   */
+  static async listSelfSalaries(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const salaries = await EmployeeService.listSelfSalaryRevisions(
+        actor.companyId,
+        actor.userId || actor.id
+      );
+      res.json(salaries);
     } catch (err: unknown) {
       handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
         typedErr.code || 'EMPLOYEE_SELF_NOT_FOUND'
@@ -574,11 +613,11 @@ export class EmployeeController {
     try {
       const actor = req.user as AuthUser;
 
-      if (actor.role === 'EMPLOYEE') {
+      if (actor.role === 'EMPLOYEE' || actor.role === 'BRANCH_ADMIN') {
         res.status(403).json({
           error: {
             code: 'FORBIDDEN',
-            message: 'Employees can only access their own account statement via /api/employees/self/statement.',
+            message: 'Financial account statements for employees can only be accessed via your own /api/employees/self/statement endpoint.',
           },
         });
         return;
@@ -614,13 +653,28 @@ export class EmployeeController {
       const fromDate = typeof rawFrom === 'string' ? rawFrom : undefined;
       const toDate = typeof rawTo === 'string' ? rawTo : undefined;
 
+      // Enforce branch scope for non-company-wide roles before returning another employee's statement
+      const actorBranchCtx = BranchScopePolicy.getActorBranchContext(actor);
+      if (!actorBranchCtx.isCompanyWide) {
+        BranchScopePolicy.resolveReadScope(actor);
+        const targetEmployee = await EmployeeService.getEmployeeById(
+          actor.companyId,
+          employeeId.trim()
+        );
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmployee.branchId, {
+          action: 'READ',
+          resourceName: 'employee statement',
+        });
+      }
+
       const statement = await EmployeeStatementService.getEmployeeStatement(
         actor.companyId,
         employeeId.trim(),
         {
           fromDate,
           toDate,
-        }
+        },
+        actor
       );
       res.json(statement);
     } catch (err: unknown) {
@@ -638,6 +692,22 @@ export class EmployeeController {
           error: {
             code: 'FORBIDDEN',
             message: 'Employees are not authorized to create employee records.',
+          },
+        });
+        return;
+      }
+
+      if (
+        actor.role === 'BRANCH_ADMIN' &&
+        isPlainObject(req.body) &&
+        req.body.initialSalary !== undefined &&
+        req.body.initialSalary !== null &&
+        String(req.body.initialSalary).trim() !== ''
+      ) {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Branch Admins are not authorized to set initialSalary when creating employees.',
           },
         });
         return;
@@ -825,6 +895,16 @@ export class EmployeeController {
     try {
       const actor = req.user as AuthUser;
 
+      if (actor.role === 'BRANCH_ADMIN') {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: 'Branch Admins cannot access employee salary revisions via directory endpoints.',
+          },
+        });
+        return;
+      }
+
       // If EMPLOYEE role, can only view own salary
       if (actor.role === 'EMPLOYEE') {
         const selfProfile = await EmployeeService.getEmployeeForSelf(actor.companyId, actor.userId || actor.id);
@@ -839,9 +919,22 @@ export class EmployeeController {
         }
       } else if (!(await enforceNonEmployeeViewPermission(actor, res))) {
         return;
+      } else {
+        const actorBranchCtx = BranchScopePolicy.getActorBranchContext(actor);
+        if (!actorBranchCtx.isCompanyWide) {
+          BranchScopePolicy.resolveReadScope(actor);
+          const targetEmployee = await EmployeeService.getEmployeeById(actor.companyId, req.params.id, {
+            actor,
+            redactFinancials: false,
+          });
+          BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmployee.branchId, {
+            action: 'READ',
+            resourceName: 'employee salary history',
+          });
+        }
       }
 
-      const salaries = await EmployeeService.listSalaryRevisions(actor.companyId, req.params.id);
+      const salaries = await EmployeeService.listSalaryRevisions(actor.companyId, req.params.id, actor);
       res.json(salaries);
     } catch (err: unknown) {
       handleEmployeeControllerError(err, res, next, (_status, typedErr) =>
@@ -854,12 +947,15 @@ export class EmployeeController {
     try {
       const actor = req.user as AuthUser;
 
-      // Ordinary employees cannot edit salary
-      if (actor.role === 'EMPLOYEE') {
+      // Ordinary employees and Branch Admins cannot edit/create salary revisions
+      if (actor.role === 'EMPLOYEE' || actor.role === 'BRANCH_ADMIN') {
         res.status(403).json({
           error: {
             code: 'FORBIDDEN',
-            message: 'Employees cannot create or alter salary structure.',
+            message:
+              actor.role === 'BRANCH_ADMIN'
+                ? 'Branch Admins are not authorized to create or modify employee salary structures.'
+                : 'Employees cannot create or alter salary structure.',
           },
         });
         return;

@@ -16,6 +16,7 @@ import {
   PunchInOutMode,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
+import { PermissionService } from './permission.service.js';
 import {
   WorkPolicyService,
   canUsePrismaDelegate,
@@ -33,6 +34,7 @@ import {
   computeLocalDateStartUtc,
   resolveStrictCompanyTimezone,
 } from './biometric-safety.js';
+import { BranchScopePolicy, ResolvedBranchScope } from '../security/branch-scope.policy.js';
 
 const VALID_STATUSES: AttendanceStatus[] = ['PRESENT', 'ABSENT', 'HALF_DAY', 'ON_LEAVE'];
 const VALID_SOURCES: AttendanceSource[] = ['MANUAL', 'BIOMETRIC'];
@@ -150,6 +152,7 @@ export class AttendanceService {
     actor: AuthUser,
     filters?: {
       employeeId?: string;
+      branchId?: string;
       status?: AttendanceStatus;
       startDate?: string;
       endDate?: string;
@@ -157,7 +160,8 @@ export class AttendanceService {
     pagination?: {
       page?: number;
       limit?: number;
-    }
+    },
+    resolvedScope?: ResolvedBranchScope
   ): Promise<{ items: AttendanceItem[]; total: number; page: number; limit: number }> {
     const page = Math.max(1, pagination?.page || 1);
     const limit = Math.min(100, Math.max(1, pagination?.limit || 20));
@@ -166,6 +170,7 @@ export class AttendanceService {
     const where: {
       companyId: string;
       employeeId?: string;
+      employee?: { branchId?: string | { in: string[] } };
       status?: AttendanceStatus;
       workDate?: { gte?: Date; lte?: Date };
     } = { companyId: actor.companyId };
@@ -174,8 +179,28 @@ export class AttendanceService {
     if (actor.role === 'EMPLOYEE') {
       const selfEmployeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
       where.employeeId = selfEmployeeId;
-    } else if (filters?.employeeId) {
-      where.employeeId = filters.employeeId;
+    } else {
+      const scope = resolvedScope ?? BranchScopePolicy.resolveReadScope(actor, filters?.branchId);
+      const branchFilter = BranchScopePolicy.buildBranchIdFilterValue(scope);
+      if (branchFilter !== undefined) {
+        where.employee = { branchId: branchFilter };
+      }
+
+      if (filters?.employeeId) {
+        if (!scope.isCompanyWide) {
+          const targetEmp = await prisma.employee.findUnique({
+            where: { id: filters.employeeId },
+            select: { id: true, companyId: true, branchId: true },
+          });
+          if (targetEmp && targetEmp.companyId === actor.companyId) {
+            BranchScopePolicy.assertCanAccessRecordBranch(actor, targetEmp.branchId, {
+              action: 'READ',
+              resourceName: 'employee attendance',
+            });
+          }
+        }
+        where.employeeId = filters.employeeId;
+      }
     }
 
     if (filters?.status) {
@@ -364,6 +389,7 @@ export class AttendanceService {
             employeeCode: true,
             fullName: true,
             userId: true,
+            branchId: true,
             shiftId: true,
             dailyWorkingHours: true,
             monthlyLeaveAllowance: true,
@@ -410,6 +436,11 @@ export class AttendanceService {
         (err as { statusCode?: number }).statusCode = 403;
         throw err;
       }
+    } else {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, record.employee?.branchId, {
+        action: 'READ',
+        resourceName: 'attendance record',
+      });
     }
 
     const workDateStr = record.workDate.toISOString().split('T')[0];
@@ -526,16 +557,20 @@ export class AttendanceService {
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
-      // Verify employee belongs to actor company
+      // Verify employee belongs to actor company and authorized branch
       const emp = await prisma.employee.findUnique({
         where: { id: employeeId },
-        select: { id: true, companyId: true, shiftId: true },
+        select: { id: true, companyId: true, branchId: true, shiftId: true },
       });
       if (!emp || emp.companyId !== actor.companyId) {
         const err = new Error('Employee not found in this company.');
         (err as { statusCode?: number }).statusCode = 404;
         throw err;
       }
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, emp.branchId, {
+        action: 'WRITE',
+        resourceName: 'employee attendance',
+      });
     }
 
     // Validate workDate
@@ -754,7 +789,7 @@ export class AttendanceService {
     const existing = await prisma.attendance.findUnique({
       where: { id },
       include: {
-        employee: { select: { employeeCode: true, fullName: true } },
+        employee: { select: { employeeCode: true, fullName: true, branchId: true } },
         shift: { select: { id: true, name: true, startTime: true, graceMinutes: true } },
       },
     });
@@ -780,6 +815,11 @@ export class AttendanceService {
         (err as { statusCode?: number }).statusCode = 403;
         throw err;
       }
+    } else {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, existing.employee?.branchId, {
+        action: 'WRITE',
+        resourceName: 'attendance record',
+      });
     }
 
     const workDateStr = existing.workDate.toISOString().split('T')[0];
@@ -1018,6 +1058,27 @@ export class AttendanceService {
    * Strictly read-only: does NOT create or alter attendance check-out punches
    */
   static async getWorkingHoursSummary(actor: AuthUser, employeeId?: string): Promise<WorkingHoursSummary> {
+    const canEvaluateRolePermissions =
+      typeof (prisma as any)?.rolePermission?.findUnique === 'function' ||
+      process.env.VITEST !== 'true' ||
+      process.env.COREERP_INTEGRATION_TEST_MODE === 'true';
+    if (canEvaluateRolePermissions) {
+      const allowed = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'ATTENDANCE',
+        'VIEW'
+      );
+      if (!allowed) {
+        const err = new Error(
+          `Access denied: role "${actor.role}" lacks permission for ATTENDANCE:VIEW.`
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 403;
+        err.code = 'FORBIDDEN_PERMISSION_DENIED';
+        throw err;
+      }
+    }
+
     let targetEmployeeId = employeeId;
     if (actor.role === 'EMPLOYEE' || !targetEmployeeId) {
       targetEmployeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
@@ -1035,6 +1096,16 @@ export class AttendanceService {
       const err = new Error('Employee not found in this company.');
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
+    }
+
+    if (
+      actor.role !== 'EMPLOYEE' &&
+      employee.userId !== (actor.userId || actor.id)
+    ) {
+      BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+        action: 'READ',
+        resourceName: 'working hours summary',
+      });
     }
 
     const timezone = employee.company?.timezone || 'UTC';
@@ -1473,6 +1544,11 @@ export class AttendanceService {
       throw err;
     }
 
+    const scope = BranchScopePolicy.resolveReadScope(actor, options?.branchId);
+    const branchFilterValue = BranchScopePolicy.buildBranchIdFilterValue(scope);
+    const allowedScopeSet =
+      scope.scopedBranchIds !== null ? new Set(scope.scopedBranchIds) : null;
+
     const companyId = actor.companyId;
     const timezone = await resolveStrictCompanyTimezone(companyId);
     const todayDate = formatDateInTimezone(new Date(), timezone);
@@ -1495,6 +1571,7 @@ export class AttendanceService {
           employee: {
             companyId,
             status: 'ACTIVE',
+            ...(branchFilterValue !== undefined ? { branchId: branchFilterValue } : {}),
           },
         },
         orderBy: [{ workDate: 'desc' }, { updatedAt: 'desc' }],
@@ -1546,6 +1623,11 @@ export class AttendanceService {
         where: {
           companyId,
           matchedEmployeeId: { not: null },
+          matchedEmployee: {
+            companyId,
+            status: 'ACTIVE',
+            ...(branchFilterValue !== undefined ? { branchId: branchFilterValue } : {}),
+          },
           syncStatus: { notIn: ['IGNORED', 'ERROR'] },
           punchTime: {
             gte: rangeStartUtc,
@@ -1567,11 +1649,19 @@ export class AttendanceService {
         },
       }),
       prisma.branch.findMany({
-        where: { companyId, isActive: true },
+        where: {
+          companyId,
+          isActive: true,
+          ...(branchFilterValue !== undefined ? { id: branchFilterValue } : {}),
+        },
         orderBy: [{ isHeadquarters: 'desc' }, { name: 'asc' }],
       }),
       prisma.biometricTerminal.findMany({
-        where: { companyId, isActive: true },
+        where: {
+          companyId,
+          isActive: true,
+          ...(branchFilterValue !== undefined ? { branchId: branchFilterValue } : {}),
+        },
         select: {
           id: true,
           name: true,
@@ -1650,7 +1740,8 @@ export class AttendanceService {
     const STALE_OVERNIGHT_YESTERDAY_MAX_AGE_MS = 16 * 3600_000;
 
     const unassignedBranchId = 'UNASSIGNED';
-    let needsUnassignedBucket = branchById.size === 0;
+    let needsUnassignedBucket =
+      scope.isCompanyWide && scope.scopedBranchIds === null && branchById.size === 0;
     const onlineByEmployeeId = new Map<string, OnlineEmployeeItem>();
 
     for (const att of attendances as any[]) {
@@ -1726,15 +1817,18 @@ export class AttendanceService {
         checkInPunch?.terminal ||
         (checkInPunch?.terminalId ? terminalById.get(checkInPunch.terminalId) : undefined);
 
+      // Policy #1: Attendance & presence belong strictly to the employee's home branch,
+      // never to the biometric terminal's branch when an employee visits another location.
       const resolvedBranchId =
-        (punchTerminal?.branchId && branchById.has(punchTerminal.branchId)
-          ? punchTerminal.branchId
-          : null) ||
-        (emp.branchId && branchById.has(emp.branchId) ? emp.branchId : null) ||
-        unassignedBranchId;
+        emp.branchId && branchById.has(emp.branchId) ? emp.branchId : unassignedBranchId;
 
       if (resolvedBranchId === unassignedBranchId) {
+        if (!scope.isCompanyWide || allowedScopeSet !== null) {
+          continue;
+        }
         needsUnassignedBucket = true;
+      } else if (allowedScopeSet && !allowedScopeSet.has(resolvedBranchId)) {
+        continue;
       }
 
       const branchObj = branchById.get(resolvedBranchId);
@@ -1763,8 +1857,13 @@ export class AttendanceService {
       });
     }
 
-    const branches = Array.from(branchById.values());
-    if (needsUnassignedBucket && !branchById.has(unassignedBranchId)) {
+    let branches = Array.from(branchById.values());
+    if (
+      scope.isCompanyWide &&
+      scope.scopedBranchIds === null &&
+      needsUnassignedBucket &&
+      !branchById.has(unassignedBranchId)
+    ) {
       branches.push({
         id: unassignedBranchId,
         companyId,
@@ -1779,12 +1878,16 @@ export class AttendanceService {
       });
     }
 
+    if (allowedScopeSet) {
+      branches = branches.filter((b) => allowedScopeSet.has(b.id));
+    }
+
     let items = Array.from(onlineByEmployeeId.values()).sort(
       (a, b) => new Date(b.checkInTime).getTime() - new Date(a.checkInTime).getTime()
     );
 
-    if (options?.branchId && options.branchId !== 'ALL') {
-      items = items.filter((item) => item.branchId === options.branchId);
+    if (allowedScopeSet) {
+      items = items.filter((item) => allowedScopeSet.has(item.branchId));
     }
 
     return {

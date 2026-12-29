@@ -73,6 +73,11 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
       : summary.isProvisional === true;
   const isFinalEligible =
     summary.reconciliationStatus === 'FINAL_ELIGIBLE' || summary.isMonthEnded === true;
+  const isFinancialRedacted =
+    summary.financialRedacted === true ||
+    (summary.dailySalaryRate === null &&
+      summary.hourlySalaryRate === null &&
+      summary.excessLeaveDeduction === null);
 
   return (
     <div className="space-y-4">
@@ -116,16 +121,18 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
                 <span className="text-amber-400 font-medium">No Working Schedule Configured</span>
               )}
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              Daily Rate:{' '}
-              {summary.dailySalaryRate
-                ? formatMoney(summary.dailySalaryRate, baseCurrency, { decimals: roundingPrecision })
-                : '--'}{' '}
-              • Hourly Rate:{' '}
-              {summary.hourlySalaryRate
-                ? formatMoney(summary.hourlySalaryRate, baseCurrency, { decimals: roundingPrecision })
-                : '--'}
-            </div>
+            {!isFinancialRedacted && (
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Daily Rate:{' '}
+                {summary.dailySalaryRate
+                  ? formatMoney(summary.dailySalaryRate, baseCurrency, { decimals: roundingPrecision })
+                  : '--'}{' '}
+                • Hourly Rate:{' '}
+                {summary.hourlySalaryRate
+                  ? formatMoney(summary.hourlySalaryRate, baseCurrency, { decimals: roundingPrecision })
+                  : '--'}
+              </div>
+            )}
           </div>
         </div>
 
@@ -312,51 +319,53 @@ export const LeaveMonthlySummaryInspectorPanel: React.FC<LeaveMonthlySummaryInsp
         </div>
 
         {/* Salary Deductions Breakdown */}
-        <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 space-y-3">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-            <span>
-              {isProvisional ? 'Provisional Monthly Salary Deductions Estimate' : 'Monthly Salary Deductions'}
-            </span>
-            <span className="text-[11px] text-slate-500 font-normal">
-              {isProvisional
-                ? 'Provisional Month-to-Date Estimate (Not Final)'
-                : isFinalEligible
-                ? 'Final-Eligible Month-End Computation (Not Yet Approved/Posted)'
-                : 'Leave & Hours Computation'}
-            </span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-3 bg-slate-900/60 rounded border border-slate-800/60 flex justify-between items-center">
-              <div>
-                <div className="text-[11px] text-slate-400">Excess Leave Deduction</div>
-                <div className="text-[10px] text-slate-500">{excessLeaveDays} excess day(s) × Daily Rate</div>
-              </div>
-              <div className="text-sm font-bold font-mono tabular-nums text-rose-400">
-                {formatMoney(summary.excessLeaveDeduction || 0, baseCurrency, { decimals: roundingPrecision })}
-              </div>
+        {!isFinancialRedacted && (
+          <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 space-y-3">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+              <span>
+                {isProvisional ? 'Provisional Monthly Salary Deductions Estimate' : 'Monthly Salary Deductions'}
+              </span>
+              <span className="text-[11px] text-slate-500 font-normal">
+                {isProvisional
+                  ? 'Provisional Month-to-Date Estimate (Not Final)'
+                  : isFinalEligible
+                  ? 'Final-Eligible Month-End Computation (Not Yet Approved/Posted)'
+                  : 'Leave & Hours Computation'}
+              </span>
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-3 bg-slate-900/60 rounded border border-slate-800/60 flex justify-between items-center">
+                <div>
+                  <div className="text-[11px] text-slate-400">Excess Leave Deduction</div>
+                  <div className="text-[10px] text-slate-500">{excessLeaveDays} excess day(s) × Daily Rate</div>
+                </div>
+                <div className="text-sm font-bold font-mono tabular-nums text-rose-400">
+                  {formatMoney(summary.excessLeaveDeduction || 0, baseCurrency, { decimals: roundingPrecision })}
+                </div>
+              </div>
 
-            <div className="p-3 bg-slate-900/60 rounded border border-slate-800/60 flex justify-between items-center">
-              <div>
-                <div className="text-[11px] text-slate-400">Short-Hours Deduction</div>
-                <div className="text-[10px] text-slate-500">{shortTimeHours} hrs × Hourly Rate</div>
+              <div className="p-3 bg-slate-900/60 rounded border border-slate-800/60 flex justify-between items-center">
+                <div>
+                  <div className="text-[11px] text-slate-400">Short-Hours Deduction</div>
+                  <div className="text-[10px] text-slate-500">{shortTimeHours} hrs × Hourly Rate</div>
+                </div>
+                <div className="text-sm font-bold font-mono tabular-nums text-rose-400">
+                  {formatMoney(summary.shortHoursDeduction || 0, baseCurrency, { decimals: roundingPrecision })}
+                </div>
               </div>
-              <div className="text-sm font-bold font-mono tabular-nums text-rose-400">
-                {formatMoney(summary.shortHoursDeduction || 0, baseCurrency, { decimals: roundingPrecision })}
-              </div>
-            </div>
 
-            <div className="p-3 bg-slate-900/80 rounded border border-rose-900/40 flex justify-between items-center">
-              <div>
-                <div className="text-[11px] text-slate-200 font-semibold">Total Salary Deductions</div>
-                <div className="text-[10px] text-slate-500">Excess Leave + Short Hours</div>
-              </div>
-              <div className="text-base font-extrabold font-mono tabular-nums text-rose-400">
-                {formatMoney(summary.totalSalaryDeductions || 0, baseCurrency, { decimals: roundingPrecision })}
+              <div className="p-3 bg-slate-900/80 rounded border border-rose-900/40 flex justify-between items-center">
+                <div>
+                  <div className="text-[11px] text-slate-200 font-semibold">Total Salary Deductions</div>
+                  <div className="text-[10px] text-slate-500">Excess Leave + Short Hours</div>
+                </div>
+                <div className="text-base font-extrabold font-mono tabular-nums text-rose-400">
+                  {formatMoney(summary.totalSalaryDeductions || 0, baseCurrency, { decimals: roundingPrecision })}
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

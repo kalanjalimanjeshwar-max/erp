@@ -8,14 +8,20 @@ import {
   resolveTrustedRequestOrigins,
 } from '../security/origin.policy.js';
 import { AuthUser, AppModule, AppAction, ApiErrorResponse } from '../../shared/types.js';
+import {
+  BranchScopeError,
+  BranchScopePolicy,
+  ResolvedBranchScope,
+} from '../security/branch-scope.policy.js';
 
-// Extend Express Request with authenticated user context
+// Extend Express Request with authenticated user context and resolved branch scope
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
       user?: AuthUser;
       correlationId?: string;
+      branchScope?: ResolvedBranchScope;
     }
   }
 }
@@ -612,4 +618,191 @@ export function enforceCompanyScope(
   }
 
   next();
+}
+
+export interface EnforceBranchScopeOptions {
+  /**
+   * 'read': validates optional branchId filter (params/query) against actor's server-resolved branch scope.
+   * 'write': validates target branchId (params/body) for state-changing creation/mutation endpoints.
+   * Defaults to 'read' for GET/HEAD/OPTIONS and 'write' for POST/PUT/PATCH/DELETE.
+   */
+  mode?: 'read' | 'write';
+  /** Allow branchId to be omitted on PATCH updates (record-level branch check runs in service/controller) */
+  allowUndefinedOnPatch?: boolean;
+  /** Allow multi-branch users to fall back to their server-derived defaultBranchId on write when branchId is omitted */
+  defaultToPrimaryForMultiBranch?: boolean;
+  /** Require a company-wide administrative role (blocks BRANCH_ADMIN and EMPLOYEE) */
+  requireCompanyWide?: boolean;
+  /** Custom HTTP 400 error code override for malformed branchId inputs (defaults to INVALID_BRANCH_ID) */
+  validationErrorCode?: string;
+  /** Reject whitespace-only/empty string branchId values on writes with HTTP 400 even for company-wide roles */
+  rejectEmptyStringBranchId?: boolean;
+  /** Explicit HTTP 403 error code when EMPLOYEE role hits a non-self-service endpoint */
+  forbidEmployeeWithCode?: string;
+  /**
+   * Allow EMPLOYEE role to pass through without UserBranchAccess lookup on self-service
+   * endpoints (e.g., GET /api/attendance, GET /api/leave/requests) where the service strictly
+   * enforces own-employee identity scoping. BRANCH_ADMIN still fails closed.
+   */
+  allowEmployeeSelfService?: boolean;
+}
+
+/**
+ * Centralized server-side branch scope enforcement middleware (Multi-Branch Phase 1A).
+ *
+ * Security invariants:
+ * - Derives allowedBranchIds, defaultBranchId, and isCompanyWide strictly from trusted server-side req.user.
+ * - Never trusts client-supplied allowedBranchIds, isCompanyWide, defaultBranchId, or custom scope headers.
+ * - Rejects conflicting branchId values across route params, query string, and request body.
+ * - Fails closed (HTTP 403) when branch access is missing, revoked, or targets an unauthorized branch.
+ * - Attaches an immutable `req.branchScope` object for downstream controllers and services.
+ */
+export function enforceBranchScope(options?: EnforceBranchScopeOptions) {
+  return (req: Request, res: Response<ApiErrorResponse>, next: NextFunction): void => {
+    const timestamp = new Date().toISOString();
+
+    if (!req.user) {
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHENTICATED',
+          message: 'Authentication required.',
+          timestamp,
+        },
+      });
+      return;
+    }
+
+    if (options?.forbidEmployeeWithCode && req.user.role === 'EMPLOYEE') {
+      res.status(403).json({
+        error: {
+          code: options.forbidEmployeeWithCode,
+          message: 'Access denied. Employee self-service accounts are not authorized for this resource.',
+          timestamp,
+        },
+      });
+      return;
+    }
+
+    if (options?.allowEmployeeSelfService && req.user.role === 'EMPLOYEE') {
+      next();
+      return;
+    }
+
+    try {
+      if (options?.requireCompanyWide) {
+        BranchScopePolicy.assertCompanyWideOnly(req.user, 'perform this operation');
+      }
+
+      const method = (req.method || 'GET').toUpperCase();
+      const mode: 'read' | 'write' =
+        options?.mode ?? (STATE_CHANGING_METHODS.has(method) ? 'write' : 'read');
+
+      const paramBranchId = req.params?.branchId;
+      const queryBranchId = req.query?.branchId;
+      const bodyObj =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : undefined;
+      const hasBodyBranchId =
+        mode === 'write' && bodyObj !== undefined && Object.prototype.hasOwnProperty.call(bodyObj, 'branchId');
+      const bodyBranchId = hasBodyBranchId ? bodyObj!.branchId : undefined;
+
+      // Detect conflicting branchId values supplied simultaneously in params, query, and/or body
+      const candidateStrings: string[] = [];
+      for (const candidate of [paramBranchId, queryBranchId, bodyBranchId]) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+          candidateStrings.push(candidate.trim());
+        }
+      }
+      if (new Set(candidateStrings).size > 1) {
+        throw new BranchScopeError(
+          "Conflicting 'branchId' values provided across route parameters, query string, and request body.",
+          400,
+          'BRANCH_ID_CONFLICT'
+        );
+      }
+
+      if (mode === 'read') {
+        const requested = paramBranchId !== undefined ? paramBranchId : queryBranchId;
+        req.branchScope = BranchScopePolicy.resolveReadScope(req.user, requested);
+        next();
+        return;
+      }
+
+      // Write mode: validate requested target branchId against server-resolved branch access
+      const ctx = BranchScopePolicy.getActorBranchContext(req.user);
+      const requestedWrite =
+        paramBranchId !== undefined
+          ? paramBranchId
+          : hasBodyBranchId
+            ? bodyBranchId
+            : queryBranchId;
+
+      if (
+        options?.rejectEmptyStringBranchId &&
+        ctx.isCompanyWide &&
+        typeof requestedWrite === 'string' &&
+        requestedWrite.trim() === ''
+      ) {
+        throw new BranchScopeError(
+          "Field 'branchId' cannot be empty; pass null or a valid canonical UUID.",
+          400,
+          'INVALID_BRANCH_ID'
+        );
+      }
+
+      const resolvedTarget = BranchScopePolicy.resolveWriteBranchId(req.user, requestedWrite, {
+        allowNullForCompanyWide: true,
+        allowUndefinedOnPatch: options?.allowUndefinedOnPatch ?? method === 'PATCH',
+        defaultToPrimaryForMultiBranch: options?.defaultToPrimaryForMultiBranch ?? false,
+      });
+
+      if (ctx.isCompanyWide) {
+        req.branchScope = Object.freeze({
+          isCompanyWide: true,
+          allowedBranchIds: ctx.allowedBranchIds,
+          defaultBranchId: null,
+          scopedBranchIds: resolvedTarget ? Object.freeze([resolvedTarget]) : null,
+          effectiveBranchId: resolvedTarget ?? null,
+          requestedBranchId: resolvedTarget ?? null,
+        });
+      } else {
+        req.branchScope = Object.freeze({
+          isCompanyWide: false,
+          allowedBranchIds: ctx.allowedBranchIds,
+          defaultBranchId: ctx.defaultBranchId,
+          scopedBranchIds: resolvedTarget
+            ? Object.freeze([resolvedTarget])
+            : ctx.allowedBranchIds,
+          effectiveBranchId: resolvedTarget ?? (ctx.allowedBranchIds.length === 1 ? ctx.allowedBranchIds[0] : null),
+          requestedBranchId: resolvedTarget ?? null,
+        });
+      }
+
+      next();
+    } catch (err: unknown) {
+      if (err instanceof BranchScopeError) {
+        const code =
+          err.statusCode === 400 && err.code === 'INVALID_BRANCH_ID' && options?.validationErrorCode
+            ? options.validationErrorCode
+            : err.code;
+        res.status(err.statusCode).json({
+          error: {
+            code,
+            message: err.message,
+            timestamp,
+          },
+        });
+        return;
+      }
+
+      res.status(403).json({
+        error: {
+          code: 'BRANCH_SCOPE_ENFORCEMENT_FAILED',
+          message: 'Access denied: unable to verify branch access scope.',
+          timestamp,
+        },
+      });
+    }
+  };
 }

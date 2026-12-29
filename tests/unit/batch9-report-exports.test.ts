@@ -444,10 +444,15 @@ describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', (
       }
 
       expect(getStmtSpy).toHaveBeenCalledTimes(3);
-      expect(getStmtSpy).toHaveBeenCalledWith(companyId, ownEmployeeId, {
-        fromDate: undefined,
-        toDate: undefined,
-      });
+      expect(getStmtSpy).toHaveBeenCalledWith(
+        companyId,
+        ownEmployeeId,
+        {
+          fromDate: undefined,
+          toDate: undefined,
+        },
+        expect.objectContaining({ role: 'EMPLOYEE', userId: employeeActor.userId })
+      );
     });
 
     it('denies EMPLOYEE exporting a coworker UUID with HTTP 403 across CSV, XLSX, and PDF even with default EMPLOYEE:VIEW', async () => {
@@ -530,10 +535,15 @@ describe('Batch 9 — Report Exports (CSV, XLSX, PDF, Security & Row Limits)', (
       }
 
       expect(getStmtSpy).toHaveBeenCalledTimes(3);
-      expect(getStmtSpy).toHaveBeenCalledWith(companyId, coworkerEmployeeId, {
-        fromDate: undefined,
-        toDate: undefined,
-      });
+      expect(getStmtSpy).toHaveBeenCalledWith(
+        companyId,
+        coworkerEmployeeId,
+        {
+          fromDate: undefined,
+          toDate: undefined,
+        },
+        expect.objectContaining({ role: 'ADMIN', userId: adminActor.userId })
+      );
     });
 
     it('blocks ADMIN from exporting coworker statement when explicit DB EMPLOYEE:VIEW DENY override exists', async () => {

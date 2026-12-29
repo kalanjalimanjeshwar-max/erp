@@ -1480,6 +1480,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  getMyEmployeeSalaries: () =>
+    request<SalaryRevisionItem[]>('/api/employees/self/salaries'),
   getEmployeeSalaries: (id: string) =>
     request<SalaryRevisionItem[]>(`/api/employees/${id}/salaries`),
   createSalaryRevision: (id: string, data: CreateSalaryRevisionRequest) =>

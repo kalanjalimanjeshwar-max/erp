@@ -216,6 +216,7 @@ export class BackupController {
     try {
       const { db, storageConfig, maxUploadBytes } = resolveDeps(req);
       const entries = await BackupService.listBackups(req.user!.companyId, {
+        actor: buildActor(req),
         storageConfig,
         prismaClient: db,
       });
@@ -303,7 +304,9 @@ export class BackupController {
         const meta = await BackupService.getBackupDownloadMetadata({
           companyId,
           backupId,
+          actor,
           storageConfig,
+          prismaClient: db,
         });
         res.setHeader('Content-Type', 'application/octet-stream');
         res.setHeader('Content-Disposition', buildContentDispositionAttachment(meta.fileName));
@@ -586,7 +589,7 @@ export class BackupController {
   ): Promise<void> {
     try {
       const parsed = passphraseOnlySchema.parse(req.body);
-      const { storageConfig } = resolveDeps(req);
+      const { db, storageConfig } = resolveDeps(req);
       const companyId = req.user!.companyId;
       const backupId = BackupStorageService.assertValidUuid(
         String(req.params.backupId || '').trim(),
@@ -609,10 +612,13 @@ export class BackupController {
 
       const archivePath = resolveValidatedServerArchivePath(companyId, meta, storageConfig);
       const summary = await RestoreService.validateBackupForRestore({
+        mode: 'EXISTING_COMPANY',
+        actor: buildActor(req),
         archivePath,
         passphrase: parsed.passphrase,
         expectedCompanyId: companyId,
         requireActiveSuperAdmin: true,
+        prismaClient: db,
       });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -712,10 +718,13 @@ export class BackupController {
 
       await staged.setPhase('VERIFYING');
       const summary = await RestoreService.validateBackupForRestore({
+        mode: 'EXISTING_COMPANY',
+        actor: buildActor(req),
         archivePath: staged.tempFilePath,
         passphrase,
         expectedCompanyId: companyId,
         requireActiveSuperAdmin: true,
+        prismaClient: db,
       });
 
       await safeLogBackupAudit(

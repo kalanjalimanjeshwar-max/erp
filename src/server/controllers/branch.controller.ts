@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { AuthUser } from '../../shared/types.js';
 import { BranchService } from '../services/branch.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 
 export class BranchController {
   /**
@@ -19,14 +20,20 @@ export class BranchController {
         });
         return;
       }
-      const includeInactive = req.query.includeInactive === 'true';
-      const branches = await BranchService.listBranches(actor.companyId, { includeInactive });
+      const scope =
+        req.branchScope ?? BranchScopePolicy.resolveReadScope(actor, req.query.branchId);
+      const includeInactive = scope.isCompanyWide && req.query.includeInactive === 'true';
+      const branches = await BranchService.listBranches(actor.companyId, {
+        includeInactive,
+        branchIds: scope.scopedBranchIds ?? undefined,
+      });
       res.json(branches);
     } catch (err: unknown) {
       const status = (err as { statusCode?: number }).statusCode || 500;
+      const explicitCode = (err as { code?: string }).code;
       res.status(status).json({
         error: {
-          code: 'BRANCH_LIST_FAILED',
+          code: explicitCode || 'BRANCH_LIST_FAILED',
           message: (err as Error).message,
         },
       });

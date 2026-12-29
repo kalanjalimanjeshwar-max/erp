@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient, Role } from '@prisma/client';
 import { prisma as defaultPrisma } from '../db/client.js';
 import { BRANDING_ASSETS_SETTING_KEY } from '../../shared/branding.js';
 import { AuditService, sanitizeSensitiveText } from './audit.service.js';
@@ -61,10 +61,12 @@ export const BACKUP_HISTORY_SETTING_KEY = 'BACKUP_HISTORY_V1';
 export const MAX_BACKUP_HISTORY_ENTRIES = 100;
 const SNAPSHOT_TX_MAX_WAIT_MS = 10_000;
 const SNAPSHOT_TX_TIMEOUT_MS = 120_000;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface BackupActorContext {
   companyId: string;
-  userId?: string | null;
+  userId: string;
+  role: Role;
   ipAddress?: string | null;
   userAgent?: string | null;
   correlationId?: string | null;
@@ -77,7 +79,7 @@ export interface CreateBackupParams {
   encryptionMode?: BackupEncryptionMode;
   pinned?: boolean;
   notes?: string | null;
-  actor?: Partial<BackupActorContext>;
+  actor: BackupActorContext;
   verifyReceiptHashes?: boolean;
   limits?: Partial<BackupArchiveLimits>;
   kdfParamsOverride?: Partial<BackupScryptParams>;
@@ -150,29 +152,21 @@ export interface PruneRetentionResult {
   cleanedTempFiles: number;
 }
 
+export type BackupServiceErrorCode =
+  | 'COMPANY_NOT_FOUND'
+  | 'BACKUP_IN_PROGRESS'
+  | 'BACKUP_LOCK_UNAVAILABLE'
+  | 'BACKUP_NOT_FOUND'
+  | 'BACKUP_PINNED'
+  | 'CROSS_COMPANY_ACCESS_DENIED'
+  | 'UNAUTHORIZED_BACKUP_ACCESS'
+  | 'INVALID_POLICY';
+
 export class BackupServiceError extends Error {
-  public readonly code:
-    | 'COMPANY_NOT_FOUND'
-    | 'BACKUP_IN_PROGRESS'
-    | 'BACKUP_LOCK_UNAVAILABLE'
-    | 'BACKUP_NOT_FOUND'
-    | 'BACKUP_PINNED'
-    | 'CROSS_COMPANY_ACCESS_DENIED'
-    | 'INVALID_POLICY';
+  public readonly code: BackupServiceErrorCode;
   public readonly statusCode: number;
 
-  constructor(
-    code:
-      | 'COMPANY_NOT_FOUND'
-      | 'BACKUP_IN_PROGRESS'
-      | 'BACKUP_LOCK_UNAVAILABLE'
-      | 'BACKUP_NOT_FOUND'
-      | 'BACKUP_PINNED'
-      | 'CROSS_COMPANY_ACCESS_DENIED'
-      | 'INVALID_POLICY',
-    message: string,
-    statusCode = 400
-  ) {
+  constructor(code: BackupServiceErrorCode, message: string, statusCode = 400) {
     super(message);
     this.name = 'BackupServiceError';
     this.code = code;
@@ -265,7 +259,7 @@ async function computeCompanyFilesWatermarkDigest(
 }
 
 /**
- * Computes a deterministic cryptographic watermark of a company's business database rows (all 45
+ * Computes a deterministic cryptographic watermark of a company's business database rows (all 47
  * models, excluding host-local `BACKUP_HISTORY_V1` and `CompanyBackup` audit entries) and live
  * storage files (`receipts` + `branding`) inside an active PostgreSQL transaction.
  *
@@ -610,8 +604,96 @@ export class BackupService {
   }
 
   /**
+   * Fail-closed service-level RBAC + tenant isolation + live DB active SUPER_ADMIN verification
+   * enforced across every BackupService entry point independent of route middleware.
+   */
+  private static async assertAuthorizedBackupActor(
+    db: PrismaClient,
+    targetCompanyId: string,
+    actor: Partial<BackupActorContext> | null | undefined,
+    operation: string
+  ): Promise<BackupActorContext> {
+    if (!actor || typeof actor !== 'object') {
+      throw new BackupServiceError(
+        'UNAUTHORIZED_BACKUP_ACCESS',
+        `Access denied: authenticated SUPER_ADMIN actor is required for ${operation}.`,
+        403
+      );
+    }
+
+    if (actor.role !== 'SUPER_ADMIN') {
+      throw new BackupServiceError(
+        'UNAUTHORIZED_BACKUP_ACCESS',
+        `Access denied: SUPER_ADMIN role is required for ${operation}.`,
+        403
+      );
+    }
+
+    if (!actor.companyId || actor.companyId !== targetCompanyId) {
+      throw new BackupServiceError(
+        'CROSS_COMPANY_ACCESS_DENIED',
+        `Access denied: actor company does not match target company for ${operation}.`,
+        403
+      );
+    }
+
+    const actorUserId = typeof actor.userId === 'string' ? actor.userId.trim() : '';
+    if (!actorUserId || !UUID_REGEX.test(actorUserId)) {
+      throw new BackupServiceError(
+        'UNAUTHORIZED_BACKUP_ACCESS',
+        `Access denied: valid SUPER_ADMIN userId is required for ${operation}.`,
+        403
+      );
+    }
+
+    const userDelegate = (db as unknown as {
+      user?: {
+        findUnique?: (args: {
+          where: { id: string };
+          select: { id: true; companyId: true; role: true; isActive: true };
+        }) => Promise<{ id: string; companyId: string; role: Role; isActive: boolean } | null>;
+      };
+    })?.user;
+
+    if (!userDelegate || typeof userDelegate.findUnique !== 'function') {
+      throw new BackupServiceError(
+        'UNAUTHORIZED_BACKUP_ACCESS',
+        `Access denied: unable to verify live SUPER_ADMIN authorization against PostgreSQL for ${operation}.`,
+        403
+      );
+    }
+
+    const liveUser = await userDelegate.findUnique({
+      where: { id: actorUserId },
+      select: { id: true, companyId: true, role: true, isActive: true },
+    });
+
+    if (
+      !liveUser ||
+      liveUser.companyId !== targetCompanyId ||
+      liveUser.role !== 'SUPER_ADMIN' ||
+      liveUser.isActive !== true
+    ) {
+      throw new BackupServiceError(
+        'UNAUTHORIZED_BACKUP_ACCESS',
+        `Access denied: live database verification requires an active SUPER_ADMIN user belonging to the target company for ${operation}.`,
+        403
+      );
+    }
+
+    return {
+      companyId: targetCompanyId,
+      userId: actorUserId,
+      role: 'SUPER_ADMIN',
+      ipAddress: actor.ipAddress ?? null,
+      userAgent: actor.userAgent ?? null,
+      correlationId: actor.correlationId ?? null,
+    };
+  }
+
+  /**
    * Creates a complete, encrypted, company-scoped `.coreerp-backup` archive containing:
-   * - Consistent `REPEATABLE READ, READ ONLY` snapshot of all 45 company-scoped Prisma models
+   * - Consistent `REPEATABLE READ, READ ONLY` snapshot of all 47 company-scoped Prisma models
    * - Portable bank secrets bridge across all 4 encrypted DB surfaces
    * - Bundled `storage/receipts/<companyId>/` and `storage/branding/<companyId>/` files
    * - Authenticated header + SHA-256 manifest
@@ -622,17 +704,23 @@ export class BackupService {
    */
   static async createBackup(params: CreateBackupParams): Promise<CreateBackupResult> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
+    const db = params.prismaClient || defaultPrisma;
+    const authorizedActor = await this.assertAuthorizedBackupActor(
+      db,
+      companyId,
+      params.actor,
+      'createBackup'
+    );
     validateBackupPassphrase(params.passphrase);
 
     // Fail closed if startup reconciliation is pending or an unresolved restore journal exists
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
 
-    const db = params.prismaClient || defaultPrisma;
     const triggerType: BackupTriggerType = params.triggerType || 'MANUAL';
     const encryptionMode: BackupEncryptionMode = params.encryptionMode || 'PASSPHRASE';
     const backupId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    const correlationId = params.actor?.correlationId || `backup-${backupId.slice(0, 8)}`;
+    const correlationId = authorizedActor.correlationId || `backup-${backupId.slice(0, 8)}`;
 
     const lockLease = this.acquireInProcessLock(companyId, params.exclusiveLockToken);
 
@@ -773,7 +861,7 @@ export class BackupService {
                   rowCount: sanitizedCompanyRows.length,
                 });
 
-                // Stream remaining 44 company-scoped models one at a time in topological FK order
+                // Stream remaining 46 company-scoped models one at a time in topological FK order
                 for (let i = 1; i < BACKUP_COMPANY_MODELS.length; i += 1) {
                   const descriptor = BACKUP_COMPANY_MODELS[i];
                   let rows = await fetchScopedModelRows({
@@ -1082,7 +1170,8 @@ export class BackupService {
    */
   static async listBackups(
     companyId: string,
-    options?: {
+    options: {
+      actor: BackupActorContext;
       includeFailed?: boolean;
       storageConfig?: BackupStorageRootConfig;
       prismaClient?: PrismaClient;
@@ -1090,6 +1179,7 @@ export class BackupService {
   ): Promise<BackupHistoryEntry[]> {
     const safeCompanyId = BackupStorageService.assertValidUuid(companyId, 'companyId');
     const db = options?.prismaClient || defaultPrisma;
+    await this.assertAuthorizedBackupActor(db, safeCompanyId, options?.actor, 'listBackups');
 
     const [diskMetas, settingHistory] = await Promise.all([
       BackupStorageService.listCompanyBackupsOnDisk(safeCompanyId, options?.storageConfig),
@@ -1142,7 +1232,9 @@ export class BackupService {
   static async getBackupDownloadMetadata(params: {
     companyId: string;
     backupId: string;
+    actor: BackupActorContext;
     storageConfig?: BackupStorageRootConfig;
+    prismaClient?: PrismaClient;
   }): Promise<{
     meta: StoredBackupMetadata;
     fileName: string;
@@ -1150,6 +1242,13 @@ export class BackupService {
     sha256: string;
   }> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
+    const db = params.prismaClient || defaultPrisma;
+    await this.assertAuthorizedBackupActor(
+      db,
+      companyId,
+      params.actor,
+      'getBackupDownloadMetadata'
+    );
     const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
 
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
@@ -1224,7 +1323,7 @@ export class BackupService {
   static async getBackupStream(params: {
     companyId: string;
     backupId: string;
-    actor?: Partial<BackupActorContext>;
+    actor: BackupActorContext;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
   }): Promise<{
@@ -1236,9 +1335,15 @@ export class BackupService {
     correlationId: string;
   }> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
-    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
-    const correlationId = params.actor?.correlationId || `backup-dl-${backupId.slice(0, 8)}`;
+    const authorizedActor = await this.assertAuthorizedBackupActor(
+      db,
+      companyId,
+      params.actor,
+      'getBackupStream'
+    );
+    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
+    const correlationId = authorizedActor.correlationId || `backup-dl-${backupId.slice(0, 8)}`;
 
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
 
@@ -1317,7 +1422,7 @@ export class BackupService {
     companyId: string;
     backupId: string;
     passphrase: string;
-    actor?: Partial<BackupActorContext>;
+    actor: BackupActorContext;
     limits?: Partial<BackupArchiveLimits>;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
@@ -1325,9 +1430,15 @@ export class BackupService {
     exclusiveLockToken?: symbol;
   }): Promise<ArchiveVerificationResult> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
-    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
-    const correlationId = params.actor?.correlationId || `backup-verify-${backupId.slice(0, 8)}`;
+    const authorizedActor = await this.assertAuthorizedBackupActor(
+      db,
+      companyId,
+      params.actor,
+      'verifyBackup'
+    );
+    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
+    const correlationId = authorizedActor.correlationId || `backup-verify-${backupId.slice(0, 8)}`;
 
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
 
@@ -1501,15 +1612,16 @@ export class BackupService {
     companyId: string;
     backupId: string;
     allowPinned?: boolean;
-    actor?: Partial<BackupActorContext>;
+    actor: BackupActorContext;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
     /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
     exclusiveLockToken?: symbol;
   }): Promise<{ backupId: string; deleted: boolean }> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
-    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
     const db = params.prismaClient || defaultPrisma;
+    await this.assertAuthorizedBackupActor(db, companyId, params.actor, 'deleteBackup');
+    const backupId = BackupStorageService.assertValidUuid(params.backupId, 'backupId');
 
     await RestoreReconcilerService.assertReadyForBackupOrRestore(companyId, params.storageConfig);
 
@@ -1588,7 +1700,7 @@ export class BackupService {
   static async pruneRetention(params: {
     companyId: string;
     policy: BackupRetentionPolicy;
-    actor?: Partial<BackupActorContext>;
+    actor: BackupActorContext;
     storageConfig?: BackupStorageRootConfig;
     prismaClient?: PrismaClient;
     /** Internal reentrant exclusive lock token issued by `BackupService.withExclusiveCompanyLock`. */
@@ -1596,6 +1708,7 @@ export class BackupService {
   }): Promise<PruneRetentionResult> {
     const companyId = BackupStorageService.assertValidUuid(params.companyId, 'companyId');
     const db = params.prismaClient || defaultPrisma;
+    await this.assertAuthorizedBackupActor(db, companyId, params.actor, 'pruneRetention');
 
     const minKeepCount = params.policy.minKeepCount ?? 1;
     if (!Number.isInteger(minKeepCount) || minKeepCount < 1) {

@@ -16,6 +16,7 @@ import {
   isGeneratedPrismaClientSynced,
   ensureIntegrationMigrationsApplied,
   ensurePrismaClientGenerated,
+  resolveIntegrationVitestTargets,
   runIntegrationTests,
 } from '../../scripts/run-integration-tests.mjs';
 import { runIsolatedTargetMigration } from '../../src/server/db/isolated-migrator.js';
@@ -332,7 +333,7 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
         fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8')
       );
       expect(pkg.scripts['test:integration']).toBe(
-        'node scripts/run-integration-tests.mjs tests/integration'
+        'node scripts/run-integration-tests.mjs'
       );
       expect(pkg.scripts['test:integration:concurrency']).toBe(
         'node scripts/run-integration-tests.mjs tests/integration/concurrent-bank-account-default.test.ts'
@@ -1510,6 +1511,200 @@ describe('Cross-Platform Integration Runner & Vitest DB-Free Isolation Safety (D
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('10. Stage 2.0C Integration Test Harness Hardening (Fail-Closed PG & Argument Forwarding)', () => {
+    it('stage20c-restore-multi-branch-pg.test.ts uses fail-closed assertIntegrationDbReady + migration validation without bare return', () => {
+      const stage20cSource = fs.readFileSync(
+        path.resolve(process.cwd(), 'tests/integration/stage20c-restore-multi-branch-pg.test.ts'),
+        'utf-8'
+      );
+      expect(stage20cSource).toContain('assertIntegrationDbReady(ctx,');
+      expect(stage20cSource).toContain('getExpectedPrismaMigrations()');
+      expect(stage20cSource).toContain('validateAppliedMigrations(expectedMigrations, appliedMigrations)');
+      expect(stage20cSource).not.toMatch(/it\([\s\S]*?if\s*\(!isDbConnected[\s\S]{0,160}\breturn;/);
+
+      // Integration mode ON + unreachable PG 5434 => must throw (fail closed), never skip
+      const integrationSkipSpy = vi.fn();
+      expect(() =>
+        assertIntegrationDbReady(
+          { skip: integrationSkipSpy },
+          {
+            isDbConnected: false,
+            blockedReason:
+              '[BLOCKED / NOT RUN] PostgreSQL 16 integration database is unreachable at localhost:5434 (ECONNREFUSED).',
+            env: { COREERP_INTEGRATION_TEST_MODE: 'true' },
+          }
+        )
+      ).toThrow(/\[INTEGRATION DB SETUP FAILED\].*localhost:5434/);
+      expect(integrationSkipSpy).not.toHaveBeenCalled();
+
+      // Integration mode OFF => must call ctx.skip(...), never silently pass
+      const nonIntegrationSkipSpy = vi.fn();
+      assertIntegrationDbReady(
+        { skip: nonIntegrationSkipSpy },
+        {
+          isDbConnected: false,
+          blockedReason:
+            '[BLOCKED / NOT RUN] Stage 2.0C Multi-Branch Restore PostgreSQL 16 integration test requires COREERP_INTEGRATION_TEST_MODE=true.',
+          env: { COREERP_INTEGRATION_TEST_MODE: undefined },
+        }
+      );
+      expect(nonIntegrationSkipSpy).toHaveBeenCalledTimes(1);
+      expect(nonIntegrationSkipSpy).toHaveBeenCalledWith(
+        expect.stringContaining('[BLOCKED / NOT RUN]')
+      );
+    });
+
+    it('resolves zero-arg default to tests/integration while forwarding single and multiple explicit test files in exact order', () => {
+      // Zero args & flag-only args default to tests/integration
+      expect(resolveIntegrationVitestTargets([])).toEqual(['tests/integration']);
+      expect(resolveIntegrationVitestTargets(['--reporter=dot'])).toEqual([
+        'tests/integration',
+        '--reporter=dot',
+      ]);
+      expect(resolveIntegrationVitestTargets(['-t', 'Scenario 1-7'])).toEqual([
+        'tests/integration',
+        '-t',
+        'Scenario 1-7',
+      ]);
+      expect(resolveIntegrationVitestTargets(['--'])).toEqual(['tests/integration', '--']);
+
+      // Single explicit file target
+      expect(resolveIntegrationVitestTargets(['tests/integration/example.test.ts'])).toEqual([
+        'tests/integration/example.test.ts',
+      ]);
+
+      // Multiple explicit file targets maintain exact order
+      const multiTargets = [
+        'tests/integration/phase1a-multi-branch-pg.test.ts',
+        'tests/integration/phase11c-restore-pg.test.ts',
+        'tests/integration/stage20c-restore-multi-branch-pg.test.ts',
+      ];
+      expect(resolveIntegrationVitestTargets(multiTargets)).toEqual(multiTargets);
+
+      // Backward compatibility: leading tests/integration (POSIX or Windows) is stripped when explicit files also exist
+      expect(
+        resolveIntegrationVitestTargets([
+          'tests/integration',
+          'tests/integration/stage20c-restore-multi-branch-pg.test.ts',
+        ])
+      ).toEqual(['tests/integration/stage20c-restore-multi-branch-pg.test.ts']);
+      expect(
+        resolveIntegrationVitestTargets([
+          'tests\\integration\\',
+          'tests\\integration\\stage20c-restore-multi-branch-pg.test.ts',
+        ])
+      ).toEqual(['tests\\integration\\stage20c-restore-multi-branch-pg.test.ts']);
+      expect(
+        resolveIntegrationVitestTargets([
+          '-t',
+          'tests/integration',
+          'tests/integration',
+          'tests/integration/stage20c-restore-multi-branch-pg.test.ts',
+        ])
+      ).toEqual([
+        '-t',
+        'tests/integration',
+        'tests/integration/stage20c-restore-multi-branch-pg.test.ts',
+      ]);
+    });
+
+    it('runIntegrationTests forwards single file, multiple files, or default directory to Vitest while preserving all DB safety guards', () => {
+      const prismaCli = resolvePrismaCliPath();
+      const singleSpawns: Array<{ args: string[]; env: Record<string, string | undefined> }> = [];
+      const singleCode = runIntegrationTests(['tests/integration/example.test.ts'], {
+        env: {
+          TEST_DATABASE_URL: validLocalhostUrl,
+          DATABASE_URL: 'postgresql://prod_user:secret@localhost:5432/core_erp',
+        },
+        spawnFn: ((_cmd: string, args: string[], options: { env: Record<string, string | undefined> }) => {
+          singleSpawns.push({ args, env: options.env });
+          return { status: 0, signal: null, error: undefined };
+        }) as any,
+        tsxCliPath: '/fake/tsx.mjs',
+        prismaCliPath: prismaCli,
+        vitestCliPath: '/fake/vitest.mjs',
+        stderr: { write: () => true },
+      });
+      expect(singleCode).toBe(0);
+      expect(singleSpawns).toHaveLength(2); // migrate + vitest (when generated schema synced)
+      expect(singleSpawns[1].args).toEqual([
+        '/fake/vitest.mjs',
+        'run',
+        '--no-file-parallelism',
+        'tests/integration/example.test.ts',
+      ]);
+      expect(singleSpawns[1].env.DATABASE_URL).toBeUndefined();
+      expect(singleSpawns[1].env.TEST_DATABASE_URL).toBe(validLocalhostUrl);
+      expect(singleSpawns[1].env.COREERP_INTEGRATION_TEST_MODE).toBe('true');
+
+      // Multi-file forwarding preserves exact order
+      const multiFiles = [
+        'tests/integration/phase1a-multi-branch-pg.test.ts',
+        'tests/integration/stage20c-restore-multi-branch-pg.test.ts',
+      ];
+      const multiSpawns: string[][] = [];
+      const multiCode = runIntegrationTests(multiFiles, {
+        env: { TEST_DATABASE_URL: validLoopbackUrl },
+        spawnFn: ((_cmd: string, args: string[]) => {
+          multiSpawns.push(args);
+          return { status: 0, signal: null, error: undefined };
+        }) as any,
+        tsxCliPath: '/fake/tsx.mjs',
+        prismaCliPath: prismaCli,
+        vitestCliPath: '/fake/vitest.mjs',
+        stderr: { write: () => true },
+      });
+      expect(multiCode).toBe(0);
+      expect(multiSpawns[1]).toEqual([
+        '/fake/vitest.mjs',
+        'run',
+        '--no-file-parallelism',
+        ...multiFiles,
+      ]);
+
+      // Zero-arg default runs tests/integration
+      const defaultSpawns: string[][] = [];
+      const defaultCode = runIntegrationTests([], {
+        env: { TEST_DATABASE_URL: validLocalhostUrl },
+        spawnFn: ((_cmd: string, args: string[]) => {
+          defaultSpawns.push(args);
+          return { status: 0, signal: null, error: undefined };
+        }) as any,
+        tsxCliPath: '/fake/tsx.mjs',
+        prismaCliPath: prismaCli,
+        vitestCliPath: '/fake/vitest.mjs',
+        stderr: { write: () => true },
+      });
+      expect(defaultCode).toBe(0);
+      expect(defaultSpawns[1]).toEqual([
+        '/fake/vitest.mjs',
+        'run',
+        '--no-file-parallelism',
+        'tests/integration',
+      ]);
+
+      // Unsafe DB URL rejection still triggers BEFORE spawning anything even with explicit file targets
+      const blockedSpawn = vi.fn();
+      const stderrChunks: string[] = [];
+      const unsafeExit = runIntegrationTests(['tests/integration/stage20c-restore-multi-branch-pg.test.ts'], {
+        env: {
+          TEST_DATABASE_URL: 'postgresql://erp_user:dev@localhost:5432/core_erp',
+        },
+        spawnFn: blockedSpawn,
+        vitestCliPath: '/fake/vitest.mjs',
+        stderr: {
+          write: (chunk: string) => {
+            stderrChunks.push(chunk);
+            return true;
+          },
+        },
+      });
+      expect(unsafeExit).toBe(1);
+      expect(blockedSpawn).not.toHaveBeenCalled();
+      expect(stderrChunks.join('')).toMatch(/\[INTEGRATION RUNNER SAFETY VIOLATION\]/);
     });
   });
 });
