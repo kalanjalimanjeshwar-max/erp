@@ -1022,7 +1022,12 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
       expect(Number.isInteger(keysA1[1])).toBe(true);
 
       const callOrder: string[] = [];
-      const txQueryRaw = vi.fn(async () => {
+      const txQueryRaw = vi.fn(async (strings?: TemplateStringsArray) => {
+        const sql = Array.isArray(strings) ? strings.join('?') : '';
+        if (sql.includes('"Employee"') && sql.includes('FOR SHARE')) {
+          callOrder.push('EMPLOYEE_FOR_SHARE');
+          return [{ id: uuidEmpId }];
+        }
         callOrder.push('RAW_PUNCH_FOR_UPDATE');
         return [{ id: uuidPunchId }];
       });
@@ -1073,6 +1078,7 @@ describe('Phase 8.2: Biometric Punch Reconciliation Engine and Sync Service Test
         expect(callOrder).toEqual([
           'RAW_PUNCH_FOR_UPDATE',
           'RAW_PUNCH_READ',
+          'EMPLOYEE_FOR_SHARE',
           `ADVISORY_XACT_LOCK:${keysA1[0]}:${keysA1[1]}`,
           'ATTENDANCE_FIND_UNIQUE',
           'ATTENDANCE_CREATE',

@@ -14,6 +14,13 @@ import { AuditService } from './audit.service.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { createBiometricSafetyError } from './biometric-safety.js';
 import { assertEmployeeNotExited } from '../security/exited-employee.policy.js';
+import {
+  isPunchBeforeEmployeeEffectiveStart,
+  normalizePolicyDateOnly,
+  normalizePolicyTimestampMs,
+} from '../security/attendance-eligibility.policy.js';
+import { acquireCompanyUpdateLockSafely } from '../db/tx-safety.js';
+import { addCalendarDaysToDateStr } from '../../shared/timezone.js';
 
 export const BIOMETRIC_MAPPINGS_SETTING_KEY = 'BIOMETRIC_EMPLOYEE_MAPPINGS_V1';
 export const BIOMETRIC_DEVICE_USERS_SETTING_KEY = 'BIOMETRIC_DEVICE_USERS_V1';
@@ -736,12 +743,7 @@ export class BiometricMappingService {
 
     const execute = async (tx: any): Promise<EmployeeBiometricMappingItem[]> => {
       // Acquire row-level lock on Company inside an interactive PostgreSQL transaction (or mocked tx/$queryRaw)
-      // Avoid invoking an un-mocked root PrismaClient.$queryRaw when a unit test forwards `prisma` directly as `tx`.
-      const hasQueryRaw = typeof tx.$queryRaw === 'function';
-      const isMockedQueryRaw = hasQueryRaw && typeof (tx.$queryRaw as { mock?: unknown }).mock === 'object';
-      if (hasQueryRaw && (tx !== prisma || isMockedQueryRaw)) {
-        await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${actor.companyId}::uuid FOR UPDATE`;
-      }
+      await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
 
       const employee = await tx.employee.findUnique({ where: { id: employeeId } });
       if (!employee || employee.companyId !== actor.companyId) {
@@ -999,21 +1001,215 @@ export class BiometricMappingService {
   }
 
   /**
+   * Computes a candidate employee's provisional local work date for punch ownership disambiguation
+   * (honoring overnight shift attribution when shift.isOvernight === true).
+   */
+  private static computeCandidateWorkDateStr(
+    punchTime: Date | string,
+    companyTimezone?: string | null,
+    shift?: { isOvernight?: boolean | null } | null
+  ): string | null {
+    const parsed = punchTime instanceof Date ? punchTime : new Date(punchTime);
+    if (Number.isNaN(parsed.getTime())) return null;
+
+    let dateStr: string;
+    let hour: number;
+    if (companyTimezone) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: companyTimezone,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          hour12: false,
+        }).formatToParts(parsed);
+        const map: Record<string, string> = {};
+        for (const p of parts) map[p.type] = p.value;
+        dateStr = `${map.year || '1970'}-${String(map.month || '01').padStart(2, '0')}-${String(map.day || '01').padStart(2, '0')}`;
+        hour = parseInt(map.hour || '0', 10);
+      } catch {
+        dateStr = parsed.toISOString().split('T')[0];
+        hour = parsed.getUTCHours();
+      }
+    } else {
+      dateStr = parsed.toISOString().split('T')[0];
+      hour = parsed.getUTCHours();
+    }
+
+    if (shift?.isOvernight && hour < 12) {
+      return addCalendarDaysToDateStr(dateStr, -1);
+    }
+    return dateStr;
+  }
+
+  /**
+   * Resolves a historical EXITED employee from inactive explicit mappings on `(terminalId, enrollmentId)`
+   * (or legacy exited records) without ever reactivating any mapping or attributing to an unrelated period.
+   * Supports multi-rehire chains (E1 -> E2 -> E3) by selecting the exact historical employment period
+   * matching `punchTime` when present, or the most recently deactivated holder for post-resignation punches.
+   */
+  private static async resolveHistoricalExitedForSlot(params: {
+    companyId: string;
+    terminalId: string | null | undefined;
+    enrollmentId: string;
+    inactiveMappingsForSlot: StoredBiometricMappingRecord[];
+    excludeEmployeeIds?: Set<string>;
+    punchTime?: Date | string | null;
+    companyTimezone?: string | null;
+    db: any;
+  }): Promise<{
+    employee: any | null;
+    matchedVia: 'INACTIVE_MAPPING' | 'EXITED_LEGACY' | null;
+    mapping?: StoredBiometricMappingRecord | null;
+  }> {
+    const {
+      companyId,
+      inactiveMappingsForSlot,
+      excludeEmployeeIds,
+      punchTime,
+      companyTimezone,
+      db,
+    } = params;
+
+    const filteredInactive = inactiveMappingsForSlot.filter(
+      (m) => !excludeEmployeeIds?.has(m.employeeId)
+    );
+
+    if (filteredInactive.length === 0) {
+      return { employee: null, matchedVia: null };
+    }
+
+    const latestMappingByEmp = new Map<string, StoredBiometricMappingRecord>();
+    for (const m of filteredInactive) {
+      const prev = latestMappingByEmp.get(m.employeeId);
+      if (
+        !prev ||
+        (normalizePolicyTimestampMs(m.updatedAt) ?? 0) >=
+          (normalizePolicyTimestampMs(prev.updatedAt) ?? 0)
+      ) {
+        latestMappingByEmp.set(m.employeeId, m);
+      }
+    }
+
+    const candidateIds = [...latestMappingByEmp.keys()];
+    let candidates: any[] = [];
+    if (candidateIds.length > 0 && typeof db.employee?.findMany === 'function') {
+      const rows = await db.employee.findMany({
+        where: {
+          companyId,
+          id: { in: candidateIds },
+          status: 'EXITED',
+        },
+        include: { shift: true },
+      });
+      candidates = (rows || []).filter(
+        (e: any) => e && e.companyId === companyId && e.status === 'EXITED'
+      );
+    } else if (candidateIds.length === 1 && typeof db.employee?.findFirst === 'function') {
+      const single = await db.employee.findFirst({
+        where: { id: candidateIds[0], companyId, status: 'EXITED' },
+        include: { shift: true },
+      });
+      if (single && single.companyId === companyId && single.status === 'EXITED') {
+        candidates = [single];
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { employee: null, matchedVia: null };
+    }
+
+    if (candidates.length === 1) {
+      return {
+        employee: candidates[0],
+        matchedVia: 'INACTIVE_MAPPING',
+        mapping: latestMappingByEmp.get(candidates[0].id) || null,
+      };
+    }
+
+    // Multiple historical EXITED employees shared this enrollment slot (e.g., E1 -> E2 -> E3).
+    // 1. If punchTime is provided, pick the exact period whose [dateOfJoining, lastWorkingDate] covers it.
+    if (punchTime) {
+      const punchMs = normalizePolicyTimestampMs(punchTime);
+      const matchingPeriods = candidates.filter((emp) => {
+        const wd = this.computeCandidateWorkDateStr(punchTime, companyTimezone, emp.shift);
+        if (!wd) return false;
+        const doj = normalizePolicyDateOnly(emp.dateOfJoining);
+        const lwd = normalizePolicyDateOnly(emp.lastWorkingDate);
+        if (doj && wd < doj) return false;
+        if (lwd && wd > lwd) return false;
+        // For same-day rehire chains, also check rehire boundary when present
+        if (emp.previousEmployeeId && punchMs !== null) {
+          const rehireAtMs =
+            normalizePolicyTimestampMs(emp.rehireApprovedAt) ??
+            normalizePolicyTimestampMs(emp.createdAt);
+          if (rehireAtMs !== null && punchMs < rehireAtMs) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (matchingPeriods.length === 1) {
+        return {
+          employee: matchingPeriods[0],
+          matchedVia: 'INACTIVE_MAPPING',
+          mapping: latestMappingByEmp.get(matchingPeriods[0].id) || null,
+        };
+      }
+      if (matchingPeriods.length > 1) {
+        candidates = matchingPeriods;
+      }
+    }
+
+    // 2. Fall back deterministically to the most recently deactivated historical employee on this slot
+    candidates.sort((a, b) => {
+      const mapA = latestMappingByEmp.get(a.id);
+      const mapB = latestMappingByEmp.get(b.id);
+      const updA = normalizePolicyTimestampMs(mapA?.updatedAt) ?? 0;
+      const updB = normalizePolicyTimestampMs(mapB?.updatedAt) ?? 0;
+      if (updB !== updA) return updB - updA;
+      const lwdA = normalizePolicyDateOnly(a.lastWorkingDate) || '';
+      const lwdB = normalizePolicyDateOnly(b.lastWorkingDate) || '';
+      return lwdB.localeCompare(lwdA);
+    });
+
+    const chosen = candidates[0];
+    return {
+      employee: chosen,
+      matchedVia: 'INACTIVE_MAPPING',
+      mapping: latestMappingByEmp.get(chosen.id) || null,
+    };
+  }
+
+  /**
    * Resolves a single punch's (companyId, terminalId, enrollmentId) to an Employee record.
    * Priority:
    * 1. Explicit active mapping for (terminalId, enrollmentId) within companyId.
-   * 2. Legacy Employee.biometricDeviceId fallback ONLY for employees without explicit terminal mappings,
+   *    If `context.punchTime` is provided and the punch predates the active employee's
+   *    employment/rehire effective boundary (or prior slot deactivation), falls back to
+   *    historical inactive EXITED mappings so pre-rehire punches are NEVER attributed to E2.
+   * 2. Legacy Employee.biometricDeviceId fallback ONLY for employees without explicit active mappings,
    *    failing closed if more than one legacy employee in the company matches.
-   * Note: Returns employee regardless of status so caller can enforce Inactive Employee Policy cleanly.
+   * 3. Deterministic historical inactive explicit mapping lookup for EXITED employees across
+   *    both primary and secondary terminals so post-resignation punches are deterministically
+   *    resolved for IGNORED audit logging or Rule 3/4 delayed/overnight historical reconciliation.
    */
   static async resolveEmployeeForPunch(
     companyId: string,
     terminalId: string | null | undefined,
     userEnrollmentId: string,
-    client?: any
+    client?: any,
+    context?: {
+      punchTime?: Date | string | null;
+      companyTimezone?: string | null;
+    }
   ): Promise<{
     employee: any | null;
-    matchedVia: 'MAPPING' | 'LEGACY' | null;
+    matchedVia: 'MAPPING' | 'LEGACY' | 'INACTIVE_MAPPING' | 'EXITED_LEGACY' | null;
+    mapping?: StoredBiometricMappingRecord | null;
+    priorSlotDeactivatedAt?: string | null;
     ambiguous?: boolean;
     ambiguousEmployeeIds?: string[];
   }> {
@@ -1024,6 +1220,28 @@ export class BiometricMappingService {
     }
 
     const mappings = await this.readCompanyMappings(companyId, db);
+    const inactiveMappingsForSlot = terminalId
+      ? mappings.filter(
+          (m) =>
+            !m.isActive &&
+            m.terminalId === terminalId &&
+            m.enrollmentId === trimmedEnrollmentId
+        )
+      : [];
+
+    const computeLatestPriorDeactivation = (excludeEmployeeId: string): string | null => {
+      let bestMs = -1;
+      let bestIso: string | null = null;
+      for (const m of inactiveMappingsForSlot) {
+        if (m.employeeId === excludeEmployeeId) continue;
+        const ms = normalizePolicyTimestampMs(m.updatedAt);
+        if (ms !== null && ms > bestMs) {
+          bestMs = ms;
+          bestIso = m.updatedAt;
+        }
+      }
+      return bestIso;
+    };
 
     // 1. Check explicit active mapping scoped to this terminal
     if (terminalId) {
@@ -1053,13 +1271,60 @@ export class BiometricMappingService {
           include: { shift: true },
         });
         if (mappedEmployee && mappedEmployee.companyId === companyId) {
-          return { employee: mappedEmployee, matchedVia: 'MAPPING' };
+          const priorSlotDeactivatedAt = computeLatestPriorDeactivation(mappedEmployee.id);
+
+          // Phase 5C Rehire Isolation: if punchTime predates this active employee's
+          // dateOfJoining, rehire effective timestamp, or prior slot deactivation,
+          // check whether the punch belongs to a historical EXITED employee on this slot
+          // BEFORE ever returning the new employee.
+          if (
+            context?.punchTime &&
+            mappedEmployee.status !== 'EXITED' &&
+            mappedEmployee.status !== 'INACTIVE'
+          ) {
+            const candidateWorkDate = this.computeCandidateWorkDateStr(
+              context.punchTime,
+              context.companyTimezone,
+              mappedEmployee.shift
+            );
+            if (candidateWorkDate) {
+              const preStart = isPunchBeforeEmployeeEffectiveStart({
+                employee: mappedEmployee,
+                workDate: candidateWorkDate,
+                punchTime: context.punchTime,
+                mappingActivatedAt: activeMapping.createdAt,
+                priorSlotDeactivatedAt,
+              });
+              if (preStart.beforeStart) {
+                const historical = await this.resolveHistoricalExitedForSlot({
+                  companyId,
+                  terminalId,
+                  enrollmentId: trimmedEnrollmentId,
+                  inactiveMappingsForSlot,
+                  excludeEmployeeIds: new Set([mappedEmployee.id]),
+                  punchTime: context.punchTime,
+                  companyTimezone: context.companyTimezone,
+                  db,
+                });
+                if (historical.employee) {
+                  return historical;
+                }
+              }
+            }
+          }
+
+          return {
+            employee: mappedEmployee,
+            matchedVia: 'MAPPING',
+            mapping: activeMapping,
+            priorSlotDeactivatedAt,
+          };
         }
         return { employee: null, matchedVia: null };
       }
     }
 
-    // 2. Fallback to legacy Employee.biometricDeviceId only for employees without explicit mappings.
+    // 2. Fallback to legacy Employee.biometricDeviceId only for employees without active explicit mappings.
     //    Fail closed if more than one legacy employee in the company shares the same biometricDeviceId.
     const employeesWithExplicitMappings = new Set(
       mappings.filter((m) => m.isActive).map((m) => m.employeeId)
@@ -1074,6 +1339,41 @@ export class BiometricMappingService {
     );
 
     if (legacyEmployees.length > 1) {
+      // If all legacy collisions are historical EXITED employees (e.g. E1 -> E2 both exited)
+      // and we have explicit inactive mappings or punchTime, disambiguate cleanly.
+      const allExited = legacyEmployees.every((emp) => emp.status === 'EXITED');
+      if (allExited && inactiveMappingsForSlot.length > 0) {
+        const historical = await this.resolveHistoricalExitedForSlot({
+          companyId,
+          terminalId,
+          enrollmentId: trimmedEnrollmentId,
+          inactiveMappingsForSlot,
+          punchTime: context?.punchTime,
+          companyTimezone: context?.companyTimezone,
+          db,
+        });
+        if (historical.employee) {
+          return historical;
+        }
+      }
+      if (allExited && context?.punchTime) {
+        const matchingLegacyExited = legacyEmployees.filter((emp) => {
+          const wd = this.computeCandidateWorkDateStr(
+            context.punchTime!,
+            context.companyTimezone,
+            emp.shift
+          );
+          if (!wd) return false;
+          const doj = normalizePolicyDateOnly(emp.dateOfJoining);
+          const lwd = normalizePolicyDateOnly(emp.lastWorkingDate);
+          if (doj && wd < doj) return false;
+          if (lwd && wd > lwd) return false;
+          return true;
+        });
+        if (matchingLegacyExited.length === 1) {
+          return { employee: matchingLegacyExited[0], matchedVia: 'EXITED_LEGACY' };
+        }
+      }
       return {
         employee: null,
         matchedVia: null,
@@ -1083,7 +1383,87 @@ export class BiometricMappingService {
     }
 
     if (legacyEmployees.length === 1) {
-      return { employee: legacyEmployees[0], matchedVia: 'LEGACY' };
+      const legacyEmp = legacyEmployees[0];
+      const priorSlotDeactivatedAt = computeLatestPriorDeactivation(legacyEmp.id);
+
+      // If this single legacy match is an ACTIVE employee whose employment started AFTER punchTime,
+      // check whether a historical EXITED employee held this slot before them.
+      if (
+        context?.punchTime &&
+        legacyEmp.status !== 'EXITED' &&
+        legacyEmp.status !== 'INACTIVE'
+      ) {
+        const candidateWorkDate = this.computeCandidateWorkDateStr(
+          context.punchTime,
+          context.companyTimezone,
+          legacyEmp.shift
+        );
+        if (candidateWorkDate) {
+          const preStart = isPunchBeforeEmployeeEffectiveStart({
+            employee: legacyEmp,
+            workDate: candidateWorkDate,
+            punchTime: context.punchTime,
+            priorSlotDeactivatedAt,
+          });
+          if (preStart.beforeStart && inactiveMappingsForSlot.length > 0) {
+            const historical = await this.resolveHistoricalExitedForSlot({
+              companyId,
+              terminalId,
+              enrollmentId: trimmedEnrollmentId,
+              inactiveMappingsForSlot,
+              excludeEmployeeIds: new Set([legacyEmp.id]),
+              punchTime: context.punchTime,
+              companyTimezone: context.companyTimezone,
+              db,
+            });
+            if (historical.employee) {
+              return historical;
+            }
+          }
+        }
+      }
+
+      // If the legacy match is EXITED and an explicit inactive mapping exists for this terminal/slot,
+      // prefer the terminal-scoped inactive mapping resolution.
+      if (legacyEmp.status === 'EXITED' && inactiveMappingsForSlot.length > 0) {
+        const historical = await this.resolveHistoricalExitedForSlot({
+          companyId,
+          terminalId,
+          enrollmentId: trimmedEnrollmentId,
+          inactiveMappingsForSlot,
+          punchTime: context?.punchTime,
+          companyTimezone: context?.companyTimezone,
+          db,
+        });
+        if (historical.employee) {
+          return historical;
+        }
+      }
+
+      return {
+        employee: legacyEmp,
+        matchedVia: legacyEmp.status === 'EXITED' ? 'EXITED_LEGACY' : 'LEGACY',
+        priorSlotDeactivatedAt,
+      };
+    }
+
+    // 3. Secondary / explicit-only deactivated terminal mappings for EXITED employees:
+    //    Ensures punches from resigned employees on secondary terminals (where enrollmentId != biometricDeviceId)
+    //    resolve deterministically to the EXITED employee so they are marked IGNORED (or reconciled if valid
+    //    delayed/overnight punch <= lastWorkingDate) instead of staying stuck in PENDING forever.
+    if (inactiveMappingsForSlot.length > 0) {
+      const historical = await this.resolveHistoricalExitedForSlot({
+        companyId,
+        terminalId,
+        enrollmentId: trimmedEnrollmentId,
+        inactiveMappingsForSlot,
+        punchTime: context?.punchTime,
+        companyTimezone: context?.companyTimezone,
+        db,
+      });
+      if (historical.employee) {
+        return historical;
+      }
     }
 
     return { employee: null, matchedVia: null };
@@ -1218,6 +1598,11 @@ export class BiometricMappingService {
     }
 
     const execute = async (client: any): Promise<number> => {
+      // Phase 5C: Acquire PostgreSQL Company FOR UPDATE lock before reading/writing
+      // company-wide BIOMETRIC_EMPLOYEE_MAPPINGS_V1 JSON to prevent lost-update resurrection
+      // of deactivated mappings when concurrent mapping edits run for another employee.
+      await acquireCompanyUpdateLockSafely(client, prisma, companyId);
+
       const existingRecords = await this.readCompanyMappings(companyId, client);
       let deactivatedCount = 0;
       const nowIso = new Date().toISOString();
@@ -1245,6 +1630,15 @@ export class BiometricMappingService {
       return execute(txClient);
     }
 
-    return this.withCompanyWriteLock(companyId, async () => execute(prisma));
+    const hasMockedTx =
+      typeof (prisma.$transaction as { mock?: unknown })?.mock === 'object';
+    const shouldUseInteractiveTx =
+      process.env.NODE_ENV !== 'test' ||
+      process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+      hasMockedTx;
+
+    return this.withCompanyWriteLock(companyId, async () =>
+      shouldUseInteractiveTx ? prisma.$transaction(execute) : execute(prisma)
+    );
   }
 }

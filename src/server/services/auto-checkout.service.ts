@@ -7,6 +7,11 @@ import {
 import { AuditService } from './audit.service.js';
 import { deriveAttendanceAdvisoryLockKeys } from './punch-reconciliation.service.js';
 import { WorkPolicyService, canUsePrismaDelegate } from './work-policy.service.js';
+import { evaluateAttendanceEligibility } from '../security/attendance-eligibility.policy.js';
+import {
+  acquireEmployeeShareLockSafely,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 
 export const AUTO_CHECKOUT_TARGET_HOUR = 23;
 export const AUTO_CHECKOUT_TARGET_MINUTE = 55;
@@ -226,9 +231,22 @@ export class AutoCheckoutService {
         OR: [{ checkOut: null }, { hasIncompletePunch: true }],
         source: { not: 'SYSTEM_GENERATED' },
         status: { notIn: ['ON_LEAVE', 'ABSENT'] },
+        employee: {
+          OR: [
+            { status: 'ACTIVE' },
+            { status: 'EXITED', lastWorkingDate: { not: null } },
+          ],
+        },
       },
       select: {
         workDate: true,
+        employee: {
+          select: {
+            status: true,
+            dateOfJoining: true,
+            lastWorkingDate: true,
+          },
+        },
       },
       orderBy: {
         workDate: 'asc',
@@ -242,9 +260,22 @@ export class AutoCheckoutService {
       }
       const dateStr = row.workDate.toISOString().split('T')[0];
       // Defensive guard in case a test mock ignores the `{ lt }` predicate on workDate
-      if (isStrictDateOnly(dateStr) && dateStr < currentLocalDateStr) {
-        missedDates.add(dateStr);
+      if (!isStrictDateOnly(dateStr) || dateStr >= currentLocalDateStr) {
+        continue;
       }
+      // Phase 5C Rule 5: Exclude EXITED/INACTIVE employees outside their valid employment window
+      const rowEmployee = (row as { employee?: { status?: string | null; dateOfJoining?: Date | string | null; lastWorkingDate?: Date | string | null } | null }).employee;
+      if (rowEmployee) {
+        const decision = evaluateAttendanceEligibility({
+          employee: rowEmployee,
+          workDate: dateStr,
+          operation: 'AUTO_CHECKOUT',
+        });
+        if (!decision.allowed) {
+          continue;
+        }
+      }
+      missedDates.add(dateStr);
     }
 
     return Array.from(missedDates).sort((a, b) => a.localeCompare(b));
@@ -337,6 +368,12 @@ export class AutoCheckoutService {
           OR: [{ checkOut: null }, { hasIncompletePunch: true }],
           source: { not: 'SYSTEM_GENERATED' },
           status: { notIn: ['ON_LEAVE', 'ABSENT'] },
+          employee: {
+            OR: [
+              { status: 'ACTIVE' },
+              { status: 'EXITED', lastWorkingDate: { gte: targetDateObj } },
+            ],
+          },
         },
         include: {
           employee: {
@@ -520,7 +557,12 @@ export class AutoCheckoutService {
         continue;
       }
 
-      if (employee?.status && employee.status !== 'ACTIVE') {
+      const preEligibility = evaluateAttendanceEligibility({
+        employee: employee || {},
+        workDate: candidateWorkDateObj,
+        operation: 'AUTO_CHECKOUT',
+      });
+      if (!preEligibility.allowed) {
         skippedCount++;
         outcomes.push({
           attendanceId: candidate.id,
@@ -528,7 +570,7 @@ export class AutoCheckoutService {
           employeeCode,
           workDate: candidateWorkDateStr,
           outcome: 'SKIPPED',
-          reason: 'INACTIVE_EMPLOYEE',
+          reason: preEligibility.autoCheckoutSkipReason || 'INACTIVE_EMPLOYEE',
         });
         continue;
       }
@@ -617,6 +659,42 @@ export class AutoCheckoutService {
 
       const txOutcome = await prisma.$transaction(
         async (tx): Promise<AutoCheckoutEmployeeOutcome> => {
+          // Phase 5C Canonical Lock Order (Step 3, strictly BEFORE pg_advisory_xact_lock):
+          // Acquire PostgreSQL Employee FOR SHARE lock so concurrent resignEmployee() transitions
+          // serialize cleanly and auto-checkout re-evaluates against fresh committed Employee state.
+          await acquireEmployeeShareLockSafely(tx, prisma, companyId, candidate.employeeId);
+
+          const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+            ? (await tx.employee.findUnique({
+                where: { id: candidate.employeeId },
+                select: {
+                  id: true,
+                  companyId: true,
+                  status: true,
+                  dateOfJoining: true,
+                  lastWorkingDate: true,
+                  employeeCode: true,
+                  fullName: true,
+                },
+              })) || employee
+            : employee;
+
+          const txEligibility = evaluateAttendanceEligibility({
+            employee: freshEmployee || {},
+            workDate: candidateWorkDateObj,
+            operation: 'AUTO_CHECKOUT',
+          });
+          if (!txEligibility.allowed) {
+            return {
+              attendanceId: candidate.id,
+              employeeId: candidate.employeeId,
+              employeeCode,
+              workDate: candidateWorkDateStr,
+              outcome: 'SKIPPED',
+              reason: txEligibility.autoCheckoutSkipReason || 'INACTIVE_EMPLOYEE',
+            };
+          }
+
           // Serialize against concurrent biometric punch reconciliation and peer scheduler instances
           const hasExecuteRaw = typeof (tx as any).$executeRaw === 'function';
           const isMockedExecuteRaw =

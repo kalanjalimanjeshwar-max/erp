@@ -35,15 +35,65 @@ import {
   resolveStrictCompanyTimezone,
 } from './biometric-safety.js';
 import { BranchScopePolicy, ResolvedBranchScope } from '../security/branch-scope.policy.js';
+import {
+  assertAttendanceEligibility,
+  assertManualAttendanceSourceOnly,
+  normalizePolicyDateOnly,
+} from '../security/attendance-eligibility.policy.js';
+import { assertEmployeeNotExited } from '../security/exited-employee.policy.js';
+import {
+  acquireEmployeeShareLockSafely,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 
 const VALID_STATUSES: AttendanceStatus[] = ['PRESENT', 'ABSENT', 'HALF_DAY', 'ON_LEAVE'];
-const VALID_SOURCES: AttendanceSource[] = ['MANUAL', 'BIOMETRIC'];
 
 export class AttendanceService {
   /**
-   * Helper: Resolves employee ID for self-service employee queries
+   * Helper: Resolves employee record for self-service employee queries
    */
-  private static async getEmployeeIdForUser(companyId: string, userId: string): Promise<string> {
+  private static async getEmployeeForUser(
+    companyId: string,
+    userId: string,
+    options?: { forWrite?: boolean }
+  ): Promise<{
+    id: string;
+    employeeCode?: string | null;
+    fullName?: string | null;
+    status?: string | null;
+    dateOfJoining?: Date | null;
+    resignationDate?: Date | null;
+    lastWorkingDate?: Date | null;
+    approvedAt?: Date | null;
+  }> {
+    if (options?.forWrite) {
+      const employee = await prisma.employee.findFirst({
+        where: {
+          companyId,
+          userId,
+        },
+        select: {
+          id: true,
+          employeeCode: true,
+          fullName: true,
+          status: true,
+          dateOfJoining: true,
+          resignationDate: true,
+          lastWorkingDate: true,
+          approvedAt: true,
+        },
+      });
+
+      if (!employee) {
+        const err = new Error('No employee record found for your user account.');
+        (err as { statusCode?: number }).statusCode = 404;
+        throw err;
+      }
+
+      assertEmployeeNotExited(employee, 'create or modify attendance records for an exited employee');
+      return employee;
+    }
+
     const employee = await prisma.employee.findFirst({
       where: {
         companyId,
@@ -58,7 +108,16 @@ export class AttendanceService {
       throw err;
     }
 
-    return employee.id;
+    return employee;
+  }
+
+  private static async getEmployeeIdForUser(
+    companyId: string,
+    userId: string,
+    options?: { forWrite?: boolean }
+  ): Promise<string> {
+    const emp = await this.getEmployeeForUser(companyId, userId, options);
+    return emp.id;
   }
 
   /**
@@ -238,6 +297,8 @@ export class AttendanceService {
             select: {
               employeeCode: true,
               fullName: true,
+              status: true,
+              lastWorkingDate: true,
               shiftId: true,
               dailyWorkingHours: true,
               monthlyLeaveAllowance: true,
@@ -328,6 +389,8 @@ export class AttendanceService {
         employeeId: r.employeeId,
         employeeCode: r.employee.employeeCode,
         employeeName: r.employee.fullName,
+        employeeStatus: r.employee.status ?? null,
+        employeeLastWorkingDate: normalizePolicyDateOnly(r.employee.lastWorkingDate),
         shiftId: r.shiftId,
         shiftName: r.shift?.name || null,
         workDate: workDateStr,
@@ -388,6 +451,8 @@ export class AttendanceService {
           select: {
             employeeCode: true,
             fullName: true,
+            status: true,
+            lastWorkingDate: true,
             userId: true,
             branchId: true,
             shiftId: true,
@@ -496,6 +561,8 @@ export class AttendanceService {
       employeeId: record.employeeId,
       employeeCode: record.employee.employeeCode,
       employeeName: record.employee.fullName,
+      employeeStatus: record.employee.status ?? null,
+      employeeLastWorkingDate: normalizePolicyDateOnly(record.employee.lastWorkingDate),
       shiftId: record.shiftId,
       shiftName: record.shift?.name || null,
       workDate: workDateStr,
@@ -546,11 +613,31 @@ export class AttendanceService {
     input: CreateAttendanceRequest,
     correlationId?: string
   ): Promise<AttendanceItem> {
+    // Phase 5C Rule 7: Reject spoofed non-MANUAL sources immediately before DB access
+    assertManualAttendanceSourceOnly(input.source);
+
     let employeeId = input.employeeId;
+    let targetEmployeeSnapshot: {
+      id: string;
+      companyId?: string;
+      branchId?: string | null;
+      shiftId?: string | null;
+      employeeCode?: string | null;
+      fullName?: string | null;
+      status?: string | null;
+      dateOfJoining?: Date | null;
+      resignationDate?: Date | null;
+      lastWorkingDate?: Date | null;
+      approvedAt?: Date | null;
+    } | null = null;
 
     // If EMPLOYEE role, derive strictly from self
     if (actor.role === 'EMPLOYEE') {
-      employeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
+      const selfEmp = await this.getEmployeeForUser(actor.companyId, actor.userId || actor.id, {
+        forWrite: true,
+      });
+      employeeId = selfEmp.id;
+      targetEmployeeSnapshot = selfEmp;
     } else {
       if (!employeeId) {
         const err = new Error('Employee ID is required.');
@@ -560,7 +647,19 @@ export class AttendanceService {
       // Verify employee belongs to actor company and authorized branch
       const emp = await prisma.employee.findUnique({
         where: { id: employeeId },
-        select: { id: true, companyId: true, branchId: true, shiftId: true },
+        select: {
+          id: true,
+          companyId: true,
+          branchId: true,
+          shiftId: true,
+          employeeCode: true,
+          fullName: true,
+          status: true,
+          dateOfJoining: true,
+          resignationDate: true,
+          lastWorkingDate: true,
+          approvedAt: true,
+        },
       });
       if (!emp || emp.companyId !== actor.companyId) {
         const err = new Error('Employee not found in this company.');
@@ -571,6 +670,7 @@ export class AttendanceService {
         action: 'WRITE',
         resourceName: 'employee attendance',
       });
+      targetEmployeeSnapshot = emp;
     }
 
     // Validate workDate
@@ -586,6 +686,15 @@ export class AttendanceService {
       const err = new Error('Invalid work date format.');
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
+    }
+
+    // Phase 5C: Enforce EXITED immutability & employment-date window policy early
+    if (targetEmployeeSnapshot) {
+      assertAttendanceEligibility({
+        employee: targetEmployeeSnapshot,
+        workDate: workDateObj,
+        operation: 'MANUAL_CREATE',
+      });
     }
 
     // Check duplicate attendance record for (companyId, employeeId, workDate)
@@ -681,13 +790,8 @@ export class AttendanceService {
       status = input.status;
     }
 
-    // Validate source
-    const source: AttendanceSource = input.source || 'MANUAL';
-    if (!VALID_SOURCES.includes(source)) {
-      const err = new Error(`Invalid source '${source}'. Allowed: ${VALID_SOURCES.join(', ')}.`);
-      (err as { statusCode?: number }).statusCode = 400;
-      throw err;
-    }
+    // Rule 7: Manual attendance endpoint strictly permits source 'MANUAL' only
+    const source: AttendanceSource = assertManualAttendanceSourceOnly(input.source);
 
     // Compute manual multi-pair summary fields
     let actualWorkedMinutes: number | null = null;
@@ -709,8 +813,43 @@ export class AttendanceService {
       }
     }
 
-    // Execute atomic transaction for record creation and audit log
+    // Execute atomic transaction with Employee FOR SHARE lock + fresh state re-check
+    // to close resignation-versus-attendance race conditions deterministically.
     const created = await prisma.$transaction(async (tx) => {
+      await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, employeeId);
+
+      let freshEmployee = targetEmployeeSnapshot;
+      if (shouldReloadInTx(tx, prisma, 'employee', 'findUnique')) {
+        const reloaded = await tx.employee.findUnique({
+          where: { id: employeeId },
+          select: {
+            id: true,
+            companyId: true,
+            employeeCode: true,
+            fullName: true,
+            status: true,
+            dateOfJoining: true,
+            resignationDate: true,
+            lastWorkingDate: true,
+            approvedAt: true,
+          },
+        });
+        if (!reloaded || reloaded.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+        freshEmployee = reloaded;
+      }
+
+      if (freshEmployee) {
+        assertAttendanceEligibility({
+          employee: freshEmployee,
+          workDate: workDateObj,
+          operation: 'MANUAL_CREATE',
+        });
+      }
+
       const att = await tx.attendance.create({
         data: {
           companyId: actor.companyId,
@@ -729,7 +868,14 @@ export class AttendanceService {
           notes: input.notes?.trim() || null,
         },
         include: {
-          employee: { select: { employeeCode: true, fullName: true } },
+          employee: {
+            select: {
+              employeeCode: true,
+              fullName: true,
+              status: true,
+              lastWorkingDate: true,
+            },
+          },
           shift: { select: { name: true } },
         },
       });
@@ -759,6 +905,8 @@ export class AttendanceService {
       employeeId: created.employeeId,
       employeeCode: created.employee.employeeCode,
       employeeName: created.employee.fullName,
+      employeeStatus: (created.employee as any)?.status ?? null,
+      employeeLastWorkingDate: normalizePolicyDateOnly((created.employee as any)?.lastWorkingDate),
       shiftId: created.shiftId,
       shiftName: created.shift?.name || null,
       workDate: created.workDate.toISOString().split('T')[0],
@@ -789,7 +937,20 @@ export class AttendanceService {
     const existing = await prisma.attendance.findUnique({
       where: { id },
       include: {
-        employee: { select: { employeeCode: true, fullName: true, branchId: true } },
+        employee: {
+          select: {
+            id: true,
+            companyId: true,
+            employeeCode: true,
+            fullName: true,
+            branchId: true,
+            status: true,
+            dateOfJoining: true,
+            resignationDate: true,
+            lastWorkingDate: true,
+            approvedAt: true,
+          },
+        },
         shift: { select: { id: true, name: true, startTime: true, graceMinutes: true } },
       },
     });
@@ -819,6 +980,16 @@ export class AttendanceService {
       BranchScopePolicy.assertCanAccessRecordBranch(actor, existing.employee?.branchId, {
         action: 'WRITE',
         resourceName: 'attendance record',
+      });
+    }
+
+    // Phase 5C (Rules 1 & 2): Immediately block manual attendance edits for EXITED employees
+    // (including historical records) and dates outside employment boundaries.
+    if (existing.employee) {
+      assertAttendanceEligibility({
+        employee: existing.employee,
+        workDate: existing.workDate,
+        operation: 'MANUAL_UPDATE',
       });
     }
 
@@ -983,18 +1154,67 @@ export class AttendanceService {
       }
     }
 
-    let updated: any;
-    try {
-      updated = await prisma.attendance.update({
+    const executeUpdate = async (tx: any) => {
+      await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, existing.employeeId);
+
+      if (shouldReloadInTx(tx, prisma, 'employee', 'findUnique')) {
+        const freshEmployee = await tx.employee.findUnique({
+          where: { id: existing.employeeId },
+          select: {
+            id: true,
+            companyId: true,
+            employeeCode: true,
+            fullName: true,
+            status: true,
+            dateOfJoining: true,
+            resignationDate: true,
+            lastWorkingDate: true,
+            approvedAt: true,
+          },
+        });
+        if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+        assertAttendanceEligibility({
+          employee: freshEmployee,
+          workDate: existing.workDate,
+          operation: 'MANUAL_UPDATE',
+        });
+      }
+
+      return tx.attendance.update({
         where: isProtectedTimingOrAbsenceChange
           ? { id, source: { not: 'SYSTEM_GENERATED' } }
           : { id },
         data: dataToUpdate,
         include: {
-          employee: { select: { employeeCode: true, fullName: true } },
+          employee: {
+            select: {
+              employeeCode: true,
+              fullName: true,
+              status: true,
+              lastWorkingDate: true,
+            },
+          },
           shift: { select: { name: true } },
         },
       });
+    };
+
+    const hasMockedTx =
+      typeof (prisma.$transaction as { mock?: unknown })?.mock === 'object';
+    const shouldUseInteractiveTx =
+      process.env.NODE_ENV !== 'test' ||
+      process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+      hasMockedTx;
+
+    let updated: any;
+    try {
+      updated = shouldUseInteractiveTx
+        ? await prisma.$transaction(executeUpdate)
+        : await executeUpdate(prisma);
     } catch (err: any) {
       if (isProtectedTimingOrAbsenceChange && err?.code === 'P2025') {
         const conflictErr = new Error(
@@ -1022,6 +1242,8 @@ export class AttendanceService {
       employeeId: updated.employeeId,
       employeeCode: updated.employee.employeeCode,
       employeeName: updated.employee.fullName,
+      employeeStatus: (updated.employee as any)?.status ?? null,
+      employeeLastWorkingDate: normalizePolicyDateOnly((updated.employee as any)?.lastWorkingDate),
       shiftId: updated.shiftId,
       shiftName: updated.shift?.name || null,
       workDate: updated.workDate.toISOString().split('T')[0],

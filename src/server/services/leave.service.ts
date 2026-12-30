@@ -18,20 +18,46 @@ import {
   formatUtcDateOnly,
   ShiftDurationShape,
 } from './work-policy.service.js';
+import { assertAttendanceEligibility } from '../security/attendance-eligibility.policy.js';
+import { assertEmployeeNotExited } from '../security/exited-employee.policy.js';
+import {
+  acquireEmployeeShareLockSafely,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 
 const VALID_LEAVE_STATUSES: LeaveStatus[] = ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'];
 
 export class LeaveService {
   /**
-   * Helper: Resolves employee ID for self-service employee queries
+   * Helper: Resolves employee record for self-service employee queries
    */
-  private static async getEmployeeIdForUser(companyId: string, userId: string): Promise<string> {
+  private static async getEmployeeForUser(
+    companyId: string,
+    userId: string,
+    options?: { forWrite?: boolean }
+  ): Promise<{
+    id: string;
+    employeeCode?: string | null;
+    fullName?: string | null;
+    status?: string | null;
+    dateOfJoining?: Date | null;
+    resignationDate?: Date | null;
+    lastWorkingDate?: Date | null;
+  }> {
     const employee = await prisma.employee.findFirst({
       where: {
         companyId,
         userId,
       },
-      select: { id: true },
+      select: {
+        id: true,
+        employeeCode: true,
+        fullName: true,
+        status: true,
+        dateOfJoining: true,
+        resignationDate: true,
+        lastWorkingDate: true,
+      },
     });
 
     if (!employee) {
@@ -40,6 +66,19 @@ export class LeaveService {
       throw err;
     }
 
+    if (options?.forWrite) {
+      assertEmployeeNotExited(employee, 'submit a leave request for an exited employee');
+    }
+
+    return employee;
+  }
+
+  private static async getEmployeeIdForUser(
+    companyId: string,
+    userId: string,
+    options?: { forWrite?: boolean }
+  ): Promise<string> {
+    const employee = await this.getEmployeeForUser(companyId, userId, options);
     return employee.id;
   }
 
@@ -574,9 +613,24 @@ export class LeaveService {
     correlationId?: string
   ): Promise<LeaveRequestItem> {
     let employeeId = input.employeeId;
+    let targetEmployeeSnapshot: {
+      id: string;
+      companyId?: string;
+      branchId?: string | null;
+      employeeCode?: string | null;
+      fullName?: string | null;
+      status?: string | null;
+      dateOfJoining?: Date | null;
+      resignationDate?: Date | null;
+      lastWorkingDate?: Date | null;
+    } | null = null;
 
     if (actor.role === 'EMPLOYEE') {
-      employeeId = await this.getEmployeeIdForUser(actor.companyId, actor.userId || actor.id);
+      const selfEmp = await this.getEmployeeForUser(actor.companyId, actor.userId || actor.id, {
+        forWrite: true,
+      });
+      employeeId = selfEmp.id;
+      targetEmployeeSnapshot = selfEmp;
     } else {
       if (!employeeId) {
         const err = new Error('Employee ID is required.');
@@ -585,7 +639,17 @@ export class LeaveService {
       }
       const emp = await prisma.employee.findUnique({
         where: { id: employeeId },
-        select: { id: true, companyId: true, branchId: true },
+        select: {
+          id: true,
+          companyId: true,
+          branchId: true,
+          employeeCode: true,
+          fullName: true,
+          status: true,
+          dateOfJoining: true,
+          resignationDate: true,
+          lastWorkingDate: true,
+        },
       });
       if (!emp || emp.companyId !== actor.companyId) {
         const err = new Error('Employee not found in this company.');
@@ -596,6 +660,7 @@ export class LeaveService {
         action: 'WRITE',
         resourceName: 'leave request',
       });
+      targetEmployeeSnapshot = emp;
     }
 
     // Validate leaveType
@@ -667,22 +732,73 @@ export class LeaveService {
       totalDays = Math.max(1, dayDiff);
     }
 
-    const created = await prisma.leaveRequest.create({
-      data: {
-        companyId: actor.companyId,
-        employeeId,
-        leaveTypeId: leaveType.id,
-        startDate,
+    if (targetEmployeeSnapshot) {
+      assertAttendanceEligibility({
+        employee: targetEmployeeSnapshot,
+        workDate: startDate,
         endDate,
-        totalDays,
-        reason: input.reason?.trim() || null,
-        status: 'PENDING',
-      },
-      include: {
-        employee: { select: { employeeCode: true, fullName: true } },
-        leaveType: { select: { code: true, name: true } },
-      },
-    });
+        operation: 'LEAVE_SUBMIT',
+      });
+    }
+
+    const executeLeaveCreate = async (tx: any) => {
+      await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, employeeId);
+
+      if (shouldReloadInTx(tx, prisma, 'employee', 'findUnique')) {
+        const freshEmployee = await tx.employee.findUnique({
+          where: { id: employeeId },
+          select: {
+            id: true,
+            companyId: true,
+            employeeCode: true,
+            fullName: true,
+            status: true,
+            dateOfJoining: true,
+            resignationDate: true,
+            lastWorkingDate: true,
+          },
+        });
+        if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+        assertAttendanceEligibility({
+          employee: freshEmployee,
+          workDate: startDate,
+          endDate,
+          operation: 'LEAVE_SUBMIT',
+        });
+      }
+
+      return tx.leaveRequest.create({
+        data: {
+          companyId: actor.companyId,
+          employeeId,
+          leaveTypeId: leaveType.id,
+          startDate,
+          endDate,
+          totalDays,
+          reason: input.reason?.trim() || null,
+          status: 'PENDING',
+        },
+        include: {
+          employee: { select: { employeeCode: true, fullName: true } },
+          leaveType: { select: { code: true, name: true } },
+        },
+      });
+    };
+
+    const hasMockedTx =
+      typeof (prisma.$transaction as { mock?: unknown })?.mock === 'object';
+    const shouldUseInteractiveTx =
+      process.env.NODE_ENV !== 'test' ||
+      process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+      hasMockedTx;
+
+    const created = shouldUseInteractiveTx
+      ? await prisma.$transaction(executeLeaveCreate)
+      : await executeLeaveCreate(prisma);
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -743,7 +859,20 @@ export class LeaveService {
     const existing = await prisma.leaveRequest.findUnique({
       where: { id },
       include: {
-        employee: { select: { employeeCode: true, fullName: true, userId: true, branchId: true } },
+        employee: {
+          select: {
+            id: true,
+            companyId: true,
+            employeeCode: true,
+            fullName: true,
+            userId: true,
+            branchId: true,
+            status: true,
+            dateOfJoining: true,
+            resignationDate: true,
+            lastWorkingDate: true,
+          },
+        },
         leaveType: { select: { code: true, name: true } },
       },
     });
@@ -773,6 +902,16 @@ export class LeaveService {
       throw err;
     }
 
+    // Phase 5C: Prevent approving leave requests for EXITED employees or outside employment boundaries
+    if (action === 'APPROVE' && existing.employee) {
+      assertAttendanceEligibility({
+        employee: existing.employee,
+        workDate: existing.startDate,
+        endDate: existing.endDate,
+        operation: 'LEAVE_APPROVE',
+      });
+    }
+
     // 4. Validate rejection reason if rejected
     const trimmedRejectionReason = rejectionReason?.trim() || null;
     if (action === 'REJECT' && !trimmedRejectionReason) {
@@ -785,20 +924,64 @@ export class LeaveService {
     const reviewerId = actor.userId || actor.id;
     const reviewedAt = new Date();
 
-    const updated = await prisma.leaveRequest.update({
-      where: { id },
-      data: {
-        status: targetStatus,
-        reviewedByUserId: reviewerId,
-        reviewedAt,
-        rejectionReason: action === 'REJECT' ? trimmedRejectionReason : null,
-      },
-      include: {
-        employee: { select: { employeeCode: true, fullName: true } },
-        leaveType: { select: { code: true, name: true } },
-        reviewedByUser: { select: { fullName: true } },
-      },
-    });
+    const executeReview = async (tx: any) => {
+      if (action === 'APPROVE') {
+        await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, existing.employeeId);
+
+        if (shouldReloadInTx(tx, prisma, 'employee', 'findUnique')) {
+          const freshEmployee = await tx.employee.findUnique({
+            where: { id: existing.employeeId },
+            select: {
+              id: true,
+              companyId: true,
+              employeeCode: true,
+              fullName: true,
+              status: true,
+              dateOfJoining: true,
+              resignationDate: true,
+              lastWorkingDate: true,
+            },
+          });
+          if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+            const err = new Error('Employee not found in this company.');
+            (err as { statusCode?: number }).statusCode = 404;
+            throw err;
+          }
+          assertAttendanceEligibility({
+            employee: freshEmployee,
+            workDate: existing.startDate,
+            endDate: existing.endDate,
+            operation: 'LEAVE_APPROVE',
+          });
+        }
+      }
+
+      return tx.leaveRequest.update({
+        where: { id },
+        data: {
+          status: targetStatus,
+          reviewedByUserId: reviewerId,
+          reviewedAt,
+          rejectionReason: action === 'REJECT' ? trimmedRejectionReason : null,
+        },
+        include: {
+          employee: { select: { employeeCode: true, fullName: true } },
+          leaveType: { select: { code: true, name: true } },
+          reviewedByUser: { select: { fullName: true } },
+        },
+      });
+    };
+
+    const hasMockedTx =
+      typeof (prisma.$transaction as { mock?: unknown })?.mock === 'object';
+    const shouldUseInteractiveTx =
+      process.env.NODE_ENV !== 'test' ||
+      process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+      hasMockedTx;
+
+    const updated = shouldUseInteractiveTx
+      ? await prisma.$transaction(executeReview)
+      : await executeReview(prisma);
 
     await AuditService.log({
       companyId: actor.companyId,

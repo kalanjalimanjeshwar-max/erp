@@ -172,8 +172,28 @@ export function buildAttendanceUpdatePayload(params: {
   };
 }
 
+export function isExitedAttendanceRecord(record: AttendanceItem | null | undefined): boolean {
+  return record?.employeeStatus === 'EXITED';
+}
+
 export function formatAttendanceSaveError(err: unknown): string {
   if (err instanceof ApiError) {
+    const code = (err as ApiError & { code?: string }).code;
+    if (code === 'EMPLOYEE_EXITED_IMMUTABLE') {
+      return (
+        err.message ||
+        'This employee has exited. Historical and new attendance records are permanently immutable and read-only.'
+      );
+    }
+    if (code === 'ATTENDANCE_OUTSIDE_EMPLOYMENT_WINDOW') {
+      return (
+        err.message ||
+        'Attendance date falls outside this employee’s valid employment window.'
+      );
+    }
+    if (code === 'INVALID_ATTENDANCE_SOURCE') {
+      return err.message || 'Manual attendance records must use source MANUAL.';
+    }
     return err.message || 'Failed to save attendance record.';
   }
   if (err instanceof Error) {
@@ -364,8 +384,10 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
 
   const effectiveTz = getEffectiveTimeZone(timezone);
   const tzAbbr = getTimezoneShortName(effectiveTz);
+  const exitedLocked = isExitedAttendanceRecord(editingAttendance);
   const biometricLocked = isBiometricIntervalLocked(editingAttendance);
   const sortedIntervals = editingAttendance ? getSortedAttendanceIntervals(editingAttendance) : [];
+  const selectableEmployees = employees.filter((emp) => emp.status !== 'EXITED');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
@@ -393,6 +415,18 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
           <div className="bg-rose-950/40 border border-rose-900 rounded-lg p-3 text-xs text-rose-300 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>{attendanceFormError}</span>
+          </div>
+        )}
+
+        {exitedLocked && editingAttendance && (
+          <div className="bg-rose-950/40 border border-rose-800/70 rounded-lg p-3 text-xs text-rose-200 flex items-start gap-2">
+            <Lock className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold">Exited Employee Record (Permanently Read-Only)</div>
+              <p className="text-[11px] text-rose-200/90 mt-0.5">
+                Historical attendance records for exited employees cannot be modified. Use the Rehire workflow for a new employment period.
+              </p>
+            </div>
           </div>
         )}
 
@@ -460,7 +494,7 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
                 <option value="" disabled>
                   Select Employee
                 </option>
-                {employees.map((emp) => (
+                {selectableEmployees.map((emp) => (
                   <option key={emp.id} value={emp.id}>
                     {emp.employeeCode} — {emp.fullName}
                   </option>
@@ -476,7 +510,7 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
                 type="date"
                 value={formWorkDate}
                 onChange={(e) => onWorkDateChange(e.target.value)}
-                disabled={!!editingAttendance}
+                disabled={!!editingAttendance || exitedLocked}
                 required
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-mono tabular-nums disabled:opacity-50"
               />
@@ -487,7 +521,8 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
               <select
                 value={formShiftId}
                 onChange={(e) => onShiftChange(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                disabled={exitedLocked}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
               >
                 <option value="">No Shift / Default</option>
                 {shifts.map((s) => (
@@ -508,7 +543,7 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
                 type="time"
                 value={formCheckIn}
                 onChange={(e) => onCheckInChange(e.target.value)}
-                disabled={biometricLocked}
+                disabled={biometricLocked || exitedLocked}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-mono disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
@@ -521,7 +556,7 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
                 type="time"
                 value={formCheckOut}
                 onChange={(e) => onCheckOutChange(e.target.value)}
-                disabled={biometricLocked}
+                disabled={biometricLocked || exitedLocked}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-mono disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
@@ -532,8 +567,9 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
             <select
               value={formStatus}
               onChange={(e) => onStatusChange(e.target.value as AttendanceStatus)}
+              disabled={exitedLocked}
               required
-              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
             >
               <option value="PRESENT">PRESENT (Full Day)</option>
               <option value="HALF_DAY">HALF_DAY (0.5 Day Attendance)</option>
@@ -551,9 +587,10 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
             <textarea
               value={formNotes}
               onChange={(e) => onNotesChange(e.target.value)}
+              disabled={exitedLocked}
               placeholder="Optional manual attendance remarks..."
               rows={2}
-              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
             />
           </div>
 
@@ -563,15 +600,17 @@ export const AttendanceFormModal: React.FC<AttendanceFormModalProps> = ({
               onClick={onClose}
               className="px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 rounded-lg transition"
             >
-              Cancel
+              {exitedLocked ? 'Close' : 'Cancel'}
             </button>
-            <button
-              type="submit"
-              disabled={isSubmittingAttendance}
-              className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition disabled:opacity-50"
-            >
-              {isSubmittingAttendance ? 'Saving...' : editingAttendance ? 'Save Changes' : 'Record Attendance'}
-            </button>
+            {!exitedLocked && (
+              <button
+                type="submit"
+                disabled={isSubmittingAttendance}
+                className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition disabled:opacity-50"
+              >
+                {isSubmittingAttendance ? 'Saving...' : editingAttendance ? 'Save Changes' : 'Record Attendance'}
+              </button>
+            )}
           </div>
         </form>
       </div>
@@ -723,6 +762,12 @@ export const AttendancePage: React.FC<AttendancePageProps> = ({ currentUser, com
 
   // Handle Open Edit Attendance
   const handleOpenEditAttendance = (record: AttendanceItem) => {
+    if (isExitedAttendanceRecord(record)) {
+      setAttendanceError(
+        'Historical attendance records for exited employees are permanently read-only and cannot be edited.'
+      );
+      return;
+    }
     const localTimes = extractLocalTimesForAttendanceForm(record, timezone);
     setEditingAttendance(record);
     setFormEmployeeId(record.employeeId);
@@ -739,6 +784,12 @@ export const AttendancePage: React.FC<AttendancePageProps> = ({ currentUser, com
   // Handle Save Attendance
   const handleSaveAttendance = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (editingAttendance && isExitedAttendanceRecord(editingAttendance)) {
+      setAttendanceFormError(
+        'Historical attendance records for exited employees are permanently immutable and cannot be modified.'
+      );
+      return;
+    }
     setAttendanceFormError(null);
     setIsSubmittingAttendance(true);
 
@@ -1162,46 +1213,74 @@ export const AttendancePage: React.FC<AttendancePageProps> = ({ currentUser, com
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 text-slate-300">
-                    {attendanceRecords.map((rec) => (
-                      <tr key={rec.id} className="hover:bg-slate-800/40 transition-colors align-top">
-                        <td className="py-3 px-4 font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                          {rec.workDate.split('T')[0]}
-                        </td>
-                        {!isEmployee && (
+                    {attendanceRecords.map((rec) => {
+                      const isExitedRecord = isExitedAttendanceRecord(rec);
+                      return (
+                        <tr key={rec.id} className="hover:bg-slate-800/40 transition-colors align-top">
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                            {rec.workDate.split('T')[0]}
+                          </td>
+                          {!isEmployee && (
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-medium text-slate-200">{rec.employeeName || '—'}</span>
+                                {isExitedRecord && (
+                                  <span
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700"
+                                    title={
+                                      rec.employeeLastWorkingDate
+                                        ? `Exited employee (Last Working Date: ${rec.employeeLastWorkingDate.split('T')[0]})`
+                                        : 'Exited employee — historical attendance is read-only'
+                                    }
+                                  >
+                                    Exited
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono">{rec.employeeCode}</div>
+                            </td>
+                          )}
+                          <td className="py-3 px-4 text-slate-400 whitespace-nowrap">{rec.shiftName || '—'}</td>
                           <td className="py-3 px-4">
-                            <div className="font-medium text-slate-200">{rec.employeeName || '—'}</div>
-                            <div className="text-[11px] text-slate-500 font-mono">{rec.employeeCode}</div>
+                            <AttendanceIntervalsCell record={rec} timezone={timezone} />
                           </td>
-                        )}
-                        <td className="py-3 px-4 text-slate-400 whitespace-nowrap">{rec.shiftName || '—'}</td>
-                        <td className="py-3 px-4">
-                          <AttendanceIntervalsCell record={rec} timezone={timezone} />
-                        </td>
-                        <td className="py-3 px-4">
-                          <AttendanceWorkedSummaryCell record={rec} />
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <span className={`font-semibold ${getStatusTextClass(rec.status)}`}>
-                            {rec.status}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-slate-400 whitespace-nowrap">{rec.source}</td>
-                        <td className="py-3 px-4 text-slate-400 max-w-xs truncate" title={rec.notes || ''}>
-                          {rec.notes || '—'}
-                        </td>
-                        {!isEmployee && (
-                          <td className="py-3 px-4 text-right">
-                            <button
-                              onClick={() => handleOpenEditAttendance(rec)}
-                              className="p-1 text-slate-400 hover:text-indigo-400 transition-colors rounded hover:bg-slate-800"
-                              title="Edit Attendance Record"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
+                          <td className="py-3 px-4">
+                            <AttendanceWorkedSummaryCell record={rec} />
                           </td>
-                        )}
-                      </tr>
-                    ))}
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className={`font-semibold ${getStatusTextClass(rec.status)}`}>
+                              {rec.status}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-slate-400 whitespace-nowrap">{rec.source}</td>
+                          <td className="py-3 px-4 text-slate-400 max-w-xs truncate" title={rec.notes || ''}>
+                            {rec.notes || '—'}
+                          </td>
+                          {!isEmployee && (
+                            <td className="py-3 px-4 text-right">
+                              {isExitedRecord ? (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[11px] text-slate-500 select-none"
+                                  title="Historical attendance for exited employees is permanently read-only"
+                                  aria-label="Read-only historical attendance record"
+                                >
+                                  <Lock className="w-3.5 h-3.5" />
+                                  <span>Read-only</span>
+                                </span>
+                              ) : (
+                                <button
+                                  onClick={() => handleOpenEditAttendance(rec)}
+                                  className="p-1 text-slate-400 hover:text-indigo-400 transition-colors rounded hover:bg-slate-800"
+                                  title="Edit Attendance Record"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

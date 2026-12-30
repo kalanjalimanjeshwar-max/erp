@@ -48,6 +48,14 @@ import {
   VerifiedTrustedReconciliationWindow,
 } from './biometric-safety.js';
 import { BranchScopeError } from '../security/branch-scope.policy.js';
+import {
+  evaluateAttendanceEligibility,
+  normalizePolicyDateOnly,
+} from '../security/attendance-eligibility.policy.js';
+import {
+  acquireEmployeeShareLockSafely,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 
 const DEBOUNCE_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 const UUID_REGEX =
@@ -802,8 +810,8 @@ export class PunchReconciliationService {
    */
   private static isAuthoritativePreMatchValid(
     resolution: {
-      employee: { id?: unknown; companyId?: unknown } | null;
-      matchedVia: 'MAPPING' | 'LEGACY' | null;
+      employee: { id?: unknown; companyId?: unknown; status?: unknown } | null;
+      matchedVia: 'MAPPING' | 'LEGACY' | 'INACTIVE_MAPPING' | 'EXITED_LEGACY' | null;
       ambiguous?: boolean;
     },
     expectedEmployeeId: string,
@@ -815,7 +823,14 @@ export class PunchReconciliationService {
     if (!resolution.employee || typeof resolution.employee.id !== 'string') {
       return false;
     }
-    if (resolution.matchedVia !== 'MAPPING' && resolution.matchedVia !== 'LEGACY') {
+    if (
+      resolution.matchedVia === 'INACTIVE_MAPPING' ||
+      resolution.matchedVia === 'EXITED_LEGACY'
+    ) {
+      if (resolution.employee.status !== 'EXITED') {
+        return false;
+      }
+    } else if (resolution.matchedVia !== 'MAPPING' && resolution.matchedVia !== 'LEGACY') {
       return false;
     }
     if (resolution.employee.companyId !== companyId) {
@@ -1023,16 +1038,23 @@ export class PunchReconciliationService {
         };
       }
 
-      // A. Employee Mapping Resolution (Terminal-scoped mapping -> legacy fallback)
+      // A. Employee Mapping Resolution (Terminal-scoped mapping -> legacy fallback -> historical EXITED slot)
       let employee = punch.matchedEmployee;
+      let resolutionMapping: { createdAt?: string | null } | null = null;
+      let priorSlotDeactivatedAt: string | null = null;
+      let needsMatchedEmployeePersist = false;
+
       if (!employee) {
         const resolution = await BiometricMappingService.resolveEmployeeForPunch(
           punch.companyId,
           punch.terminalId,
           punch.userEnrollmentId,
-          tx
+          tx,
+          { punchTime: punch.punchTime, companyTimezone: resolvedCompanyTimezone }
         );
         const foundEmployee = resolution.employee;
+        resolutionMapping = resolution.mapping ?? null;
+        priorSlotDeactivatedAt = resolution.priorSlotDeactivatedAt ?? null;
 
         if (!foundEmployee) {
           if (verifiedTrustedWindow?.scope.employeeId) {
@@ -1155,12 +1177,7 @@ export class PunchReconciliationService {
           }
         }
 
-        // Link matched employee for audit traceability
-        await tx.rawPunchLog.update({
-          where: { id: punch.id },
-          data: { matchedEmployeeId: foundEmployee.id },
-        });
-
+        needsMatchedEmployeePersist = true;
         employee = foundEmployee;
       } else if (employee.companyId !== punch.companyId) {
         // Cross-tenant guard
@@ -1206,16 +1223,18 @@ export class PunchReconciliationService {
         };
       } else {
         // FIND-1 pre-matched fail-closed verification: reconciliation may continue ONLY if
-        // current authoritative mapping resolution is non-ambiguous, has a non-null matchedVia
-        // ('MAPPING' or 'LEGACY'), returns a non-null employee in the same company, and resolves
-        // to the exact same employee ID as punch.matchedEmployee.id. Never blindly reassigns
-        // punch.matchedEmployeeId.
+        // current authoritative mapping resolution is non-ambiguous, resolves to the exact
+        // same employee ID in the same company, and (for EXITED historical punches) matches
+        // an authoritative inactive/exited mapping. Never blindly reassigns matchedEmployeeId.
         const currentResolution = await BiometricMappingService.resolveEmployeeForPunch(
           punch.companyId,
           punch.terminalId,
           punch.userEnrollmentId,
-          tx
+          tx,
+          { punchTime: punch.punchTime, companyTimezone: resolvedCompanyTimezone }
         );
+        resolutionMapping = currentResolution.mapping ?? null;
+        priorSlotDeactivatedAt = currentResolution.priorSlotDeactivatedAt ?? null;
 
         if (!this.isAuthoritativePreMatchValid(currentResolution, employee.id, punch.companyId)) {
           const reason = currentResolution.ambiguous
@@ -1239,16 +1258,35 @@ export class PunchReconciliationService {
         }
       }
 
-      // A2. Inactive Employee Policy Enforcement
-      // Preserves RawPunchLog audit trail as IGNORED without creating or mutating Attendance records
-      if (employee.status !== undefined && employee.status !== 'ACTIVE') {
-        const reason = `Inactive employee policy: Employee '${employee.fullName || employee.employeeCode || employee.id}' has status '${employee.status}'. Attendance records are only generated for ACTIVE employees.`;
+      // Phase 5C Canonical Lock Order (Step 3, strictly BEFORE pg_advisory_xact_lock):
+      // Acquire PostgreSQL Employee FOR SHARE lock so concurrent resignEmployee() transitions
+      // serialize deterministically and we evaluate eligibility against fresh committed state.
+      await acquireEmployeeShareLockSafely(tx, prisma, punch.companyId, employee.id);
+
+      if (shouldReloadInTx(tx, prisma, 'employee', 'findUnique')) {
+        const freshEmployee = await tx.employee.findUnique({
+          where: { id: employee.id },
+          include: { shift: true },
+        });
+        if (freshEmployee && freshEmployee.companyId === punch.companyId) {
+          employee = freshEmployee;
+        }
+      }
+
+      // A2. Fast-path Inactive Employee Policy Enforcement (preserves RawPunchLog audit trail as IGNORED)
+      if (employee.status === 'INACTIVE') {
+        const inactiveDecision = evaluateAttendanceEligibility({
+          employee,
+          workDate: this.getLocalDateTime(punch.punchTime, resolvedCompanyTimezone).dateStr,
+          punchTime: punch.punchTime,
+          operation: 'BIOMETRIC_RECONCILE',
+        });
         await tx.rawPunchLog.update({
           where: { id: punch.id },
           data: {
             matchedEmployeeId: employee.id,
             syncStatus: 'IGNORED',
-            errorMessage: reason,
+            errorMessage: inactiveDecision.message,
           },
         });
         return {
@@ -1257,12 +1295,13 @@ export class PunchReconciliationService {
           matchedEmployeeId: employee.id,
           workDate: null,
           status: 'IGNORED',
-          message: reason,
+          message: inactiveDecision.message,
         };
       }
 
       // B. Resolve Timezone, Work Date, and Effective-Dated Work Policy
       const timeZone = resolvedCompanyTimezone;
+      const localTime = this.getLocalDateTime(punch.punchTime, timeZone);
       let shift: ShiftDurationShape | null = employee.shift || null;
       let policyRevisions = await WorkPolicyService.listRevisionsForEmployee(
         punch.companyId,
@@ -1270,9 +1309,8 @@ export class PunchReconciliationService {
         tx
       );
       if (policyRevisions.length > 0) {
-        const provisionalLocalStr = this.getLocalDateTime(punch.punchTime, timeZone).dateStr;
         const provisionalPolicy = WorkPolicyService.resolvePolicyForDate({
-          date: provisionalLocalStr,
+          date: localTime.dateStr,
           employee,
           revisions: policyRevisions,
         });
@@ -1290,10 +1328,86 @@ export class PunchReconciliationService {
       });
       const effectiveShift = effectiveDailyPolicy.shift || shift || null;
 
+      // B1. Phase 5C Central Attendance Eligibility Policy Enforcement
+      // Evaluates EXITED status, delayed pre-resignation punches (Rule 3), legitimate overnight
+      // shift checkouts starting on lastWorkingDate (Rule 4), post-resignation physical punches
+      // (Rule 6), and rehire / reused enrollment slot timestamp isolation (Requirement D).
+      let hasExistingOpenAttendanceOnWorkDate = false;
+      if (
+        employee.status === 'EXITED' &&
+        effectiveShift?.isOvernight === true &&
+        workDateStr === normalizePolicyDateOnly((employee as { lastWorkingDate?: Date | string | null }).lastWorkingDate) &&
+        canUsePrismaDelegate(tx, 'attendance', 'findUnique')
+      ) {
+        const openCheck = await tx.attendance.findUnique({
+          where: {
+            companyId_employeeId_workDate: {
+              companyId: punch.companyId,
+              employeeId: employee.id,
+              workDate: workDateObj,
+            },
+          },
+          select: { id: true, checkIn: true, checkOut: true, hasIncompletePunch: true },
+        });
+        hasExistingOpenAttendanceOnWorkDate = Boolean(
+          openCheck &&
+            openCheck.checkIn &&
+            (openCheck.checkOut === null || openCheck.hasIncompletePunch === true)
+        );
+      }
+
+      const eligibility = evaluateAttendanceEligibility({
+        employee,
+        workDate: workDateObj,
+        punchTime: punch.punchTime,
+        operation: 'BIOMETRIC_RECONCILE',
+        isOvernightShift: Boolean(effectiveShift?.isOvernight),
+        punchLocalDate: localTime.dateStr,
+        punchLocalHour: localTime.hour,
+        hasExistingOpenAttendanceOnWorkDate,
+        mappingActivatedAt: resolutionMapping?.createdAt ?? null,
+        priorSlotDeactivatedAt,
+      });
+
+      if (!eligibility.allowed) {
+        // Never attribute a pre-joining or pre-rehire punch on a reused enrollment slot to the new employee
+        const shouldWithholdAttribution =
+          !punch.matchedEmployeeId &&
+          (eligibility.reasonCode === 'PRE_JOINING_DATE' ||
+            eligibility.reasonCode === 'PRE_REHIRE_EFFECTIVE_TIMESTAMP');
+        const auditMatchedEmployeeId = shouldWithholdAttribution
+          ? null
+          : employee.id;
+
+        await tx.rawPunchLog.update({
+          where: { id: punch.id },
+          data: {
+            ...(shouldWithholdAttribution ? {} : { matchedEmployeeId: employee.id }),
+            syncStatus: 'IGNORED',
+            errorMessage: eligibility.message,
+          },
+        });
+        return {
+          punchId: punch.id,
+          userEnrollmentId: punch.userEnrollmentId,
+          matchedEmployeeId: auditMatchedEmployeeId,
+          workDate: workDateStr,
+          status: 'IGNORED',
+          message: eligibility.message,
+        };
+      }
+
+      // Persist matched employee attribution ONLY after eligibility & rehire-isolation pass
+      if (needsMatchedEmployeePersist) {
+        await tx.rawPunchLog.update({
+          where: { id: punch.id },
+          data: { matchedEmployeeId: employee.id },
+        });
+      }
+
       // B2. Acquire a PostgreSQL transaction-scoped advisory lock keyed by
-      // (companyId, employeeId, workDateStr) BEFORE checking/creating Attendance.
-      // This serializes concurrent transactions for distinct RawPunchLog IDs belonging
-      // to the same employee and work date even when no Attendance row exists yet.
+      // (companyId, employeeId, workDateStr) AFTER Employee FOR SHARE and BEFORE
+      // checking/creating Attendance.
       const hasExecuteRaw = typeof (tx as any).$executeRaw === 'function';
       const isMockedExecuteRaw =
         hasExecuteRaw && typeof ((tx as any).$executeRaw as { mock?: unknown }).mock === 'object';
@@ -1689,6 +1803,7 @@ export class PunchReconciliationService {
             options?.emitBiometricNotification === true &&
             !isHistoricalWindow &&
             !resequencedExistingEvents &&
+            employee.status !== 'EXITED' &&
             createdEventId
           ) {
             pendingNotification = {
@@ -2180,7 +2295,7 @@ export class PunchReconciliationService {
         typeof prisma.employee?.findFirst === 'function'
           ? await prisma.employee.findFirst({
               where: { id: targetEmployeeId, companyId },
-              select: { id: true, companyId: true, branchId: true, biometricDeviceId: true },
+              select: { id: true, companyId: true, branchId: true, biometricDeviceId: true, status: true },
             })
           : null;
 
@@ -2209,9 +2324,21 @@ export class PunchReconciliationService {
         targetEmployee.id
       );
 
+      // For SUPER_ADMIN historical recovery of delayed punches belonging to an EXITED employee,
+      // also include their deactivated explicit terminal mappings so both primary and secondary
+      // terminals are discoverable for legitimate pre-resignation delayed punches.
+      const historicalExitedInactiveMappings =
+        isHistoricalMode && (targetEmployee as { status?: string | null }).status === 'EXITED'
+          ? (await BiometricMappingService.readCompanyMappings(companyId)).filter(
+              (m) => m.employeeId === targetEmployee.id && !m.isActive
+            )
+          : [];
+      const candidateMappings =
+        activeMappings.length > 0 ? activeMappings : historicalExitedInactiveMappings;
+
       let conflictingLegacyTerminalIds: string[] = [];
       let isAmbiguousLegacyEmployee = false;
-      if (activeMappings.length === 0 && targetEmployee.biometricDeviceId?.trim()) {
+      if (candidateMappings.length === 0 && targetEmployee.biometricDeviceId?.trim()) {
         const legacyEnrollmentId = targetEmployee.biometricDeviceId.trim();
         const companyMappings = await BiometricMappingService.readCompanyMappings(companyId);
         const explicitMappedEmployeeIds = new Set(
@@ -2238,7 +2365,7 @@ export class PunchReconciliationService {
       }
 
       if (isHistoricalMode && targetEnrollmentId) {
-        const matchesActiveMapping = activeMappings.some(
+        const matchesActiveMapping = candidateMappings.some(
           (m) =>
             m.enrollmentId === targetEnrollmentId &&
             (!targetTerminalId || m.terminalId === targetTerminalId)
@@ -2246,7 +2373,7 @@ export class PunchReconciliationService {
         const legacyBlockedByOtherMapping =
           Boolean(targetTerminalId) && conflictingLegacyTerminalIds.includes(targetTerminalId!);
         const matchesLegacyEnrollment =
-          activeMappings.length === 0 &&
+          candidateMappings.length === 0 &&
           !legacyBlockedByOtherMapping &&
           targetEmployee.biometricDeviceId?.trim() === targetEnrollmentId;
 
@@ -2285,7 +2412,7 @@ export class PunchReconciliationService {
         { matchedEmployeeId: targetEmployee.id },
       ];
 
-      for (const mapping of activeMappings) {
+      for (const mapping of candidateMappings) {
         conditions.push({
           terminalId: mapping.terminalId,
           userEnrollmentId: mapping.enrollmentId,
@@ -2294,7 +2421,7 @@ export class PunchReconciliationService {
       }
 
       if (
-        activeMappings.length === 0 &&
+        candidateMappings.length === 0 &&
         !isAmbiguousLegacyEmployee &&
         targetEmployee.biometricDeviceId?.trim()
       ) {
@@ -2320,6 +2447,7 @@ export class PunchReconciliationService {
                 companyId: true,
                 terminalId: true,
                 userEnrollmentId: true,
+                punchTime: true,
                 matchedEmployeeId: true,
                 terminal: { select: { id: true, branchId: true } },
                 matchedEmployee: { select: { id: true, branchId: true } },
@@ -2384,7 +2512,9 @@ export class PunchReconciliationService {
           const punchResolution = await BiometricMappingService.resolveEmployeeForPunch(
             companyId,
             targetPunch.terminalId,
-            targetPunch.userEnrollmentId
+            targetPunch.userEnrollmentId,
+            prisma,
+            { punchTime: targetPunch.punchTime, companyTimezone: evaluated.companyTimezone }
           );
 
           if (
@@ -2414,7 +2544,9 @@ export class PunchReconciliationService {
         const punchResolution = await BiometricMappingService.resolveEmployeeForPunch(
           companyId,
           targetPunch.terminalId,
-          targetPunch.userEnrollmentId
+          targetPunch.userEnrollmentId,
+          prisma,
+          { punchTime: targetPunch.punchTime, companyTimezone: evaluated.companyTimezone }
         );
         if (
           allowedBranchSet &&

@@ -280,6 +280,119 @@ export async function lockAccountingRowForShare(
 }
 
 /**
+ * Fail-closed PostgreSQL row-level exclusive lock on the tenant `"Company"` row.
+ * Canonical lock order across CoreERP: `Company FOR UPDATE` MUST always be acquired
+ * BEFORE `Employee FOR UPDATE` / `FOR SHARE` to eliminate AB-BA deadlock cycles
+ * between resignation/rehire and company-wide biometric mapping updates.
+ */
+export async function lockCompanyRowForUpdate(tx: any, companyId: string): Promise<void> {
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  if (!hasQueryRaw) {
+    if (process.env.NODE_ENV === 'test') {
+      return;
+    }
+    const err = new Error(
+      'Transactional row locking (Company FOR UPDATE) is unavailable on the active database client.'
+    );
+    (err as { statusCode?: number; code?: string }).statusCode = 500;
+    (err as { statusCode?: number; code?: string }).code = 'ROW_LOCK_UNAVAILABLE';
+    throw err;
+  }
+
+  if (!isCanonicalUuid(companyId)) {
+    const err = new Error('Invalid UUID identifier supplied for Company row lock.');
+    (err as { statusCode?: number; code?: string }).statusCode = 400;
+    (err as { statusCode?: number; code?: string }).code = 'INVALID_UUID';
+    throw err;
+  }
+
+  await tx.$queryRaw`
+    SELECT "id"
+    FROM "Company"
+    WHERE "id" = ${companyId}::uuid
+    FOR UPDATE
+  `;
+}
+
+/**
+ * Acquires `Company FOR UPDATE` unconditionally in production and real PostgreSQL
+ * interactive transactions (where `tx !== rootClient`), while avoiding unmocked
+ * `$queryRaw` calls in unit tests that forward the root Prisma client directly.
+ */
+export async function acquireCompanyUpdateLockSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string
+): Promise<void> {
+  if (process.env.NODE_ENV !== 'test') {
+    await lockCompanyRowForUpdate(tx, companyId);
+    return;
+  }
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  const isMockedQueryRaw =
+    hasQueryRaw && typeof (tx.$queryRaw as { mock?: unknown }).mock === 'object';
+  if (hasQueryRaw && isCanonicalUuid(companyId) && (tx !== rootClient || isMockedQueryRaw)) {
+    await lockCompanyRowForUpdate(tx, companyId);
+  }
+}
+
+/**
+ * Acquires `Employee FOR SHARE` unconditionally in production and real PostgreSQL
+ * interactive transactions (where `tx !== rootClient`), serializing attendance/leave
+ * mutations cleanly against concurrent `resignEmployee` (`Employee FOR UPDATE`).
+ */
+export async function acquireEmployeeShareLockSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string,
+  employeeId: string
+): Promise<void> {
+  if (process.env.NODE_ENV !== 'test') {
+    await lockAccountingRowForShare(tx, 'Employee', companyId, employeeId);
+    return;
+  }
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  const isMockedQueryRaw =
+    hasQueryRaw && typeof (tx.$queryRaw as { mock?: unknown }).mock === 'object';
+  if (
+    hasQueryRaw &&
+    isCanonicalUuid(companyId) &&
+    isCanonicalUuid(employeeId) &&
+    (tx !== rootClient || isMockedQueryRaw)
+  ) {
+    await lockAccountingRowForShare(tx, 'Employee', companyId, employeeId);
+  }
+}
+
+/**
+ * Determines whether a transaction callback should execute a fresh `findUnique`/`findFirst`
+ * re-read inside `tx`. Always returns `true` in production and integration tests
+ * (`NODE_ENV !== 'test' || COREERP_INTEGRATION_TEST_MODE === 'true'`). In isolated unit tests,
+ * returns `true` only when the delegate method is explicitly mocked (a Vitest spy/mock or a
+ * custom function distinct from the root Prisma isolation proxy).
+ */
+export function shouldReloadInTx(
+  tx: any,
+  rootClient: any,
+  delegateName: string,
+  methodName: string
+): boolean {
+  const delegate = tx?.[delegateName];
+  const fn = delegate?.[methodName];
+  if (typeof fn !== 'function') {
+    return false;
+  }
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    return true;
+  }
+  const rootDelegate = rootClient?.[delegateName];
+  return Boolean(tx !== rootClient && delegate !== rootDelegate);
+}
+
+/**
  * Extracts PostgreSQL SQLSTATE or Prisma error code from raw pg / Prisma errors.
  *
  * IMPORTANT: For `$queryRaw` / `$executeRaw` failures, Prisma sets top-level `err.code = 'P2010'`

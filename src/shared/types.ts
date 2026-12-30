@@ -1951,6 +1951,8 @@ export interface AttendanceItem {
   employeeId: string;
   employeeCode?: string;
   employeeName?: string;
+  employeeStatus?: EmployeeStatus | null;
+  employeeLastWorkingDate?: string | null;
   shiftId: string | null;
   shiftName?: string | null;
   workDate: string; // YYYY-MM-DD

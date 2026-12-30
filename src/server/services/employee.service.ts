@@ -45,6 +45,7 @@ import {
 } from './work-policy.service.js';
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
 import {
+  acquireCompanyUpdateLockSafely,
   executeInPgSavepoint,
   isCanonicalUuid,
   isPgUniqueViolation,
@@ -1441,6 +1442,10 @@ export class EmployeeService {
 
     const updatedEmployee = await runWithPgTransactionRetry(() =>
       prisma.$transaction(async (tx) => {
+        // Canonical lock order: acquire Company FOR UPDATE before Employee FOR UPDATE so
+        // biometric mapping deactivation inside this tx can never deadlock with replaceEmployeeMappings.
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+
         // Acquire exclusive row lock on the target Employee within the tenant before reading
         // mutable status/user fields so concurrent resignations serialize cleanly.
         await lockAccountingRowForUpdate(tx, 'Employee', actor.companyId, employeeId);
@@ -1866,6 +1871,10 @@ export class EmployeeService {
     try {
       txResult = await runWithPgTransactionRetry(() =>
         prisma.$transaction(async (tx: any) => {
+          // Canonical lock order: acquire Company FOR UPDATE before Employee FOR UPDATE so
+          // old mapping deactivation + new mapping assignment never deadlock with concurrent mapping writes.
+          await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+
           // 1. Lock previous Employee row FOR UPDATE to serialize concurrent double-rehire attempts
           if (typeof tx.$queryRawUnsafe === 'function') {
             await tx.$queryRawUnsafe(
