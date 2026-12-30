@@ -57,6 +57,70 @@ export class PayrollCalculationService {
   }
 
   /**
+   * Prorates a single salary component independently using exact calendar days and rounds
+   * using ROUND_HALF_UP (default 2 decimal places per currency precision convention).
+   */
+  static prorateComponent(
+    monthlyAmount: Decimal | string | number,
+    eligibleDays: number,
+    calendarDays: number,
+    decimals = 2
+  ): Decimal {
+    const amount = AccountingMath.from(monthlyAmount);
+    if (AccountingMath.lt(amount, 0)) {
+      throw new Error('Salary component amount cannot be negative.');
+    }
+    if (!Number.isFinite(calendarDays) || calendarDays < 1) {
+      throw new Error('Calendar days in period must be at least 1.');
+    }
+    if (!Number.isFinite(eligibleDays) || eligibleDays <= 0) {
+      return new Decimal(0);
+    }
+    if (eligibleDays >= calendarDays) {
+      return amount.toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP);
+    }
+    return amount
+      .times(eligibleDays)
+      .dividedBy(calendarDays)
+      .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP);
+  }
+
+  /**
+   * Prorates each salary component independently and rounds each component to `decimals`
+   * (default 2 decimal places) BEFORE summing to calculate the prorated total.
+   */
+  static prorateComponents(input: {
+    basicSalary: Decimal | string | number;
+    allowances?: Decimal | string | number;
+    eligibleDays: number;
+    calendarDays: number;
+    decimals?: number;
+  }): {
+    basicSalary: Decimal;
+    allowances: Decimal;
+    total: Decimal;
+  } {
+    const decimals = input.decimals ?? 2;
+    const basicSalary = this.prorateComponent(
+      input.basicSalary,
+      input.eligibleDays,
+      input.calendarDays,
+      decimals
+    );
+    const allowances = this.prorateComponent(
+      input.allowances || 0,
+      input.eligibleDays,
+      input.calendarDays,
+      decimals
+    );
+    return {
+      basicSalary,
+      allowances,
+      total: basicSalary.plus(allowances),
+    };
+  }
+
+  /**
    * Computes individual payslip figures strictly adhering to Decimal.js precision
    *
    * Formulas:

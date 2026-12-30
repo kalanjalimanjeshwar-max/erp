@@ -27,6 +27,66 @@ import {
 
 const VALID_LEAVE_STATUSES: LeaveStatus[] = ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'];
 
+function parseStrictUtcDateOnlyStr(
+  value: unknown,
+  fieldLabel: string,
+  employeeLabel: string,
+  errorCode: string
+): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePart = trimmed.slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(datePart) &&
+      (trimmed.length === 10 || /^[T\s]/.test(trimmed.slice(10)))
+    ) {
+      const candidate = new Date(`${datePart}T00:00:00.000Z`);
+      if (!isNaN(candidate.getTime()) && candidate.toISOString().slice(0, 10) === datePart) {
+        return datePart;
+      }
+    } else if (trimmed.length > 0) {
+      const parsed = new Date(trimmed);
+      if (!isNaN(parsed.getTime())) {
+        return formatUtcDateOnly(parsed);
+      }
+    }
+  } else if (value instanceof Date && !isNaN(value.getTime())) {
+    return formatUtcDateOnly(value);
+  }
+
+  const err = new Error(
+    `Cannot calculate monthly leave summary: Employee ${employeeLabel} has an invalid ${fieldLabel}.`
+  );
+  (err as { statusCode?: number; errorCode?: string; code?: string }).statusCode = 400;
+  (err as { statusCode?: number; errorCode?: string; code?: string }).errorCode = errorCode;
+  (err as { statusCode?: number; errorCode?: string; code?: string }).code = errorCode;
+  throw err;
+}
+
+function tryFormatUtcDateOnlyStr(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePart = trimmed.slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(datePart) &&
+      (trimmed.length === 10 || /^[T\s]/.test(trimmed.slice(10)))
+    ) {
+      const candidate = new Date(`${datePart}T00:00:00.000Z`);
+      if (!isNaN(candidate.getTime()) && candidate.toISOString().slice(0, 10) === datePart) {
+        return datePart;
+      }
+      return null;
+    }
+    const parsed = new Date(trimmed);
+    return isNaN(parsed.getTime()) ? null : formatUtcDateOnly(parsed);
+  }
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return formatUtcDateOnly(value);
+  }
+  return null;
+}
+
 export class LeaveService {
   /**
    * Helper: Resolves employee record for self-service employee queries
@@ -1107,6 +1167,9 @@ export class LeaveService {
         branchId: true,
         fullName: true,
         employeeCode: true,
+        status: true,
+        dateOfJoining: true,
+        lastWorkingDate: true,
         shiftId: true,
         dailyWorkingHours: true,
         monthlyLeaveAllowance: true,
@@ -1125,8 +1188,18 @@ export class LeaveService {
           : {
               salaryRevisions: {
                 where: { effectiveFrom: { lte: endOfMonth } },
-                orderBy: { effectiveFrom: 'desc' },
-                select: { fixedSalary: true, effectiveFrom: true, effectiveTo: true },
+                orderBy: [
+                  { effectiveFrom: 'desc' },
+                  { createdAt: 'desc' },
+                  { id: 'desc' },
+                ],
+                select: {
+                  id: true,
+                  fixedSalary: true,
+                  effectiveFrom: true,
+                  effectiveTo: true,
+                  createdAt: true,
+                },
               },
             }),
       },
@@ -1202,8 +1275,38 @@ export class LeaveService {
       return dates;
     };
 
+    const employeeLabel = `${employee.fullName || 'Unknown'} (${employee.employeeCode || employee.id})`;
     const monthPrefix = `${year}-${String(month).padStart(2, '0')}`;
     const yearPrefix = `${year}-`;
+    const monthStartStr = formatUtcDateOnly(startOfMonth);
+    const monthEndStr = formatUtcDateOnly(endOfMonth);
+    const rawJoinDate = (employee as any).dateOfJoining;
+    const rawExitDate = (employee as any).lastWorkingDate;
+    const joinStr =
+      rawJoinDate !== undefined && rawJoinDate !== null
+        ? parseStrictUtcDateOnlyStr(
+            rawJoinDate,
+            'dateOfJoining',
+            employeeLabel,
+            'INVALID_EMPLOYMENT_BOUNDARY'
+          )
+        : monthStartStr;
+    const exitStr =
+      rawExitDate !== undefined && rawExitDate !== null
+        ? parseStrictUtcDateOnlyStr(
+            rawExitDate,
+            'lastWorkingDate',
+            employeeLabel,
+            'INVALID_LAST_WORKING_DATE'
+          )
+        : null;
+    const employmentEndUpperStr = exitStr ?? '9999-12-31';
+    const effectiveMonthStartStr = joinStr > monthStartStr ? joinStr : monthStartStr;
+    const effectiveMonthEndStr = exitStr && exitStr < monthEndStr ? exitStr : monthEndStr;
+    const hasActiveDaysInMonth =
+      effectiveMonthStartStr <= effectiveMonthEndStr &&
+      effectiveMonthStartStr <= monthEndStr &&
+      effectiveMonthEndStr >= monthStartStr;
 
     let totalMonthRequestedDays = 0;
     let totalMonthApprovedDays = 0;
@@ -1261,6 +1364,8 @@ export class LeaveService {
         const isMonth = d.startsWith(monthPrefix);
 
         if (!isYear) continue;
+        // Phase 5D: Clip approved leave dates strictly within employee's active employment window [dateOfJoining, lastWorkingDate]
+        if (d < joinStr || d > employmentEndUpperStr) continue;
         if (isMonth) touchesCurrentMonth = true;
 
         const currentDayOccupancy = approvedDailyOccupancy.get(d) || 0;
@@ -1312,7 +1417,7 @@ export class LeaveService {
 
       let reqMonthDays = 0;
       for (const d of dates) {
-        if (d.startsWith(monthPrefix)) {
+        if (d.startsWith(monthPrefix) && d >= joinStr && d <= employmentEndUpperStr) {
           reqMonthDays += dailyWeight;
         }
       }
@@ -1337,7 +1442,7 @@ export class LeaveService {
 
       let reqMonthDays = 0;
       for (const d of dates) {
-        if (d.startsWith(monthPrefix)) {
+        if (d.startsWith(monthPrefix) && d >= joinStr && d <= employmentEndUpperStr) {
           reqMonthDays += dailyWeight;
         }
       }
@@ -1375,8 +1480,13 @@ export class LeaveService {
     );
 
     const monthEndDateKey = formatUtcDateOnly(endOfMonth);
+    const policyAnchorDateKey = !hasActiveDaysInMonth
+      ? monthEndDateKey
+      : effectiveMonthEndStr < monthEndDateKey
+      ? effectiveMonthEndStr
+      : monthEndDateKey;
     const monthEndPolicy = WorkPolicyService.resolvePolicyForDate({
-      date: monthEndDateKey,
+      date: policyAnchorDateKey,
       employee: employee as any,
       revisions: policyRevisions,
     });
@@ -1390,28 +1500,59 @@ export class LeaveService {
 
     const resolveEffectiveSalaryForDate = (dateKey: string): Decimal | null => {
       if (redactFinancials) return null;
+      if (
+        !hasActiveDaysInMonth ||
+        dateKey < effectiveMonthStartStr ||
+        dateKey > effectiveMonthEndStr
+      ) {
+        return null;
+      }
       const revs = employee.salaryRevisions as
-        | Array<{ fixedSalary: string | number | Decimal; effectiveFrom?: Date | string; effectiveTo?: Date | string | null }>
+        | Array<{
+            id?: string;
+            fixedSalary: string | number | Decimal;
+            effectiveFrom?: Date | string;
+            effectiveTo?: Date | string | null;
+            createdAt?: Date | string | null;
+          }>
         | undefined;
       if (!revs || revs.length === 0) return null;
-      for (const rev of revs) {
-        const fromKey = rev.effectiveFrom
-          ? typeof rev.effectiveFrom === 'string'
-            ? rev.effectiveFrom.slice(0, 10)
-            : formatUtcDateOnly(rev.effectiveFrom)
-          : null;
-        const toKey = rev.effectiveTo
-          ? typeof rev.effectiveTo === 'string'
-            ? rev.effectiveTo.slice(0, 10)
-            : formatUtcDateOnly(rev.effectiveTo)
-          : null;
+
+      const normalizedRevs = revs
+        .map((rev) => {
+          const hasFrom = rev.effectiveFrom !== undefined && rev.effectiveFrom !== null;
+          const fromKey = hasFrom ? tryFormatUtcDateOnlyStr(rev.effectiveFrom) : null;
+          const hasTo = rev.effectiveTo !== undefined && rev.effectiveTo !== null;
+          const toKey = hasTo ? tryFormatUtcDateOnlyStr(rev.effectiveTo) : null;
+          const createdMs = rev.createdAt ? new Date(rev.createdAt).getTime() : 0;
+          return {
+            rev,
+            hasInvalidDate: (hasFrom && fromKey === null) || (hasTo && toKey === null),
+            fromKey,
+            toKey,
+            createdAtMs: Number.isFinite(createdMs) ? createdMs : 0,
+            id: String(rev.id ?? ''),
+          };
+        })
+        .filter(
+          ({ hasInvalidDate, fromKey, toKey }) =>
+            !hasInvalidDate && !(fromKey !== null && toKey !== null && toKey < fromKey)
+        )
+        .sort((a, b) => {
+          const fromCmp = (b.fromKey ?? '').localeCompare(a.fromKey ?? '');
+          if (fromCmp !== 0) return fromCmp;
+          const createdDiff = b.createdAtMs - a.createdAtMs;
+          if (createdDiff !== 0) return createdDiff;
+          return b.id.localeCompare(a.id);
+        });
+
+      for (const { rev, fromKey, toKey } of normalizedRevs) {
         if ((fromKey === null || fromKey <= dateKey) && (toKey === null || toKey >= dateKey)) {
           const dec = AccountingMath.from(rev.fixedSalary);
           return AccountingMath.gt(dec, 0) ? dec : null;
         }
       }
-      const fallback = AccountingMath.from(revs[0].fixedSalary);
-      return AccountingMath.gt(fallback, 0) ? fallback : null;
+      return null;
     };
 
     // 2. Salary Rates (Fixed 30-day divisor per company policy; month summary snapshot as of month-end)
@@ -1421,7 +1562,9 @@ export class LeaveService {
     let dailySalaryRateDecimal: Decimal | null = null;
     let hourlySalaryRateDecimal: Decimal | null = null;
 
-    const monthEndSalaryDecimal = resolveEffectiveSalaryForDate(monthEndDateKey);
+    const monthEndSalaryDecimal = hasActiveDaysInMonth
+      ? resolveEffectiveSalaryForDate(policyAnchorDateKey)
+      : null;
     if (monthEndSalaryDecimal) {
       monthlySalaryStr = AccountingMath.format(monthEndSalaryDecimal, 2);
       dailySalaryRateDecimal = monthEndSalaryDecimal
@@ -1490,6 +1633,11 @@ export class LeaveService {
 
     for (const att of monthlyAttendances as any[]) {
       const dateKey = att.workDate.toISOString().split('T')[0];
+      // Phase 5D: Ignore attendance outside [max(monthStart, dateOfJoining), min(monthEnd, lastWorkingDate ?? monthEnd)].
+      // Attendance ON lastWorkingDate (including overnight checkouts attributed to workDate=lastWorkingDate) is retained.
+      if (!hasActiveDaysInMonth || dateKey < effectiveMonthStartStr || dateKey > effectiveMonthEndStr) {
+        continue;
+      }
       const dayPolicy = WorkPolicyService.resolvePolicyForDate({
         date: dateKey,
         employee: employee as any,
@@ -1637,7 +1785,7 @@ export class LeaveService {
 
     // 7. Policy Warnings & Notices
     const warnings: string[] = [];
-    if (!hasAnyConfiguredDailyHoursInMonth) {
+    if (!hasAnyConfiguredDailyHoursInMonth && hasActiveDaysInMonth) {
       warnings.push(
         'No assigned working schedule/shift found for this employee. Configured daily working hours are unavailable; hourly-rate and short-hours deductions were skipped. Please assign an official shift.'
       );

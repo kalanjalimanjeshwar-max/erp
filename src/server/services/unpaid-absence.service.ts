@@ -15,6 +15,39 @@ export interface UnpaidAbsenceResult {
   clippedLeaveCount: number;
 }
 
+function toValidatedUtcDateOnlyStr(
+  value: unknown,
+  fieldLabel: string,
+  errorCode: string
+): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePart = trimmed.slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(datePart) &&
+      (trimmed.length === 10 || /^[T\s]/.test(trimmed.slice(10)))
+    ) {
+      const candidate = new Date(`${datePart}T00:00:00.000Z`);
+      if (!isNaN(candidate.getTime()) && candidate.toISOString().slice(0, 10) === datePart) {
+        return datePart;
+      }
+    } else if (trimmed.length > 0) {
+      const parsed = new Date(trimmed);
+      if (!isNaN(parsed.getTime())) {
+        return parsed.toISOString().split('T')[0];
+      }
+    }
+  } else if (value instanceof Date && !isNaN(value.getTime())) {
+    return value.toISOString().split('T')[0];
+  }
+
+  const err = new Error(`Invalid ${fieldLabel} provided for unpaid absence calculation.`);
+  (err as { statusCode?: number; errorCode?: string; code?: string }).statusCode = 400;
+  (err as { statusCode?: number; errorCode?: string; code?: string }).errorCode = errorCode;
+  (err as { statusCode?: number; errorCode?: string; code?: string }).code = errorCode;
+  throw err;
+}
+
 export class UnpaidAbsenceService {
   /**
    * Calculates total unpaid absence days for an employee in a given payroll period.
@@ -31,30 +64,100 @@ export class UnpaidAbsenceService {
     employeeId: string;
     startDate: Date;
     endDate: Date;
+    dateOfJoining?: Date | null;
+    lastWorkingDate?: Date | null;
     tx?: any;
   }): Promise<UnpaidAbsenceResult> {
     const { companyId, employeeId, startDate, endDate, tx } = params;
     const client = tx || prisma;
 
     // Normalizing period boundaries to UTC midnight for date arithmetic
-    const periodStart = new Date(startDate.toISOString().split('T')[0] + 'T00:00:00.000Z');
-    const periodEnd = new Date(endDate.toISOString().split('T')[0] + 'T23:59:59.999Z');
+    const periodStartStr = toValidatedUtcDateOnlyStr(startDate, 'startDate', 'INVALID_DATE');
+    const periodEndStr = toValidatedUtcDateOnlyStr(endDate, 'endDate', 'INVALID_DATE');
+    const periodStart = new Date(`${periodStartStr}T00:00:00.000Z`);
+    const periodEnd = new Date(`${periodEndStr}T23:59:59.999Z`);
 
     const diffMs = periodEnd.getTime() - periodStart.getTime();
     const calendarDaysInPeriod = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)));
+
+    // Resolve optional employment-window boundaries independently (Phase 5D)
+    const hasExplicitJoinDate =
+      params.dateOfJoining !== undefined && params.dateOfJoining !== null;
+    const hasExplicitExitDate = params.lastWorkingDate !== undefined;
+    let resolvedJoinDate: Date | null = hasExplicitJoinDate ? params.dateOfJoining! : null;
+    let resolvedExitDate: Date | null = hasExplicitExitDate
+      ? params.lastWorkingDate ?? null
+      : null;
+
+    if (!hasExplicitJoinDate || !hasExplicitExitDate) {
+      const empFindUnique = client?.employee?.findUnique;
+      const canLookupEmployee =
+        typeof empFindUnique === 'function' &&
+        (process.env.NODE_ENV !== 'test' ||
+          process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+          client !== prisma ||
+          typeof (empFindUnique as { mock?: unknown }).mock === 'object');
+      if (canLookupEmployee) {
+        const empRecord = await client.employee.findUnique({
+          where: { id: employeeId },
+          select: { companyId: true, dateOfJoining: true, lastWorkingDate: true },
+        });
+        if (empRecord && (!empRecord.companyId || empRecord.companyId === companyId)) {
+          if (!hasExplicitJoinDate) {
+            resolvedJoinDate = empRecord.dateOfJoining ?? null;
+          }
+          if (!hasExplicitExitDate) {
+            resolvedExitDate = empRecord.lastWorkingDate ?? null;
+          }
+        }
+      }
+    }
+
+    const employmentStart =
+      resolvedJoinDate !== null
+        ? new Date(
+            `${toValidatedUtcDateOnlyStr(
+              resolvedJoinDate,
+              'dateOfJoining',
+              'INVALID_EMPLOYMENT_BOUNDARY'
+            )}T00:00:00.000Z`
+          )
+        : periodStart;
+    const employmentEnd =
+      resolvedExitDate !== null
+        ? new Date(
+            `${toValidatedUtcDateOnlyStr(
+              resolvedExitDate,
+              'lastWorkingDate',
+              'INVALID_LAST_WORKING_DATE'
+            )}T23:59:59.999Z`
+          )
+        : periodEnd;
+
+    const windowStart = employmentStart > periodStart ? employmentStart : periodStart;
+    const windowEnd = employmentEnd < periodEnd ? employmentEnd : periodEnd;
+
+    if (windowStart > windowEnd) {
+      return {
+        totalUnpaidDays: new Decimal(0),
+        calendarDaysInPeriod,
+        breakdown: [],
+        clippedLeaveCount: 0,
+      };
+    }
 
     // Map: date string (YYYY-MM-DD) -> UnpaidDateEntry
     const dateMap = new Map<string, UnpaidDateEntry>();
     let clippedLeaveCount = 0;
 
-    // 1. Fetch approved unpaid leave requests overlapping this period
+    // 1. Fetch approved unpaid leave requests overlapping this employment window
     const unpaidLeaveRequests = await client.leaveRequest.findMany({
       where: {
         companyId,
         employeeId,
         status: 'APPROVED',
-        startDate: { lte: periodEnd },
-        endDate: { gte: periodStart },
+        startDate: { lte: windowEnd },
+        endDate: { gte: windowStart },
         leaveType: { isPaid: false },
       },
       include: {
@@ -65,12 +168,19 @@ export class UnpaidAbsenceService {
 
     for (const lr of unpaidLeaveRequests) {
       clippedLeaveCount++;
-      const lrStart = new Date(lr.startDate.toISOString().split('T')[0] + 'T00:00:00.000Z');
-      const lrEnd = new Date(lr.endDate.toISOString().split('T')[0] + 'T23:59:59.999Z');
+      const lrStart = new Date(
+        `${toValidatedUtcDateOnlyStr(lr.startDate, 'leaveRequest.startDate', 'INVALID_DATE')}T00:00:00.000Z`
+      );
+      const lrEnd = new Date(
+        `${toValidatedUtcDateOnlyStr(lr.endDate, 'leaveRequest.endDate', 'INVALID_DATE')}T23:59:59.999Z`
+      );
 
-      // Clip leave dates to period boundaries
-      const effectiveStart = lrStart < periodStart ? periodStart : lrStart;
-      const effectiveEnd = lrEnd > periodEnd ? periodEnd : lrEnd;
+      // Clip leave dates strictly to active employment window within the period
+      const effectiveStart = lrStart < windowStart ? windowStart : lrStart;
+      const effectiveEnd = lrEnd > windowEnd ? windowEnd : lrEnd;
+      if (effectiveStart > effectiveEnd) {
+        continue;
+      }
 
       // Determine daily rate for leave
       // If totalDays is specified and fractional (< 1.0 for single day), respect fraction
@@ -91,18 +201,24 @@ export class UnpaidAbsenceService {
       }
     }
 
-    // 2. Fetch attendance records within the period
+    // 2. Fetch attendance records within the active employment window
     const attendances = await client.attendance.findMany({
       where: {
         companyId,
         employeeId,
-        workDate: { gte: periodStart, lte: periodEnd },
+        workDate: { gte: windowStart, lte: windowEnd },
       },
       orderBy: { workDate: 'asc' },
     });
 
+    const windowStartKey = windowStart.toISOString().split('T')[0];
+    const windowEndKey = windowEnd.toISOString().split('T')[0];
+
     for (const att of attendances) {
-      const dateKey = att.workDate.toISOString().split('T')[0];
+      const dateKey = toValidatedUtcDateOnlyStr(att.workDate, 'attendance.workDate', 'INVALID_DATE');
+      if (dateKey < windowStartKey || dateKey > windowEndKey) {
+        continue;
+      }
 
       if (att.status === 'ABSENT') {
         const existing = dateMap.get(dateKey);

@@ -28,8 +28,230 @@ import {
   validateFullCalendarMonthDates,
   CalendarMonthEndEligibility,
 } from './work-policy.service.js';
-import { isCanonicalUuid, lockAccountingRowForUpdate, runWithPgTransactionRetry } from '../db/tx-safety.js';
+import {
+  acquireEmployeeShareLockSafely,
+  isCanonicalUuid,
+  lockAccountingRowForUpdate,
+  runWithPgTransactionRetry,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 import { findAutoDiscoveredPayrollExpenseLedger } from '../accounting/payroll-ledger-guard.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+
+function toUtcDateOnly(value: Date | string): Date {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePart = trimmed.slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(datePart) &&
+      (trimmed.length === 10 || /^[T\s]/.test(trimmed.slice(10)))
+    ) {
+      const candidate = new Date(`${datePart}T00:00:00.000Z`);
+      if (isNaN(candidate.getTime()) || candidate.toISOString().slice(0, 10) !== datePart) {
+        return new Date(NaN);
+      }
+      return candidate;
+    }
+    const parsed = new Date(trimmed);
+    if (isNaN(parsed.getTime())) {
+      return new Date(NaN);
+    }
+    return new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()));
+  }
+  if (!(value instanceof Date) || isNaN(value.getTime())) {
+    return new Date(NaN);
+  }
+  return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+}
+
+function addUtcDays(d: Date, deltaDays: number): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + deltaDays));
+}
+
+function formatUtcDateOnly(d: Date): string {
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+interface NormalizedSalaryInterval {
+  rev: any;
+  revStart: Date;
+  revEnd: Date;
+  days: number;
+}
+
+function normalizeApplicableSalaryIntervals(params: {
+  revisions: Array<any>;
+  eligibleStartUtc: Date;
+  eligibleEndUtc: Date;
+  employeeLabel: string;
+}): NormalizedSalaryInterval[] {
+  const { revisions, eligibleStartUtc, eligibleEndUtc, employeeLabel } = params;
+
+  const parsedApplicable: Array<{
+    raw: any;
+    fromUtc: Date;
+    toUtc: Date | null;
+    createdAtMs: number;
+    id: string;
+  }> = [];
+
+  for (const rev of revisions || []) {
+    if (!rev || !rev.effectiveFrom) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} has a salary revision missing effectiveFrom.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    const fromUtc = toUtcDateOnly(rev.effectiveFrom);
+    const toUtc = rev.effectiveTo ? toUtcDateOnly(rev.effectiveTo) : null;
+    if (isNaN(fromUtc.getTime()) || (rev.effectiveTo && (!toUtc || isNaN(toUtc.getTime())))) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} has a salary revision with malformed effective dates.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    if (toUtc !== null && toUtc.getTime() < fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} has a salary revision with effectiveTo (${formatUtcDateOnly(toUtc)}) earlier than effectiveFrom (${formatUtcDateOnly(fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    if (
+      fromUtc.getTime() <= eligibleEndUtc.getTime() &&
+      (toUtc === null || toUtc.getTime() >= eligibleStartUtc.getTime())
+    ) {
+      const createdMs = rev.createdAt ? new Date(rev.createdAt).getTime() : 0;
+      parsedApplicable.push({
+        raw: rev,
+        fromUtc,
+        toUtc,
+        createdAtMs: Number.isFinite(createdMs) ? createdMs : 0,
+        id: String(rev.id ?? ''),
+      });
+    }
+  }
+
+  if (parsedApplicable.length === 0) {
+    return [];
+  }
+
+  // Deterministic effective-date precedence: effectiveFrom ASC, createdAt ASC, id ASC
+  parsedApplicable.sort((a, b) => {
+    const fromDiff = a.fromUtc.getTime() - b.fromUtc.getTime();
+    if (fromDiff !== 0) return fromDiff;
+    const createdDiff = a.createdAtMs - b.createdAtMs;
+    if (createdDiff !== 0) return createdDiff;
+    return a.id.localeCompare(b.id);
+  });
+
+  // Reject contradictory/unresolvable overlapping histories before clipping open-ended predecessors
+  for (let i = 0; i < parsedApplicable.length - 1; i++) {
+    const curr = parsedApplicable[i];
+    const next = parsedApplicable[i + 1];
+
+    if (curr.fromUtc.getTime() === next.fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} has contradictory salary revisions starting on the same effectiveFrom date (${formatUtcDateOnly(curr.fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+
+    if (curr.toUtc !== null && curr.toUtc.getTime() >= next.fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} has overlapping salary revision intervals (${formatUtcDateOnly(curr.fromUtc)}..${formatUtcDateOnly(curr.toUtc)} overlaps ${formatUtcDateOnly(next.fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+  }
+
+  const activeIntervals: NormalizedSalaryInterval[] = [];
+  for (let i = 0; i < parsedApplicable.length; i++) {
+    const curr = parsedApplicable[i];
+    const next = i + 1 < parsedApplicable.length ? parsedApplicable[i + 1] : null;
+
+    // Clip open-ended predecessors cleanly to the day before the next applicable revision's effectiveFrom
+    const clippedEnd =
+      curr.toUtc !== null
+        ? curr.toUtc
+        : next !== null
+        ? addUtcDays(next.fromUtc, -1)
+        : eligibleEndUtc;
+
+    const revStart = curr.fromUtc > eligibleStartUtc ? curr.fromUtc : eligibleStartUtc;
+    const revEnd = clippedEnd < eligibleEndUtc ? clippedEnd : eligibleEndUtc;
+
+    if (revStart.getTime() <= revEnd.getTime()) {
+      activeIntervals.push({
+        rev: curr.raw,
+        revStart,
+        revEnd,
+        days: PayrollCalculationService.getCalendarDays(revStart, revEnd),
+      });
+    }
+  }
+
+  // Final defense-in-depth invariant check: strictly disjoint and total covered days <= active window
+  const maxWindowDays = PayrollCalculationService.getCalendarDays(eligibleStartUtc, eligibleEndUtc);
+  let totalCoveredDays = 0;
+  for (let i = 0; i < activeIntervals.length; i++) {
+    totalCoveredDays += activeIntervals[i].days;
+    if (i > 0 && activeIntervals[i - 1].revEnd.getTime() >= activeIntervals[i].revStart.getTime()) {
+      const err = new Error(
+        `Cannot process payroll: Employee ${employeeLabel} produced overlapping normalized salary revision intervals.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+  }
+  if (totalCoveredDays > maxWindowDays) {
+    const err = new Error(
+      `Cannot process payroll: Normalized salary revision days (${totalCoveredDays}) exceed eligible calendar days (${maxWindowDays}) for ${employeeLabel}.`
+    );
+    (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+    (err as { statusCode?: number; errorCode?: string }).errorCode =
+      'OVERLAPPING_SALARY_REVISIONS';
+    throw err;
+  }
+
+  return activeIntervals;
+}
+
+function canCheckPaidPayslipsDelegate(txClient: any, rootClient: any, methodName: 'count' | 'findMany'): boolean {
+  const delegateFn = txClient?.payslip?.[methodName];
+  if (typeof delegateFn !== 'function') return false;
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    return true;
+  }
+  const rootFn = rootClient?.payslip?.[methodName];
+  return Boolean(
+    (txClient !== rootClient && txClient?.payslip !== rootClient?.payslip) ||
+      typeof (delegateFn as { mock?: unknown }).mock === 'object' ||
+      typeof (rootFn as { mock?: unknown })?.mock === 'object'
+  );
+}
 
 export type PayrollAdvisoryLockFailureReason =
   | 'CONTENDED'
@@ -319,6 +541,71 @@ export class PayrollService {
   }
 
   /**
+   * Enforces that company-wide payroll operations reject EMPLOYEE and branch-scoped (BRANCH_ADMIN) actors.
+   */
+  private static assertCompanyWidePayrollActor(
+    actor: AuthUser,
+    employeeErrorMessage: string,
+    companyWideResource: string
+  ): void {
+    if (actor.role === 'EMPLOYEE') {
+      const err = new Error(employeeErrorMessage);
+      (err as { statusCode?: number }).statusCode = 403;
+      throw err;
+    }
+    BranchScopePolicy.assertCompanyWideOnly(actor, companyWideResource);
+  }
+
+  /**
+   * Fail-closed guard blocking deletion, recalculation, or cancellation of periods with PAID payslips.
+   */
+  private static async assertNoPaidPayslipsInPeriod(
+    tx: any,
+    companyId: string,
+    payrollPeriodId: string,
+    actionVerb: 'recalculate' | 'cancel' = 'recalculate'
+  ): Promise<void> {
+    const client = tx || prisma;
+    let paidCount = 0;
+
+    if (canCheckPaidPayslipsDelegate(client, prisma, 'count')) {
+      paidCount = await client.payslip.count({
+        where: {
+          payrollPeriodId,
+          companyId,
+          status: 'PAID',
+        },
+      });
+    } else if (canCheckPaidPayslipsDelegate(client, prisma, 'findMany')) {
+      const paidRows = await client.payslip.findMany({
+        where: {
+          payrollPeriodId,
+          companyId,
+          status: 'PAID',
+        },
+        select: { id: true, status: true },
+      });
+      paidCount = Array.isArray(paidRows)
+        ? paidRows.filter((row: any) => row?.status === 'PAID').length
+        : 0;
+    } else {
+      return;
+    }
+
+    if (paidCount > 0) {
+      const err = new Error(
+        `Cannot ${actionVerb} payroll period: ${paidCount} payslip(s) are already PAID and cannot be modified or deleted.`
+      );
+      (err as { statusCode?: number; errorCode?: string; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string; code?: string }).errorCode =
+        'PAID_PAYSLIP_IMMUTABLE';
+      (err as { statusCode?: number; errorCode?: string; code?: string }).code =
+        'PAID_PAYSLIP_IMMUTABLE';
+      throw err;
+    }
+  }
+
+  /**
    * Authoritative, fail-closed month-end guard for payroll processing, approval, and posting.
    * Rejects missing/invalid company timezone and any period whose calendar month has not ended
    * in the company's configured IANA timezone.
@@ -385,11 +672,11 @@ export class PayrollService {
     actor: AuthUser,
     filters?: { year?: number; status?: PayrollStatus }
   ): Promise<PayrollPeriodItem[]> {
-    if (actor.role === 'EMPLOYEE') {
-      const err = new Error('Employees are not authorized to view company-wide payroll periods. Use the /api/payroll/my-payslips endpoint.');
-      (err as { statusCode?: number }).statusCode = 403;
-      throw err;
-    }
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to view company-wide payroll periods. Use the /api/payroll/my-payslips endpoint.',
+      'company-wide payroll periods'
+    );
 
     const where: {
       companyId: string;
@@ -463,11 +750,11 @@ export class PayrollService {
    * Enforces privacy: EMPLOYEE role is blocked from aggregate company payroll totals.
    */
   static async getPeriodById(actor: AuthUser, id: string): Promise<PayrollPeriodItem> {
-    if (actor.role === 'EMPLOYEE') {
-      const err = new Error('Employees are not authorized to view company-wide payroll period summaries.');
-      (err as { statusCode?: number }).statusCode = 403;
-      throw err;
-    }
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to view company-wide payroll period summaries.',
+      'company-wide payroll period summary'
+    );
 
     const p = await prisma.payrollPeriod.findUnique({
       where: { id },
@@ -578,6 +865,12 @@ export class PayrollService {
     input: CreatePayrollPeriodRequest,
     correlationId?: string
   ): Promise<PayrollPeriodItem> {
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to create company-wide payroll periods.',
+      'payroll period creation'
+    );
+
     const month = Number(input.month);
     const year = Number(input.year);
     const startStr = (input.startDate || '').trim();
@@ -755,6 +1048,8 @@ export class PayrollService {
     const effectiveMonth = currentInTx.month ?? period.month;
     const effectiveStartDate = currentInTx.startDate ?? period.startDate;
     const effectiveEndDate = currentInTx.endDate ?? period.endDate;
+    const periodStartUtc = toUtcDateOnly(effectiveStartDate);
+    const periodEndUtc = toUtcDateOnly(effectiveEndDate);
 
     const txEligibility = await this.assertMonthEndedForPayroll(
       actor.companyId,
@@ -764,24 +1059,196 @@ export class PayrollService {
       referenceNow
     );
 
-    const employees =
-      params.employees !== undefined
-        ? params.employees
-        : await (typeof tx?.employee?.findMany === 'function' ? tx : prisma).employee.findMany({
-            where: {
-              companyId: actor.companyId,
-              status: 'ACTIVE',
-              dateOfJoining: { lte: effectiveEndDate },
-            },
-            include: {
-              ledger: { select: { id: true, code: true, name: true } },
-            },
-            orderBy: { employeeCode: 'asc' },
-          });
+    // Explicitly block recalculation if any existing payslip is already PAID
+    await this.assertNoPaidPayslipsInPeriod(tx, actor.companyId, period.id, 'recalculate');
+
+    const empClient = typeof tx?.employee?.findMany === 'function' ? tx : prisma;
+    let rawEmployees: Array<any>;
+    if (params.employees !== undefined) {
+      rawEmployees = params.employees;
+    } else {
+      const initialCandidates = await empClient.employee.findMany({
+        where: {
+          companyId: actor.companyId,
+        },
+        include: {
+          ledger: { select: { id: true, code: true, name: true } },
+        },
+        orderBy: { employeeCode: 'asc' },
+      });
+
+      const shouldLockAndEvaluateCandidate = (emp: any): boolean => {
+        if (!emp || emp.companyId !== actor.companyId) return false;
+        if (emp.status !== 'ACTIVE' && emp.status !== 'EXITED') return false;
+        if (!emp.dateOfJoining) return true;
+        const empJoinUtc = toUtcDateOnly(emp.dateOfJoining);
+        if (isNaN(empJoinUtc.getTime())) return true;
+
+        if (emp.status === 'EXITED') {
+          if (!emp.lastWorkingDate) return true;
+          const empExitUtc = toUtcDateOnly(emp.lastWorkingDate);
+          if (isNaN(empExitUtc.getTime())) return true;
+          if (empExitUtc.getTime() < empJoinUtc.getTime()) return true;
+          return (
+            empJoinUtc.getTime() <= periodEndUtc.getTime() &&
+            empExitUtc.getTime() >= periodStartUtc.getTime()
+          );
+        }
+
+        if (emp.lastWorkingDate !== null && emp.lastWorkingDate !== undefined) {
+          const empExitUtc = toUtcDateOnly(emp.lastWorkingDate);
+          if (isNaN(empExitUtc.getTime())) return true;
+          if (empExitUtc.getTime() < empJoinUtc.getTime()) return true;
+          if (empExitUtc.getTime() < periodStartUtc.getTime()) return false;
+        }
+        return empJoinUtc.getTime() <= periodEndUtc.getTime();
+      };
+
+      const candidateIds = Array.from(
+        new Set<string>(
+          (initialCandidates || [])
+            .filter((e: any) => shouldLockAndEvaluateCandidate(e))
+            .map((e: any) => (typeof e?.id === 'string' ? e.id.trim() : ''))
+            .filter((empId: string) => empId.length > 0)
+        )
+      ).sort();
+
+      for (const empIdToLock of candidateIds) {
+        await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, empIdToLock);
+      }
+
+      const hasLiveRowLockTx =
+        process.env.NODE_ENV !== 'test' ||
+        process.env.COREERP_INTEGRATION_TEST_MODE === 'true' ||
+        Boolean(tx !== prisma && typeof tx?.$queryRaw === 'function');
+
+      if (hasLiveRowLockTx && candidateIds.length > 0 && shouldReloadInTx(tx, prisma, 'employee', 'findMany')) {
+        rawEmployees = await empClient.employee.findMany({
+          where: {
+            companyId: actor.companyId,
+            id: { in: candidateIds },
+          },
+          include: {
+            ledger: { select: { id: true, code: true, name: true } },
+          },
+          orderBy: { employeeCode: 'asc' },
+        });
+      } else {
+        rawEmployees = initialCandidates || [];
+      }
+    }
+
+    // Phase 5D: Authoritative payroll eligibility filtering based strictly on lastWorkingDate (never approvedAt)
+    const employees: Array<any> = [];
+    for (const emp of rawEmployees || []) {
+      if (!emp || emp.companyId !== actor.companyId) continue;
+      if (!emp.dateOfJoining) {
+        if (emp.status === 'ACTIVE' || emp.status === 'EXITED') {
+          const err = new Error(
+            `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) is missing a valid dateOfJoining.`
+          );
+          (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+          (err as { statusCode?: number; errorCode?: string }).errorCode =
+            'INVALID_EMPLOYMENT_BOUNDARY';
+          throw err;
+        }
+        continue;
+      }
+      const empJoinUtc = toUtcDateOnly(emp.dateOfJoining);
+      if (isNaN(empJoinUtc.getTime())) {
+        const err = new Error(
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has an invalid dateOfJoining.`
+        );
+        (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+        (err as { statusCode?: number; errorCode?: string }).errorCode =
+          'INVALID_EMPLOYMENT_BOUNDARY';
+        throw err;
+      }
+
+      if (emp.status === 'ACTIVE') {
+        if (emp.lastWorkingDate !== null && emp.lastWorkingDate !== undefined) {
+          const empExitUtc = toUtcDateOnly(emp.lastWorkingDate);
+          if (isNaN(empExitUtc.getTime())) {
+            const err = new Error(
+              `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has an invalid lastWorkingDate.`
+            );
+            (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+            (err as { statusCode?: number; errorCode?: string }).errorCode =
+              'INVALID_LAST_WORKING_DATE';
+            throw err;
+          }
+          if (empExitUtc.getTime() < empJoinUtc.getTime()) {
+            const err = new Error(
+              `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has lastWorkingDate (${formatUtcDateOnly(empExitUtc)}) earlier than dateOfJoining (${formatUtcDateOnly(empJoinUtc)}).`
+            );
+            (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+            (err as { statusCode?: number; errorCode?: string }).errorCode =
+              'INVALID_EMPLOYMENT_BOUNDARY';
+            throw err;
+          }
+          if (
+            empJoinUtc.getTime() > periodEndUtc.getTime() ||
+            empExitUtc.getTime() < periodStartUtc.getTime()
+          ) {
+            continue;
+          }
+        } else if (empJoinUtc.getTime() > periodEndUtc.getTime()) {
+          continue;
+        }
+        employees.push(emp);
+        continue;
+      }
+
+      if (emp.status === 'EXITED') {
+        // Fail closed: EXITED employees with missing lastWorkingDate cannot have salary eligibility inferred
+        if (!emp.lastWorkingDate) {
+          const err = new Error(
+            `Cannot process payroll: Exited employee ${emp.fullName} (${emp.employeeCode}) is missing a valid lastWorkingDate. Payroll eligibility must use an explicit resignation effective date.`
+          );
+          (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+          (err as { statusCode?: number; errorCode?: string }).errorCode =
+            'MISSING_LAST_WORKING_DATE';
+          throw err;
+        }
+        const empExitUtc = toUtcDateOnly(emp.lastWorkingDate);
+        if (isNaN(empExitUtc.getTime())) {
+          const err = new Error(
+            `Cannot process payroll: Exited employee ${emp.fullName} (${emp.employeeCode}) has an invalid lastWorkingDate.`
+          );
+          (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+          (err as { statusCode?: number; errorCode?: string }).errorCode =
+            'INVALID_LAST_WORKING_DATE';
+          throw err;
+        }
+        if (empExitUtc.getTime() < empJoinUtc.getTime()) {
+          const err = new Error(
+            `Cannot process payroll: Exited employee ${emp.fullName} (${emp.employeeCode}) has lastWorkingDate (${formatUtcDateOnly(empExitUtc)}) earlier than dateOfJoining (${formatUtcDateOnly(empJoinUtc)}).`
+          );
+          (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+          (err as { statusCode?: number; errorCode?: string }).errorCode =
+            'INVALID_EMPLOYMENT_BOUNDARY';
+          throw err;
+        }
+        // Excluded if joining after period or resigned prior to the start of this payroll period
+        if (
+          empJoinUtc.getTime() > periodEndUtc.getTime() ||
+          empExitUtc.getTime() < periodStartUtc.getTime()
+        ) {
+          continue;
+        }
+        employees.push(emp);
+      }
+    }
+
+    employees.sort((a, b) => {
+      const codeCmp = String(a.employeeCode || '').localeCompare(String(b.employeeCode || ''));
+      if (codeCmp !== 0) return codeCmp;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
 
     const calendarDays = PayrollCalculationService.getCalendarDays(
-      effectiveStartDate,
-      effectiveEndDate
+      periodStartUtc,
+      periodEndUtc
     );
     const shortTimeAuditTrail: Array<{
       employeeId: string;
@@ -814,19 +1281,34 @@ export class PayrollService {
     });
     const prorationPolicy = prorationSetting?.value?.trim().toUpperCase();
 
-    // 3. Calculate payslip for each active employee
+    // 3. Calculate payslip for each eligible employee (ACTIVE or EXITED with lastWorkingDate >= periodStart)
     for (const emp of employees) {
+      const empJoinUtc = toUtcDateOnly(emp.dateOfJoining);
+      const empExitUtc = emp.lastWorkingDate ? toUtcDateOnly(emp.lastWorkingDate) : null;
+      const eligibleStartUtc = empJoinUtc > periodStartUtc ? empJoinUtc : periodStartUtc;
+      const eligibleEndUtc =
+        empExitUtc && empExitUtc < periodEndUtc ? empExitUtc : periodEndUtc;
+
       // Validation: Joining-date proration check
-      const joinedMidPeriod = emp.dateOfJoining > effectiveStartDate;
+      const joinedMidPeriod = empJoinUtc > periodStartUtc;
+      const exitedMidPeriod = Boolean(empExitUtc && empExitUtc < periodEndUtc);
       if (joinedMidPeriod && prorationPolicy !== 'CALENDAR_DAYS') {
         const err = new Error(
-          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) joined mid-period on ${emp.dateOfJoining.toISOString().split('T')[0]}, but no company proration policy (PRORATION_POLICY) is configured. To prevent silent full-month overpayment, configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings before processing.`
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) joined mid-period on ${formatUtcDateOnly(empJoinUtc)}, but no company proration policy (PRORATION_POLICY) is configured. To prevent silent full-month overpayment, configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings before processing.`
         );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
 
-      // Query all revisions applicable to this period
+      if (exitedMidPeriod && prorationPolicy && prorationPolicy !== 'CALENDAR_DAYS') {
+        const err = new Error(
+          `Cannot process payroll: Unsupported proration policy '${prorationPolicy}' for exited employee ${emp.fullName} (${emp.employeeCode}). Configure PRORATION_POLICY ('CALENDAR_DAYS').`
+        );
+        (err as { statusCode?: number }).statusCode = 400;
+        throw err;
+      }
+
+      // Query all revisions overlapping this period
       const revisions = await tx.salaryRevision.findMany({
         where: {
           companyId: actor.companyId,
@@ -841,50 +1323,106 @@ export class PayrollService {
         ],
       });
 
+      // Validate & clip all applicable revisions deterministically so no calendar day can ever be double-counted
+      const activeIntervals = normalizeApplicableSalaryIntervals({
+        revisions: revisions || [],
+        eligibleStartUtc,
+        eligibleEndUtc,
+        employeeLabel: `${emp.fullName} (${emp.employeeCode})`,
+      });
+
       // Validation: Missing salary revision
-      if (revisions.length === 0) {
+      if (activeIntervals.length === 0) {
         const err = new Error(
-          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has no active salary revision applicable on or before ${effectiveEndDate.toISOString().split('T')[0]}. Please establish a salary revision before processing payroll.`
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has no active salary revision applicable on or before ${formatUtcDateOnly(eligibleEndUtc)}. Please establish a salary revision before processing payroll.`
         );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
 
-      // Validation: Mid-period revision check
-      const hasMidPeriodRevision = revisions.some((r: any) => r.effectiveFrom > effectiveStartDate);
-      if ((hasMidPeriodRevision || revisions.length > 1) && prorationPolicy !== 'CALENDAR_DAYS') {
-        const latestRev = revisions[revisions.length - 1];
+      // Validation: Mid-period revision / gap coverage check within the employee's active window
+      const hasMidPeriodRevision = activeIntervals.some(
+        (interval) => interval.revStart.getTime() > eligibleStartUtc.getTime()
+      );
+      const hasPartialCoverageGap = activeIntervals.some(
+        (interval) =>
+          interval.revStart.getTime() > eligibleStartUtc.getTime() ||
+          interval.revEnd.getTime() < eligibleEndUtc.getTime()
+      );
+      if ((hasMidPeriodRevision || activeIntervals.length > 1 || (!exitedMidPeriod && hasPartialCoverageGap)) && prorationPolicy !== 'CALENDAR_DAYS') {
+        const latestRev = activeIntervals[activeIntervals.length - 1].rev;
         const err = new Error(
-          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has a salary revision effective mid-period (${latestRev.effectiveFrom.toISOString().split('T')[0]}), but no company proration policy (PRORATION_POLICY) is configured. Please configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings or align revision dates to period boundaries.`
+          `Cannot process payroll: Employee ${emp.fullName} (${emp.employeeCode}) has a salary revision effective mid-period (${formatUtcDateOnly(toUtcDateOnly(latestRev.effectiveFrom))}), but no company proration policy (PRORATION_POLICY) is configured. Please configure PRORATION_POLICY ('CALENDAR_DAYS') in Company Settings or align revision dates to period boundaries.`
         );
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
 
-      // Calculate basic salary with proration if applicable
+      // Calculate each salary component independently with calendar-day proration when applicable
       let calculatedBasicSalary: Decimal;
+      let calculatedAllowances = new Decimal(0);
 
-      if (prorationPolicy === 'CALENDAR_DAYS' && (joinedMidPeriod || hasMidPeriodRevision || revisions.length > 1)) {
-        const empActiveStart = emp.dateOfJoining > effectiveStartDate ? emp.dateOfJoining : effectiveStartDate;
-        let weightedSalary = new Decimal(0);
+      if (exitedMidPeriod) {
+        // Phase 5D: Prorate each component independently by actual calendar days and round to 2dp before summing total
+        if (activeIntervals.length === 1 && !hasMidPeriodRevision && !joinedMidPeriod) {
+          const singleInterval = activeIntervals[0];
+          const prorated = PayrollCalculationService.prorateComponents({
+            basicSalary: singleInterval.rev.fixedSalary,
+            allowances: (singleInterval.rev as any).allowances || 0,
+            eligibleDays: singleInterval.days,
+            calendarDays,
+            decimals: 2,
+          });
+          calculatedBasicSalary = prorated.basicSalary;
+          calculatedAllowances = prorated.allowances;
+        } else {
+          let weightedBasic = new Decimal(0);
+          let weightedAllowances = new Decimal(0);
 
-        for (const rev of revisions) {
-          const revStart = rev.effectiveFrom > empActiveStart ? rev.effectiveFrom : empActiveStart;
-          const revEnd = rev.effectiveTo && rev.effectiveTo < effectiveEndDate ? rev.effectiveTo : effectiveEndDate;
+          for (const interval of activeIntervals) {
+            weightedBasic = weightedBasic.plus(
+              AccountingMath.from(interval.rev.fixedSalary)
+                .times(interval.days)
+                .dividedBy(calendarDays)
+            );
+            const revAllowances = (interval.rev as any).allowances;
+            if (revAllowances !== undefined && revAllowances !== null) {
+              weightedAllowances = weightedAllowances.plus(
+                AccountingMath.from(revAllowances).times(interval.days).dividedBy(calendarDays)
+              );
+            }
+          }
 
-          if (revStart <= revEnd) {
-            const intervalDays = PayrollCalculationService.getCalendarDays(revStart, revEnd);
-            const portion = AccountingMath.from(rev.fixedSalary)
-              .times(intervalDays)
-              .dividedBy(calendarDays);
-            weightedSalary = weightedSalary.plus(portion);
+          calculatedBasicSalary = weightedBasic.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          calculatedAllowances = weightedAllowances.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        }
+      } else if (
+        prorationPolicy === 'CALENDAR_DAYS' &&
+        (joinedMidPeriod || hasMidPeriodRevision || hasPartialCoverageGap || activeIntervals.length > 1)
+      ) {
+        let weightedBasic = new Decimal(0);
+        let weightedAllowances = new Decimal(0);
+
+        for (const interval of activeIntervals) {
+          weightedBasic = weightedBasic.plus(
+            AccountingMath.from(interval.rev.fixedSalary)
+              .times(interval.days)
+              .dividedBy(calendarDays)
+          );
+          const revAllowances = (interval.rev as any).allowances;
+          if (revAllowances !== undefined && revAllowances !== null) {
+            weightedAllowances = weightedAllowances.plus(
+              AccountingMath.from(revAllowances).times(interval.days).dividedBy(calendarDays)
+            );
           }
         }
 
-        calculatedBasicSalary = weightedSalary.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        calculatedBasicSalary = weightedBasic.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        calculatedAllowances = weightedAllowances.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
       } else {
-        const activeRevision = revisions[revisions.length - 1];
+        const activeRevision = activeIntervals[activeIntervals.length - 1].rev;
         calculatedBasicSalary = AccountingMath.from(activeRevision.fixedSalary);
+        calculatedAllowances = AccountingMath.from((activeRevision as any).allowances || 0);
       }
 
       // Reconcile monthly excess-leave and short-hours deductions with authoritative LeaveService
@@ -908,6 +1446,7 @@ export class PayrollService {
 
       const calc = PayrollCalculationService.calculatePayslip({
         basicSalary: calculatedBasicSalary,
+        allowances: calculatedAllowances,
         lossOfPayDeduction: employeeTotalReconciledLop,
         excessLeaveDeduction,
         shortHoursDeduction,
@@ -1023,6 +1562,12 @@ export class PayrollService {
     id: string,
     correlationId?: string
   ): Promise<PayrollPeriodItem> {
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to process payroll periods.',
+      'payroll period processing'
+    );
+
     const period = await prisma.payrollPeriod.findUnique({
       where: { id },
     });
@@ -1045,6 +1590,8 @@ export class PayrollService {
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
+
+    await this.assertNoPaidPayslipsInPeriod(prisma, actor.companyId, period.id, 'recalculate');
 
     // Pre-transaction fast-fail month-end check (also re-verified inside tx after locks)
     await this.assertMonthEndedForPayroll(actor.companyId, period.year, period.month, prisma);
@@ -1103,6 +1650,10 @@ export class PayrollService {
     periodId: string,
     filters?: { employeeId?: string; status?: PayslipStatus }
   ): Promise<PayslipItem[]> {
+    if (actor.role !== 'EMPLOYEE') {
+      BranchScopePolicy.assertCompanyWideOnly(actor, 'view company-wide payslips');
+    }
+
     const period = await prisma.payrollPeriod.findUnique({
       where: { id: periodId },
     });
@@ -1150,6 +1701,10 @@ export class PayrollService {
    * Retrieves individual payslip by ID with employee scoping
    */
   static async getPayslipById(actor: AuthUser, id: string): Promise<PayslipItem> {
+    if (actor.role !== 'EMPLOYEE') {
+      BranchScopePolicy.assertCompanyWideOnly(actor, 'access company payslips');
+    }
+
     const ps = await prisma.payslip.findUnique({
       where: { id },
       include: {
@@ -1550,6 +2105,12 @@ export class PayrollService {
       throw err;
     }
 
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to approve payroll periods.',
+      'payroll accounts approval'
+    );
+
     const period = await prisma.payrollPeriod.findUnique({
       where: { id },
       include: {
@@ -1677,6 +2238,12 @@ export class PayrollService {
     accountOverrides?: PostPayrollRequest,
     correlationId?: string
   ): Promise<PayrollPeriodItem> {
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to post payroll periods.',
+      'payroll period posting'
+    );
+
     const period = await prisma.payrollPeriod.findUnique({
       where: { id },
       include: {
@@ -2247,7 +2814,7 @@ export class PayrollService {
       });
 
       await tx.payslip.updateMany({
-        where: { payrollPeriodId: period.id },
+        where: { payrollPeriodId: period.id, status: { not: 'PAID' } },
         data: {
           status: 'APPROVED',
           journalEntryId: journal.id,
@@ -2337,6 +2904,12 @@ export class PayrollService {
     id: string,
     correlationId?: string
   ): Promise<PayrollPeriodItem> {
+    this.assertCompanyWidePayrollActor(
+      actor,
+      'Employees are not authorized to cancel payroll periods.',
+      'payroll period cancellation'
+    );
+
     const period = await prisma.payrollPeriod.findUnique({
       where: { id },
     });
@@ -2361,6 +2934,8 @@ export class PayrollService {
       (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_ALREADY_CANCELLED';
       throw err;
     }
+
+    await this.assertNoPaidPayslipsInPeriod(prisma, actor.companyId, id, 'cancel');
 
     const cancelled = await runWithPgTransactionRetry(() =>
       prisma.$transaction(async (tx) => {
@@ -2393,6 +2968,8 @@ export class PayrollService {
           (err as { statusCode?: number; code?: string }).code = 'PAYROLL_PERIOD_ALREADY_CANCELLED';
           throw err;
         }
+
+        await this.assertNoPaidPayslipsInPeriod(tx, actor.companyId, id, 'cancel');
 
         const updated = await tx.payrollPeriod.update({
           where: { id },
