@@ -25,8 +25,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261229120000_phase4a_accounting_branch_foundation';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 32;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261229200000_phase5a_branch_access_index_parity';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 35;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -101,7 +101,7 @@ export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'Department', delegateName: 'department', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
   { modelName: 'Designation', delegateName: 'designation', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
   { modelName: 'Shift', delegateName: 'shift', scope: 'direct_company_id', orderBy: [{ code: 'asc' }] },
-  { modelName: 'UserBranchAccess', delegateName: 'userBranchAccess', scope: 'direct_company_id', orderBy: [{ userId: 'asc' }, { branchId: 'asc' }] },
+  { modelName: 'UserBranchAccess', delegateName: 'userBranchAccess', scope: 'direct_company_id', orderBy: [{ userId: 'asc' }, { branchId: 'asc' }, { id: 'asc' }] },
   { modelName: 'Employee', delegateName: 'employee', scope: 'direct_company_id', orderBy: [{ employeeCode: 'asc' }, { id: 'asc' }] },
   { modelName: 'EmployeeWorkPolicyRevision', delegateName: 'employeeWorkPolicyRevision', scope: 'direct_company_id', orderBy: [{ employeeId: 'asc' }, { effectiveFrom: 'asc' }] },
   { modelName: 'SalaryRevision', delegateName: 'salaryRevision', scope: 'direct_company_id', orderBy: [{ employeeId: 'asc' }, { effectiveFrom: 'asc' }] },

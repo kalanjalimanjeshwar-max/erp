@@ -915,13 +915,19 @@ describe('Stage 2.0C: Service-Level Authorization & Restore Validation Hardening
     const { backupId } = await buildArchiveWithOverrides({ outputPath: archivePath });
 
     const parityCases = [
-      { label: 'missing index', rows: [] },
+      { label: 'missing both indexes', rows: [] },
       {
         label: 'non-unique index',
         rows: [
           {
             indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
-            indexdef: 'CREATE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess" ("companyId", "userId") WHERE ("isPrimary" = true)',
+            indexdef:
+              'CREATE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess" ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
+          },
+          {
+            indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON "UserBranchAccess" ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
           },
         ],
       },
@@ -930,7 +936,38 @@ describe('Stage 2.0C: Service-Level Authorization & Restore Validation Hardening
         rows: [
           {
             indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
-            indexdef: 'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess" ("companyId", "userId")',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess" ("companyId", "userId")',
+          },
+          {
+            indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON "UserBranchAccess" ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+          },
+        ],
+      },
+      {
+        label: 'stale single_primary_key missing isActive = true conjunct',
+        rows: [
+          {
+            indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE ("isPrimary" = true)',
+          },
+          {
+            indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+          },
+        ],
+      },
+      {
+        label: 'missing branchId_active_key while single_primary_key is valid',
+        rows: [
+          {
+            indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
           },
         ],
       },
@@ -1296,5 +1333,136 @@ describe('Stage 2.0C: Service-Level Authorization & Restore Validation Hardening
         COMPANY_A_ID
       )
     ).rejects.toMatchObject({ code: 'ACCOUNTING_INTEGRITY_VIOLATION' });
+  });
+
+  it('Scenario 16 (Phase 5A): RestoreValidatorService allows historical inactive UserBranchAccess rows alongside active rows, rejects duplicate active pairs/primaries, and excludes inactive rows from BRANCH_ADMIN warnings', async () => {
+    const baUserId = '55555555-5555-4555-8555-555555555551';
+    const branch1 = {
+      id: BRANCH_1_ID,
+      companyId: COMPANY_A_ID,
+      code: 'BR-1',
+      name: 'Branch 1',
+      isHeadquarters: true,
+      isActive: true,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    };
+    const baUser = {
+      id: baUserId,
+      companyId: COMPANY_A_ID,
+      email: 'ba-phase5a@acme.test',
+      fullName: 'Branch Admin Phase5A',
+      passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
+      role: 'BRANCH_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    };
+
+    // 1. Valid: historical inactive primary + new active primary on the SAME branch
+    const historyValidPath = path.join(tempDir, 'phase5a-history-valid.coreerp-backup');
+    await buildArchiveWithOverrides({
+      outputPath: historyValidPath,
+      extraBranches: [branch1],
+      extraUsers: [baUser],
+      extraUserBranchAccesses: [
+        {
+          id: '66666666-6666-4666-8666-666666666661',
+          companyId: COMPANY_A_ID,
+          userId: baUserId,
+          branchId: BRANCH_1_ID,
+          isPrimary: true,
+          isActive: false,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        },
+        {
+          id: '66666666-6666-4666-8666-666666666662',
+          companyId: COMPANY_A_ID,
+          userId: baUserId,
+          branchId: BRANCH_1_ID,
+          isPrimary: true,
+          isActive: true,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        },
+      ],
+    });
+    const historySummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+      archivePath: historyValidPath,
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A_ID,
+    });
+    expect(historySummary.valid).toBe(true);
+    expect(historySummary.warnings.some((w) => w.includes('has no active Branch assignment'))).toBe(false);
+
+    // 2. Invalid: duplicate ACTIVE (companyId, userId, branchId) rows
+    const dupActiveBranchPath = path.join(tempDir, 'phase5a-dup-active-branch.coreerp-backup');
+    await buildArchiveWithOverrides({
+      outputPath: dupActiveBranchPath,
+      extraBranches: [branch1],
+      extraUsers: [baUser],
+      extraUserBranchAccesses: [
+        {
+          id: '66666666-6666-4666-8666-666666666663',
+          companyId: COMPANY_A_ID,
+          userId: baUserId,
+          branchId: BRANCH_1_ID,
+          isPrimary: true,
+          isActive: true,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        },
+        {
+          id: '66666666-6666-4666-8666-666666666664',
+          companyId: COMPANY_A_ID,
+          userId: baUserId,
+          branchId: BRANCH_1_ID,
+          isPrimary: false,
+          isActive: true,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        },
+      ],
+    });
+    await expect(
+      RestoreValidatorService.validateArchiveSummaryOnly({
+        archivePath: dupActiveBranchPath,
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A_ID,
+      })
+    ).rejects.toMatchObject({ code: 'UNIQUE_CONSTRAINT_VIOLATION', statusCode: 409 });
+
+    // 3. Active BRANCH_ADMIN with ONLY inactive UserBranchAccess triggers "no active Branch assignment" warning
+    const onlyRevokedPath = path.join(tempDir, 'phase5a-only-revoked.coreerp-backup');
+    await buildArchiveWithOverrides({
+      outputPath: onlyRevokedPath,
+      extraBranches: [branch1],
+      extraUsers: [baUser],
+      extraUserBranchAccesses: [
+        {
+          id: '66666666-6666-4666-8666-666666666665',
+          companyId: COMPANY_A_ID,
+          userId: baUserId,
+          branchId: BRANCH_1_ID,
+          isPrimary: true,
+          isActive: false,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        },
+      ],
+    });
+    const onlyRevokedSummary = await RestoreValidatorService.validateArchiveSummaryOnly({
+      archivePath: onlyRevokedPath,
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A_ID,
+    });
+    expect(onlyRevokedSummary.valid).toBe(true);
+    expect(
+      onlyRevokedSummary.warnings.some(
+        (w) => w.includes(baUserId) && w.includes('zero active UserBranchAccess assignments')
+      )
+    ).toBe(true);
   });
 });

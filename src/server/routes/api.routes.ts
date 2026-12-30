@@ -343,6 +343,19 @@ apiRouter.patch(
   EmployeeController.update
 );
 apiRouter.post('/employees/:id/activate', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.activate);
+apiRouter.post(
+  '/employees/:id/resign',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'DEACTIVATE'),
+  enforceBranchScope({
+    mode: 'write',
+    allowUndefinedOnPatch: true,
+    validationErrorCode: 'VALIDATION_ERROR',
+    rejectEmptyStringBranchId: true,
+    forbidEmployeeWithCode: 'FORBIDDEN',
+  }),
+  EmployeeController.resign
+);
 apiRouter.put('/employees/:id/biometric-mappings', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.updateBiometricMappings);
 apiRouter.post('/employees/:id/deactivate', requireAuth, requirePermission('EMPLOYEE', 'DEACTIVATE'), EmployeeController.deactivate);
 apiRouter.post('/employees/:id/login', requireAuth, requirePermission('USER', 'CREATE'), EmployeeController.createLogin);

@@ -15,6 +15,7 @@ import {
   EmploymentType,
   EmployeeBiometricMappingInput,
   PunchReconciliationResponse,
+  ResignEmployeeRequest,
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
@@ -182,6 +183,11 @@ export class EmployeeService {
           },
       createdAt: e.createdAt.toISOString(),
       updatedAt: e.updatedAt.toISOString(),
+      resignationDate: e.resignationDate ? e.resignationDate.toISOString().split('T')[0] : null,
+      lastWorkingDate: e.lastWorkingDate ? e.lastWorkingDate.toISOString().split('T')[0] : null,
+      resignationReason: e.resignationReason ?? null,
+      approvedById: e.approvedById ?? null,
+      approvedAt: e.approvedAt ? e.approvedAt.toISOString() : null,
     };
   }
   /**
@@ -1281,6 +1287,309 @@ export class EmployeeService {
     correlationId?: string
   ): Promise<EmployeeItem> {
     return this.updateEmployee(actor, id, { status: 'INACTIVE' }, correlationId);
+  }
+
+  /**
+   * Authorized employee resignation operation with atomic account deactivation,
+   * tokenVersion increment, Web Push revocation, soft branch access revocation
+   * (preserving historical isPrimary assignment), and atomic audit logging.
+   */
+  static async resignEmployee(
+    actor: AuthUser,
+    employeeId: string,
+    input: ResignEmployeeRequest,
+    correlationId?: string
+  ): Promise<EmployeeItem> {
+    if (actor.role === 'EMPLOYEE') {
+      const err = new Error('Employees are not authorized to resign employee records.');
+      (err as any).statusCode = 403;
+      (err as any).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    if (!isCanonicalUuid(employeeId)) {
+      const err = new Error('Invalid employee ID.');
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      const err = new Error('Resignation date and last working date are required.');
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const rawResignationDate =
+      typeof input.resignationDate === 'string' ? input.resignationDate.trim() : '';
+    const rawLastWorkingDate =
+      typeof input.lastWorkingDate === 'string' ? input.lastWorkingDate.trim() : '';
+
+    if (!rawResignationDate || !rawLastWorkingDate) {
+      const err = new Error('Resignation date and last working date are required.');
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(rawResignationDate) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(rawLastWorkingDate)
+    ) {
+      const err = new Error(
+        'Invalid resignation date or last working date format (expected YYYY-MM-DD).'
+      );
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    let resignationDate: Date;
+    let lastWorkingDate: Date;
+    try {
+      resignationDate = parseUtcDateOnly(rawResignationDate, 'resignationDate');
+      lastWorkingDate = parseUtcDateOnly(rawLastWorkingDate, 'lastWorkingDate');
+    } catch (parseErr: any) {
+      const err = new Error(
+        parseErr?.message ||
+          'Invalid resignation date or last working date format (expected YYYY-MM-DD).'
+      );
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (lastWorkingDate < resignationDate) {
+      const err = new Error('Last working date cannot be earlier than resignation date.');
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (
+      input.resignationReason !== undefined &&
+      input.resignationReason !== null &&
+      typeof input.resignationReason !== 'string'
+    ) {
+      const err = new Error("Field 'resignationReason' must be a string or null.");
+      (err as any).statusCode = 400;
+      (err as any).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const actorUserId = actor.userId || actor.id;
+    const redactFinancials = actor.role === 'BRANCH_ADMIN';
+    const ROLE_PRIVILEGE_RANK: Readonly<Record<string, number>> = {
+      EMPLOYEE: 1,
+      BRANCH_ADMIN: 2,
+      VICE_ADMIN: 3,
+      ADMIN: 4,
+      SUPER_ADMIN: 5,
+    };
+
+    const now = new Date();
+    const timezone = await WorkPolicyService.resolveCompanyTimezone(actor.companyId);
+    const todayStr = getLocalCalendarDateStr(timezone);
+    const todayDate = parseUtcDateOnly(todayStr);
+
+    const updatedEmployee = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx) => {
+        // Acquire exclusive row lock on the target Employee within the tenant before reading
+        // mutable status/user fields so concurrent resignations serialize cleanly.
+        await lockAccountingRowForUpdate(tx, 'Employee', actor.companyId, employeeId);
+
+        const employee = await tx.employee.findFirst({
+          where: {
+            id: employeeId,
+            companyId: actor.companyId,
+          },
+          include: {
+            user: true,
+          },
+        });
+
+        if (!employee) {
+          const err = new Error('Employee not found.');
+          (err as any).statusCode = 404;
+          (err as any).code = 'NOT_FOUND';
+          throw err;
+        }
+
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee',
+        });
+
+        if (employee.status === 'EXITED') {
+          const err = new Error('Employee has already been marked as exited / resigned.');
+          (err as any).statusCode = 409;
+          (err as any).code = 'ALREADY_EXITED';
+          throw err;
+        }
+
+        if (employee.user) {
+          if (employee.user.id === actorUserId) {
+            const err = new Error('Administrators cannot resign or deactivate their own linked account.');
+            (err as any).statusCode = 400;
+            (err as any).code = 'SELF_RESIGNATION_FORBIDDEN';
+            throw err;
+          }
+
+          const actorRank = ROLE_PRIVILEGE_RANK[actor.role] ?? 0;
+          const targetRank = ROLE_PRIVILEGE_RANK[employee.user.role] ?? Number.MAX_SAFE_INTEGER;
+          if (actor.role !== 'SUPER_ADMIN' && actorRank <= targetRank) {
+            const err = new Error(
+              `Role "${actor.role}" is not authorized to resign an employee linked to a "${employee.user.role}" account.`
+            );
+            (err as any).statusCode = 403;
+            (err as any).code = 'FORBIDDEN_ROLE_HIERARCHY';
+            throw err;
+          }
+
+          if (employee.user.role === 'SUPER_ADMIN' && employee.user.isActive) {
+            const activeSuperAdminCount = await tx.user.count({
+              where: {
+                companyId: actor.companyId,
+                role: 'SUPER_ADMIN',
+                isActive: true,
+              },
+            });
+            if (activeSuperAdminCount <= 1) {
+              const err = new Error('Cannot resign or deactivate the sole active Super Administrator.');
+              (err as any).statusCode = 400;
+              (err as any).code = 'SOLE_SUPER_ADMIN_PROTECTED';
+              throw err;
+            }
+          }
+        }
+
+        const updated = await tx.employee.update({
+          where: {
+            id_companyId: {
+              id: employeeId,
+              companyId: actor.companyId,
+            },
+          },
+          data: {
+            status: 'EXITED',
+            resignationDate,
+            lastWorkingDate,
+            resignationReason: input.resignationReason?.trim() || null,
+            approvedById: actorUserId,
+            approvedAt: now,
+          },
+          include: {
+            department: { select: { name: true } },
+            designation: { select: { name: true } },
+            branch: { select: { id: true, code: true, name: true } },
+            shift: {
+              select: {
+                id: true,
+                name: true,
+                code: true,
+                startTime: true,
+                endTime: true,
+                isOvernight: true,
+              },
+            },
+            user: { select: { email: true, isActive: true } },
+            ...(redactFinancials
+              ? {}
+              : {
+                  ledger: { select: { code: true, name: true } },
+                  salaryRevisions: {
+                    where: { effectiveFrom: { lte: todayDate } },
+                    orderBy: { effectiveFrom: 'desc' },
+                    take: 1,
+                    select: { fixedSalary: true },
+                  },
+                  _count: { select: { salaryRevisions: true } },
+                }),
+          },
+        });
+
+        let revokedBranchAccessCount = 0;
+        let revokedPushSubscriptionCount = 0;
+
+        if (employee.userId) {
+          await tx.user.update({
+            where: {
+              id_companyId: {
+                id: employee.userId,
+                companyId: actor.companyId,
+              },
+            },
+            data: {
+              isActive: false,
+              tokenVersion: { increment: 1 },
+            },
+          });
+
+          // Soft-revoke active branch assignments while preserving historical isPrimary flags.
+          const revokedAccess = await tx.userBranchAccess.updateMany({
+            where: {
+              companyId: actor.companyId,
+              userId: employee.userId,
+              isActive: true,
+            },
+            data: {
+              isActive: false,
+            },
+          });
+          revokedBranchAccessCount = revokedAccess.count;
+
+          // Revoke Web Push subscriptions atomically inside a PostgreSQL savepoint so any
+          // secondary SQL failure surfaces cleanly without poisoning the transaction (25P02).
+          const pushOutcome = await executeInPgSavepoint(tx, 'sp_resign_push_revoke', () =>
+            PushSubscriptionService.deactivateAllForUserDeactivation({
+              companyId: actor.companyId,
+              userId: employee.userId!,
+              actorUserId,
+              correlationId,
+              tx,
+            })
+          );
+          if (!pushOutcome.ok) {
+            throw pushOutcome.error;
+          }
+          revokedPushSubscriptionCount = pushOutcome.value;
+        }
+
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actorUserId,
+            action: 'EMPLOYEE_RESIGNED',
+            entity: 'Employee',
+            entityId: employeeId,
+            severity: 'INFO',
+            correlationId,
+            metadata: {
+              employeeCode: employee.employeeCode,
+              fullName: employee.fullName,
+              resignationDate: rawResignationDate,
+              lastWorkingDate: rawLastWorkingDate,
+              userId: employee.userId,
+              revokedBranchAccessCount,
+              revokedPushSubscriptionCount,
+            },
+          },
+          tx
+        );
+
+        return updated;
+      })
+    );
+
+    const [policyRevisions, biometricMappings] = await Promise.all([
+      WorkPolicyService.listRevisionsForEmployee(actor.companyId, employeeId),
+      BiometricMappingService.listMappingsForEmployee(actor.companyId, employeeId),
+    ]);
+
+    return this.mapEmployeeToItem(updatedEmployee, biometricMappings, policyRevisions, todayStr, {
+      redactFinancials,
+    });
   }
 
   /**

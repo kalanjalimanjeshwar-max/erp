@@ -541,13 +541,28 @@ function assertUniqueNonNull(
 function validatePostgreSqlConstraints(
   hydratedRowsByModel: Map<string, Record<string, unknown>[]>
 ): void {
-  // === 1. All 14 PostgreSQL Partial Unique Indexes ===
+  // === 1. All 15 PostgreSQL Partial Unique Indexes ===
   const branchAccesses = hydratedRowsByModel.get('UserBranchAccess') ?? [];
+  // Phase 5A: Both UserBranchAccess partial unique indexes apply strictly to active rows.
+  // Legacy rows omitting `isActive` default to active (matching PostgreSQL DEFAULT true).
+  const isActiveAccessRow = (r: Record<string, unknown>): boolean => r.isActive !== false;
   assertUniqueNonNull(
     'UserBranchAccess',
     'UserBranchAccess_companyId_userId_single_primary_key',
     branchAccesses,
-    (r) => (r.isPrimary === true ? `${String(r.companyId)}:${String(r.userId)}` : null)
+    (r) =>
+      r.isPrimary === true && isActiveAccessRow(r)
+        ? `${String(r.companyId)}:${String(r.userId)}`
+        : null
+  );
+  assertUniqueNonNull(
+    'UserBranchAccess',
+    'UserBranchAccess_companyId_userId_branchId_active_key',
+    branchAccesses,
+    (r) =>
+      isActiveAccessRow(r)
+        ? `${String(r.companyId)}:${String(r.userId)}:${String(r.branchId)}`
+        : null
   );
 
   // D1-B: Separate partial unique defaults for HQ/shared (branchId IS NULL) and per-branch (branchId IS NOT NULL)
@@ -1452,6 +1467,9 @@ export class RestoreValidatorService {
       const branchAccessRows = hydratedRowsByModel.get('UserBranchAccess') ?? [];
       const activeBranchIdsByUserId = new Map<string, Set<string>>();
       for (const accessRow of branchAccessRows) {
+        if (accessRow.isActive === false) {
+          continue;
+        }
         const accessUserId = typeof accessRow.userId === 'string' ? accessRow.userId : '';
         const accessBranchId = typeof accessRow.branchId === 'string' ? accessRow.branchId : '';
         const targetBranch = branchById.get(accessBranchId);

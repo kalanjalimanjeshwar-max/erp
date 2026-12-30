@@ -1614,6 +1614,11 @@ export interface EmployeeItem {
   } | null;
   createdAt: string;
   updatedAt: string;
+  resignationDate?: string | null;
+  lastWorkingDate?: string | null;
+  resignationReason?: string | null;
+  approvedById?: string | null;
+  approvedAt?: string | null;
 }
 
 export interface EmployeeWorkPolicyRevisionItem {
@@ -1696,6 +1701,12 @@ export interface UpdateEmployeeRequest {
   policyEffectiveFrom?: string; // YYYY-MM-DD
   policyRevisionReason?: string | null;
   policyRevisionNotes?: string | null;
+}
+
+export interface ResignEmployeeRequest {
+  resignationDate: string; // YYYY-MM-DD
+  lastWorkingDate: string; // YYYY-MM-DD
+  resignationReason?: string | null;
 }
 
 export interface CreateEmployeeLoginRequest {

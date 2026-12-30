@@ -79,8 +79,8 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(BACKUP_COMPANY_MODELS).toHaveLength(47);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261229120000_phase4a_accounting_branch_foundation');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(32);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261229200000_phase5a_branch_access_index_parity');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(35);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');

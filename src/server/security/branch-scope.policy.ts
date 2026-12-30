@@ -197,6 +197,7 @@ export class BranchScopePolicy {
           Array<{
             branchId?: unknown;
             isPrimary?: unknown;
+            isActive?: unknown;
             createdAt?: unknown;
             companyId?: unknown;
             branch?: { id?: unknown; companyId?: unknown; isActive?: unknown } | null;
@@ -214,6 +215,7 @@ export class BranchScopePolicy {
         where: {
           companyId,
           userId,
+          isActive: true,
           branch: {
             companyId,
             isActive: true,
@@ -222,6 +224,7 @@ export class BranchScopePolicy {
         select: {
           branchId: true,
           isPrimary: true,
+          isActive: true,
           createdAt: true,
           branch: {
             select: {
@@ -242,6 +245,7 @@ export class BranchScopePolicy {
       const validRows = rows
         .filter((row) => {
           if (!row || typeof row.branchId !== 'string') return false;
+          if (row.isActive === false) return false;
           const branchId = row.branchId.trim();
           if (!isCanonicalUuid(branchId)) return false;
           if (typeof row.companyId === 'string' && row.companyId !== companyId) return false;
@@ -744,6 +748,7 @@ export class BranchScopePolicy {
           where: {
             companyId,
             userId,
+            isActive: true,
             isPrimary: true,
             branchId: { not: branchId },
           },
@@ -751,13 +756,12 @@ export class BranchScopePolicy {
         });
       }
 
-      const existing = await tx.userBranchAccess.findUnique({
+      const existing = await tx.userBranchAccess.findFirst({
         where: {
-          companyId_userId_branchId: {
-            companyId,
-            userId,
-            branchId,
-          },
+          companyId,
+          userId,
+          branchId,
+          isActive: true,
         },
         select: { id: true, isPrimary: true },
       });
@@ -783,6 +787,7 @@ export class BranchScopePolicy {
           userId,
           branchId,
           isPrimary,
+          isActive: true,
         },
         select: {
           id: true,
@@ -861,6 +866,7 @@ export class BranchScopePolicy {
           companyId,
           userId,
           branchId: newPrimaryBranchId,
+          isActive: true,
           branch: {
             companyId,
             isActive: true,
@@ -887,6 +893,7 @@ export class BranchScopePolicy {
         where: {
           companyId,
           userId,
+          isActive: true,
           isPrimary: true,
           branchId: { not: newPrimaryBranchId },
         },

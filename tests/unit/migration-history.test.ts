@@ -708,7 +708,7 @@ describe('Database Migration History & Integrity Tests', () => {
     const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
     expect(schemaContent).toContain('BRANCH_ADMIN');
     expect(schemaContent).toContain('model UserBranchAccess');
-    expect(schemaContent).toContain('@@unique([companyId, userId, branchId])');
+    expect(schemaContent).toContain('UserBranchAccess_companyId_userId_branchId_active_key');
     expect(schemaContent).toContain('UserBranchAccess_companyId_userId_single_primary_key');
   });
 
@@ -755,6 +755,52 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('CompanyBankAccount_companyId_branchId_default_unique');
     expect(schemaContent).toContain('DocumentNumberSequence_companyId_shared_key');
     expect(schemaContent).toContain('DocumentNumberSequence_companyId_branchId_key');
+  });
+
+  it('should include additive Phase 5A Employee Resignation, Branch Access History, and Index Parity migrations', () => {
+    // 1. Phase 5A resignation columns on Employee
+    const resignDir = path.join(migrationsDir, '20261229180000_phase5a_employee_resignation');
+    expect(fs.existsSync(resignDir)).toBe(true);
+    const resignSql = fs.readFileSync(path.join(resignDir, 'migration.sql'), 'utf-8');
+    expect(resignSql).toContain('ALTER TABLE "Employee"');
+    expect(resignSql).toContain('"resignationDate"');
+    expect(resignSql).toContain('"lastWorkingDate"');
+    expect(resignSql).toContain('"resignationReason"');
+    expect(resignSql).toContain('"approvedById"');
+    expect(resignSql).toContain('"approvedAt"');
+    expect(resignSql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+
+    // 2. Phase 5A branch access history (preserved without rewrite: isActive + partial unique indexes)
+    const historyDir = path.join(migrationsDir, '20261229190000_phase5a_branch_access_history');
+    expect(fs.existsSync(historyDir)).toBe(true);
+    const historySql = fs.readFileSync(path.join(historyDir, 'migration.sql'), 'utf-8');
+    expect(historySql).toContain('ALTER TABLE "UserBranchAccess" ADD COLUMN "isActive" BOOLEAN NOT NULL DEFAULT true;');
+    expect(historySql).toContain('"UserBranchAccess_companyId_userId_branchId_active_key"');
+    expect(historySql).toContain('WHERE "isActive" = true;');
+    expect(historySql).toContain('"UserBranchAccess_companyId_userId_single_primary_key"');
+    expect(historySql).toContain('WHERE "isPrimary" = true AND "isActive" = true;');
+    expect(historySql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+
+    // 3. Phase 5A corrective composite index parity migration
+    const parityDir = path.join(migrationsDir, '20261229200000_phase5a_branch_access_index_parity');
+    expect(fs.existsSync(parityDir)).toBe(true);
+    const paritySql = fs.readFileSync(path.join(parityDir, 'migration.sql'), 'utf-8');
+    expect(paritySql).toContain(`SET lock_timeout = '3s';`);
+    expect(paritySql).toContain(`RESET lock_timeout;`);
+    expect(paritySql).toContain(
+      'CREATE INDEX IF NOT EXISTS "UserBranchAccess_companyId_userId_branchId_isActive_idx"'
+    );
+    expect(paritySql).toContain(
+      'ON "UserBranchAccess"("companyId", "userId", "branchId", "isActive");'
+    );
+    expect(paritySql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(paritySql).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('@@index([companyId, userId, branchId, isActive])');
+    expect(schemaContent).toContain('UserBranchAccess_companyId_userId_branchId_active_key');
+    expect(schemaContent).toContain('UserBranchAccess_companyId_userId_single_primary_key');
   });
 });
 

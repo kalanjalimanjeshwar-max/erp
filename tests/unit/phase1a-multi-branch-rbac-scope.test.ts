@@ -1846,13 +1846,14 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
   // 11. UserBranchAccess Primary-Branch Integrity (Assignment & Reassignment)
   // =========================================================================
   describe('11. UserBranchAccess primary-branch assignment and reassignment integrity', () => {
-    it('assigns primary and secondary branches atomically, demoting previous primary inside the transaction', async () => {
+    it('assigns primary and secondary branches atomically, demoting previous active primary inside the transaction', async () => {
       const store: Array<{
         id: string;
         companyId: string;
         userId: string;
         branchId: string;
         isPrimary: boolean;
+        isActive: boolean;
       }> = [];
       const lockQueries: string[] = [];
 
@@ -1885,6 +1886,7 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
                 row.companyId === where.companyId &&
                 row.userId === where.userId &&
                 row.isPrimary === where.isPrimary &&
+                (where.isActive === undefined || row.isActive === where.isActive) &&
                 row.branchId !== where.branchId?.not
               ) {
                 row.isPrimary = data.isPrimary;
@@ -1893,24 +1895,14 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
             }
             return { count };
           }),
-          findUnique: vi.fn(async ({ where }: any) => {
-            const key = where.companyId_userId_branchId;
-            return (
-              store.find(
-                (r) =>
-                  r.companyId === key.companyId &&
-                  r.userId === key.userId &&
-                  r.branchId === key.branchId
-              ) ?? null
-            );
-          }),
           findFirst: vi.fn(async ({ where }: any) => {
             return (
               store.find(
                 (r) =>
                   r.companyId === where.companyId &&
                   r.userId === where.userId &&
-                  r.branchId === where.branchId
+                  r.branchId === where.branchId &&
+                  (where.isActive === undefined || r.isActive === where.isActive)
               ) ?? null
             );
           }),
@@ -1921,6 +1913,7 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
               userId: data.userId,
               branchId: data.branchId,
               isPrimary: data.isPrimary,
+              isActive: data.isActive ?? true,
             };
             store.push(row);
             return { ...row };
@@ -1955,8 +1948,8 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
       });
       expect(second.branchId).toBe(BRANCH_B);
       expect(second.isPrimary).toBe(false);
-      expect(store.filter((r) => r.isPrimary)).toHaveLength(1);
-      expect(store.find((r) => r.isPrimary)?.branchId).toBe(BRANCH_A);
+      expect(store.filter((r) => r.isActive && r.isPrimary)).toHaveLength(1);
+      expect(store.find((r) => r.isActive && r.isPrimary)?.branchId).toBe(BRANCH_A);
 
       // 3. Reassign primary branch from Branch A to Branch B -> atomically demotes A and promotes B
       const reassigned = await BranchScopePolicy.reassignPrimaryBranch({
@@ -1966,8 +1959,8 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
       });
       expect(reassigned.branchId).toBe(BRANCH_B);
       expect(reassigned.isPrimary).toBe(true);
-      expect(store.filter((r) => r.isPrimary)).toHaveLength(1);
-      expect(store.find((r) => r.isPrimary)?.branchId).toBe(BRANCH_B);
+      expect(store.filter((r) => r.isActive && r.isPrimary)).toHaveLength(1);
+      expect(store.find((r) => r.isActive && r.isPrimary)?.branchId).toBe(BRANCH_B);
       expect(store.find((r) => r.branchId === BRANCH_A)?.isPrimary).toBe(false);
 
       // 4. Reassigning to an unassigned branch fails with 404 BRANCH_ACCESS_MISSING
@@ -1987,6 +1980,156 @@ describe('CoreERP Multi-Branch Phase 1A: BRANCH_ADMIN Role, UserBranchAccess, Se
           newPrimaryBranchId: 'not-a-uuid',
         })
       ).rejects.toMatchObject({ statusCode: 400, code: 'INVALID_BRANCH_ID' });
+    });
+
+    it('Phase 5A: filters out soft-revoked (isActive: false) UserBranchAccess rows in resolveUserBranchContextFromDb and preserves historical rows on reassignment', async () => {
+      // Defense-in-depth: even if a delegate returns an inactive row, resolveUserBranchContextFromDb ignores it
+      const findManySpy = vi
+        .spyOn(prisma.userBranchAccess, 'findMany')
+        .mockResolvedValueOnce([
+          {
+            companyId: COMPANY_A,
+            branchId: BRANCH_A,
+            isPrimary: true,
+            isActive: false,
+            branch: { id: BRANCH_A, companyId: COMPANY_A, isActive: true },
+          },
+          {
+            companyId: COMPANY_A,
+            branchId: BRANCH_B,
+            isPrimary: false,
+            isActive: true,
+            branch: { id: BRANCH_B, companyId: COMPANY_A, isActive: true },
+          },
+        ] as any);
+
+      const ctx = await BranchScopePolicy.resolveUserBranchContextFromDb(
+        COMPANY_A,
+        USER_BRANCH_ADMIN_MULTI,
+        'BRANCH_ADMIN'
+      );
+      expect(findManySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            companyId: COMPANY_A,
+            userId: USER_BRANCH_ADMIN_MULTI,
+            isActive: true,
+          }),
+        })
+      );
+      expect(ctx.allowedBranchIds).toEqual([BRANCH_B]);
+      expect(ctx.defaultBranchId).toBe(BRANCH_B);
+
+      // Historical revoked primary row stays untouched while re-assigning same branch creates a new active row
+      const store: Array<{
+        id: string;
+        companyId: string;
+        userId: string;
+        branchId: string;
+        isPrimary: boolean;
+        isActive: boolean;
+      }> = [
+        {
+          id: 'uba-revoked-history',
+          companyId: COMPANY_A,
+          userId: USER_BRANCH_ADMIN_MULTI,
+          branchId: BRANCH_A,
+          isPrimary: true,
+          isActive: false,
+        },
+      ];
+
+      const mockTx = {
+        $queryRawUnsafe: vi.fn(async () => [{ id: USER_BRANCH_ADMIN_MULTI }]),
+        user: {
+          findFirst: vi.fn(async () => ({ id: USER_BRANCH_ADMIN_MULTI, companyId: COMPANY_A })),
+        },
+        branch: {
+          findFirst: vi.fn(async ({ where }: any) => ({
+            id: where.id,
+            companyId: COMPANY_A,
+            isActive: true,
+          })),
+        },
+        userBranchAccess: {
+          updateMany: vi.fn(async ({ where, data }: any) => {
+            let count = 0;
+            for (const row of store) {
+              if (
+                row.companyId === where.companyId &&
+                row.userId === where.userId &&
+                row.isPrimary === where.isPrimary &&
+                row.isActive === where.isActive &&
+                row.branchId !== where.branchId?.not
+              ) {
+                row.isPrimary = data.isPrimary;
+                count += 1;
+              }
+            }
+            return { count };
+          }),
+          findFirst: vi.fn(async ({ where }: any) => {
+            return (
+              store.find(
+                (r) =>
+                  r.companyId === where.companyId &&
+                  r.userId === where.userId &&
+                  r.branchId === where.branchId &&
+                  r.isActive === where.isActive
+              ) ?? null
+            );
+          }),
+          create: vi.fn(async ({ data }: any) => {
+            const row = {
+              id: `uba-new-${store.length + 1}`,
+              companyId: data.companyId,
+              userId: data.userId,
+              branchId: data.branchId,
+              isPrimary: data.isPrimary,
+              isActive: data.isActive,
+            };
+            store.push(row);
+            return { ...row };
+          }),
+          update: vi.fn(async ({ where, data }: any) => {
+            const row = store.find((r) => r.id === where.id)!;
+            row.isPrimary = data.isPrimary;
+            return { ...row };
+          }),
+        },
+      };
+
+      vi.spyOn(prisma, '$transaction').mockImplementation((async (fn: any) => fn(mockTx)) as any);
+
+      // Promoting an inactive assignment fails closed with 404 BRANCH_ACCESS_MISSING
+      await expect(
+        BranchScopePolicy.reassignPrimaryBranch({
+          companyId: COMPANY_A,
+          userId: USER_BRANCH_ADMIN_MULTI,
+          newPrimaryBranchId: BRANCH_A,
+        })
+      ).rejects.toMatchObject({ statusCode: 404, code: 'BRANCH_ACCESS_MISSING' });
+
+      // Re-assigning the same branch creates a new active primary row while preserving historical isPrimary: true on inactive row
+      const reassigned = await BranchScopePolicy.assignUserBranchAccess({
+        companyId: COMPANY_A,
+        userId: USER_BRANCH_ADMIN_MULTI,
+        branchId: BRANCH_A,
+        isPrimary: true,
+      });
+      expect(reassigned.id).toBe('uba-new-2');
+      expect(reassigned.isPrimary).toBe(true);
+      expect(store).toHaveLength(2);
+      expect(store[0]).toMatchObject({
+        id: 'uba-revoked-history',
+        isActive: false,
+        isPrimary: true,
+      });
+      expect(store[1]).toMatchObject({
+        id: 'uba-new-2',
+        isActive: true,
+        isPrimary: true,
+      });
     });
 
     it('maps PostgreSQL partial unique index violation (P2002 / 23505) to HTTP 409 PRIMARY_BRANCH_CONFLICT', async () => {

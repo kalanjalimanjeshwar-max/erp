@@ -544,52 +544,149 @@ async function verifyLiveSuperAdminUser(
   }
 }
 
+function stripOuterSqlParens(expr: string): string {
+  let current = expr.trim();
+  while (current.startsWith('(') && current.endsWith(')')) {
+    let depth = 0;
+    let wrapsEntire = true;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i] === '(') depth++;
+      else if (current[i] === ')') depth--;
+      if (depth === 0 && i < current.length - 1) {
+        wrapsEntire = false;
+        break;
+      }
+    }
+    if (!wrapsEntire || depth !== 0) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+function extractNormalizedWhereConjuncts(indexDef: string): string[] | null {
+  const whereMatch = /\bWHERE\b([\s\S]+)$/i.exec(indexDef);
+  if (!whereMatch) return null;
+  const predicate = stripOuterSqlParens(whereMatch[1]);
+  if (!predicate) return null;
+
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < predicate.length; i++) {
+    const ch = predicate[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0) {
+      const slice = predicate.slice(i);
+      const andMatch = /^\s+AND\s+/i.exec(slice);
+      if (andMatch) {
+        parts.push(predicate.slice(start, i));
+        i += andMatch[0].length - 1;
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(predicate.slice(start));
+
+  return parts
+    .map((part) =>
+      stripOuterSqlParens(part)
+        .replace(/\s+/g, ' ')
+        .replace(/\s*=\s*/g, '=')
+        .trim()
+        .toLowerCase()
+    )
+    .filter(Boolean)
+    .sort();
+}
+
+function hasExactNormalizedConjuncts(
+  indexDef: string,
+  expectedSortedConjuncts: readonly string[]
+): boolean {
+  const actual = extractNormalizedWhereConjuncts(indexDef);
+  if (!actual || actual.length !== expectedSortedConjuncts.length) {
+    return false;
+  }
+  return expectedSortedConjuncts.every((expected, idx) => actual[idx] === expected);
+}
+
 /**
- * Read-only PostgreSQL catalog check verifying that the Phase 1A partial unique index
- * `UserBranchAccess_companyId_userId_single_primary_key` exists with the exact
- * `UNIQUE ("companyId", "userId") WHERE ("isPrimary" = true)` definition before any
- * destructive restore deletion or insertion runs.
+ * Read-only PostgreSQL catalog check verifying that both Phase 5A partial unique indexes
+ * on `"UserBranchAccess"` exist with their exact uniqueness, key columns, and WHERE predicates
+ * before any destructive restore deletion or insertion runs:
+ *   1. `UserBranchAccess_companyId_userId_single_primary_key`:
+ *      UNIQUE ("companyId", "userId") WHERE ("isPrimary" = true AND "isActive" = true)
+ *   2. `UserBranchAccess_companyId_userId_branchId_active_key`:
+ *      UNIQUE ("companyId", "userId", "branchId") WHERE ("isActive" = true)
  * Never executes DDL or auto-repairs the database schema.
  */
 async function verifyDatabaseConstraintParity(
   tx: Prisma.TransactionClient,
   restoreId: string
 ): Promise<void> {
+  const requiredIndexes = [
+    {
+      indexName: 'UserBranchAccess_companyId_userId_single_primary_key',
+      keyColumnsRegex: /\(\s*"companyId"\s*,\s*"userId"\s*\)/i,
+      expectedConjuncts: ['"isactive"=true', '"isprimary"=true'] as const,
+      expectedDescription:
+        'partial unique index "UserBranchAccess_companyId_userId_single_primary_key" on ("companyId", "userId") WHERE ("isPrimary" = true AND "isActive" = true)',
+    },
+    {
+      indexName: 'UserBranchAccess_companyId_userId_branchId_active_key',
+      keyColumnsRegex: /\(\s*"companyId"\s*,\s*"userId"\s*,\s*"branchId"\s*\)/i,
+      expectedConjuncts: ['"isactive"=true'] as const,
+      expectedDescription:
+        'partial unique index "UserBranchAccess_companyId_userId_branchId_active_key" on ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+    },
+  ] as const;
+
   if (typeof tx.$queryRaw !== 'function') {
     throw new RestoreServiceError(
       'RESTORE_CONSTRAINT_PARITY_FAILED',
-      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify UserBranchAccess_companyId_userId_single_primary_key.',
+      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify UserBranchAccess partial unique indexes.',
       503,
       {
         restoreId,
-        details: { indexName: 'UserBranchAccess_companyId_userId_single_primary_key' },
+        details: { indexNames: requiredIndexes.map((r) => r.indexName) },
       }
     );
   }
 
   const rows = await tx.$queryRaw<Array<{ indexname?: string; indexdef?: string }>>(
-    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'UserBranchAccess' AND indexname = 'UserBranchAccess_companyId_userId_single_primary_key'`
+    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'UserBranchAccess' AND indexname IN ('UserBranchAccess_companyId_userId_single_primary_key', 'UserBranchAccess_companyId_userId_branchId_active_key')`
   );
 
-  const match = Array.isArray(rows) ? rows[0] : undefined;
-  const indexDef = typeof match?.indexdef === 'string' ? match.indexdef : '';
-  const isUniqueIndex = /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexDef);
-  const hasKeyColumns = /\(\s*"companyId"\s*,\s*"userId"\s*\)/i.test(indexDef);
-  const hasPrimaryPredicate = /\bWHERE\s*\(?\s*"isPrimary"\s*=\s*true\s*\)?/i.test(indexDef);
-
-  if (!match || !isUniqueIndex || !hasKeyColumns || !hasPrimaryPredicate) {
-    throw new RestoreServiceError(
-      'RESTORE_CONSTRAINT_PARITY_FAILED',
-      'PostgreSQL schema parity check failed: partial unique index "UserBranchAccess_companyId_userId_single_primary_key" on ("companyId", "userId") WHERE ("isPrimary" = true) is missing or invalid.',
-      409,
-      {
-        restoreId,
-        details: {
-          indexName: 'UserBranchAccess_companyId_userId_single_primary_key',
-          observedIndexDef: indexDef || null,
-        },
+  const byName = new Map<string, string>();
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (typeof row?.indexname === 'string' && typeof row?.indexdef === 'string') {
+        byName.set(row.indexname, row.indexdef);
       }
-    );
+    }
+  }
+
+  for (const spec of requiredIndexes) {
+    const indexDef = byName.get(spec.indexName) ?? '';
+    const isUniqueIndex = /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexDef);
+    const hasKeyColumns = spec.keyColumnsRegex.test(indexDef);
+    const hasExpectedPredicate = hasExactNormalizedConjuncts(indexDef, spec.expectedConjuncts);
+
+    if (!indexDef || !isUniqueIndex || !hasKeyColumns || !hasExpectedPredicate) {
+      throw new RestoreServiceError(
+        'RESTORE_CONSTRAINT_PARITY_FAILED',
+        `PostgreSQL schema parity check failed: ${spec.expectedDescription} is missing or invalid.`,
+        409,
+        {
+          restoreId,
+          details: {
+            indexName: spec.indexName,
+            observedIndexDef: indexDef || null,
+          },
+        }
+      );
+    }
   }
 }
 

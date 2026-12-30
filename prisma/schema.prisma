@@ -233,6 +233,7 @@ model User {
 
   // Phase 2A: Mobile Web Push Subscriptions (Environment-Ephemeral)
   pushSubscriptions PushSubscription[] @relation("UserPushSubscriptions")
+  resignedEmployees Employee[]         @relation("EmployeeResignationApprovedBy")
 
   // Phase 2.1: Settings Change Request Relations (Maker-Checker)
   settingsChangeRequestsCreated  CompanySettingsChangeRequest[] @relation("SettingsChangeRequestCreatedByUser")
@@ -1061,9 +1062,11 @@ model Branch {
   @@index([isActive])
 }
 
-/// Company-scoped User-to-Branch access assignment for Multi-Branch RBAC (Phase 1A)
-/// DRIFT GUARD (SQL-only partial unique index in migration 20261228120000_phase1a_branch_admin_and_user_branch_access):
-///   - UserBranchAccess_companyId_userId_single_primary_key: UNIQUE ("companyId", "userId") WHERE "isPrimary" = true
+/// Company-scoped User-to-Branch access assignment for Multi-Branch RBAC (Phase 1A & Phase 5A)
+/// DRIFT GUARD (SQL-only partial unique indexes managed in migration 20261229190000_phase5a_branch_access_history):
+///   - UserBranchAccess_companyId_userId_branchId_active_key: UNIQUE ("companyId", "userId", "branchId") WHERE "isActive" = true
+///   - UserBranchAccess_companyId_userId_single_primary_key: UNIQUE ("companyId", "userId") WHERE "isPrimary" = true AND "isActive" = true
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes.
 model UserBranchAccess {
   id        String   @id @default(uuid()) @db.Uuid
   companyId String   @db.Uuid
@@ -1073,14 +1076,15 @@ model UserBranchAccess {
   branchId  String   @db.Uuid
   branch    Branch   @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
   isPrimary Boolean  @default(false)
+  isActive  Boolean  @default(true)
   createdAt DateTime @default(now()) @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @db.Timestamptz(6)
 
-  @@unique([companyId, userId, branchId])
   @@index([companyId])
   @@index([companyId, userId])
   @@index([companyId, branchId])
   @@index([companyId, userId, isPrimary])
+  @@index([companyId, userId, branchId, isActive])
 }
 
 /// Company-scoped Employee Record
@@ -1110,6 +1114,12 @@ model Employee {
   user              User?          @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
   ledgerId          String?        @unique @db.Uuid // 1-to-1 link to AccountLedger
   ledger            AccountLedger? @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  resignationDate   DateTime?      @db.Date
+  lastWorkingDate   DateTime?      @db.Date
+  resignationReason String?        @db.Text
+  approvedById      String?        @db.Uuid
+  approvedBy        User?          @relation("EmployeeResignationApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt        DateTime?      @db.Timestamptz(6)
   createdAt         DateTime       @default(now()) @db.Timestamptz(6)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
 

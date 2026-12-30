@@ -835,6 +835,30 @@ export class EmployeeController {
     }
   }
 
+  static async resign(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const employee = await EmployeeService.resignEmployee(
+        actor,
+        req.params.id,
+        req.body,
+        req.correlationId || (req.headers['x-correlation-id'] as string)
+      );
+      res.json(employee);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(
+        err,
+        res,
+        next,
+        (_status, typedErr) =>
+          typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
+            ? 'FORBIDDEN_PERMISSION_DENIED'
+            : typedErr.code || 'EMPLOYEE_RESIGN_FAILED',
+        { includeForbiddenTimestamp: true }
+      );
+    }
+  }
+
   static async createLogin(req: Request, res: Response, next?: NextFunction): Promise<void> {
     try {
       const actor = req.user as AuthUser;

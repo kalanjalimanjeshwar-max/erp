@@ -899,7 +899,12 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
             {
               indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
               indexdef:
-                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE ("isPrimary" = true)',
+                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
+            },
+            {
+              indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+              indexdef:
+                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
             },
           ];
         }

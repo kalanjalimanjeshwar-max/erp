@@ -278,11 +278,13 @@ describe('PostgreSQL 16 Integration Test: Stage 2.0C Multi-Branch Restore & Pari
 
     const restoredAccesses = await testPrisma.userBranchAccess.findMany({
       where: { companyId: seeded.company.id, userId: seeded.branchAdmin.id },
-      orderBy: { isPrimary: 'desc' },
+      orderBy: [{ isActive: 'desc' }, { isPrimary: 'desc' }],
     });
     expect(restoredAccesses).toHaveLength(2);
+    expect(restoredAccesses[0].isActive).toBe(true);
     expect(restoredAccesses[0].isPrimary).toBe(true);
     expect(restoredAccesses[0].branchId).toBe(seeded.branchA.id);
+    expect(restoredAccesses[1].isActive).toBe(true);
     expect(restoredAccesses[1].isPrimary).toBe(false);
     expect(restoredAccesses[1].branchId).toBe(seeded.branchB.id);
 
@@ -419,7 +421,7 @@ describe('PostgreSQL 16 Integration Test: Stage 2.0C Multi-Branch Restore & Pari
       expect((await testPrisma.company.findUnique({ where: { id: seeded.company.id } }))?.name).toBe(preTamperName);
     } finally {
       await testPrisma.$executeRawUnsafe(
-        'CREATE UNIQUE INDEX IF NOT EXISTS "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess"("companyId", "userId") WHERE "isPrimary" = true;'
+        'CREATE UNIQUE INDEX IF NOT EXISTS "UserBranchAccess_companyId_userId_single_primary_key" ON "UserBranchAccess"("companyId", "userId") WHERE "isPrimary" = true AND "isActive" = true;'
       );
     }
 
