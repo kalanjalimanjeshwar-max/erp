@@ -325,17 +325,17 @@ describe('PostgreSQL 16 Integration Test: Phase 5D Payroll Resignation Effective
       branchId: env.branchA,
       initialSalary: 3000,
       dailyWorkingHours: 8,
-      monthlyLeaveAllowance: 2,
+      monthlyLeaveAllowance: 4,
     });
-    // Approved unpaid leave June 13..18 -> clipped at June 15 = 3 days -> allowance 2 -> 1 excess day (-100.00)
+    // Approved unpaid leave June 11..18 -> clipped at June 15 = 5 days -> allowance 4 -> 1 excess day (-100.00)
     await testPrisma.leaveRequest.create({
       data: {
         companyId: env.companyId,
         employeeId: e1.id,
         leaveTypeId: env.leaveTypeUnpaidId,
-        startDate: new Date('2025-06-13T00:00:00.000Z'),
+        startDate: new Date('2025-06-11T00:00:00.000Z'),
         endDate: new Date('2025-06-18T00:00:00.000Z'),
-        totalDays: new Decimal('6.00'),
+        totalDays: new Decimal('8.00'),
         status: 'APPROVED',
       },
     });
@@ -377,7 +377,8 @@ describe('PostgreSQL 16 Integration Test: Phase 5D Payroll Resignation Effective
       year: 2025,
       month: 6,
     });
-    expect(leaveSummary.monthApprovedDays).toBe(3);
+    expect(leaveSummary.monthlyLeaveAllowance).toBe(4);
+    expect(leaveSummary.monthApprovedDays).toBe(5);
     expect(leaveSummary.monthlyExcessLeaveDays).toBe(1);
     expect(leaveSummary.excessLeaveDeduction).toBe('100.00');
 
