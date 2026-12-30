@@ -37,6 +37,211 @@ export interface CalculationResult {
   };
 }
 
+export interface NormalizedSalaryInterval {
+  rev: any;
+  revStart: Date;
+  revEnd: Date;
+  days: number;
+}
+
+export function toUtcDateOnly(value: Date | string): Date {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePart = trimmed.slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(datePart) &&
+      (trimmed.length === 10 || /^[T\s]/.test(trimmed.slice(10)))
+    ) {
+      const candidate = new Date(`${datePart}T00:00:00.000Z`);
+      if (isNaN(candidate.getTime()) || candidate.toISOString().slice(0, 10) !== datePart) {
+        return new Date(NaN);
+      }
+      return candidate;
+    }
+    const parsed = new Date(trimmed);
+    if (isNaN(parsed.getTime())) {
+      return new Date(NaN);
+    }
+    return new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()));
+  }
+  if (!(value instanceof Date) || isNaN(value.getTime())) {
+    return new Date(NaN);
+  }
+  return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+}
+
+export function addUtcDays(d: Date, deltaDays: number): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + deltaDays));
+}
+
+export function formatUtcDateOnly(d: Date): string {
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function normalizeApplicableSalaryIntervals(params: {
+  revisions: Array<any>;
+  eligibleStartUtc: Date;
+  eligibleEndUtc: Date;
+  employeeLabel: string;
+  contextLabel?: string;
+}): NormalizedSalaryInterval[] {
+  const {
+    revisions,
+    eligibleStartUtc,
+    eligibleEndUtc,
+    employeeLabel,
+    contextLabel = 'payroll',
+  } = params;
+
+  const parsedApplicable: Array<{
+    raw: any;
+    fromUtc: Date;
+    toUtc: Date | null;
+    createdAtMs: number;
+    id: string;
+  }> = [];
+
+  for (const rev of revisions || []) {
+    if (!rev || !rev.effectiveFrom) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} has a salary revision missing effectiveFrom.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    const fromUtc = toUtcDateOnly(rev.effectiveFrom);
+    const toUtc = rev.effectiveTo ? toUtcDateOnly(rev.effectiveTo) : null;
+    if (isNaN(fromUtc.getTime()) || (rev.effectiveTo && (!toUtc || isNaN(toUtc.getTime())))) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} has a salary revision with malformed effective dates.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    if (toUtc !== null && toUtc.getTime() < fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} has a salary revision with effectiveTo (${formatUtcDateOnly(toUtc)}) earlier than effectiveFrom (${formatUtcDateOnly(fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode = 'INVALID_SALARY_REVISION';
+      throw err;
+    }
+
+    if (
+      fromUtc.getTime() <= eligibleEndUtc.getTime() &&
+      (toUtc === null || toUtc.getTime() >= eligibleStartUtc.getTime())
+    ) {
+      const createdMs = rev.createdAt ? new Date(rev.createdAt).getTime() : 0;
+      parsedApplicable.push({
+        raw: rev,
+        fromUtc,
+        toUtc,
+        createdAtMs: Number.isFinite(createdMs) ? createdMs : 0,
+        id: String(rev.id ?? ''),
+      });
+    }
+  }
+
+  if (parsedApplicable.length === 0) {
+    return [];
+  }
+
+  // Deterministic effective-date precedence: effectiveFrom ASC, createdAt ASC, id ASC
+  parsedApplicable.sort((a, b) => {
+    const fromDiff = a.fromUtc.getTime() - b.fromUtc.getTime();
+    if (fromDiff !== 0) return fromDiff;
+    const createdDiff = a.createdAtMs - b.createdAtMs;
+    if (createdDiff !== 0) return createdDiff;
+    return a.id.localeCompare(b.id);
+  });
+
+  // Reject contradictory/unresolvable overlapping histories before clipping open-ended predecessors
+  for (let i = 0; i < parsedApplicable.length - 1; i++) {
+    const curr = parsedApplicable[i];
+    const next = parsedApplicable[i + 1];
+
+    if (curr.fromUtc.getTime() === next.fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} has contradictory salary revisions starting on the same effectiveFrom date (${formatUtcDateOnly(curr.fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+
+    if (curr.toUtc !== null && curr.toUtc.getTime() >= next.fromUtc.getTime()) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} has overlapping salary revision intervals (${formatUtcDateOnly(curr.fromUtc)}..${formatUtcDateOnly(curr.toUtc)} overlaps ${formatUtcDateOnly(next.fromUtc)}).`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+  }
+
+  const activeIntervals: NormalizedSalaryInterval[] = [];
+  for (let i = 0; i < parsedApplicable.length; i++) {
+    const curr = parsedApplicable[i];
+    const next = i + 1 < parsedApplicable.length ? parsedApplicable[i + 1] : null;
+
+    // Clip open-ended predecessors cleanly to the day before the next applicable revision's effectiveFrom
+    const clippedEnd =
+      curr.toUtc !== null
+        ? curr.toUtc
+        : next !== null
+        ? addUtcDays(next.fromUtc, -1)
+        : eligibleEndUtc;
+
+    const revStart = curr.fromUtc > eligibleStartUtc ? curr.fromUtc : eligibleStartUtc;
+    const revEnd = clippedEnd < eligibleEndUtc ? clippedEnd : eligibleEndUtc;
+
+    if (revStart.getTime() <= revEnd.getTime()) {
+      activeIntervals.push({
+        rev: curr.raw,
+        revStart,
+        revEnd,
+        days: PayrollCalculationService.getCalendarDays(revStart, revEnd),
+      });
+    }
+  }
+
+  // Final defense-in-depth invariant check: strictly disjoint and total covered days <= active window
+  const maxWindowDays = PayrollCalculationService.getCalendarDays(eligibleStartUtc, eligibleEndUtc);
+  let totalCoveredDays = 0;
+  for (let i = 0; i < activeIntervals.length; i++) {
+    totalCoveredDays += activeIntervals[i].days;
+    if (i > 0 && activeIntervals[i - 1].revEnd.getTime() >= activeIntervals[i].revStart.getTime()) {
+      const err = new Error(
+        `Cannot process ${contextLabel}: Employee ${employeeLabel} produced overlapping normalized salary revision intervals.`
+      );
+      (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+      (err as { statusCode?: number; errorCode?: string }).errorCode =
+        'OVERLAPPING_SALARY_REVISIONS';
+      throw err;
+    }
+  }
+  if (totalCoveredDays > maxWindowDays) {
+    const err = new Error(
+      `Cannot process ${contextLabel}: Normalized salary revision days (${totalCoveredDays}) exceed eligible calendar days (${maxWindowDays}) for ${employeeLabel}.`
+    );
+    (err as { statusCode?: number; errorCode?: string }).statusCode = 400;
+    (err as { statusCode?: number; errorCode?: string }).errorCode =
+      'OVERLAPPING_SALARY_REVISIONS';
+    throw err;
+  }
+
+  return activeIntervals;
+}
+
 export class PayrollCalculationService {
   /**
    * Calculates calendar days between two dates inclusive
