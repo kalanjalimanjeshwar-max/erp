@@ -441,7 +441,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
     expect(await testPrisma.finalSettlement.count({ where: { companyId: env.companyId } })).toBe(settlementCountBefore);
   });
 
-  it('2. Rejects SALARY_EMPLOYEE voucher, isolates multi-employee voucher recovery, and runs concurrently with voucher posting without unresolved deadlock', async (ctx: any) => {
+  it('2. Rejects SALARY_EMPLOYEE and pooled EMPLOYEE_ADVANCE vouchers, and runs concurrently with voucher posting including same-ledger contention without unresolved deadlock', async (ctx: any) => {
     assertIntegrationDbReady(ctx, { isDbConnected: isDbConnected && Boolean(testPrisma), blockedReason: blockedReason || undefined });
     if (!testPrisma) return;
 
@@ -456,35 +456,19 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
       dailyWorkingHours: 8,
       monthlyLeaveAllowance: 4,
     });
-    const e2 = await EmployeeService.createEmployee(env.superActor, {
-      employeeCode: 'E2-ADV-02',
-      fullName: 'Carol E2',
-      dateOfJoining: '2025-01-01',
-      branchId: env.branchId,
-      initialSalary: 3000,
-      dailyWorkingHours: 8,
-      monthlyLeaveAllowance: 4,
-    });
 
     const e1Rec = await testPrisma.employee.findUniqueOrThrow({ where: { id: e1.id } });
-    const e1AdvLedger = await testPrisma.accountLedger.create({
+
+    // Valid schema design: AccountLedger has @@unique([companyId, employeeId]), already occupied by
+    // e1Rec.ledgerId (LIABILITY / EMPLOYEE_PAYABLE). A separate ASSET / EMPLOYEE_ADVANCE ledger
+    // MUST therefore have employeeId: null (pooled).
+    const pooledAdvLedger = await testPrisma.accountLedger.create({
       data: {
         companyId: env.companyId,
         groupId: env.assetGroupId,
-        code: '1210-E1',
-        name: 'Bob E1 Advance',
-        employeeId: e1.id,
-        paymentClassification: 'EMPLOYEE_ADVANCE',
-        isActive: true,
-      },
-    });
-    const e2AdvLedger = await testPrisma.accountLedger.create({
-      data: {
-        companyId: env.companyId,
-        groupId: env.assetGroupId,
-        code: '1210-E2',
-        name: 'Carol E2 Advance',
-        employeeId: e2.id,
+        code: '1210',
+        name: 'Staff Advances (Pooled)',
+        employeeId: null,
         paymentClassification: 'EMPLOYEE_ADVANCE',
         isActive: true,
       },
@@ -496,6 +480,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
         voucherNumber: 'PV-SAL-PG-1',
         voucherDate: new Date('2025-05-31T00:00:00.000Z'),
         category: 'SALARY_EMPLOYEE',
+        paymentMethod: 'CASH',
         paidToLedgerId: e1Rec.ledgerId!,
         paymentFromLedgerId: env.bankLedgerId,
         amount: new Decimal('500.0000'),
@@ -505,23 +490,19 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
       },
     });
 
-    const sharedAdvPv = await testPrisma.paymentVoucher.create({
+    const pooledAdvPv = await testPrisma.paymentVoucher.create({
       data: {
         companyId: env.companyId,
-        voucherNumber: 'PV-ADV-PG-1',
+        voucherNumber: 'PV-ADV-POOL-1',
         voucherDate: new Date('2025-05-15T00:00:00.000Z'),
         category: 'EMPLOYEE_ADVANCE',
+        paymentMethod: 'CASH',
+        paidToLedgerId: pooledAdvLedger.id,
         paymentFromLedgerId: env.bankLedgerId,
         amount: new Decimal('1000.0000'),
-        narration: 'Shared advance voucher',
+        narration: 'Pooled staff advance voucher',
         status: 'POSTED',
         createdByUserId: env.superAdminId,
-        lines: {
-          create: [
-            { companyId: env.companyId, lineNumber: 1, ledgerId: e1AdvLedger.id, amount: new Decimal('300.0000') },
-            { companyId: env.companyId, lineNumber: 2, ledgerId: e2AdvLedger.id, amount: new Decimal('700.0000') },
-          ],
-        },
       },
     });
 
@@ -532,7 +513,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
         voucherDate: new Date('2025-05-25T00:00:00.000Z'),
         category: 'EMPLOYEE_ADVANCE',
         paymentMethod: 'CASH',
-        paidToLedgerId: e1AdvLedger.id,
+        paidToLedgerId: pooledAdvLedger.id,
         paymentFromLedgerId: env.bankLedgerId,
         amount: new Decimal('100.0000'),
         narration: 'Concurrency test voucher',
@@ -575,37 +556,13 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
       })
     ).rejects.toMatchObject({ statusCode: 400, errorCode: 'SALARY_VOUCHER_NOT_ADVANCE' });
 
-    // Record E2's 700.00 recovery in DB; E1's 300.00 must remain available
-    const e2Fs = await testPrisma.finalSettlement.create({
-      data: {
-        companyId: env.companyId,
-        settlementNumber: 'FNF-E2-PG-1',
-        employeeId: e2.id,
-        status: 'DRAFT',
-        outcome: 'ZERO',
-        periodStartDate: new Date('2025-06-01T00:00:00.000Z'),
-        lastWorkingDate: new Date('2025-06-15T00:00:00.000Z'),
-        settlementDate: new Date('2025-06-15T00:00:00.000Z'),
-        createdByUserId: env.superAdminId,
-      },
-    });
-    await testPrisma.finalSettlementAdvanceRecovery.create({
-      data: {
-        companyId: env.companyId,
-        finalSettlementId: e2Fs.id,
-        paymentVoucherId: sharedAdvPv.id,
-        advanceLedgerId: e2AdvLedger.id,
-        voucherAmountSnapshot: new Decimal('1000.0000'),
-        recoveryAmount: new Decimal('700.0000'),
-      },
-    });
-
-    const e1Calc = await FinalSettlementCalculationService.calculate(env.superActor, {
-      employeeId: e1.id,
-      selectedAdvanceRecoveries: [{ paymentVoucherId: sharedAdvPv.id, recoveryAmount: '300.00' }],
-    });
-    expect(e1Calc.formatted.advanceRecoveryTotal).toBe('300.00');
-    expect(e1Calc.formatted.netSettlementAmount).toBe('1200.00');
+    // Reject pooled EMPLOYEE_ADVANCE ledger voucher (must never be auto-recovered)
+    await expect(
+      FinalSettlementCalculationService.calculate(env.superActor, {
+        employeeId: e1.id,
+        selectedAdvanceRecoveries: [{ paymentVoucherId: pooledAdvPv.id, recoveryAmount: '100.00' }],
+      })
+    ).rejects.toMatchObject({ statusCode: 400, errorCode: 'POOLED_ADVANCE_NOT_RECOVERABLE' });
 
     // Concurrent PaymentVoucher posting vs FinalSettlement calculation — must complete without unresolved 40P01 deadlock
     const [postOutcome, calcOutcome] = await Promise.allSettled([
@@ -617,12 +574,13 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B Final Settlement Calculatio
     ]);
 
     expect(postOutcome.status).toBe('fulfilled');
+    expect(calcOutcome.status).toBe('rejected');
     if (calcOutcome.status === 'rejected') {
-      // Valid outcome if calc ran while voucher was still APPROVED (not POSTED) — must NOT be 40P01 deadlock!
+      // Valid outcome: ADVANCE_VOUCHER_NOT_POSTED if calc ran before commit, or POOLED_ADVANCE_NOT_RECOVERABLE if after.
       expect((calcOutcome.reason as any)?.code).not.toBe('40P01');
-      expect((calcOutcome.reason as any)?.errorCode).toBe('ADVANCE_VOUCHER_NOT_POSTED');
-    } else {
-      expect(calcOutcome.value.formatted.advanceRecoveryTotal).toBe('50.00');
+      expect(['ADVANCE_VOUCHER_NOT_POSTED', 'POOLED_ADVANCE_NOT_RECOVERABLE']).toContain(
+        (calcOutcome.reason as any)?.errorCode
+      );
     }
 
     // Same-AccountLedger concurrency: PaymentVoucherService takes FOR UPDATE on e1Rec.ledgerId

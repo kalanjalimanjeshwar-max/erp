@@ -181,6 +181,9 @@ model Company {
   finalSettlementWriteOffs         FinalSettlementWriteOff[]
   employeeRecoveryReceipts         EmployeeRecoveryReceipt[]
 
+  // Phase 5E-B2-A: Employee Advance Attribution Relations
+  employeeAdvanceAllocations EmployeeAdvanceAllocation[]
+
   @@index([code])
 }
 
@@ -276,6 +279,12 @@ model User {
   finalSettlementWriteOffsReversed  FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffReversedByUser")
   employeeRecoveryReceiptsCreated   EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptCreatedByUser")
   employeeRecoveryReceiptsVoided    EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptVoidedByUser")
+
+  // Phase 5E-B2-A: Employee Advance Attribution Audit Actor Relations
+  advanceAllocationsCreated  EmployeeAdvanceAllocation[] @relation("EmployeeAdvanceAllocationCreatedByUser")
+  advanceAllocationsApproved EmployeeAdvanceAllocation[] @relation("EmployeeAdvanceAllocationApprovedByUser")
+  advanceAllocationsReleased EmployeeAdvanceAllocation[] @relation("EmployeeAdvanceAllocationReleasedByUser")
+  advanceAllocationsVoided   EmployeeAdvanceAllocation[] @relation("EmployeeAdvanceAllocationVoidedByUser")
 
   @@unique([companyId, email])
   @@unique([id, companyId])
@@ -431,6 +440,10 @@ model AccountLedger {
   employeeRecoveryReceiptsReceiving   EmployeeRecoveryReceipt[]        @relation("EmployeeRecoveryReceiptReceivingLedger")
   employeeRecoveryReceiptsRecoverable EmployeeRecoveryReceipt[]        @relation("EmployeeRecoveryReceiptRecoverableLedger")
 
+  // Phase 5E-B2-A: Employee Advance Attribution Relations
+  employeeAdvanceAllocations EmployeeAdvanceAllocation[] @relation("EmployeeAdvanceAllocationLedger")
+
+  @@unique([id, companyId])
   @@unique([companyId, name])
   @@unique([companyId, code])
   @@unique([companyId, employeeId])
@@ -1205,6 +1218,9 @@ model Employee {
   // Phase 5E-A: Final Settlement (F&F) Foundation Relations
   finalSettlements         FinalSettlement[]
   employeeRecoveryReceipts EmployeeRecoveryReceipt[]
+
+  // Phase 5E-B2-A: Employee Advance Attribution Relations
+  advanceAllocations EmployeeAdvanceAllocation[]
 
   @@unique([companyId, employeeCode])
   @@unique([id, companyId])
@@ -2033,7 +2049,9 @@ model PaymentVoucher {
 
   lines                     PaymentVoucherLine[]
   finalSettlementRecoveries FinalSettlementAdvanceRecovery[]
+  advanceAllocations        EmployeeAdvanceAllocation[]
 
+  @@unique([id, companyId])
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
   @@index([companyId])
@@ -2070,6 +2088,9 @@ model PaymentVoucherLine {
   createdAt                  DateTime       @default(now()) @db.Timestamptz(6)
   updatedAt                  DateTime       @updatedAt @db.Timestamptz(6)
 
+  advanceAllocations EmployeeAdvanceAllocation[]
+
+  @@unique([id, companyId])
   @@unique([paymentVoucherId, lineNumber])
   @@index([paymentVoucherId])
   @@index([companyId])
@@ -2272,25 +2293,28 @@ model FinalSettlementLine {
 ///   1. CHECK `FinalSettlementAdvanceRecovery_voucher_amount_pos_chk`: ("voucherAmountSnapshot" > 0)
 ///   2. CHECK `FinalSettlementAdvanceRecovery_amount_bounds_chk`: ("recoveryAmount" > 0 AND "recoveryAmount" <= "voucherAmountSnapshot")
 model FinalSettlementAdvanceRecovery {
-  id                    String          @id @default(uuid()) @db.Uuid
-  companyId             String          @db.Uuid
-  company               Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  finalSettlementId     String          @db.Uuid
-  finalSettlement       FinalSettlement @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
-  paymentVoucherId      String          @db.Uuid
-  paymentVoucher        PaymentVoucher  @relation(fields: [paymentVoucherId], references: [id], onDelete: Restrict)
-  advanceLedgerId       String          @db.Uuid
-  advanceLedger         AccountLedger   @relation("FinalSettlementAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
-  voucherAmountSnapshot Decimal         @db.Decimal(18, 4)
-  recoveryAmount        Decimal         @db.Decimal(18, 4)
-  notes                 String?         @db.Text
-  createdAt             DateTime        @default(now()) @db.Timestamptz(6)
+  id                    String                     @id @default(uuid()) @db.Uuid
+  companyId             String                     @db.Uuid
+  company               Company                    @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  finalSettlementId     String                     @db.Uuid
+  finalSettlement       FinalSettlement            @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  paymentVoucherId      String                     @db.Uuid
+  paymentVoucher        PaymentVoucher             @relation(fields: [paymentVoucherId], references: [id], onDelete: Restrict)
+  advanceLedgerId       String                     @db.Uuid
+  advanceLedger         AccountLedger              @relation("FinalSettlementAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
+  advanceAllocationId   String?                    @db.Uuid
+  advanceAllocation     EmployeeAdvanceAllocation? @relation(fields: [advanceAllocationId, companyId], references: [id, companyId], onDelete: Restrict)
+  voucherAmountSnapshot Decimal                    @db.Decimal(18, 4)
+  recoveryAmount        Decimal                    @db.Decimal(18, 4)
+  notes                 String?                    @db.Text
+  createdAt             DateTime                   @default(now()) @db.Timestamptz(6)
 
   @@unique([finalSettlementId, paymentVoucherId])
   @@index([companyId])
   @@index([finalSettlementId])
   @@index([paymentVoucherId])
   @@index([advanceLedgerId])
+  @@index([advanceAllocationId])
 }
 
 /// Controlled write-off request and four-eyes approval record for uncollectible F&F recoverable balances
@@ -2408,4 +2432,89 @@ model EmployeeRecoveryReceipt {
   @@index([status])
   @@index([journalEntryId])
   @@index([reversalJournalEntryId])
+}
+
+// ============================================================================
+// PHASE 5E-B2-A: EMPLOYEE ADVANCE ATTRIBUTION SCHEMA FOUNDATION
+// ============================================================================
+
+/// Lifecycle status for an explicit employee-level salary advance attribution
+/// (Active capacity-consuming: DRAFT, APPROVED, PARTIALLY_RECOVERED, RECOVERED;
+///  Eligible for future F&F recovery: APPROVED, PARTIALLY_RECOVERED)
+enum EmployeeAdvanceAllocationStatus {
+  DRAFT
+  APPROVED
+  PARTIALLY_RECOVERED
+  RECOVERED
+  RELEASED
+  VOIDED
+}
+
+/// Explicit employee-level attribution of a posted EMPLOYEE_ADVANCE PaymentVoucher
+/// (Keeps AccountLedger @@unique([companyId, employeeId]) and Employee.ledgerId 1-to-1 intact)
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230150000_phase5e_b2_employee_advance_allocation`:
+///   1. Partial Unique Index `EmployeeAdvanceAllocation_active_header_key`
+///      ON "EmployeeAdvanceAllocation"("companyId", "employeeId", "paymentVoucherId")
+///      WHERE "paymentVoucherLineId" IS NULL AND "status" IN ('DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED')
+///   2. Partial Unique Index `EmployeeAdvanceAllocation_active_line_key`
+///      ON "EmployeeAdvanceAllocation"("companyId", "employeeId", "paymentVoucherId", "paymentVoucherLineId")
+///      WHERE "paymentVoucherLineId" IS NOT NULL AND "status" IN ('DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED')
+///   3. CHECK `EmployeeAdvanceAllocation_amounts_chk`:
+///      ("allocatedAmount" > 0 AND "recoveredAmount" >= 0 AND "recoveredAmount" <= "allocatedAmount")
+///   4. CHECK `EmployeeAdvanceAllocation_remaining_math_chk`:
+///      ("remainingAmount" = "allocatedAmount" - "recoveredAmount" AND "remainingAmount" >= 0)
+///   5. CHECK `EmployeeAdvanceAllocation_four_eyes_chk`:
+///      ("approvedByUserId" IS NULL OR "createdByUserId" <> "approvedByUserId")
+///   6. CHECK `EmployeeAdvanceAllocation_approved_actor_chk`:
+///      ("status" NOT IN ('APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED') OR ("approvedByUserId" IS NOT NULL AND "approvedAt" IS NOT NULL))
+///   7. CHECK `EmployeeAdvanceAllocation_recovered_state_chk`:
+///      status vs recoveredAmount/remainingAmount parity across all 6 lifecycle statuses
+///   8. CHECK `EmployeeAdvanceAllocation_released_actor_chk`:
+///      ("status" <> 'RELEASED' OR ("releasedByUserId" IS NOT NULL AND "releasedAt" IS NOT NULL AND "releaseReason" IS NOT NULL AND length(btrim("releaseReason")) > 0))
+///   9. CHECK `EmployeeAdvanceAllocation_voided_actor_chk`:
+///      ("status" <> 'VOIDED' OR ("voidedAt" IS NOT NULL AND "voidReason" IS NOT NULL AND length(btrim("voidReason")) > 0))
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
+model EmployeeAdvanceAllocation {
+  id                   String                          @id @default(uuid()) @db.Uuid
+  companyId            String                          @db.Uuid
+  company              Company                         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  employeeId           String                          @db.Uuid
+  employee             Employee                        @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  paymentVoucherId     String                          @db.Uuid
+  paymentVoucher       PaymentVoucher                  @relation(fields: [paymentVoucherId, companyId], references: [id, companyId], onDelete: Restrict)
+  paymentVoucherLineId String?                         @db.Uuid
+  paymentVoucherLine   PaymentVoucherLine?             @relation(fields: [paymentVoucherLineId, companyId], references: [id, companyId], onDelete: Restrict)
+  advanceLedgerId      String                          @db.Uuid
+  advanceLedger        AccountLedger                   @relation("EmployeeAdvanceAllocationLedger", fields: [advanceLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
+  currency             String                          @default("USD") @db.VarChar(3)
+  allocatedAmount      Decimal                         @db.Decimal(18, 4)
+  recoveredAmount      Decimal                         @default(0.0000) @db.Decimal(18, 4)
+  remainingAmount      Decimal                         @db.Decimal(18, 4)
+  status               EmployeeAdvanceAllocationStatus @default(DRAFT)
+  notes                String?                         @db.Text
+  createdByUserId      String                          @db.Uuid
+  createdByUser        User                            @relation("EmployeeAdvanceAllocationCreatedByUser", fields: [createdByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  approvedByUserId     String?                         @db.Uuid
+  approvedByUser       User?                           @relation("EmployeeAdvanceAllocationApprovedByUser", fields: [approvedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  approvedAt           DateTime?                       @db.Timestamptz(6)
+  releasedByUserId     String?                         @db.Uuid
+  releasedByUser       User?                           @relation("EmployeeAdvanceAllocationReleasedByUser", fields: [releasedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  releasedAt           DateTime?                       @db.Timestamptz(6)
+  releaseReason        String?                         @db.Text
+  voidedByUserId       String?                         @db.Uuid
+  voidedByUser         User?                           @relation("EmployeeAdvanceAllocationVoidedByUser", fields: [voidedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  voidedAt             DateTime?                       @db.Timestamptz(6)
+  voidReason           String?                         @db.Text
+  createdAt            DateTime                        @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime                        @updatedAt @db.Timestamptz(6)
+
+  finalSettlementRecoveries FinalSettlementAdvanceRecovery[]
+
+  @@unique([id, companyId])
+  @@index([companyId])
+  @@index([companyId, employeeId, status])
+  @@index([companyId, paymentVoucherId, status])
+  @@index([companyId, paymentVoucherLineId, status])
+  @@index([companyId, advanceLedgerId])
 }
