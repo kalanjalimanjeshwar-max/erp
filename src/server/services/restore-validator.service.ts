@@ -743,6 +743,45 @@ function validatePostgreSqlConstraints(
     (r) => (typeof r.reversalJournalEntryId === 'string' ? r.reversalJournalEntryId : null)
   );
 
+  // Phase 5E-B2-A: EmployeeAdvanceAllocation partial unique indexes
+  const ACTIVE_ADVANCE_ALLOCATION_STATUSES = new Set([
+    'DRAFT',
+    'APPROVED',
+    'PARTIALLY_RECOVERED',
+    'RECOVERED',
+  ]);
+  const employeeAdvanceAllocations = hydratedRowsByModel.get('EmployeeAdvanceAllocation') ?? [];
+  assertUniqueNonNull(
+    'EmployeeAdvanceAllocation',
+    'EmployeeAdvanceAllocation_active_header_key',
+    employeeAdvanceAllocations,
+    (r) => {
+      const status = String(r.status ?? 'DRAFT');
+      if (
+        (r.paymentVoucherLineId === null || r.paymentVoucherLineId === undefined) &&
+        ACTIVE_ADVANCE_ALLOCATION_STATUSES.has(status)
+      ) {
+        return `${String(r.companyId)}:${String(r.employeeId)}:${String(r.paymentVoucherId)}`;
+      }
+      return null;
+    }
+  );
+  assertUniqueNonNull(
+    'EmployeeAdvanceAllocation',
+    'EmployeeAdvanceAllocation_active_line_key',
+    employeeAdvanceAllocations,
+    (r) => {
+      const status = String(r.status ?? 'DRAFT');
+      if (
+        typeof r.paymentVoucherLineId === 'string' &&
+        ACTIVE_ADVANCE_ALLOCATION_STATUSES.has(status)
+      ) {
+        return `${String(r.companyId)}:${String(r.employeeId)}:${String(r.paymentVoucherId)}:${r.paymentVoucherLineId}`;
+      }
+      return null;
+    }
+  );
+
   // === 2. All PostgreSQL CHECK Constraints ===
   // 1 & 2: Attendance
   for (const row of hydratedRowsByModel.get('Attendance') ?? []) {
@@ -1268,6 +1307,434 @@ function validatePostgreSqlConstraints(
         `EmployeeRecoveryReceipt("${id}") in status VOID requires reversalJournalEntryId (EmployeeRecoveryReceipt_void_journal_chk).`,
         422
       );
+    }
+  }
+
+  // Phase 5E-B2-A: EmployeeAdvanceAllocation CHECK constraints (all 7) & cross-table invariants
+  const VALID_ALLOCATION_STATUSES = new Set([
+    'DRAFT',
+    'APPROVED',
+    'PARTIALLY_RECOVERED',
+    'RECOVERED',
+    'RELEASED',
+    'VOIDED',
+  ]);
+  const indexRowsById = (modelName: string): Map<string, Record<string, unknown>> => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const r of hydratedRowsByModel.get(modelName) ?? []) {
+      if (typeof r.id === 'string') {
+        map.set(r.id, r);
+      }
+    }
+    return map;
+  };
+
+  const employeesById =
+    employeeAdvanceAllocations.length > 0 ? indexRowsById('Employee') : new Map<string, Record<string, unknown>>();
+  const paymentVouchersById =
+    employeeAdvanceAllocations.length > 0
+      ? indexRowsById('PaymentVoucher')
+      : new Map<string, Record<string, unknown>>();
+  const paymentVoucherLinesById =
+    employeeAdvanceAllocations.length > 0
+      ? indexRowsById('PaymentVoucherLine')
+      : new Map<string, Record<string, unknown>>();
+  const accountLedgersById =
+    employeeAdvanceAllocations.length > 0
+      ? indexRowsById('AccountLedger')
+      : new Map<string, Record<string, unknown>>();
+  const allocationsById =
+    employeeAdvanceAllocations.length > 0
+      ? indexRowsById('EmployeeAdvanceAllocation')
+      : new Map<string, Record<string, unknown>>();
+
+  const activeAllocatedByVoucher = new Map<string, Prisma.Decimal>();
+  const activeAllocatedByLine = new Map<string, Prisma.Decimal>();
+
+  for (const row of employeeAdvanceAllocations) {
+    const id = String(row.id);
+    const companyId = String(row.companyId ?? '');
+    const status = String(row.status ?? 'DRAFT');
+
+    if (!VALID_ALLOCATION_STATUSES.has(status)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") has invalid status "${status}".`,
+        422
+      );
+    }
+
+    const allocatedAmount = asOptionalDecimal(row.allocatedAmount);
+    const recoveredAmount = asOptionalDecimal(row.recoveredAmount);
+    const remainingAmount = asOptionalDecimal(row.remainingAmount);
+
+    // 1. EmployeeAdvanceAllocation_amounts_chk
+    if (
+      allocatedAmount === null ||
+      recoveredAmount === null ||
+      allocatedAmount.lte(ZERO_DEC) ||
+      recoveredAmount.lt(ZERO_DEC) ||
+      recoveredAmount.gt(allocatedAmount)
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") violates amounts constraint: allocatedAmount > 0 and 0 <= recoveredAmount <= allocatedAmount (EmployeeAdvanceAllocation_amounts_chk).`,
+        422
+      );
+    }
+
+    // 2. EmployeeAdvanceAllocation_remaining_math_chk
+    if (
+      remainingAmount === null ||
+      remainingAmount.lt(ZERO_DEC) ||
+      !remainingAmount.eq(allocatedAmount.sub(recoveredAmount))
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") violates remaining math constraint: remainingAmount must equal allocatedAmount - recoveredAmount and be >= 0 (EmployeeAdvanceAllocation_remaining_math_chk).`,
+        422
+      );
+    }
+
+    // 3. EmployeeAdvanceAllocation_four_eyes_chk
+    const createdByUserId = typeof row.createdByUserId === 'string' ? row.createdByUserId : null;
+    const approvedByUserId = typeof row.approvedByUserId === 'string' ? row.approvedByUserId : null;
+    if (approvedByUserId !== null && createdByUserId === approvedByUserId) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") violates four-eyes separation: createdByUserId must differ from approvedByUserId (EmployeeAdvanceAllocation_four_eyes_chk).`,
+        422
+      );
+    }
+
+    // 4. EmployeeAdvanceAllocation_approved_actor_chk
+    const approvedAt = asOptionalDate(row.approvedAt);
+    if (
+      (status === 'APPROVED' || status === 'PARTIALLY_RECOVERED' || status === 'RECOVERED') &&
+      (approvedByUserId === null || approvedAt === null)
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") in status ${status} requires approvedByUserId and approvedAt (EmployeeAdvanceAllocation_approved_actor_chk).`,
+        422
+      );
+    }
+
+    // 5. EmployeeAdvanceAllocation_recovered_state_chk
+    if (status === 'RECOVERED') {
+      if (!recoveredAmount.eq(allocatedAmount) || !remainingAmount.eq(ZERO_DEC)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}") in status RECOVERED requires recoveredAmount = allocatedAmount and remainingAmount = 0 (EmployeeAdvanceAllocation_recovered_state_chk).`,
+          422
+        );
+      }
+    } else if (status === 'PARTIALLY_RECOVERED') {
+      if (recoveredAmount.lte(ZERO_DEC) || recoveredAmount.gte(allocatedAmount)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}") in status PARTIALLY_RECOVERED requires 0 < recoveredAmount < allocatedAmount (EmployeeAdvanceAllocation_recovered_state_chk).`,
+          422
+        );
+      }
+    } else if (!recoveredAmount.eq(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}") in status ${status} requires recoveredAmount = 0 (EmployeeAdvanceAllocation_recovered_state_chk).`,
+        422
+      );
+    }
+
+    // 6. EmployeeAdvanceAllocation_released_actor_chk
+    if (status === 'RELEASED') {
+      const releasedByUserId = typeof row.releasedByUserId === 'string' ? row.releasedByUserId : null;
+      const releasedAt = asOptionalDate(row.releasedAt);
+      const releaseReason = typeof row.releaseReason === 'string' ? row.releaseReason.trim() : '';
+      if (releasedByUserId === null || releasedAt === null || releaseReason.length === 0) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}") in status RELEASED requires releasedByUserId, releasedAt, and non-empty releaseReason (EmployeeAdvanceAllocation_released_actor_chk).`,
+          422
+        );
+      }
+    }
+
+    // 7. EmployeeAdvanceAllocation_voided_actor_chk (voidedByUserId is nullable per migration)
+    if (status === 'VOIDED') {
+      const voidedAt = asOptionalDate(row.voidedAt);
+      const voidReason = typeof row.voidReason === 'string' ? row.voidReason.trim() : '';
+      if (voidedAt === null || voidReason.length === 0) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}") in status VOIDED requires voidedAt and non-empty voidReason (EmployeeAdvanceAllocation_voided_actor_chk).`,
+          422
+        );
+      }
+    }
+
+    // Cross-table tenant & referential consistency
+    const employeeId = typeof row.employeeId === 'string' ? row.employeeId : '';
+    const employee = employeesById.get(employeeId);
+    if (!employee || String(employee.companyId ?? '') !== companyId) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `EmployeeAdvanceAllocation("${id}").employeeId("${employeeId}") must exist in company "${companyId}".`,
+        422
+      );
+    }
+
+    const paymentVoucherId = typeof row.paymentVoucherId === 'string' ? row.paymentVoucherId : '';
+    const voucher = paymentVouchersById.get(paymentVoucherId);
+    if (!voucher || String(voucher.companyId ?? '') !== companyId) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `EmployeeAdvanceAllocation("${id}").paymentVoucherId("${paymentVoucherId}") must exist in company "${companyId}".`,
+        422
+      );
+    }
+
+    const advanceLedgerId = typeof row.advanceLedgerId === 'string' ? row.advanceLedgerId : '';
+    const advanceLedger = accountLedgersById.get(advanceLedgerId);
+    if (!advanceLedger || String(advanceLedger.companyId ?? '') !== companyId) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `EmployeeAdvanceAllocation("${id}").advanceLedgerId("${advanceLedgerId}") must exist in company "${companyId}".`,
+        422
+      );
+    }
+
+    const allocCurrency =
+      row.currency === null || row.currency === undefined
+        ? 'USD'
+        : typeof row.currency === 'string'
+          ? row.currency.trim().toUpperCase()
+          : '';
+    if (!allocCurrency) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}").currency must be a valid non-empty currency code.`,
+        422
+      );
+    }
+    if (
+      typeof voucher.currency === 'string' &&
+      voucher.currency.trim().toUpperCase() !== allocCurrency
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeAdvanceAllocation("${id}").currency("${allocCurrency}") must match PaymentVoucher("${paymentVoucherId}").currency("${voucher.currency}").`,
+        422
+      );
+    }
+
+    const paymentVoucherLineId =
+      typeof row.paymentVoucherLineId === 'string' ? row.paymentVoucherLineId : null;
+    if (paymentVoucherLineId !== null) {
+      const line = paymentVoucherLinesById.get(paymentVoucherLineId);
+      if (!line || String(line.companyId ?? '') !== companyId) {
+        throw new RestoreValidationError(
+          'FOREIGN_KEY_VIOLATION',
+          `EmployeeAdvanceAllocation("${id}").paymentVoucherLineId("${paymentVoucherLineId}") must exist in company "${companyId}".`,
+          422
+        );
+      }
+      if (String(line.paymentVoucherId ?? '') !== paymentVoucherId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}").paymentVoucherLineId("${paymentVoucherLineId}") belongs to PaymentVoucher("${String(line.paymentVoucherId)}"), not "${paymentVoucherId}".`,
+          422
+        );
+      }
+      const expectedLineLedgerId =
+        typeof line.advanceLedgerId === 'string'
+          ? line.advanceLedgerId
+          : typeof line.ledgerId === 'string'
+            ? line.ledgerId
+            : null;
+      if (expectedLineLedgerId !== null && advanceLedgerId !== expectedLineLedgerId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}").advanceLedgerId("${advanceLedgerId}") does not match PaymentVoucherLine("${paymentVoucherLineId}") ledger "${expectedLineLedgerId}".`,
+          422
+        );
+      }
+      if (ACTIVE_ADVANCE_ALLOCATION_STATUSES.has(status)) {
+        const prev = activeAllocatedByLine.get(paymentVoucherLineId) ?? ZERO_DEC;
+        activeAllocatedByLine.set(paymentVoucherLineId, prev.add(allocatedAmount));
+      }
+    } else {
+      const expectedVoucherLedgerId =
+        typeof voucher.advanceLedgerId === 'string'
+          ? voucher.advanceLedgerId
+          : typeof voucher.paidToLedgerId === 'string'
+            ? voucher.paidToLedgerId
+            : null;
+      if (expectedVoucherLedgerId === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}") has null paymentVoucherLineId, but PaymentVoucher("${paymentVoucherId}") has no explicit header advanceLedgerId or paidToLedgerId.`,
+          422
+        );
+      }
+      if (advanceLedgerId !== expectedVoucherLedgerId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeAdvanceAllocation("${id}").advanceLedgerId("${advanceLedgerId}") does not match PaymentVoucher("${paymentVoucherId}") ledger "${expectedVoucherLedgerId}".`,
+          422
+        );
+      }
+    }
+
+    if (ACTIVE_ADVANCE_ALLOCATION_STATUSES.has(status)) {
+      const prev = activeAllocatedByVoucher.get(paymentVoucherId) ?? ZERO_DEC;
+      activeAllocatedByVoucher.set(paymentVoucherId, prev.add(allocatedAmount));
+    }
+  }
+
+  // Capacity checks: active allocations cannot exceed PaymentVoucherLine.amount or PaymentVoucher.amount
+  for (const [lineId, totalAllocated] of activeAllocatedByLine.entries()) {
+    const line = paymentVoucherLinesById.get(lineId);
+    const lineAmount = line ? asOptionalDecimal(line.amount) : null;
+    if (lineAmount !== null && totalAllocated.gt(lineAmount)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Active EmployeeAdvanceAllocation total (${totalAllocated.toFixed(4)}) exceeds PaymentVoucherLine("${lineId}").amount (${lineAmount.toFixed(4)}).`,
+        422
+      );
+    }
+  }
+
+  for (const [voucherId, totalAllocated] of activeAllocatedByVoucher.entries()) {
+    const voucher = paymentVouchersById.get(voucherId);
+    const voucherAmount = voucher ? asOptionalDecimal(voucher.amount) : null;
+    if (voucherAmount !== null && totalAllocated.gt(voucherAmount)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Active EmployeeAdvanceAllocation total (${totalAllocated.toFixed(4)}) exceeds PaymentVoucher("${voucherId}").amount (${voucherAmount.toFixed(4)}).`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-B2-A: FinalSettlementAdvanceRecovery.advanceAllocationId consistency (legacy null preserved)
+  const advanceRecoveriesWithAllocation = (
+    hydratedRowsByModel.get('FinalSettlementAdvanceRecovery') ?? []
+  ).filter((r) => r.advanceAllocationId !== null && r.advanceAllocationId !== undefined);
+
+  if (advanceRecoveriesWithAllocation.length > 0) {
+    const RECOVERABLE_ALLOCATION_STATUSES = new Set([
+      'APPROVED',
+      'PARTIALLY_RECOVERED',
+      'RECOVERED',
+    ]);
+    const finalSettlementsById = indexRowsById('FinalSettlement');
+    const activeRecoveredByAllocation = new Map<string, Prisma.Decimal>();
+
+    for (const rec of advanceRecoveriesWithAllocation) {
+      const recId = String(rec.id);
+      const allocId = typeof rec.advanceAllocationId === 'string' ? rec.advanceAllocationId : '';
+      const alloc = allocationsById.get(allocId);
+      if (!alloc) {
+        throw new RestoreValidationError(
+          'FOREIGN_KEY_VIOLATION',
+          `FinalSettlementAdvanceRecovery("${recId}").advanceAllocationId("${allocId}") references missing EmployeeAdvanceAllocation.`,
+          422
+        );
+      }
+      if (String(alloc.companyId ?? '') !== String(rec.companyId ?? '')) {
+        throw new RestoreValidationError(
+          'FOREIGN_KEY_VIOLATION',
+          `FinalSettlementAdvanceRecovery("${recId}").companyId must match EmployeeAdvanceAllocation("${allocId}").companyId.`,
+          422
+        );
+      }
+      if (String(alloc.paymentVoucherId ?? '') !== String(rec.paymentVoucherId ?? '')) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}").paymentVoucherId must match EmployeeAdvanceAllocation("${allocId}").paymentVoucherId.`,
+          422
+        );
+      }
+      if (String(alloc.advanceLedgerId ?? '') !== String(rec.advanceLedgerId ?? '')) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}").advanceLedgerId must match EmployeeAdvanceAllocation("${allocId}").advanceLedgerId.`,
+          422
+        );
+      }
+      const parentSettlementId =
+        typeof rec.finalSettlementId === 'string' ? rec.finalSettlementId : '';
+      const parentSettlement = finalSettlementsById.get(parentSettlementId);
+      if (
+        parentSettlement &&
+        String(parentSettlement.employeeId ?? '') !== String(alloc.employeeId ?? '')
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}") references EmployeeAdvanceAllocation("${allocId}") for employee "${String(alloc.employeeId)}", which does not match FinalSettlement("${parentSettlementId}").employeeId("${String(parentSettlement.employeeId)}").`,
+          422
+        );
+      }
+
+      // Active settlement lifecycle rule matches FinalSettlement_companyId_employeeId_active_key
+      const parentStatus = parentSettlement ? String(parentSettlement.status ?? 'DRAFT') : '';
+      const isActiveSettlement = parentStatus !== 'CANCELLED' && parentStatus !== 'REVERSED';
+      if (!isActiveSettlement) {
+        continue;
+      }
+
+      const allocStatus = String(alloc.status ?? 'DRAFT');
+      if (!RECOVERABLE_ALLOCATION_STATUSES.has(allocStatus)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}") cannot reference EmployeeAdvanceAllocation("${allocId}") in status ${allocStatus}; allowed statuses for active recoveries are APPROVED, PARTIALLY_RECOVERED, or RECOVERED.`,
+          422
+        );
+      }
+
+      const recoveryAmount = asOptionalDecimal(rec.recoveryAmount);
+      const allocAllocatedAmount = asOptionalDecimal(alloc.allocatedAmount);
+      if (recoveryAmount === null || allocAllocatedAmount === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}") and EmployeeAdvanceAllocation("${allocId}") must have valid recoveryAmount and allocatedAmount.`,
+          422
+        );
+      }
+      if (recoveryAmount.gt(allocAllocatedAmount)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementAdvanceRecovery("${recId}").recoveryAmount (${recoveryAmount.toFixed(4)}) exceeds EmployeeAdvanceAllocation("${allocId}").allocatedAmount (${allocAllocatedAmount.toFixed(4)}).`,
+          422
+        );
+      }
+
+      const prevRecovered = activeRecoveredByAllocation.get(allocId) ?? ZERO_DEC;
+      activeRecoveredByAllocation.set(allocId, prevRecovered.add(recoveryAmount));
+    }
+
+    for (const [allocId, totalRecovered] of activeRecoveredByAllocation.entries()) {
+      const alloc = allocationsById.get(allocId);
+      const allocAllocatedAmount = alloc ? asOptionalDecimal(alloc.allocatedAmount) : null;
+      if (allocAllocatedAmount !== null && totalRecovered.gt(allocAllocatedAmount)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Cumulative active FinalSettlementAdvanceRecovery total (${totalRecovered.toFixed(4)}) exceeds EmployeeAdvanceAllocation("${allocId}").allocatedAmount (${allocAllocatedAmount.toFixed(4)}).`,
+          422
+        );
+      }
+      const allocStatus = alloc ? String(alloc.status ?? 'DRAFT') : '';
+      if (
+        allocStatus === 'RECOVERED' &&
+        allocAllocatedAmount !== null &&
+        !totalRecovered.eq(allocAllocatedAmount)
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Cumulative active FinalSettlementAdvanceRecovery total (${totalRecovered.toFixed(4)}) for RECOVERED EmployeeAdvanceAllocation("${allocId}") must equal allocatedAmount (${allocAllocatedAmount.toFixed(4)}).`,
+          422
+        );
+      }
     }
   }
 }

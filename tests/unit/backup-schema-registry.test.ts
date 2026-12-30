@@ -76,11 +76,11 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
 
     // Verify PushSubscription is explicitly in EXCLUDED_EPHEMERAL_COMPANY_MODELS and NOT in BACKUP_COMPANY_MODELS or EXCLUDED_GLOBAL_MODELS
     expect(EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)).toEqual(['PushSubscription']);
-    expect(BACKUP_COMPANY_MODELS).toHaveLength(52);
+    expect(BACKUP_COMPANY_MODELS).toHaveLength(53);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230130000_phase5e_final_settlement_schema');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(38);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230150000_phase5e_b2_employee_advance_allocation');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(39);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');
@@ -136,6 +136,11 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(idx('ExpenseClaim')).toBeLessThan(idx('ExpenseClaimAttachment'));
     expect(idx('ExpenseClaimAttachment')).toBeLessThan(idx('ExpenseClaimLine'));
     expect(idx('PaymentVoucher')).toBeLessThan(idx('PaymentVoucherLine'));
+    expect(idx('Employee')).toBeLessThan(idx('EmployeeAdvanceAllocation'));
+    expect(idx('AccountLedger')).toBeLessThan(idx('EmployeeAdvanceAllocation'));
+    expect(idx('PaymentVoucher')).toBeLessThan(idx('EmployeeAdvanceAllocation'));
+    expect(idx('PaymentVoucherLine')).toBeLessThan(idx('EmployeeAdvanceAllocation'));
+    expect(idx('EmployeeAdvanceAllocation')).toBeLessThan(idx('FinalSettlementAdvanceRecovery'));
     expect(idx('Employee')).toBeLessThan(idx('FinalSettlement'));
     expect(idx('AccountLedger')).toBeLessThan(idx('FinalSettlement'));
     expect(idx('JournalEntry')).toBeLessThan(idx('FinalSettlement'));
