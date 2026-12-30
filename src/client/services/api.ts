@@ -70,6 +70,12 @@ import {
   PaymentVoucherItem,
   CreatePaymentVoucherRequest,
   UpdatePaymentVoucherRequest,
+  EmployeeAdvanceAllocationStatus,
+  EmployeeAdvanceAllocationItem,
+  EmployeeAdvanceAllocationDetail,
+  AdvanceAllocationEmployeeLookupResponse,
+  EligibleAdvanceVoucherOption,
+  CreateEmployeeAdvanceAllocationRequest,
   DepartmentItem,
   CreateDepartmentRequest,
   UpdateDepartmentRequest,
@@ -1355,6 +1361,76 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+
+  // Employee Advance Allocations (Phase 5E-B2-B)
+  getEligibleAdvanceVouchers: () =>
+    request<EligibleAdvanceVoucherOption[]>('/api/advance-allocations/eligible-vouchers'),
+  getAdvanceAllocationEmployees: (params?: {
+    search?: string;
+    branchId?: string;
+    page?: number;
+    limit?: number;
+  }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.search) searchParams.append('search', params.search);
+    if (params?.branchId) searchParams.append('branchId', params.branchId);
+    if (params?.page) searchParams.append('page', String(params.page));
+    if (params?.limit) searchParams.append('limit', String(params.limit));
+    const qs = searchParams.toString();
+    return request<AdvanceAllocationEmployeeLookupResponse>(
+      `/api/advance-allocations/employees${qs ? `?${qs}` : ''}`
+    );
+  },
+  getAdvanceAllocations: (params?: {
+    status?: EmployeeAdvanceAllocationStatus;
+    employeeId?: string;
+    paymentVoucherId?: string;
+    paymentVoucherLineId?: string;
+    advanceLedgerId?: string;
+    branchId?: string;
+    search?: string;
+  }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.append('status', params.status);
+    if (params?.employeeId) searchParams.append('employeeId', params.employeeId);
+    if (params?.paymentVoucherId) searchParams.append('paymentVoucherId', params.paymentVoucherId);
+    if (params?.paymentVoucherLineId) {
+      searchParams.append('paymentVoucherLineId', params.paymentVoucherLineId);
+    }
+    if (params?.advanceLedgerId) searchParams.append('advanceLedgerId', params.advanceLedgerId);
+    if (params?.branchId) searchParams.append('branchId', params.branchId);
+    if (params?.search) searchParams.append('search', params.search);
+    const qs = searchParams.toString();
+    return request<EmployeeAdvanceAllocationItem[]>(`/api/advance-allocations${qs ? `?${qs}` : ''}`);
+  },
+  getAdvanceAllocation: (id: string) =>
+    request<EmployeeAdvanceAllocationDetail>(`/api/advance-allocations/${encodeURIComponent(id)}`),
+  createAdvanceAllocation: (data: CreateEmployeeAdvanceAllocationRequest) =>
+    request<EmployeeAdvanceAllocationItem>('/api/advance-allocations', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  approveAdvanceAllocation: (id: string) =>
+    request<EmployeeAdvanceAllocationItem>(
+      `/api/advance-allocations/${encodeURIComponent(id)}/approve`,
+      { method: 'POST' }
+    ),
+  releaseAdvanceAllocation: (id: string, reason: string) =>
+    request<EmployeeAdvanceAllocationItem>(
+      `/api/advance-allocations/${encodeURIComponent(id)}/release`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
+  voidAdvanceAllocation: (id: string, reason: string) =>
+    request<EmployeeAdvanceAllocationItem>(
+      `/api/advance-allocations/${encodeURIComponent(id)}/void`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
 
   // Departments (Phase 6)
   getDepartments: (includeInactive = false) =>

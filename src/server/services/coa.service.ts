@@ -1743,6 +1743,37 @@ export class CoaService {
           (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_IN_USE';
           throw err;
         }
+
+        // M-1: Block deactivating an advance ledger referenced by active EmployeeAdvanceAllocation rows.
+        // Safe lock order: AccountLedger FOR UPDATE is held here; EmployeeAdvanceAllocationService
+        // acquires AccountLedger FOR SHARE last, so no lock cycle is possible.
+        const allocationClient =
+          typeof tx.employeeAdvanceAllocation?.findFirst === 'function'
+            ? tx.employeeAdvanceAllocation
+            : (prisma as any).employeeAdvanceAllocation;
+        if (typeof allocationClient?.findFirst === 'function') {
+          const activeAllocation = await allocationClient.findFirst({
+            where: {
+              companyId: actor.companyId,
+              advanceLedgerId: ledgerId,
+              status: {
+                in: ['DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED'],
+              },
+            },
+            select: {
+              id: true,
+              status: true,
+            },
+          });
+          if (activeAllocation) {
+            const err = new Error(
+              `Cannot deactivate ledger "${ledger.name}" while active employee advance allocations (${activeAllocation.status}) reference it. Release, void, or resolve those allocations first.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'ADVANCE_LEDGER_IN_USE';
+            throw err;
+          }
+        }
       }
 
       const updateFn =

@@ -24,6 +24,7 @@ import {
   DatabaseBackup,
   Radio,
   Network,
+  Layers,
   X,
 } from 'lucide-react';
 import { AuthUser, CompanyProfile } from '../../../shared/types.ts';
@@ -128,7 +129,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           : []),
         { id: 'receipts', label: 'Receipt Vouchers', icon: DollarSign },
         ...(canViewPaymentVouchers
-          ? [{ id: 'payments', label: 'Payment Vouchers', icon: CreditCard }]
+          ? [
+              { id: 'payments', label: 'Payment Vouchers', icon: CreditCard },
+              { id: 'advance-allocations', label: 'Advance Allocations', icon: Layers },
+            ]
           : []),
       ];
 

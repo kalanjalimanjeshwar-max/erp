@@ -60,6 +60,11 @@ const ReceiptsPage = lazy(() =>
 const PaymentVouchersPage = lazy(() =>
   import('./client/pages/PaymentVouchersPage.tsx').then((m) => ({ default: m.PaymentVouchersPage }))
 );
+const AdvanceAllocationsPage = lazy(() =>
+  import('./client/pages/AdvanceAllocationsPage.tsx').then((m) => ({
+    default: m.AdvanceAllocationsPage,
+  }))
+);
 const EmployeesPage = lazy(() =>
   import('./client/pages/EmployeesPage.tsx').then((m) => ({ default: m.EmployeesPage }))
 );
@@ -912,6 +917,31 @@ export default function App() {
               }}
               onNavigateToCoa={() => setCurrentTab('coa')}
               onNavigateToCompanySettings={() => setCurrentTab('company')}
+            />
+          ))}
+
+        {currentTab === 'advance-allocations' &&
+          (showOfflineNotice || !currentUser ? (
+            <DatabaseDisconnectedNotice
+              moduleName="Employee Advance Allocations"
+              phaseTag="Phase 5E-B2-B Advance Attribution"
+              readiness={dbReadiness}
+              isAuthenticated={!!currentUser}
+              onBackToDashboard={() => setCurrentTab('dashboard')}
+              onNavigateToDiagnostics={() => setCurrentTab('health')}
+              onNavigateToLogin={() => setCurrentTab('login')}
+            />
+          ) : paymentVoucherAccess.status === 'LOADING' ? (
+            <div className="min-h-[40vh] flex items-center justify-center">
+              <LoadingSpinner message="Verifying Advance Allocation permissions..." size="md" />
+            </div>
+          ) : isEmployee || isBranchAdmin || !paymentVoucherAccess.canView ? (
+            <AccessDenied onBackToDashboard={() => setCurrentTab('dashboard')} requiredRole="ADMIN" />
+          ) : (
+            <AdvanceAllocationsPage
+              currentUser={currentUser!}
+              companyProfile={companyProfile}
+              onNavigateToPayments={() => setCurrentTab('payments')}
             />
           ))}
 

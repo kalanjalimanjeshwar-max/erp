@@ -643,6 +643,171 @@ export type FinalSettlementWriteOffStatus =
   | 'REVERSED'
   | 'CANCELLED';
 
+export type EmployeeAdvanceAllocationStatus =
+  | 'DRAFT'
+  | 'APPROVED'
+  | 'PARTIALLY_RECOVERED'
+  | 'RECOVERED'
+  | 'RELEASED'
+  | 'VOIDED';
+
+export interface EmployeeAdvanceAllocationCapacitySummary {
+  voucherAmount: string | null;
+  voucherActiveAllocated: string | null;
+  voucherAvailableToAllocate: string | null;
+  lineAmount?: string | null;
+  lineActiveAllocated?: string | null;
+  lineAvailableToAllocate?: string | null;
+}
+
+export interface EmployeeAdvanceAllocationAuditEntry {
+  id: string;
+  action: string;
+  severity: AuditSeverity;
+  userId: string | null;
+  userName: string | null;
+  userEmail: string | null;
+  userRole: Role | null;
+  details: string | null;
+  correlationId: string | null;
+  createdAt: string;
+}
+
+export interface EmployeeAdvanceAllocationLinkedRecovery {
+  id: string;
+  finalSettlementId: string;
+  settlementNumber: string;
+  settlementStatus: FinalSettlementStatus;
+  isActive: boolean;
+  recoveryAmount: string | null;
+  notes: string | null;
+  createdAt: string;
+}
+
+export interface EmployeeAdvanceAllocationItem {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeCode: string;
+  employeeName: string;
+  employeeStatus: EmployeeStatus;
+  employeeBranchId: string | null;
+  employeePreviousEmployeeId: string | null;
+  paymentVoucherId: string;
+  voucherNumber: string;
+  voucherDate: string;
+  voucherStatus: PaymentVoucherStatus;
+  voucherCategory: PaymentVoucherCategory;
+  voucherBranchId: string | null;
+  paymentVoucherLineId: string | null;
+  paymentVoucherLineNumber: number | null;
+  advanceLedgerId: string;
+  advanceLedgerCode: string | null;
+  advanceLedgerName: string;
+  advanceLedgerEmployeeId: string | null;
+  isPooledAdvanceLedger: boolean;
+  currency: string;
+  allocatedAmount: string | null;
+  recoveredAmount: string | null;
+  remainingAmount: string | null;
+  financialRedacted?: boolean;
+  status: EmployeeAdvanceAllocationStatus;
+  notes: string | null;
+  createdByUserId: string;
+  createdByUserName: string | null;
+  approvedByUserId: string | null;
+  approvedByUserName: string | null;
+  approvedAt: string | null;
+  releasedByUserId: string | null;
+  releasedByUserName: string | null;
+  releasedAt: string | null;
+  releaseReason: string | null;
+  voidedByUserId: string | null;
+  voidedByUserName: string | null;
+  voidedAt: string | null;
+  voidReason: string | null;
+  activeRecoveryCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmployeeAdvanceAllocationDetail extends EmployeeAdvanceAllocationItem {
+  capacity: EmployeeAdvanceAllocationCapacitySummary;
+  linkedRecoveries: EmployeeAdvanceAllocationLinkedRecovery[];
+  history: EmployeeAdvanceAllocationAuditEntry[];
+}
+
+export interface EligibleAdvanceVoucherLineOption {
+  id: string;
+  lineNumber: number;
+  ledgerId: string;
+  ledgerCode: string | null;
+  ledgerName: string;
+  ledgerEmployeeId: string | null;
+  ledgerIsActive?: boolean;
+  ledgerCurrency?: string | null;
+  isPooledAdvanceLedger: boolean;
+  amount: string;
+  activeAllocated: string;
+  availableAmount: string;
+  description: string | null;
+}
+
+export interface EligibleAdvanceVoucherOption {
+  id: string;
+  voucherNumber: string;
+  voucherDate: string;
+  payeeName: string | null;
+  narration: string;
+  currency: string;
+  amount: string;
+  activeAllocated: string;
+  availableAmount: string;
+  headerAdvanceLedgerId: string | null;
+  headerAdvanceLedgerCode: string | null;
+  headerAdvanceLedgerName: string | null;
+  headerAdvanceLedgerEmployeeId: string | null;
+  headerAdvanceLedgerIsActive?: boolean;
+  headerAdvanceLedgerCurrency?: string | null;
+  isHeaderPooled: boolean;
+  hasLines: boolean;
+  lines: EligibleAdvanceVoucherLineOption[];
+}
+
+export interface AdvanceAllocationEmployeeOption {
+  id: string;
+  employeeCode: string;
+  fullName: string;
+  status: EmployeeStatus;
+  branchId: string | null;
+  previousEmployeeId: string | null;
+}
+
+export interface AdvanceAllocationEmployeeLookupResponse {
+  items: AdvanceAllocationEmployeeOption[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
+export interface CreateEmployeeAdvanceAllocationRequest {
+  employeeId: string;
+  paymentVoucherId: string;
+  paymentVoucherLineId?: string | null;
+  advanceLedgerId?: string | null;
+  allocatedAmount: string;
+  notes?: string | null;
+}
+
+export interface ReleaseEmployeeAdvanceAllocationRequest {
+  reason: string;
+}
+
+export interface VoidEmployeeAdvanceAllocationRequest {
+  reason: string;
+}
+
 export interface AccountLedgerItem {
   id: string;
   companyId: string;

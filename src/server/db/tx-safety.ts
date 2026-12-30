@@ -22,7 +22,8 @@ export type LockableAccountingTable =
   | 'CompanyBankAccount'
   | 'PayrollPeriod'
   | 'ExpenseClaim'
-  | 'Employee';
+  | 'Employee'
+  | 'EmployeeAdvanceAllocation';
 
 async function executeAccountingRowLock(
   tx: any,
@@ -145,6 +146,15 @@ async function executeAccountingRowLock(
           FOR SHARE
         `;
         return;
+      case 'EmployeeAdvanceAllocation':
+        await tx.$queryRaw`
+          SELECT "id"
+          FROM "EmployeeAdvanceAllocation"
+          WHERE "id" = ${id}::uuid
+            AND "companyId" = ${companyId}::uuid
+          FOR SHARE
+        `;
+        return;
     }
   }
 
@@ -234,6 +244,15 @@ async function executeAccountingRowLock(
       await tx.$queryRaw`
         SELECT "id"
         FROM "Employee"
+        WHERE "id" = ${id}::uuid
+          AND "companyId" = ${companyId}::uuid
+        FOR UPDATE
+      `;
+      return;
+    case 'EmployeeAdvanceAllocation':
+      await tx.$queryRaw`
+        SELECT "id"
+        FROM "EmployeeAdvanceAllocation"
         WHERE "id" = ${id}::uuid
           AND "companyId" = ${companyId}::uuid
         FOR UPDATE

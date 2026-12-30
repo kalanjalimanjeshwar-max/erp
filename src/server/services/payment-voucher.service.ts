@@ -4584,6 +4584,33 @@ export class PaymentVoucherService {
           );
         }
 
+        // H-1: Block reversal while any active EmployeeAdvanceAllocation references this voucher.
+        // Safe lock order: PaymentVoucher FOR UPDATE is already held above, matching
+        // EmployeeAdvanceAllocationService (PaymentVoucher -> EmployeeAdvanceAllocation).
+        if (typeof tx.employeeAdvanceAllocation?.findFirst === 'function') {
+          const activeAllocation = await tx.employeeAdvanceAllocation.findFirst({
+            where: {
+              companyId: actor.companyId,
+              paymentVoucherId: voucher.id,
+              status: {
+                in: ['DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED'],
+              },
+            },
+            select: {
+              id: true,
+              status: true,
+            },
+          });
+
+          if (activeAllocation) {
+            throw createHttpError(
+              `Cannot reverse payment voucher ${voucher.voucherNumber} while active employee advance allocation (${activeAllocation.status}) exists. Release, void, or reverse linked recoveries first.`,
+              409,
+              'PAYMENT_VOUCHER_HAS_ACTIVE_ALLOCATIONS'
+            );
+          }
+        }
+
         // Delegate accounting reversal to JournalService inside the same transaction
         const { reversal } = await JournalService.reverseJournal(
           actor,

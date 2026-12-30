@@ -18,6 +18,7 @@ export const OPERATIONAL_TABS = new Set<string>([
   'invoices',
   'receipts',
   'payments',
+  'advance-allocations',
   'employees',
   'departments',
   'my-profile',

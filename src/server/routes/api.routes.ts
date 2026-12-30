@@ -15,6 +15,7 @@ import { QuotationController } from '../controllers/quotation.controller.js';
 import { BillingController } from '../controllers/billing.controller.js';
 import { ReceiptController } from '../controllers/receipt.controller.js';
 import { PaymentVoucherController } from '../controllers/payment-voucher.controller.js';
+import { EmployeeAdvanceAllocationController } from '../controllers/employee-advance-allocation.controller.js';
 import { DepartmentController } from '../controllers/department.controller.js';
 import { DesignationController } from '../controllers/designation.controller.js';
 import { EmployeeController } from '../controllers/employee.controller.js';
@@ -278,6 +279,64 @@ apiRouter.post('/payment-vouchers/:id/return-to-draft', requireAuth, requirePerm
 apiRouter.post('/payment-vouchers/:id/cancel', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.cancel);
 apiRouter.post('/payment-vouchers/:id/post', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.post);
 apiRouter.post('/payment-vouchers/:id/reverse', requireAuth, requirePermission('PAYMENT_VOUCHER', 'APPROVE'), PaymentVoucherController.reverse);
+
+// 12c. Employee Advance Allocation Endpoints (Phase 5E-B2-B)
+apiRouter.get(
+  '/advance-allocations/eligible-vouchers',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'VIEW'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.listEligibleVouchers
+);
+apiRouter.get(
+  '/advance-allocations/employees',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'VIEW'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.listEmployees
+);
+apiRouter.get(
+  '/advance-allocations',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'VIEW'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.list
+);
+apiRouter.get(
+  '/advance-allocations/:id',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'VIEW'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.getById
+);
+apiRouter.post(
+  '/advance-allocations',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'CREATE'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.create
+);
+apiRouter.post(
+  '/advance-allocations/:id/approve',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.approve
+);
+apiRouter.post(
+  '/advance-allocations/:id/release',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.release
+);
+apiRouter.post(
+  '/advance-allocations/:id/void',
+  requireAuth,
+  requirePermission('PAYMENT_VOUCHER', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true, forbidEmployeeWithCode: 'FORBIDDEN' }),
+  EmployeeAdvanceAllocationController.void
+);
 
 // 13. Department Master Endpoints (Phase 6)
 apiRouter.get('/departments', requireAuth, requirePermission('DEPARTMENT', 'VIEW'), DepartmentController.list);
