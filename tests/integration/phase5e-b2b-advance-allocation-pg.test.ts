@@ -280,6 +280,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
         status: 'EXITED',
         lastWorkingDate: BASE_DATE,
         previousEmployeeId: empE1Id,
+        rehireApprovedAt: APPROVED_AT,
       },
     });
     empE2Id = empE2.id;
@@ -294,6 +295,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
           employmentType: 'FULL_TIME',
           status: 'ACTIVE',
           previousEmployeeId: empE2Id,
+          rehireApprovedAt: APPROVED_AT,
         },
       }),
       testPrisma.employee.create({
