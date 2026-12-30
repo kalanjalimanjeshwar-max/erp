@@ -1250,6 +1250,18 @@ describe('Phase 12B Batch 1 — Unified Persistent In-App Notifications (Securit
       return next;
     }) as any);
 
+    vi.spyOn(prisma, '$transaction').mockImplementation((async (fn: any) => {
+      if (typeof fn === 'function') {
+        return fn({
+          notification: prisma.notification,
+          notificationUserState: prisma.notificationUserState,
+          user: prisma.user,
+          leaveRequest: prisma.leaveRequest,
+        });
+      }
+      return Promise.all(fn);
+    }) as any);
+
     // 1. Leave Approved -> Employee A1 receives INFO TARGET_USER notification with /leave
     const approved = await LeaveService.reviewLeaveRequest(ADMIN_A, leaveIdApprove, 'APPROVE');
     expect(approved.status).toBe('APPROVED');
