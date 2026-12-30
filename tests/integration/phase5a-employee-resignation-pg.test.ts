@@ -9,6 +9,7 @@ import {
 import { EmployeeService } from '../../src/server/services/employee.service.js';
 import { AuditService } from '../../src/server/services/audit.service.js';
 import { BranchScopePolicy } from '../../src/server/security/branch-scope.policy.js';
+import { PushSubscriptionCryptoService } from '../../src/server/security/push-subscription-crypto.service.js';
 import { AuthUser, Role } from '../../src/shared/types.js';
 import {
   checkTcpPortReachable,
@@ -17,6 +18,16 @@ import {
   throwIfCleanupErrors,
   validateIntegrationDatabaseTarget,
 } from '../helpers/integration-fixture-manager.js';
+
+function makeEncryptedSubscription(endpointUrl: string) {
+  const p256dh = Buffer.concat([Buffer.from([0x04]), crypto.randomBytes(64)]).toString('base64url');
+  const auth = crypto.randomBytes(16).toString('base64url');
+  return PushSubscriptionCryptoService.encryptSubscriptionMaterial({
+    endpoint: endpointUrl,
+    p256dh,
+    auth,
+  });
+}
 
 describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation & Account Deactivation', () => {
   let validatedTestDbUrl: string | null = null;
@@ -67,6 +78,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
   };
 
   beforeAll(async () => {
+    PushSubscriptionCryptoService.resetKeyRingForTesting();
+    PushSubscriptionCryptoService.init('d'.repeat(64), {}, 'k1');
+
     const target = validateIntegrationDatabaseTarget({
       integrationMode: process.env.COREERP_INTEGRATION_TEST_MODE,
       testDatabaseUrl: process.env.TEST_DATABASE_URL,
@@ -109,6 +123,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
       }
     }
     resetPrismaClientForTesting();
+    PushSubscriptionCryptoService.resetKeyRingForTesting();
     await disconnectIntegrationClients([{ label: 'testPrisma', client: testPrisma }]);
   });
 
@@ -158,16 +173,18 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
     await testPrisma.userBranchAccess.create({
       data: { id: accessId, companyId, userId: employeeUserId, branchId, isPrimary: true, isActive: true },
     });
-    const pushEndpoint = `https://push.example.test/${crypto.randomUUID()}`;
+    const pushEndpoint = `https://fcm.googleapis.com/fcm/send/phase5a-resign-${crypto.randomUUID()}`;
+    const encryptedPush = makeEncryptedSubscription(pushEndpoint);
     await testPrisma.pushSubscription.create({
       data: {
         id: crypto.randomUUID(),
         companyId,
         userId: employeeUserId,
-        endpointHash: crypto.createHash('sha256').update(pushEndpoint).digest('hex'),
-        endpoint: pushEndpoint,
-        p256dhEncrypted: 'enc-test-p256dh-key',
-        authEncrypted: 'enc-test-auth-secret',
+        endpointHash: encryptedPush.endpointHash,
+        endpoint: encryptedPush.endpoint,
+        p256dhEncrypted: encryptedPush.p256dhEncrypted,
+        authEncrypted: encryptedPush.authEncrypted,
+        encryptionKeyVersion: encryptedPush.encryptionKeyVersion,
         isActive: true,
       },
     });
