@@ -1199,6 +1199,9 @@ describe('CoreERP Phase 2B — Web Push Subscription APIs & Lifecycle', () => {
         db.mockClient.user.count(args)) as any);
       vi.spyOn(prisma.user, 'update').mockImplementation(((args: any) =>
         db.mockClient.user.update(args)) as any);
+      // Phase 5B exit guard queries prisma.employee.findFirst({ where: { companyId, userId, status: 'EXITED' } });
+      // users in this lifecycle deactivation test are active (non-exited) accounts.
+      vi.spyOn(prisma.employee, 'findFirst').mockResolvedValue(null);
       vi.spyOn(prisma.pushSubscription, 'updateMany').mockImplementation(((args: any) =>
         db.mockClient.pushSubscription.updateMany(args)) as any);
       vi.spyOn(prisma.auditLog, 'create').mockImplementation(((args: any) =>
