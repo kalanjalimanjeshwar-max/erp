@@ -11,7 +11,9 @@ import { AuditService } from '../../src/server/services/audit.service.js';
 import { BranchScopePolicy } from '../../src/server/security/branch-scope.policy.js';
 import { PushSubscriptionCryptoService } from '../../src/server/security/push-subscription-crypto.service.js';
 import { AuthUser, Role } from '../../src/shared/types.js';
+import { sanitizeDatabaseError } from '../../src/server/db/health.js';
 import {
+  assertIntegrationDbReady,
   checkTcpPortReachable,
   disconnectIntegrationClients,
   runOwnedCleanupSteps,
@@ -96,7 +98,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
 
     const probe = await checkTcpPortReachable(target.host, target.port);
     if (!probe.reachable) {
-      blockedReason = `PostgreSQL integration container port ${target.port} is unreachable on ${target.host}.`;
+      blockedReason = `PostgreSQL 16 integration database is unreachable at ${target.host}:${target.port} (${probe.code || 'UNREACHABLE'}).`;
       return;
     }
 
@@ -106,7 +108,8 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
       await testPrisma.$connect();
       isDbConnected = true;
     } catch (err) {
-      blockedReason = `Failed to connect to integration database: ${err instanceof Error ? err.message : String(err)}`;
+      const sanitized = sanitizeDatabaseError(err, validatedTestDbUrl ?? undefined);
+      blockedReason = `Failed to connect to integration database: ${sanitized.sanitizedMessage}`;
       isDbConnected = false;
     }
   });
@@ -128,8 +131,11 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
   });
 
   it('1. Atomically resigns employee, deactivates user, soft-revokes branch access preserving historical isPrimary, revokes push subscriptions, and writes EMPLOYEE_RESIGNED audit', async (ctx: any) => {
-    if (blockedReason || !isDbConnected || !testPrisma) {
-      ctx.skip();
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) {
       return;
     }
 
@@ -268,8 +274,11 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
   });
 
   it('2. Rolls back all resignation mutations atomically when audit logging fails inside the transaction', async (ctx: any) => {
-    if (blockedReason || !isDbConnected || !testPrisma) {
-      ctx.skip();
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) {
       return;
     }
 
@@ -352,8 +361,11 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
   });
 
   it('3. Serializes concurrent double-resignation requests under FOR UPDATE (one succeeds, one returns 409 ALREADY_EXITED, single tokenVersion increment, single audit log)', async (ctx: any) => {
-    if (blockedReason || !isDbConnected || !testPrisma) {
-      ctx.skip();
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) {
       return;
     }
 
@@ -435,8 +447,11 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
   });
 
   it('4. Enforces role hierarchy, self-resignation, sole SUPER_ADMIN protection, and BRANCH_ADMIN financial redaction & branch isolation', async (ctx: any) => {
-    if (blockedReason || !isDbConnected || !testPrisma) {
-      ctx.skip();
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) {
       return;
     }
 

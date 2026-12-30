@@ -4,6 +4,12 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PROJECT_ROOT,
+  findExistingEnvKey,
+  loadIntegrationTestEnv,
+  readIntegrationEnvFile,
+} from './integration-env-loader.mjs';
 
 export const APPROVED_INTEGRATION_HOSTS = new Set(['localhost', '127.0.0.1']);
 export const INTEGRATION_DB_PORT = '5434';
@@ -103,51 +109,43 @@ export function validateIntegrationTestDatabaseUrl(rawValue) {
  * NEVER reads `.env`, `prisma/.env`, or `DATABASE_URL`.
  */
 export function readIntegrationUrlFromDedicatedEnvFile(projectRoot = DEFAULT_PROJECT_ROOT) {
-  const integrationEnvPath = path.resolve(projectRoot, '.env.integration-test');
-  if (!fs.existsSync(integrationEnvPath)) {
-    return undefined;
-  }
   try {
-    const content = fs.readFileSync(integrationEnvPath, 'utf-8');
-    for (const rawLine of content.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.startsWith('#')) {
-        continue;
-      }
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx === -1) {
-        continue;
-      }
-      const key = trimmed.slice(0, eqIdx).trim();
-      if (key === 'TEST_DATABASE_URL') {
-        return normalizeDatabaseUrl(trimmed.slice(eqIdx + 1));
-      }
+    const { exists, entries } = readIntegrationEnvFile(projectRoot);
+    if (!exists || typeof entries.TEST_DATABASE_URL !== 'string' || !entries.TEST_DATABASE_URL) {
+      return undefined;
     }
+    return normalizeDatabaseUrl(entries.TEST_DATABASE_URL);
   } catch {
     return undefined;
   }
-  return undefined;
 }
 
 /**
  * Prepares an isolated child environment for integration tests:
+ * - Loads `<projectRoot>/.env.integration-test` (when `options.projectRoot` is provided)
+ *   without overriding explicitly supplied `baseEnv` variables and without ever reading
+ *   `.env`, `prisma/.env`, or `DATABASE_URL`
  * - Validates TEST_DATABASE_URL upfront (strictly localhost/127.0.0.1, port 5434, core_erp_integration_test)
  * - Sets NODE_ENV=test and COREERP_INTEGRATION_TEST_MODE=true
  * - Removes DATABASE_URL completely to prevent split-brain routing
  */
 export function buildIntegrationChildEnv(baseEnv = process.env, options = {}) {
-  const rawTestUrl =
-    baseEnv.TEST_DATABASE_URL !== undefined
-      ? baseEnv.TEST_DATABASE_URL
-      : options.projectRoot
-        ? readIntegrationUrlFromDedicatedEnvFile(options.projectRoot)
-        : undefined;
+  const childEnv = { ...baseEnv };
 
+  if (options.projectRoot) {
+    loadIntegrationTestEnv(childEnv, {
+      projectRoot: options.projectRoot,
+      enableIntegrationMode: false,
+    });
+  }
+
+  const testUrlKey = findExistingEnvKey(childEnv, 'TEST_DATABASE_URL');
+  const rawTestUrl = testUrlKey !== undefined ? childEnv[testUrlKey] : undefined;
   const { normalizedUrl, sanitizedUrl } = validateIntegrationTestDatabaseUrl(rawTestUrl);
 
-  const childEnv = { ...baseEnv };
   for (const key of Object.keys(childEnv)) {
-    if (key.toUpperCase() === 'DATABASE_URL') {
+    const upper = key.toUpperCase();
+    if (upper === 'DATABASE_URL' || (upper === 'TEST_DATABASE_URL' && key !== 'TEST_DATABASE_URL')) {
       delete childEnv[key];
     }
   }
@@ -161,7 +159,7 @@ export function buildIntegrationChildEnv(baseEnv = process.env, options = {}) {
   };
 }
 
-export const DEFAULT_PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export { DEFAULT_PROJECT_ROOT };
 
 /**
  * Normalizes line endings and horizontal whitespace so canonical `prisma/schema.prisma`

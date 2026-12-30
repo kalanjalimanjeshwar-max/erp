@@ -547,7 +547,9 @@ function configureTestEnvironment(
     const normalizedTestDbUrl = normalizeDatabaseUrl(env.TEST_DATABASE_URL);
     if (!normalizedTestDbUrl) {
       throw new Error(
-        '[DATABASE SAFETY VIOLATION] TEST_DATABASE_URL is required in integration test mode. Refusing to proceed.'
+        '[DATABASE SAFETY VIOLATION] TEST_DATABASE_URL is required in integration test mode. ' +
+          'Configure TEST_DATABASE_URL in .env.integration-test or supply it explicitly in the environment ' +
+          '(targeting localhost/127.0.0.1:5434/core_erp_integration_test). Refusing to proceed.'
       );
     }
     validateIntegrationDatabaseUrl(normalizedTestDbUrl);
