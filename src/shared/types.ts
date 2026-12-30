@@ -460,6 +460,7 @@ export interface UserListItem {
     id: string;
     employeeCode: string;
     fullName?: string;
+    status?: EmployeeStatus;
   } | null;
   isPreviewUser?: boolean;
   isDemoOnly?: boolean;
@@ -1619,6 +1620,14 @@ export interface EmployeeItem {
   resignationReason?: string | null;
   approvedById?: string | null;
   approvedAt?: string | null;
+  previousEmployeeId?: string | null;
+  previousEmployeeCode?: string | null;
+  previousEmployeeName?: string | null;
+  rehiredToEmployeeId?: string | null;
+  rehiredToEmployeeCode?: string | null;
+  rehireReason?: string | null;
+  rehireApprovedById?: string | null;
+  rehireApprovedAt?: string | null;
 }
 
 export interface EmployeeWorkPolicyRevisionItem {
@@ -1707,6 +1716,77 @@ export interface ResignEmployeeRequest {
   resignationDate: string; // YYYY-MM-DD
   lastWorkingDate: string; // YYYY-MM-DD
   resignationReason?: string | null;
+}
+
+export interface RehireEmployeeRequest {
+  employeeCode: string;
+  dateOfJoining: string; // YYYY-MM-DD
+  fullName?: string;
+  email?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  photoUrl?: string | null;
+  dateOfBirth?: string | null;
+  departmentId?: string | null;
+  designationId?: string | null;
+  branchId: string;
+  employmentType?: EmploymentType;
+  notes?: string | null;
+  rehireReason?: string | null;
+  // Required new login identity (Mandatory Rule 4)
+  loginEmail: string;
+  loginPassword: string;
+  loginRole?: Role;
+  // Optional work policy / compensation / biometric mappings for the new employment period
+  initialSalary?: string | number;
+  shiftId?: string | null;
+  dailyWorkingHours?: number | null;
+  monthlyLeaveAllowance?: number | null;
+  policyEffectiveFrom?: string; // YYYY-MM-DD
+  biometricMappings?: EmployeeBiometricMappingInput[];
+}
+
+export interface EmploymentHistoryPeriodItem {
+  employeeId: string;
+  employeeCode: string;
+  fullName: string;
+  status: EmployeeStatus;
+  dateOfJoining: string;
+  resignationDate: string | null;
+  lastWorkingDate: string | null;
+  branchId: string | null;
+  branchName: string | null;
+  userId: string | null;
+  userEmail: string | null;
+  userActive: boolean;
+  previousEmployeeId: string | null;
+  rehireApprovedAt: string | null;
+  rehireReason: string | null;
+  isCurrentRecord: boolean;
+}
+
+export interface RehireEmployeeResponse {
+  employee: EmployeeItem;
+  previousEmployee: {
+    id: string;
+    employeeCode: string;
+    fullName: string;
+    status: EmployeeStatus;
+    resignationDate: string | null;
+    lastWorkingDate: string | null;
+    userId: string | null;
+  };
+  user: {
+    id: string;
+    email: string;
+    role: Role;
+    isActive: boolean;
+  };
+  ledger: {
+    id: string;
+    code: string | null;
+    name: string;
+  };
 }
 
 export interface CreateEmployeeLoginRequest {

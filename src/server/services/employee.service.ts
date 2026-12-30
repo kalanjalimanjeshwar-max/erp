@@ -16,6 +16,10 @@ import {
   EmployeeBiometricMappingInput,
   PunchReconciliationResponse,
   ResignEmployeeRequest,
+  RehireEmployeeRequest,
+  RehireEmployeeResponse,
+  EmploymentHistoryPeriodItem,
+  Role,
 } from '../../shared/types.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import { AuditService } from './audit.service.js';
@@ -49,8 +53,16 @@ import {
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+import {
+  assertEmployeeNotExited,
+  assertUserNotPermanentlyDeactivatedByExit,
+  createExitedEmployeeImmutableError,
+  createPermanentlyDeactivatedUserError,
+} from '../security/exited-employee.policy.js';
 
 const VALID_EMPLOYEE_STATUSES: EmployeeStatus[] = ['ACTIVE', 'INACTIVE', 'EXITED'];
+const VALID_NON_EXITED_EMPLOYEE_STATUSES: EmployeeStatus[] = ['ACTIVE', 'INACTIVE'];
+const VALID_ROLES: Role[] = ['SUPER_ADMIN', 'ADMIN', 'BRANCH_ADMIN', 'VICE_ADMIN', 'EMPLOYEE'];
 
 export { calculateShiftDurationHours };
 
@@ -188,6 +200,18 @@ export class EmployeeService {
       resignationReason: e.resignationReason ?? null,
       approvedById: e.approvedById ?? null,
       approvedAt: e.approvedAt ? e.approvedAt.toISOString() : null,
+      previousEmployeeId: e.previousEmployeeId ?? null,
+      previousEmployeeCode: e.previousEmployee?.employeeCode ?? null,
+      previousEmployeeName: e.previousEmployee?.fullName ?? null,
+      rehiredToEmployeeId: Array.isArray(e.rehiredEmployees) && e.rehiredEmployees[0]
+        ? e.rehiredEmployees[0].id
+        : null,
+      rehiredToEmployeeCode: Array.isArray(e.rehiredEmployees) && e.rehiredEmployees[0]
+        ? e.rehiredEmployees[0].employeeCode
+        : null,
+      rehireReason: e.rehireReason ?? null,
+      rehireApprovedById: e.rehireApprovedById ?? null,
+      rehireApprovedAt: e.rehireApprovedAt ? e.rehireApprovedAt.toISOString() : null,
     };
   }
   /**
@@ -297,6 +321,8 @@ export class EmployeeService {
           branch: { select: { id: true, code: true, name: true } },
           shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
           user: { select: { email: true, isActive: true } },
+          previousEmployee: { select: { id: true, employeeCode: true, fullName: true } },
+          rehiredEmployees: { select: { id: true, employeeCode: true }, take: 1 },
           ...(redactFinancials
             ? {}
             : {
@@ -358,6 +384,8 @@ export class EmployeeService {
         branch: { select: { id: true, code: true, name: true } },
         shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } },
         user: { select: { email: true, isActive: true } },
+        previousEmployee: { select: { id: true, employeeCode: true, fullName: true } },
+        rehiredEmployees: { select: { id: true, employeeCode: true }, take: 1 },
         ...(redactFinancials
           ? {}
           : {
@@ -512,6 +540,12 @@ export class EmployeeService {
       }
     }
 
+    if (input.status === 'EXITED') {
+      throw createExitedEmployeeImmutableError(
+        'Cannot create an employee directly with status EXITED. Create as ACTIVE and use the authorized resignation workflow.'
+      );
+    }
+
     // Check unique employeeCode within company
     const existing = await prisma.employee.findUnique({
       where: { companyId_employeeCode: { companyId: actor.companyId, employeeCode: trimmedCode } },
@@ -597,10 +631,11 @@ export class EmployeeService {
     const monthlyLeaveAllowanceToAssign =
       validatedMonthlyLeaveAllowance !== undefined ? validatedMonthlyLeaveAllowance : null;
 
-    // Validate initial status if provided (default ACTIVE)
+    // Validate initial status if provided (default ACTIVE).
+    // Phase 5B: Direct creation with status EXITED is forbidden; resignation must occur via POST /api/employees/:id/resign.
     const initialStatus: EmployeeStatus = input.status || 'ACTIVE';
-    if (!VALID_EMPLOYEE_STATUSES.includes(initialStatus)) {
-      const err = new Error(`Invalid employee status '${input.status}'. Must be ACTIVE, INACTIVE, or EXITED.`);
+    if (!VALID_NON_EXITED_EMPLOYEE_STATUSES.includes(initialStatus)) {
+      const err = new Error(`Invalid employee status '${input.status}'. Must be ACTIVE or INACTIVE.`);
       (err as { statusCode?: number }).statusCode = 400;
       throw err;
     }
@@ -869,10 +904,21 @@ export class EmployeeService {
       resourceName: 'employee',
     });
 
+    // Phase 5B: EXITED employees are permanently immutable historical employment periods.
+    // Reject reactivation, status changes, and any lifecycle/profile modifications.
+    assertEmployeeNotExited(existing, 'modify or reactivate an exited employee');
+
+    // Phase 5B: Direct status transition to EXITED outside the Phase 5A atomic resignation workflow is forbidden.
+    if (input.status === 'EXITED') {
+      throw createExitedEmployeeImmutableError(
+        'Cannot transition employee status directly to EXITED via update. Use the authorized resignation workflow (POST /api/employees/:id/resign).'
+      );
+    }
+
     const isDeactivationTransition =
       input.status !== undefined &&
       input.status !== existing.status &&
-      (input.status === 'INACTIVE' || input.status === 'EXITED');
+      input.status === 'INACTIVE';
 
     if (isDeactivationTransition) {
       const canDeactivate = await PermissionService.hasPermission(
@@ -1031,8 +1077,8 @@ export class EmployeeService {
     }
 
     if (input.status !== undefined) {
-      if (!VALID_EMPLOYEE_STATUSES.includes(input.status)) {
-        const err = new Error(`Invalid employee status '${input.status}'. Must be ACTIVE, INACTIVE, or EXITED.`);
+      if (!VALID_NON_EXITED_EMPLOYEE_STATUSES.includes(input.status)) {
+        const err = new Error(`Invalid employee status '${input.status}'. Must be ACTIVE or INACTIVE.`);
         (err as { statusCode?: number }).statusCode = 400;
         throw err;
       }
@@ -1148,7 +1194,7 @@ export class EmployeeService {
     const statusChanged = input.status !== undefined && input.status !== existing.status;
     const actionName = statusChanged && input.status === 'ACTIVE'
       ? 'EMPLOYEE_ACTIVATE'
-      : statusChanged && (input.status === 'INACTIVE' || input.status === 'EXITED')
+      : statusChanged && input.status === 'INACTIVE'
       ? 'EMPLOYEE_DEACTIVATE'
       : 'EMPLOYEE_UPDATE';
 
@@ -1511,6 +1557,19 @@ export class EmployeeService {
 
         let revokedBranchAccessCount = 0;
         let revokedPushSubscriptionCount = 0;
+        let deactivatedBiometricMappingsCount = 0;
+
+        // Phase 5B: Soft-deactivate active biometric mappings (preserving historical mappings)
+        // so future rehires are never blocked by stale exited-employee mappings.
+        const biometricOutcome = await executeInPgSavepoint(
+          tx,
+          'sp_resign_biometric_deactivate',
+          () => BiometricMappingService.deactivateMappingsForEmployee(actor.companyId, employeeId, tx)
+        );
+        if (!biometricOutcome.ok) {
+          throw biometricOutcome.error;
+        }
+        deactivatedBiometricMappingsCount = biometricOutcome.value;
 
         if (employee.userId) {
           await tx.user.update({
@@ -1573,6 +1632,7 @@ export class EmployeeService {
               userId: employee.userId,
               revokedBranchAccessCount,
               revokedPushSubscriptionCount,
+              deactivatedBiometricMappingsCount,
             },
           },
           tx
@@ -1590,6 +1650,880 @@ export class EmployeeService {
     return this.mapEmployeeToItem(updatedEmployee, biometricMappings, policyRevisions, todayStr, {
       redactFinancials,
     });
+  }
+
+  /**
+   * CoreERP Phase 5B: Atomic Rehire Policy Enforcement.
+   *
+   * Creates a completely new Employee UUID, new User UUID & login identity, new AccountLedger,
+   * new initial work policy (and optional salary revision), optional UserBranchAccess, soft-deactivates
+   * old biometric mappings (preserving history), and records an atomic EMPLOYEE_REHIRED audit entry —
+   * while leaving the previous EXITED Employee, old User, old AccountLedger, and all historical
+   * attendance, payroll, salary, leave, payslip, expense, and audit records 100% untouched.
+   */
+  static async rehireEmployee(
+    actor: AuthUser,
+    previousEmployeeId: string,
+    input: RehireEmployeeRequest,
+    correlationId?: string
+  ): Promise<RehireEmployeeResponse> {
+    if (actor.role === 'EMPLOYEE' || actor.role === 'BRANCH_ADMIN') {
+      const err = new Error(
+        `Role '${actor.role}' is not authorized to execute employee rehires with new login identity provisioning.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    const [canCreateEmployee, canCreateUser] = await Promise.all([
+      PermissionService.hasPermission(actor.companyId, actor.role, 'EMPLOYEE', 'CREATE'),
+      PermissionService.hasPermission(actor.companyId, actor.role, 'USER', 'CREATE'),
+    ]);
+    if (!canCreateEmployee) {
+      const err = new Error(
+        `Access denied. Role "${actor.role}" does not have permission "CREATE" on module "EMPLOYEE".`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN_PERMISSION_DENIED';
+      throw err;
+    }
+    if (!canCreateUser) {
+      const err = new Error(
+        `Access denied. Role "${actor.role}" does not have permission "CREATE" on module "USER".`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN_PERMISSION_DENIED';
+      throw err;
+    }
+
+    if (!isCanonicalUuid(previousEmployeeId)) {
+      const err = new Error('Valid previous Employee ID (UUID) is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const trimmedCode = typeof input?.employeeCode === 'string' ? input.employeeCode.trim().toUpperCase() : '';
+    if (!trimmedCode) {
+      const err = new Error('A new unique employeeCode is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const rawJoiningDate = typeof input?.dateOfJoining === 'string' ? input.dateOfJoining.trim() : '';
+    if (!rawJoiningDate) {
+      const err = new Error('A valid dateOfJoining (YYYY-MM-DD) is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    let joiningDate: Date;
+    try {
+      joiningDate = parseUtcDateOnly(rawJoiningDate, 'dateOfJoining');
+    } catch (e: unknown) {
+      const err = new Error(e instanceof Error ? e.message : 'Invalid dateOfJoining format.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const rawLoginEmail = typeof input?.loginEmail === 'string' ? input.loginEmail.trim().toLowerCase() : '';
+    if (!rawLoginEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawLoginEmail)) {
+      const err = new Error('A valid new loginEmail is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (typeof input?.loginPassword !== 'string' || input.loginPassword.length < 8) {
+      const err = new Error('A new loginPassword of at least 8 characters is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const targetRole: Role = input.loginRole || 'EMPLOYEE';
+    if (!VALID_ROLES.includes(targetRole)) {
+      const err = new Error(`Invalid loginRole '${String(input.loginRole)}'.`);
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    if (!PermissionService.canAssignRole(actor.role, targetRole)) {
+      const err = new Error(
+        `Role '${actor.role}' is not authorized to assign role '${targetRole}' during rehire.`
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
+    const targetBranchId = typeof input?.branchId === 'string' ? input.branchId.trim() : '';
+    if (!isCanonicalUuid(targetBranchId)) {
+      const err = new Error('A valid active target branchId (UUID) is required for rehire.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    // Enforce target branch authorization upfront
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, targetBranchId, {
+      action: 'WRITE',
+      resourceName: 'rehire target branch',
+    });
+
+    let explicitBirthDate: Date | null | undefined = undefined;
+    if (input.dateOfBirth !== undefined) {
+      if (input.dateOfBirth === null || input.dateOfBirth === '') {
+        explicitBirthDate = null;
+      } else {
+        try {
+          explicitBirthDate = parseUtcDateOnly(input.dateOfBirth, 'dateOfBirth');
+        } catch (e: unknown) {
+          const err = new Error(e instanceof Error ? e.message : 'Invalid dateOfBirth format.');
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+          throw err;
+        }
+        if (explicitBirthDate >= joiningDate) {
+          const err = new Error('Date of birth must be prior to date of joining.');
+          (err as { statusCode?: number; code?: string }).statusCode = 400;
+          (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+          throw err;
+        }
+      }
+    }
+
+    let policyEffectiveFromDate: Date | undefined = undefined;
+    if (input.policyEffectiveFrom !== undefined && input.policyEffectiveFrom !== '') {
+      try {
+        policyEffectiveFromDate = parseUtcDateOnly(input.policyEffectiveFrom, 'policyEffectiveFrom');
+      } catch (e: unknown) {
+        const err = new Error(e instanceof Error ? e.message : 'Invalid policyEffectiveFrom format.');
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+        throw err;
+      }
+      if (policyEffectiveFromDate < joiningDate) {
+        const err = new Error('Work policy effective date cannot be earlier than employee date of joining.');
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+        throw err;
+      }
+    }
+
+    let initialSalaryDecimal: Decimal | null = null;
+    if (input.initialSalary !== undefined && input.initialSalary !== null && input.initialSalary !== '') {
+      initialSalaryDecimal = AccountingMath.from(input.initialSalary);
+      if (AccountingMath.lt(initialSalaryDecimal, 0)) {
+        const err = new Error('Initial salary cannot be negative.');
+        (err as { statusCode?: number; code?: string }).statusCode = 400;
+        (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+        throw err;
+      }
+    }
+
+    const dailyWorkingHoursToAssign =
+      input.dailyWorkingHours !== undefined
+        ? WorkPolicyService.validateDailyWorkingHours(input.dailyWorkingHours)
+        : null;
+    const permittedMonthlyLeaveAllowances = await CompanyService.getPermittedMonthlyLeaveAllowances(
+      actor.companyId
+    );
+    const validatedMonthlyLeaveAllowance = this.validateCompanyPermittedMonthlyLeaveAllowance(
+      input.monthlyLeaveAllowance,
+      permittedMonthlyLeaveAllowances,
+      { requireIfDefaultDisallowed: true }
+    );
+    const monthlyLeaveAllowanceToAssign =
+      validatedMonthlyLeaveAllowance !== undefined ? validatedMonthlyLeaveAllowance : null;
+
+    const validatedPhotoUrl =
+      input.photoUrl !== undefined ? this.validatePhotoUrl(input.photoUrl) : undefined;
+    const trimmedRehireReason =
+      typeof input.rehireReason === 'string' && input.rehireReason.trim()
+        ? input.rehireReason.trim()
+        : null;
+
+    // Hash new password outside the locked transaction to minimize row-lock hold time
+    const passwordHash = await bcrypt.hash(input.loginPassword, 12);
+    const actorUserId = actor.userId || actor.id;
+    const timezone = await WorkPolicyService.resolveCompanyTimezone(actor.companyId);
+    const todayStr = getLocalCalendarDateStr(timezone);
+    const todayDate = parseUtcDateOnly(todayStr);
+
+    let txResult: {
+      newEmployee: any;
+      previousEmployee: any;
+      newUser: any;
+      ledger: any;
+    };
+
+    try {
+      txResult = await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          // 1. Lock previous Employee row FOR UPDATE to serialize concurrent double-rehire attempts
+          if (typeof tx.$queryRawUnsafe === 'function') {
+            await tx.$queryRawUnsafe(
+              'SELECT id FROM "Employee" WHERE id = $1::uuid AND "companyId" = $2::uuid FOR UPDATE',
+              previousEmployeeId,
+              actor.companyId
+            );
+          }
+
+          // 2. Load previous Employee with previous User identity
+          const prevEmp = await tx.employee.findFirst({
+            where: {
+              id: previousEmployeeId,
+              companyId: actor.companyId,
+            },
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  email: true,
+                  isActive: true,
+                  role: true,
+                },
+              },
+            },
+          });
+
+          if (!prevEmp) {
+            const err = new Error('Previous employee record not found in this company.');
+            (err as { statusCode?: number; code?: string }).statusCode = 404;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_NOT_FOUND';
+            throw err;
+          }
+
+          // Enforce branch scope on previous employee record
+          BranchScopePolicy.assertCanAccessRecordBranch(actor, prevEmp.branchId, {
+            action: 'WRITE',
+            resourceName: 'previous employee',
+          });
+
+          // 3. Require previous employee status EXITED
+          if (prevEmp.status !== 'EXITED') {
+            const err = new Error(
+              `Employee '${prevEmp.employeeCode}' has status '${prevEmp.status}'. Only EXITED employees can be rehired.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'REHIRE_REQUIRES_EXITED_EMPLOYEE';
+            throw err;
+          }
+
+          // 4. Reject if previous employee already has an immediate successor
+          const existingSuccessor = await tx.employee.findFirst({
+            where: {
+              companyId: actor.companyId,
+              previousEmployeeId: prevEmp.id,
+            },
+            select: { id: true, employeeCode: true },
+          });
+          if (existingSuccessor) {
+            const err = new Error(
+              `Employee '${prevEmp.employeeCode}' has already been rehired as '${existingSuccessor.employeeCode}'. Rehire from the latest exited employment period instead.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_REHIRED';
+            throw err;
+          }
+
+          // 5. Verify previous User (if present) remains permanently inactive
+          if (prevEmp.userId && prevEmp.user && prevEmp.user.isActive !== false) {
+            const err = new Error(
+              `Cannot rehire '${prevEmp.employeeCode}': previous login account is still active. Resolve account deactivation integrity before rehiring.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'PREVIOUS_USER_STILL_ACTIVE';
+            throw err;
+          }
+
+          // 6. Validate new employeeCode uniqueness & forbid reusing old employeeCode
+          if (trimmedCode === prevEmp.employeeCode.toUpperCase()) {
+            const err = new Error(
+              `Cannot reuse previous employee code '${prevEmp.employeeCode}'. Every rehire must be assigned a new unique employee code.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'DUPLICATE_EMPLOYEE_CODE';
+            throw err;
+          }
+          const dupCode = await tx.employee.findFirst({
+            where: {
+              companyId: actor.companyId,
+              employeeCode: trimmedCode,
+            },
+            select: { id: true },
+          });
+          if (dupCode) {
+            const err = new Error(`Employee code '${trimmedCode}' already exists in this company.`);
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'DUPLICATE_EMPLOYEE_CODE';
+            throw err;
+          }
+
+          // 7. Reject reuse of previous login email and enforce company-wide login email uniqueness
+          if (prevEmp.user?.email && prevEmp.user.email.trim().toLowerCase() === rawLoginEmail) {
+            const err = new Error(
+              `Cannot reuse previous login email '${rawLoginEmail}'. Every rehire must create a new login identity.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'REHIRE_EMAIL_REUSE_FORBIDDEN';
+            throw err;
+          }
+          const dupUser = await tx.user.findUnique({
+            where: {
+              companyId_email: {
+                companyId: actor.companyId,
+                email: rawLoginEmail,
+              },
+            },
+            select: { id: true },
+          });
+          if (dupUser) {
+            const err = new Error(`Login email '${rawLoginEmail}' is already registered in this company.`);
+            (err as { statusCode?: number; code?: string }).statusCode = 409;
+            (err as { statusCode?: number; code?: string }).code = 'DUPLICATE_LOGIN_EMAIL';
+            throw err;
+          }
+
+          // 8 & 9. Validate new joining date against previous employment period (safe for legacy EXITED without resignation dates)
+          const prevLastWorking = prevEmp.lastWorkingDate ? new Date(prevEmp.lastWorkingDate) : null;
+          const prevResignation = prevEmp.resignationDate ? new Date(prevEmp.resignationDate) : null;
+          const prevJoining = prevEmp.dateOfJoining ? new Date(prevEmp.dateOfJoining) : null;
+
+          if (prevLastWorking && joiningDate <= prevLastWorking) {
+            const prevLwdStr = prevLastWorking.toISOString().split('T')[0];
+            const err = new Error(
+              `Rehire dateOfJoining (${rawJoiningDate}) must be strictly after previous employment lastWorkingDate (${prevLwdStr}).`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'REHIRE_DATE_OVERLAPS_PREVIOUS_EMPLOYMENT';
+            throw err;
+          }
+          if (!prevLastWorking && prevResignation && joiningDate <= prevResignation) {
+            const prevResStr = prevResignation.toISOString().split('T')[0];
+            const err = new Error(
+              `Rehire dateOfJoining (${rawJoiningDate}) must be strictly after previous employment resignationDate (${prevResStr}).`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'REHIRE_DATE_OVERLAPS_PREVIOUS_EMPLOYMENT';
+            throw err;
+          }
+          if (!prevLastWorking && !prevResignation && prevJoining && joiningDate < prevJoining) {
+            const prevJoinStr = prevJoining.toISOString().split('T')[0];
+            const err = new Error(
+              `Rehire dateOfJoining (${rawJoiningDate}) cannot precede previous employment dateOfJoining (${prevJoinStr}).`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'REHIRE_DATE_OVERLAPS_PREVIOUS_EMPLOYMENT';
+            throw err;
+          }
+
+          const resolvedFullName =
+            typeof input.fullName === 'string' && input.fullName.trim()
+              ? input.fullName.trim()
+              : prevEmp.fullName;
+
+          const resolvedBirthDate =
+            explicitBirthDate !== undefined ? explicitBirthDate : (prevEmp.dateOfBirth ?? null);
+          if (resolvedBirthDate && resolvedBirthDate >= joiningDate) {
+            const err = new Error('Date of birth must be prior to rehire date of joining.');
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+            throw err;
+          }
+
+          // Validate Employee Main Ledger naming/code column limits upfront
+          const plannedLedgerCode = `EMP-${trimmedCode}`;
+          const plannedLedgerName = `${resolvedFullName} (${trimmedCode})`;
+          if (plannedLedgerCode.length > 32) {
+            const err = new Error(
+              `Employee code '${trimmedCode}' produces ledger code '${plannedLedgerCode}' exceeding the 32-character limit.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_CODE_TOO_LONG';
+            throw err;
+          }
+          if (plannedLedgerName.length > 128) {
+            const err = new Error(
+              `Employee full name and code produce ledger name exceeding the 128-character limit.`
+            );
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_LEDGER_NAME_TOO_LONG';
+            throw err;
+          }
+
+          // 11. Validate target branch is active and belongs to the same company
+          const targetBranch = await tx.branch.findFirst({
+            where: {
+              id: targetBranchId,
+              companyId: actor.companyId,
+              isActive: true,
+            },
+            select: { id: true, code: true, name: true, isActive: true },
+          });
+          if (!targetBranch) {
+            const err = new Error('Target active branch not found in this company.');
+            (err as { statusCode?: number; code?: string }).statusCode = 400;
+            (err as { statusCode?: number; code?: string }).code = 'INVALID_BRANCH';
+            throw err;
+          }
+
+          // Validate optional department, designation, shift belong to actor.companyId
+          let resolvedDepartmentId: string | null =
+            input.departmentId !== undefined ? (input.departmentId || null) : (prevEmp.departmentId ?? null);
+          if (resolvedDepartmentId) {
+            const dept = await tx.department.findFirst({
+              where: { id: resolvedDepartmentId, companyId: actor.companyId },
+              select: { id: true },
+            });
+            if (!dept) {
+              const err = new Error('Referenced department is invalid or belongs to another company.');
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+              throw err;
+            }
+          }
+
+          let resolvedDesignationId: string | null =
+            input.designationId !== undefined ? (input.designationId || null) : (prevEmp.designationId ?? null);
+          if (resolvedDesignationId) {
+            const desig = await tx.designation.findFirst({
+              where: { id: resolvedDesignationId, companyId: actor.companyId },
+              select: { id: true },
+            });
+            if (!desig) {
+              const err = new Error('Referenced designation is invalid or belongs to another company.');
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+              throw err;
+            }
+          }
+
+          let resolvedShiftId: string | null =
+            input.shiftId !== undefined ? (input.shiftId?.trim() || null) : null;
+          if (resolvedShiftId) {
+            const shift = await tx.shift.findFirst({
+              where: { id: resolvedShiftId, companyId: actor.companyId },
+              select: { id: true },
+            });
+            if (!shift) {
+              const err = new Error('Referenced shift is invalid or belongs to another company.');
+              (err as { statusCode?: number; code?: string }).statusCode = 400;
+              (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+              throw err;
+            }
+          }
+
+          // 12. Create a brand-new active User with a new UUID and login identity
+          const newUser = await tx.user.create({
+            data: {
+              companyId: actor.companyId,
+              email: rawLoginEmail,
+              fullName: resolvedFullName,
+              passwordHash,
+              role: targetRole,
+              isActive: true,
+              tokenVersion: 1,
+            },
+          });
+
+          // 13. Create new active UserBranchAccess when required (e.g. BRANCH_ADMIN)
+          let createdBranchAccessId: string | null = null;
+          if (targetRole === 'BRANCH_ADMIN') {
+            const assignedAccess = await BranchScopePolicy.assignUserBranchAccess(
+              {
+                companyId: actor.companyId,
+                userId: newUser.id,
+                branchId: targetBranch.id,
+                isPrimary: true,
+              },
+              tx
+            );
+            createdBranchAccessId = assignedAccess.id;
+          }
+
+          const approvedAt = new Date();
+
+          // 14 & 15. Create brand-new ACTIVE Employee with new UUID, previousEmployeeId lineage,
+          // and explicitly NULL resignation metadata fields.
+          const newEmp = await tx.employee.create({
+            data: {
+              companyId: actor.companyId,
+              employeeCode: trimmedCode,
+              fullName: resolvedFullName,
+              email: input.email !== undefined ? (input.email?.trim() || null) : (prevEmp.email ?? null),
+              phone: input.phone !== undefined ? (input.phone?.trim() || null) : (prevEmp.phone ?? null),
+              address: input.address !== undefined ? (input.address?.trim() || null) : (prevEmp.address ?? null),
+              photoUrl: validatedPhotoUrl !== undefined ? validatedPhotoUrl : (prevEmp.photoUrl ?? null),
+              dateOfBirth: resolvedBirthDate,
+              dateOfJoining: joiningDate,
+              departmentId: resolvedDepartmentId,
+              designationId: resolvedDesignationId,
+              branchId: targetBranch.id,
+              shiftId: resolvedShiftId,
+              ...(dailyWorkingHoursToAssign !== null ? { dailyWorkingHours: dailyWorkingHoursToAssign } : {}),
+              ...(monthlyLeaveAllowanceToAssign !== null ? { monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign } : {}),
+              employmentType: input.employmentType || prevEmp.employmentType || 'FULL_TIME',
+              status: 'ACTIVE',
+              notes: input.notes !== undefined ? (input.notes?.trim() || null) : null,
+              biometricDeviceId: null,
+              userId: newUser.id,
+              resignationDate: null,
+              lastWorkingDate: null,
+              resignationReason: null,
+              approvedById: null,
+              approvedAt: null,
+              previousEmployeeId: prevEmp.id,
+              rehireReason: trimmedRehireReason,
+              rehireApprovedById: actorUserId,
+              rehireApprovedAt: approvedAt,
+            },
+          });
+
+          // 16. Provision a fresh zero-opening-balance AccountLedger strictly for the new Employee
+          const provisioned = await this.provisionEmployeeMainLedgerTx(tx, {
+            companyId: actor.companyId,
+            employee: {
+              id: newEmp.id,
+              employeeCode: newEmp.employeeCode,
+              fullName: newEmp.fullName,
+              ledgerId: null,
+            },
+            actorUserId,
+            correlationId,
+            operation: 'REGISTRATION',
+          });
+
+          // 17. Create initial work policy revision and optional salary revision strictly for newEmp.id
+          await WorkPolicyService.createInitialRevisionTx(tx, {
+            companyId: actor.companyId,
+            employeeId: newEmp.id,
+            dateOfJoining: joiningDate,
+            ...(policyEffectiveFromDate !== undefined ? { effectiveFrom: policyEffectiveFromDate } : {}),
+            shiftId: resolvedShiftId,
+            dailyWorkingHours: dailyWorkingHoursToAssign,
+            monthlyLeaveAllowance: monthlyLeaveAllowanceToAssign,
+            createdByUserId: actorUserId,
+          });
+
+          if (initialSalaryDecimal) {
+            await tx.salaryRevision.create({
+              data: {
+                companyId: actor.companyId,
+                employeeId: newEmp.id,
+                fixedSalary: initialSalaryDecimal,
+                effectiveFrom: joiningDate,
+                effectiveTo: null,
+                revisionReason: 'Initial salary upon rehire',
+                notes: `Established on rehire from ${prevEmp.employeeCode}`,
+                createdByUserId: actorUserId,
+              },
+            });
+          }
+
+          // 18. Preserve old employee biometric mappings as inactive before assigning any new mappings
+          const deactivatedPrevBiometricOutcome = await executeInPgSavepoint(
+            tx,
+            'sp_rehire_deactivate_old_biometric',
+            () => BiometricMappingService.deactivateMappingsForEmployee(actor.companyId, prevEmp.id, tx)
+          );
+          if (!deactivatedPrevBiometricOutcome.ok) {
+            throw deactivatedPrevBiometricOutcome.error;
+          }
+          const deactivatedPreviousBiometricMappingsCount = deactivatedPrevBiometricOutcome.value;
+
+          if (Array.isArray(input.biometricMappings) && input.biometricMappings.length > 0) {
+            await BiometricMappingService.replaceEmployeeMappings(
+              actor,
+              newEmp.id,
+              input.biometricMappings,
+              {
+                tx,
+                correlationId,
+                skipAudit: true,
+                syncEmployeeBiometricField: true,
+              }
+            );
+          }
+
+          // 19. Atomic audit logs inside the exact same database transaction (zero secrets/passwords)
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'EMPLOYEE_MAIN_LEDGER_CREATED',
+              entity: 'AccountLedger',
+              entityId: provisioned.ledger.id,
+              correlationId,
+              metadata: {
+                operation: 'EMPLOYEE_REHIRE',
+                employeeId: newEmp.id,
+                employeeCode: newEmp.employeeCode,
+                previousEmployeeId: prevEmp.id,
+                ledgerId: provisioned.ledger.id,
+                ledgerCode: provisioned.ledger.code,
+                ledgerName: provisioned.ledger.name,
+                openingBalance: '0.0000',
+              },
+            },
+            tx
+          );
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'EMPLOYEE_REHIRED',
+              entity: 'Employee',
+              entityId: newEmp.id,
+              severity: 'INFO',
+              correlationId,
+              metadata: {
+                previousEmployeeId: prevEmp.id,
+                previousEmployeeCode: prevEmp.employeeCode,
+                previousUserId: prevEmp.userId ?? null,
+                newEmployeeId: newEmp.id,
+                newEmployeeCode: newEmp.employeeCode,
+                newUserId: newUser.id,
+                newUserEmail: newUser.email,
+                newUserRole: newUser.role,
+                dateOfJoining: rawJoiningDate,
+                branchId: targetBranch.id,
+                branchCode: targetBranch.code,
+                createdBranchAccessId,
+                ledgerId: provisioned.ledger.id,
+                ledgerCode: provisioned.ledger.code,
+                rehireReason: trimmedRehireReason,
+                approvedById: actorUserId,
+                deactivatedPreviousBiometricMappingsCount,
+              },
+            },
+            tx
+          );
+
+          const fullNewEmp = await tx.employee.findUnique({
+            where: { id: newEmp.id },
+            include: {
+              department: { select: { name: true } },
+              designation: { select: { name: true } },
+              branch: { select: { id: true, code: true, name: true } },
+              shift: {
+                select: {
+                  id: true,
+                  name: true,
+                  code: true,
+                  startTime: true,
+                  endTime: true,
+                  isOvernight: true,
+                },
+              },
+              user: { select: { email: true, isActive: true } },
+              previousEmployee: { select: { id: true, employeeCode: true, fullName: true } },
+              rehiredEmployees: { select: { id: true, employeeCode: true }, take: 1 },
+              ledger: { select: { code: true, name: true } },
+              salaryRevisions: {
+                where: { effectiveFrom: { lte: todayDate } },
+                orderBy: { effectiveFrom: 'desc' },
+                take: 1,
+                select: { fixedSalary: true },
+              },
+              _count: { select: { salaryRevisions: true } },
+            },
+          });
+
+          return {
+            newEmployee: fullNewEmp || newEmp,
+            previousEmployee: prevEmp,
+            newUser,
+            ledger: provisioned.ledger,
+          };
+        })
+      );
+    } catch (err: unknown) {
+      if (isPgUniqueViolation(err)) {
+        const message = err instanceof Error ? err.message : String(err);
+        const target = (err as { meta?: { target?: unknown } })?.meta?.target;
+        const targetStr = Array.isArray(target) ? target.join(',') : String(target || '');
+        const combined = `${message} ${targetStr}`;
+
+        if (/previousEmployeeId/i.test(combined)) {
+          const conflictErr = new Error(
+            'This exited employee already has a rehired successor record.'
+          );
+          (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (conflictErr as { statusCode?: number; code?: string }).code = 'EMPLOYEE_ALREADY_REHIRED';
+          throw conflictErr;
+        }
+        if (/employeeCode/i.test(combined)) {
+          const conflictErr = new Error(`Employee code '${trimmedCode}' already exists in this company.`);
+          (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (conflictErr as { statusCode?: number; code?: string }).code = 'DUPLICATE_EMPLOYEE_CODE';
+          throw conflictErr;
+        }
+        if (/email/i.test(combined)) {
+          const conflictErr = new Error(`Login email '${rawLoginEmail}' is already registered in this company.`);
+          (conflictErr as { statusCode?: number; code?: string }).statusCode = 409;
+          (conflictErr as { statusCode?: number; code?: string }).code = 'DUPLICATE_LOGIN_EMAIL';
+          throw conflictErr;
+        }
+      }
+      throw err;
+    }
+
+    const [policyRevisions, biometricMappings] = await Promise.all([
+      WorkPolicyService.listRevisionsForEmployee(actor.companyId, txResult.newEmployee.id),
+      BiometricMappingService.listMappingsForEmployee(actor.companyId, txResult.newEmployee.id),
+    ]);
+
+    const mappedEmployee = this.mapEmployeeToItem(
+      txResult.newEmployee,
+      biometricMappings,
+      policyRevisions,
+      todayStr,
+      { redactFinancials: false }
+    );
+
+    if (mappedEmployee.status === 'ACTIVE' && mappedEmployee.biometricMappings?.length) {
+      await this.reconcileMappingsForEmployee(actor, mappedEmployee, correlationId);
+    }
+
+    return {
+      employee: mappedEmployee,
+      previousEmployee: {
+        id: txResult.previousEmployee.id,
+        employeeCode: txResult.previousEmployee.employeeCode,
+        fullName: txResult.previousEmployee.fullName,
+        status: txResult.previousEmployee.status,
+        resignationDate: txResult.previousEmployee.resignationDate
+          ? new Date(txResult.previousEmployee.resignationDate).toISOString().split('T')[0]
+          : null,
+        lastWorkingDate: txResult.previousEmployee.lastWorkingDate
+          ? new Date(txResult.previousEmployee.lastWorkingDate).toISOString().split('T')[0]
+          : null,
+        userId: txResult.previousEmployee.userId ?? null,
+      },
+      user: {
+        id: txResult.newUser.id,
+        email: txResult.newUser.email,
+        role: txResult.newUser.role,
+        isActive: txResult.newUser.isActive,
+      },
+      ledger: {
+        id: txResult.ledger.id,
+        code: txResult.ledger.code ?? null,
+        name: txResult.ledger.name,
+      },
+    };
+  }
+
+  /**
+   * Returns the ordered employment history lineage (oldest -> newest) for an employee record
+   * within the same company, enforcing branch authorization on the requested record.
+   */
+  static async getEmploymentHistory(
+    actor: AuthUser,
+    employeeId: string
+  ): Promise<EmploymentHistoryPeriodItem[]> {
+    if (!isCanonicalUuid(employeeId)) {
+      const err = new Error('Valid Employee ID (UUID) is required.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'VALIDATION_ERROR';
+      throw err;
+    }
+
+    const selectShape = {
+      id: true,
+      companyId: true,
+      employeeCode: true,
+      fullName: true,
+      status: true,
+      dateOfJoining: true,
+      resignationDate: true,
+      lastWorkingDate: true,
+      branchId: true,
+      branch: { select: { name: true } },
+      userId: true,
+      user: { select: { email: true, isActive: true } },
+      previousEmployeeId: true,
+      rehireApprovedAt: true,
+      rehireReason: true,
+    } as const;
+
+    const current = await prisma.employee.findFirst({
+      where: { id: employeeId, companyId: actor.companyId },
+      select: selectShape,
+    });
+
+    if (!current) {
+      const err = new Error('Employee record not found in this company.');
+      (err as { statusCode?: number; code?: string }).statusCode = 404;
+      (err as { statusCode?: number; code?: string }).code = 'EMPLOYEE_NOT_FOUND';
+      throw err;
+    }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, current.branchId, {
+      action: 'READ',
+      resourceName: 'employee employment history',
+    });
+
+    const MAX_CHAIN_DEPTH = 50;
+    const visited = new Set<string>([current.id]);
+
+    // Walk backward through previousEmployeeId
+    const ancestors: any[] = [];
+    let cursorPrevId = current.previousEmployeeId;
+    while (cursorPrevId && ancestors.length < MAX_CHAIN_DEPTH) {
+      if (visited.has(cursorPrevId)) break;
+      const prev = await prisma.employee.findFirst({
+        where: { id: cursorPrevId, companyId: actor.companyId },
+        select: selectShape,
+      });
+      if (!prev) break;
+      visited.add(prev.id);
+      ancestors.unshift(prev);
+      cursorPrevId = prev.previousEmployeeId;
+    }
+
+    // Walk forward through rehired successors
+    const descendants: any[] = [];
+    let cursorId = current.id;
+    while (descendants.length < MAX_CHAIN_DEPTH) {
+      const next = await prisma.employee.findFirst({
+        where: { previousEmployeeId: cursorId, companyId: actor.companyId },
+        select: selectShape,
+      });
+      if (!next || visited.has(next.id)) break;
+      visited.add(next.id);
+      descendants.push(next);
+      cursorId = next.id;
+    }
+
+    const fullChain = [...ancestors, current, ...descendants];
+
+    return fullChain.map((row) => ({
+      employeeId: row.id,
+      employeeCode: row.employeeCode,
+      fullName: row.fullName,
+      status: row.status,
+      dateOfJoining: row.dateOfJoining.toISOString().split('T')[0],
+      resignationDate: row.resignationDate ? row.resignationDate.toISOString().split('T')[0] : null,
+      lastWorkingDate: row.lastWorkingDate ? row.lastWorkingDate.toISOString().split('T')[0] : null,
+      branchId: row.branchId ?? null,
+      branchName: row.branch?.name ?? null,
+      userId: row.userId ?? null,
+      userEmail: row.user?.email ?? null,
+      userActive: row.user?.isActive ?? false,
+      previousEmployeeId: row.previousEmployeeId ?? null,
+      rehireApprovedAt: row.rehireApprovedAt ? row.rehireApprovedAt.toISOString() : null,
+      rehireReason: row.rehireReason ?? null,
+      isCurrentRecord: row.id === current.id,
+    }));
   }
 
   /**
@@ -1612,6 +2546,14 @@ export class EmployeeService {
       (err as { statusCode?: number }).statusCode = 404;
       throw err;
     }
+
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+      action: 'WRITE',
+      resourceName: 'employee login',
+    });
+
+    // Phase 5B: Exited employees are immutable and must never receive a new login account
+    assertEmployeeNotExited(employee, 'create a login account for an exited employee');
 
     if (employee.userId) {
       const err = new Error('This employee already has a linked user account.');
@@ -1706,9 +2648,37 @@ export class EmployeeService {
       throw err;
     }
 
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
+      action: 'WRITE',
+      resourceName: 'employee login',
+    });
+
     if (!employee.userId || !employee.user) {
       const err = new Error('This employee does not have a linked user account.');
       (err as { statusCode?: number }).statusCode = 400;
+      throw err;
+    }
+
+    // Phase 5B: Login accounts linked to EXITED employees are permanently deactivated
+    if (employee.status === 'EXITED') {
+      throw createPermanentlyDeactivatedUserError(
+        `User account for exited employee '${employee.employeeCode}' is permanently deactivated and cannot be reactivated or modified. Use the Rehire workflow to create a new login identity.`
+      );
+    }
+    await assertUserNotPermanentlyDeactivatedByExit(
+      prisma,
+      actor.companyId,
+      employee.userId,
+      isActive
+        ? 'reactivate a permanently deactivated resigned employee account'
+        : 'modify login status for a permanently deactivated resigned employee account'
+    );
+
+    if (employee.user.role && !PermissionService.canAssignRole(actor.role, employee.user.role as Role)) {
+      const err = new Error(
+        `Role '${actor.role}' is not authorized to change login status for role '${employee.user.role}'.`
+      );
+      (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
 
@@ -2826,6 +3796,9 @@ export class EmployeeService {
             throw err;
           }
 
+          // Phase 5B: Exited employees are immutable and cannot be linked to new ledgers
+          assertEmployeeNotExited(employee, 'link a ledger to an exited employee');
+
           let targetLedgerId: string;
           let createdLedger = false;
 
@@ -3178,6 +4151,9 @@ export class EmployeeService {
       resourceName: 'employee salary revision',
     });
 
+    // Phase 5B: Exited employees are immutable and cannot receive new salary revisions
+    assertEmployeeNotExited(employee, 'add a salary revision to an exited employee');
+
     const salaryDecimal = AccountingMath.from(input.fixedSalary);
     if (AccountingMath.lt(salaryDecimal, 0)) {
       const err = new Error('Fixed monthly salary cannot be negative.');
@@ -3379,6 +4355,9 @@ export class EmployeeService {
       action: 'WRITE',
       resourceName: 'employee work policy revision',
     });
+
+    // Phase 5B: Exited employees are immutable and cannot receive new work policy revisions
+    assertEmployeeNotExited(employee, 'add a work policy revision to an exited employee');
 
     let nextShiftIdParam: string | null | undefined = undefined;
     if (input.shiftId !== undefined) {

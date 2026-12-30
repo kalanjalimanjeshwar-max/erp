@@ -612,13 +612,15 @@ function hasExactNormalizedConjuncts(
 }
 
 /**
- * Read-only PostgreSQL catalog check verifying that both Phase 5A partial unique indexes
- * on `"UserBranchAccess"` exist with their exact uniqueness, key columns, and WHERE predicates
- * before any destructive restore deletion or insertion runs:
+ * Read-only PostgreSQL catalog check verifying that all SQL-only partial unique indexes
+ * exist with their exact uniqueness, key columns, and WHERE predicates before any
+ * destructive restore deletion or insertion runs:
  *   1. `UserBranchAccess_companyId_userId_single_primary_key`:
  *      UNIQUE ("companyId", "userId") WHERE ("isPrimary" = true AND "isActive" = true)
  *   2. `UserBranchAccess_companyId_userId_branchId_active_key`:
  *      UNIQUE ("companyId", "userId", "branchId") WHERE ("isActive" = true)
+ *   3. `Employee_companyId_previousEmployeeId_not_null_key`:
+ *      UNIQUE ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)
  * Never executes DDL or auto-repairs the database schema.
  */
 async function verifyDatabaseConstraintParity(
@@ -640,12 +642,19 @@ async function verifyDatabaseConstraintParity(
       expectedDescription:
         'partial unique index "UserBranchAccess_companyId_userId_branchId_active_key" on ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
     },
+    {
+      indexName: 'Employee_companyId_previousEmployeeId_not_null_key',
+      keyColumnsRegex: /\(\s*"companyId"\s*,\s*"previousEmployeeId"\s*\)/i,
+      expectedConjuncts: ['"previousemployeeid" is not null'] as const,
+      expectedDescription:
+        'partial unique index "Employee_companyId_previousEmployeeId_not_null_key" on ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)',
+    },
   ] as const;
 
   if (typeof tx.$queryRaw !== 'function') {
     throw new RestoreServiceError(
       'RESTORE_CONSTRAINT_PARITY_FAILED',
-      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify UserBranchAccess partial unique indexes.',
+      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify required UserBranchAccess and Employee partial unique indexes.',
       503,
       {
         restoreId,
@@ -655,7 +664,7 @@ async function verifyDatabaseConstraintParity(
   }
 
   const rows = await tx.$queryRaw<Array<{ indexname?: string; indexdef?: string }>>(
-    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'UserBranchAccess' AND indexname IN ('UserBranchAccess_companyId_userId_single_primary_key', 'UserBranchAccess_companyId_userId_branchId_active_key')`
+    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND ((tablename = 'UserBranchAccess' AND indexname IN ('UserBranchAccess_companyId_userId_single_primary_key', 'UserBranchAccess_companyId_userId_branchId_active_key')) OR (tablename = 'Employee' AND indexname = 'Employee_companyId_previousEmployeeId_not_null_key'))`
   );
 
   const byName = new Map<string, string>();
@@ -727,6 +736,18 @@ async function deleteCompanyDataInReverseOrder(
       await delegate.updateMany({
         where: { companyId },
         data: { parentGroupId: null },
+      });
+    } else if (descriptor.modelName === 'Employee' && typeof delegate.updateMany === 'function') {
+      // Clear self-referential `previousEmployeeId` (ON DELETE RESTRICT) and rehire metadata
+      // (to satisfy Employee_rehire_metadata_consistency_chk) before bulk deleting Employee
+      await delegate.updateMany({
+        where: { companyId },
+        data: {
+          previousEmployeeId: null,
+          rehireReason: null,
+          rehireApprovedById: null,
+          rehireApprovedAt: null,
+        },
       });
     }
 
@@ -840,9 +861,13 @@ async function insertCompanyDataInForwardOrder(params: {
       continue;
     }
 
-    // Insert Company and self-referencing AccountGroup row-by-row to strictly uphold
-    // parent-before-child ordering on `AccountGroup.parentGroupId`.
-    if (descriptor.modelName === 'Company' || descriptor.modelName === 'AccountGroup') {
+    // Insert Company and self-referencing models (`AccountGroup`, `Employee`) row-by-row to strictly uphold
+    // parent-before-child / previous-before-rehired ordering on self-referential foreign keys.
+    if (
+      descriptor.modelName === 'Company' ||
+      descriptor.modelName === 'AccountGroup' ||
+      descriptor.modelName === 'Employee'
+    ) {
       for (const row of preparedRows) {
         await delegate.create({ data: row });
       }

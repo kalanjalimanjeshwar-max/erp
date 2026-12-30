@@ -23,6 +23,7 @@ import {
   Clock,
   Calendar,
   FileText,
+  UserPlus,
 } from 'lucide-react';
 import { api, ApiError } from '../services/api.ts';
 import { EmployeeAccountStatementView } from '../components/EmployeeAccountStatementView.tsx';
@@ -35,8 +36,11 @@ import {
   AccountLedgerItem,
   SalaryRevisionItem,
   AuthUser,
+  Role,
   CreateEmployeeRequest,
   UpdateEmployeeRequest,
+  RehireEmployeeRequest,
+  EmploymentHistoryPeriodItem,
   CreateEmployeeLoginRequest,
   CreateSalaryRevisionRequest,
   CompanyProfile,
@@ -851,6 +855,32 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
   const [isDeactivating, setIsDeactivating] = useState(false);
   const [activatingEmployeeId, setActivatingEmployeeId] = useState<string | null>(null);
 
+  // Phase 5B: Employment Lineage & Dedicated Rehire Workflow State
+  const [employmentHistory, setEmploymentHistory] = useState<EmploymentHistoryPeriodItem[]>([]);
+  const [isLoadingEmploymentHistory, setIsLoadingEmploymentHistory] = useState(false);
+  const [rehireTarget, setRehireTarget] = useState<EmployeeItem | null>(null);
+  const [rehireCode, setRehireCode] = useState('');
+  const [rehireFullName, setRehireFullName] = useState('');
+  const [rehireJoiningDate, setRehireJoiningDate] = useState('');
+  const [rehireBranchId, setRehireBranchId] = useState('');
+  const [rehireDepartmentId, setRehireDepartmentId] = useState('');
+  const [rehireDesignationId, setRehireDesignationId] = useState('');
+  const [rehireEmploymentType, setRehireEmploymentType] = useState<EmploymentType>('FULL_TIME');
+  const [rehireLoginEmail, setRehireLoginEmail] = useState('');
+  const [rehireLoginPassword, setRehireLoginPassword] = useState('');
+  const [showRehirePassword, setShowRehirePassword] = useState(false);
+  const [rehireLoginRole, setRehireLoginRole] = useState<Role>('EMPLOYEE');
+  const [rehireInitialSalary, setRehireInitialSalary] = useState('');
+  const [rehireReason, setRehireReason] = useState('');
+  const [rehireError, setRehireError] = useState<string | null>(null);
+  const [isRehiring, setIsRehiring] = useState(false);
+
+  const canExecuteRehire = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
+  const assignableRehireRoles: Role[] =
+    currentUser.role === 'SUPER_ADMIN'
+      ? ['EMPLOYEE', 'VICE_ADMIN', 'BRANCH_ADMIN', 'ADMIN', 'SUPER_ADMIN']
+      : ['EMPLOYEE', 'VICE_ADMIN', 'BRANCH_ADMIN', 'ADMIN'];
+
   // New Salary Revision Form State
   const [newSalary, setNewSalary] = useState('');
   const [newSalaryEffectiveFrom, setNewSalaryEffectiveFrom] = useState(
@@ -995,6 +1025,131 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
     setPolicyRevNotes(initial.notes);
   };
 
+  const loadEmploymentHistoryForEmployee = async (empId: string) => {
+    setIsLoadingEmploymentHistory(true);
+    try {
+      const history = await api.getEmployeeEmploymentHistory(empId);
+      setEmploymentHistory(history);
+    } catch {
+      setEmploymentHistory([]);
+    } finally {
+      setIsLoadingEmploymentHistory(false);
+    }
+  };
+
+  const handleOpenRehireModal = (emp: EmployeeItem) => {
+    if (emp.status !== 'EXITED' || emp.rehiredToEmployeeId) return;
+    const activeBranches = branches.filter((b) => b.isActive !== false);
+    const defaultBranchId =
+      (emp.branchId && activeBranches.some((b) => b.id === emp.branchId) ? emp.branchId : '') ||
+      activeBranches[0]?.id ||
+      '';
+    const todayIso = new Date().toISOString().split('T')[0];
+    let suggestedJoin = todayIso;
+    const boundaryStr = emp.lastWorkingDate || emp.resignationDate;
+    if (boundaryStr && suggestedJoin <= boundaryStr) {
+      const d = new Date(`${boundaryStr}T00:00:00Z`);
+      d.setUTCDate(d.getUTCDate() + 1);
+      suggestedJoin = d.toISOString().split('T')[0];
+    }
+    setRehireTarget(emp);
+    setRehireCode('');
+    setRehireFullName(emp.fullName);
+    setRehireJoiningDate(suggestedJoin);
+    setRehireBranchId(defaultBranchId);
+    setRehireDepartmentId(emp.departmentId || '');
+    setRehireDesignationId(emp.designationId || '');
+    setRehireEmploymentType(emp.employmentType || 'FULL_TIME');
+    setRehireLoginEmail('');
+    setRehireLoginPassword('');
+    setShowRehirePassword(false);
+    setRehireLoginRole('EMPLOYEE');
+    setRehireInitialSalary('');
+    setRehireReason('');
+    setRehireError(null);
+  };
+
+  const handleSubmitRehire = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rehireTarget) return;
+
+    const trimmedCode = rehireCode.trim().toUpperCase();
+    const trimmedEmail = rehireLoginEmail.trim().toLowerCase();
+
+    if (!trimmedCode) {
+      setRehireError('A new unique Employee Code is required.');
+      return;
+    }
+    if (trimmedCode === rehireTarget.employeeCode.toUpperCase()) {
+      setRehireError(`Cannot reuse previous Employee Code '${rehireTarget.employeeCode}'. Enter a brand-new Employee Code.`);
+      return;
+    }
+    if (!rehireJoiningDate || !isValidCalendarDateString(rehireJoiningDate)) {
+      setRehireError('Please enter a valid Date of Joining (YYYY-MM-DD).');
+      return;
+    }
+    const boundaryDate = rehireTarget.lastWorkingDate || rehireTarget.resignationDate;
+    if (boundaryDate && rehireJoiningDate <= boundaryDate) {
+      setRehireError(
+        `Rehire Date of Joining must be strictly after previous employment end date (${boundaryDate}).`
+      );
+      return;
+    }
+    if (!rehireBranchId) {
+      setRehireError('An active target Branch must be selected for the rehired employment.');
+      return;
+    }
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setRehireError('A valid new Login Email is required.');
+      return;
+    }
+    if (rehireTarget.userEmail && trimmedEmail === rehireTarget.userEmail.trim().toLowerCase()) {
+      setRehireError(
+        `Cannot reuse previous login email '${rehireTarget.userEmail}'. Enter a brand-new login identity.`
+      );
+      return;
+    }
+    if (!rehireLoginPassword || rehireLoginPassword.length < 8) {
+      setRehireError('Login password must be at least 8 characters long.');
+      return;
+    }
+
+    setIsRehiring(true);
+    setRehireError(null);
+    setErrorMessage(null);
+    try {
+      const payload: RehireEmployeeRequest = {
+        employeeCode: trimmedCode,
+        fullName: rehireFullName.trim() || rehireTarget.fullName,
+        dateOfJoining: rehireJoiningDate,
+        branchId: rehireBranchId,
+        departmentId: rehireDepartmentId || null,
+        designationId: rehireDesignationId || null,
+        employmentType: rehireEmploymentType,
+        loginEmail: trimmedEmail,
+        loginPassword: rehireLoginPassword,
+        loginRole: rehireLoginRole,
+        rehireReason: rehireReason.trim() || null,
+        ...(rehireInitialSalary.trim() ? { initialSalary: rehireInitialSalary.trim() } : {}),
+      };
+      const response = await api.rehireEmployee(rehireTarget.id, payload);
+      setRehireTarget(null);
+      setSuccessMessage(
+        `Rehired '${response.employee.fullName}' as new Employee '${response.employee.employeeCode}' with new login '${response.user.email}' and fresh ledger '${response.ledger.code || response.ledger.name}'. Previous employment '${response.previousEmployee.employeeCode}' remains preserved.`
+      );
+      loadData();
+      handleOpenDetailModal(response.employee);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setRehireError(err.message);
+      } else {
+        setRehireError('Failed to complete employee rehire.');
+      }
+    } finally {
+      setIsRehiring(false);
+    }
+  };
+
   const handleOpenDetailModal = (emp: EmployeeItem) => {
     setSelectedEmployee(emp);
     setDetailTab('PROFILE');
@@ -1008,6 +1163,7 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
       setSalaries([]);
     }
     loadWorkPoliciesForEmployee(emp.id);
+    void loadEmploymentHistoryForEmployee(emp.id);
   };
 
   const activeTerminals = useMemo(
@@ -1950,14 +2106,41 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                         )}
                         <td className="py-3 px-4 text-center">
                           {emp.userId ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
-                              <UserCheck className="w-3 h-3" /> Enabled
-                            </span>
+                            emp.status === 'EXITED' ? (
+                              <span
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-400"
+                                title="Permanently deactivated upon resignation"
+                              >
+                                <Lock className="w-3 h-3" /> Locked
+                              </span>
+                            ) : emp.userActive ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
+                                <UserCheck className="w-3 h-3" /> Enabled
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                                <Ban className="w-3 h-3" /> Disabled
+                              </span>
+                            )
                           ) : (
                             <span className="text-[11px] text-slate-500">No Login</span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-center">{getStatusBadge(emp.status)}</td>
+                        <td className="py-3 px-4 text-center">
+                          <div className="flex flex-col items-center gap-1">
+                            {getStatusBadge(emp.status)}
+                            {emp.previousEmployeeCode && (
+                              <span className="text-[10px] font-mono text-indigo-300">
+                                Rehire of {emp.previousEmployeeCode}
+                              </span>
+                            )}
+                            {emp.rehiredToEmployeeCode && (
+                              <span className="text-[10px] font-mono text-amber-300">
+                                Rehired → {emp.rehiredToEmployeeCode}
+                              </span>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3 px-4 text-right space-x-1 whitespace-nowrap">
                           <button
                             onClick={() => handleOpenDetailModal(emp)}
@@ -1966,31 +2149,57 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => openEditEmployee(emp)}
-                            className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer"
-                            title="Edit Employee"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          {emp.status !== 'ACTIVE' ? (
-                            <button
-                              onClick={() => handleActivateEmployee(emp)}
-                              disabled={activatingEmployeeId === emp.id}
-                              className="inline-flex items-center gap-1 px-2 py-1 hover:bg-emerald-950/60 rounded text-emerald-400 hover:text-emerald-300 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
-                              title="Activate Employee"
-                            >
-                              <UserCheck className="w-3.5 h-3.5" />
-                              <span>{activatingEmployeeId === emp.id ? 'Activating...' : 'Activate'}</span>
-                            </button>
+                          {emp.status === 'EXITED' ? (
+                            canExecuteRehire && !emp.rehiredToEmployeeId ? (
+                              <button
+                                onClick={() => handleOpenRehireModal(emp)}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-indigo-950/70 hover:bg-indigo-900/80 border border-indigo-700/60 rounded text-indigo-300 hover:text-indigo-100 text-[11px] font-semibold transition cursor-pointer"
+                                title="Rehire as a new Employee record with a new login identity"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>Rehire</span>
+                              </button>
+                            ) : (
+                              <span
+                                className="inline-block px-2 py-1 text-[10px] font-medium text-slate-400"
+                                title={
+                                  emp.rehiredToEmployeeCode
+                                    ? `Already rehired as ${emp.rehiredToEmployeeCode}`
+                                    : 'Exited employment records are immutable'
+                                }
+                              >
+                                {emp.rehiredToEmployeeCode ? `Rehired (${emp.rehiredToEmployeeCode})` : 'Archived'}
+                              </span>
+                            )
                           ) : (
-                            <button
-                              onClick={() => setDeactivateTarget(emp)}
-                              className="p-1 hover:bg-slate-800 rounded text-rose-400 hover:text-rose-300 transition cursor-pointer"
-                              title="Deactivate Employee"
-                            >
-                              <Ban className="w-4 h-4" />
-                            </button>
+                            <>
+                              <button
+                                onClick={() => openEditEmployee(emp)}
+                                className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition cursor-pointer"
+                                title="Edit Employee"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              {emp.status !== 'ACTIVE' ? (
+                                <button
+                                  onClick={() => handleActivateEmployee(emp)}
+                                  disabled={activatingEmployeeId === emp.id}
+                                  className="inline-flex items-center gap-1 px-2 py-1 hover:bg-emerald-950/60 rounded text-emerald-400 hover:text-emerald-300 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50"
+                                  title="Activate Employee"
+                                >
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  <span>{activatingEmployeeId === emp.id ? 'Activating...' : 'Activate'}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => setDeactivateTarget(emp)}
+                                  className="p-1 hover:bg-slate-800 rounded text-rose-400 hover:text-rose-300 transition cursor-pointer"
+                                  title="Deactivate Employee"
+                                >
+                                  <Ban className="w-4 h-4" />
+                                </button>
+                              )}
+                            </>
                           )}
                         </td>
                       </tr>
@@ -2121,6 +2330,86 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
             {/* Sub-Tab 1: Profile Overview */}
             {detailTab === 'PROFILE' && (
               <div className="space-y-4 text-xs">
+                {selectedEmployee.status === 'EXITED' && (
+                  <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-rose-200">
+                        Exited Employment Record (Permanently Immutable)
+                      </div>
+                      <p className="text-[11px] text-rose-300/90">
+                        Resigned on {selectedEmployee.resignationDate || '—'} • Last working date: {selectedEmployee.lastWorkingDate || '—'}. Old IDs and login accounts can never be reused or reactivated.
+                      </p>
+                    </div>
+                    {canExecuteRehire && !selectedEmployee.rehiredToEmployeeId && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRehireModal(selectedEmployee)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold shrink-0 cursor-pointer"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Rehire as New Employee</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {(selectedEmployee.previousEmployeeId ||
+                  selectedEmployee.rehiredToEmployeeId ||
+                  employmentHistory.length > 1) && (
+                  <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-800/50 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase font-bold tracking-wider text-indigo-300 flex items-center gap-1.5">
+                        <History className="w-3.5 h-3.5" />
+                        Employment Lineage &amp; Rehire Timeline
+                      </span>
+                      {selectedEmployee.previousEmployeeCode && (
+                        <span className="text-[11px] font-mono text-indigo-200">
+                          Previous Period: {selectedEmployee.previousEmployeeCode}
+                        </span>
+                      )}
+                    </div>
+                    {isLoadingEmploymentHistory ? (
+                      <div className="text-[11px] text-slate-400">Loading employment lineage...</div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {employmentHistory.map((period, idx) => (
+                          <div
+                            key={period.employeeId}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] ${
+                              period.isCurrentRecord
+                                ? 'bg-indigo-950/60 border-indigo-700/70 text-white'
+                                : 'bg-slate-900/70 border-slate-800 text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono text-[10px] text-slate-400">#{idx + 1}</span>
+                              <span className="font-mono font-semibold text-indigo-300">
+                                {period.employeeCode}
+                              </span>
+                              <span>{period.fullName}</span>
+                              {getStatusBadge(period.status)}
+                              {period.isCurrentRecord && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-800/70 text-indigo-100 font-semibold">
+                                  Viewing
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-400 flex items-center gap-3 flex-wrap">
+                              <span>Joined: {period.dateOfJoining}</span>
+                              {period.lastWorkingDate && <span>Last Day: {period.lastWorkingDate}</span>}
+                              {period.userEmail && (
+                                <span>
+                                  Login: {period.userEmail} ({period.userActive ? 'Active' : 'Inactive'})
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                   <div className="p-3 bg-slate-800/40 border border-slate-800 rounded-xl space-y-1">
                     <span className="text-slate-400 text-[10px] uppercase font-semibold">Department</span>
@@ -2228,85 +2517,114 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
 
             {/* Sub-Tab 2: Work Policy & Chronological Revision History */}
             {detailTab === 'WORK_POLICY' && (
-              <WorkPolicyHistoryPanel
-                employee={selectedEmployee}
-                revisions={workPolicies}
-                isLoading={isLoadingWorkPolicies}
-                errorMessage={workPolicyError}
-                canEdit={!showSelfServiceOnly}
-                shifts={shifts}
-                permittedAllowances={permittedLeaveOptions}
-                shiftId={policyRevShiftId}
-                onShiftIdChange={setPolicyRevShiftId}
-                dailyWorkingHours={policyRevDailyHours}
-                onDailyWorkingHoursChange={setPolicyRevDailyHours}
-                monthlyLeaveAllowance={policyRevLeaveAllowance}
-                onMonthlyLeaveAllowanceChange={setPolicyRevLeaveAllowance}
-                effectiveFrom={policyRevEffectiveFrom}
-                onEffectiveFromChange={setPolicyRevEffectiveFrom}
-                revisionReason={policyRevReason}
-                onRevisionReasonChange={setPolicyRevReason}
-                notes={policyRevNotes}
-                onNotesChange={setPolicyRevNotes}
-                isSubmitting={isAddingWorkPolicy}
-                revisionSuccess={workPolicySuccess}
-                onSubmitRevision={handleAddWorkPolicyRevision}
-              />
+              <div className="space-y-4">
+                {selectedEmployee.status === 'EXITED' && (
+                  <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-800/50 text-amber-200 text-xs flex items-start gap-2.5">
+                    <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold text-amber-100">
+                        Historical Work Policy (Read-Only)
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-amber-300">
+                        Exited employee records are permanently immutable. Work policy mutations are disabled; historical revisions remain visible below.
+                      </p>
+                    </div>
+                  </div>
+                )}
+                <WorkPolicyHistoryPanel
+                  employee={selectedEmployee}
+                  revisions={workPolicies}
+                  isLoading={isLoadingWorkPolicies}
+                  errorMessage={workPolicyError}
+                  canEdit={!showSelfServiceOnly && selectedEmployee.status !== 'EXITED'}
+                  shifts={shifts}
+                  permittedAllowances={permittedLeaveOptions}
+                  shiftId={policyRevShiftId}
+                  onShiftIdChange={setPolicyRevShiftId}
+                  dailyWorkingHours={policyRevDailyHours}
+                  onDailyWorkingHoursChange={setPolicyRevDailyHours}
+                  monthlyLeaveAllowance={policyRevLeaveAllowance}
+                  onMonthlyLeaveAllowanceChange={setPolicyRevLeaveAllowance}
+                  effectiveFrom={policyRevEffectiveFrom}
+                  onEffectiveFromChange={setPolicyRevEffectiveFrom}
+                  revisionReason={policyRevReason}
+                  onRevisionReasonChange={setPolicyRevReason}
+                  notes={policyRevNotes}
+                  onNotesChange={setPolicyRevNotes}
+                  isSubmitting={isAddingWorkPolicy}
+                  revisionSuccess={workPolicySuccess}
+                  onSubmitRevision={handleAddWorkPolicyRevision}
+                />
+              </div>
             )}
 
             {/* Sub-Tab 2: Salary Structure & Revision History */}
             {detailTab === 'SALARY' && !isBranchAdmin && (
               <div className="space-y-5">
-                {/* Add Salary Revision Form */}
-                <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 space-y-3">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                    <Plus className="w-3.5 h-3.5 text-indigo-400" /> New Effective Salary Revision
-                  </h4>
-                  <form onSubmit={handleAddSalaryRevision} className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                {selectedEmployee.status === 'EXITED' ? (
+                  <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-800/50 text-amber-200 text-xs flex items-start gap-2.5">
+                    <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <div>
-                      <label className="block text-slate-400 mb-1">Monthly Salary ({currencySymbol}) *</label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        required
-                        placeholder="e.g. 5500.00"
-                        value={newSalary}
-                        onChange={(e) => setNewSalary(e.target.value)}
-                        className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
-                      />
+                      <div className="font-semibold text-amber-100">
+                        Historical Salary Revisions (Read-Only)
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-amber-300">
+                        Exited employee records are permanently immutable. New salary revisions cannot be added to this employment period; use the Rehire workflow to create a new employment record.
+                      </p>
                     </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">Effective From *</label>
-                      <input
-                        type="date"
-                        required
-                        value={newSalaryEffectiveFrom}
-                        onChange={(e) => setNewSalaryEffectiveFrom(e.target.value)}
-                        className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">Revision Reason</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. Annual Appraisal, Promotion"
-                        value={newSalaryReason}
-                        onChange={(e) => setNewSalaryReason(e.target.value)}
-                        className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                      />
-                    </div>
-                    <div className="flex items-end">
-                      <button
-                        type="submit"
-                        disabled={isAddingSalary}
-                        className="w-full px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg text-xs cursor-pointer disabled:opacity-50"
-                      >
-                        {isAddingSalary ? 'Recording...' : 'Record Revision'}
-                      </button>
-                    </div>
-                  </form>
-                </div>
+                  </div>
+                ) : (
+                  /* Add Salary Revision Form */
+                  <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-800 space-y-3">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                      <Plus className="w-3.5 h-3.5 text-indigo-400" /> New Effective Salary Revision
+                    </h4>
+                    <form onSubmit={handleAddSalaryRevision} className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                      <div>
+                        <label className="block text-slate-400 mb-1">Monthly Salary ({currencySymbol}) *</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          required
+                          placeholder="e.g. 5500.00"
+                          value={newSalary}
+                          onChange={(e) => setNewSalary(e.target.value)}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Effective From *</label>
+                        <input
+                          type="date"
+                          required
+                          value={newSalaryEffectiveFrom}
+                          onChange={(e) => setNewSalaryEffectiveFrom(e.target.value)}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Revision Reason</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Annual Appraisal, Promotion"
+                          value={newSalaryReason}
+                          onChange={(e) => setNewSalaryReason(e.target.value)}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div className="flex items-end">
+                        <button
+                          type="submit"
+                          disabled={isAddingSalary}
+                          className="w-full px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg text-xs cursor-pointer disabled:opacity-50"
+                        >
+                          {isAddingSalary ? 'Recording...' : 'Record Revision'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
 
                 {/* Salary Revisions History Table */}
                 <div className="border border-slate-800 rounded-xl overflow-hidden">
@@ -2392,50 +2710,64 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                       </p>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {/* Option A: Create Dedicated Ledger */}
-                      <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 space-y-3">
-                        <div className="font-bold text-white">Create Dedicated Ledger</div>
-                        <p className="text-slate-400 text-[11px]">
-                          Automatically creates a new company ledger named &quot;{selectedEmployee.fullName} ({selectedEmployee.employeeCode})&quot; under the Payroll/Liabilities group.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => handleLinkLedger(true)}
-                          disabled={isLinkingLedger}
-                          className="w-full px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          {isLinkingLedger ? 'Creating...' : 'Create & Link Ledger'}
-                        </button>
+                    {selectedEmployee.status === 'EXITED' ? (
+                      <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-300 flex items-start gap-2.5">
+                        <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold text-slate-100">
+                            Ledger Linkage Locked for Exited Employee
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-400">
+                            Exited employee records are permanently immutable and cannot be linked to new ledgers. Use the Rehire workflow to create a new employment record with its own dedicated ledger.
+                          </p>
+                        </div>
                       </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {/* Option A: Create Dedicated Ledger */}
+                        <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 space-y-3">
+                          <div className="font-bold text-white">Create Dedicated Ledger</div>
+                          <p className="text-slate-400 text-[11px]">
+                            Automatically creates a new company ledger named &quot;{selectedEmployee.fullName} ({selectedEmployee.employeeCode})&quot; under the Payroll/Liabilities group.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => handleLinkLedger(true)}
+                            disabled={isLinkingLedger}
+                            className="w-full px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {isLinkingLedger ? 'Creating...' : 'Create & Link Ledger'}
+                          </button>
+                        </div>
 
-                      {/* Option B: Link Existing Ledger */}
-                      <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 space-y-3">
-                        <div className="font-bold text-white">Link Existing Ledger</div>
-                        <select
-                          value={selectedLedgerId}
-                          onChange={(e) => setSelectedLedgerId(e.target.value)}
-                          className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-                        >
-                          <option value="">-- Choose Account Ledger --</option>
-                          {ledgers
-                            .filter((l) => l.rootType === 'LIABILITY' || l.rootType === 'EXPENSE' || l.rootType === 'ASSET')
-                            .map((l) => (
-                              <option key={l.id} value={l.id}>
-                                {l.code ? `[${l.code}] ` : ''}{l.name} ({l.rootType})
-                              </option>
-                            ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleLinkLedger(false)}
-                          disabled={isLinkingLedger || !selectedLedgerId}
-                          className="w-full px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          {isLinkingLedger ? 'Linking...' : 'Link Selected Ledger'}
-                        </button>
+                        {/* Option B: Link Existing Ledger */}
+                        <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 space-y-3">
+                          <div className="font-bold text-white">Link Existing Ledger</div>
+                          <select
+                            value={selectedLedgerId}
+                            onChange={(e) => setSelectedLedgerId(e.target.value)}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="">-- Choose Account Ledger --</option>
+                            {ledgers
+                              .filter((l) => l.rootType === 'LIABILITY' || l.rootType === 'EXPENSE' || l.rootType === 'ASSET')
+                              .map((l) => (
+                                <option key={l.id} value={l.id}>
+                                  {l.code ? `[${l.code}] ` : ''}{l.name} ({l.rootType})
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => handleLinkLedger(false)}
+                            disabled={isLinkingLedger || !selectedLedgerId}
+                            className="w-full px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {isLinkingLedger ? 'Linking...' : 'Link Selected Ledger'}
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2475,7 +2807,11 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                     </div>
 
                     <div className="pt-2 border-t border-slate-700 flex justify-end">
-                      {selectedEmployee.userActive ? (
+                      {selectedEmployee.status === 'EXITED' ? (
+                        <span className="text-[11px] text-rose-300 bg-rose-950/50 border border-rose-800/60 px-3 py-1.5 rounded-lg">
+                          Permanently Deactivated — Exited employee login accounts can never be reactivated. Use the Rehire workflow for a new identity.
+                        </span>
+                      ) : selectedEmployee.userActive ? (
                         <button
                           type="button"
                           onClick={() => handleToggleLoginStatus(false)}
@@ -2493,6 +2829,10 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                         </button>
                       )}
                     </div>
+                  </div>
+                ) : selectedEmployee.status === 'EXITED' ? (
+                  <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/60 text-xs text-rose-200">
+                    Exited employee records are permanently immutable and cannot be assigned a new login account. Use the Rehire workflow to create a new Employee and Login Account.
                   </div>
                 ) : (
                   <div className="p-5 rounded-xl bg-slate-800/50 border border-slate-700 space-y-4 max-w-lg">
@@ -2615,13 +2955,12 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                     Employment Status <span className="text-rose-400">*</span>
                   </label>
                   <select
-                    value={formStatus}
+                    value={formStatus === 'EXITED' ? 'INACTIVE' : formStatus}
                     onChange={(e) => setFormStatus(e.target.value as EmployeeStatus)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="ACTIVE">Active</option>
                     <option value="INACTIVE">Inactive</option>
-                    <option value="EXITED">Exited</option>
                   </select>
                 </div>
               </div>
@@ -3373,6 +3712,260 @@ export const EmployeesPage: React.FC<EmployeesPageProps> = ({
                 {isDeactivating ? 'Deactivating...' : 'Confirm Deactivate'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 5B: Dedicated Rehire Employee Modal */}
+      {rehireTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl my-6">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <UserPlus className="w-4 h-4 text-indigo-400" />
+                  Rehire Employee (New Employment Period)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Previous Record: <span className="font-mono text-indigo-300">{rehireTarget.employeeCode}</span> — {rehireTarget.fullName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRehireTarget(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-indigo-950/40 border border-indigo-800/60 text-xs text-indigo-200 space-y-1">
+              <div className="font-semibold text-indigo-100">Mandatory Rehire Policy Enforcement</div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                This action creates a brand-new Employee ID, a brand-new User login account, and a fresh zero-balance Accounting Ledger linked via <span className="font-mono">previousEmployeeId</span>. The previous employment record ({rehireTarget.employeeCode}), its deactivated login ({rehireTarget.userEmail || 'none'}), and all historical attendance, payroll, salary, leave, and ledger records remain permanently unchanged.
+              </p>
+            </div>
+
+            {rehireError && (
+              <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/70 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{rehireError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitRehire} className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    New Employee Code <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. EMP-2026-009"
+                    value={rehireCode}
+                    onChange={(e) => setRehireCode(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono uppercase focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    Full Name <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={rehireFullName}
+                    onChange={(e) => setRehireFullName(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    New Date of Joining <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={rehireJoiningDate}
+                    onChange={(e) => setRehireJoiningDate(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    Active Branch <span className="text-rose-400">*</span>
+                  </label>
+                  <select
+                    required
+                    value={rehireBranchId}
+                    onChange={(e) => setRehireBranchId(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">-- Select Branch --</option>
+                    {branches
+                      .filter((b) => b.isActive !== false)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.code})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Employment Type</label>
+                  <select
+                    value={rehireEmploymentType}
+                    onChange={(e) => setRehireEmploymentType(e.target.value as EmploymentType)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="FULL_TIME">Full Time</option>
+                    <option value="PART_TIME">Part Time</option>
+                    <option value="CONTRACT">Contract</option>
+                    <option value="INTERN">Intern</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">Department</label>
+                  <select
+                    value={rehireDepartmentId}
+                    onChange={(e) => setRehireDepartmentId(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">-- Unassigned --</option>
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Designation</label>
+                  <select
+                    value={rehireDesignationId}
+                    onChange={(e) => setRehireDesignationId(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">-- Unassigned --</option>
+                    {designations.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    Initial Salary ({getCurrencySymbol(baseCurrency)})
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="Optional"
+                    value={rehireInitialSalary}
+                    onChange={(e) => setRehireInitialSalary(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-800/40 border border-slate-700/80 space-y-3">
+                <div className="text-[11px] font-semibold text-slate-200">
+                  New Login Identity (Required — Old Account Remains Permanently Deactivated)
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      New Login Email <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      placeholder="new.identity@company.com"
+                      value={rehireLoginEmail}
+                      onChange={(e) => setRehireLoginEmail(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      New Password (min 8 chars) <span className="text-rose-400">*</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showRehirePassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        placeholder="••••••••"
+                        value={rehireLoginPassword}
+                        onChange={(e) => setRehireLoginPassword(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-3 pr-9 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowRehirePassword(!showRehirePassword)}
+                        className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        {showRehirePassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">
+                      Login Role <span className="text-rose-400">*</span>
+                    </label>
+                    <select
+                      value={rehireLoginRole}
+                      onChange={(e) => setRehireLoginRole(e.target.value as Role)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
+                    >
+                      {assignableRehireRoles.map((roleOpt) => (
+                        <option key={roleOpt} value={roleOpt}>
+                          {roleOpt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">Rehire Reason / Notes</label>
+                <textarea
+                  rows={2}
+                  placeholder="Optional reason or employment notes for audit record..."
+                  value={rehireReason}
+                  onChange={(e) => setRehireReason(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setRehireTarget(null)}
+                  disabled={isRehiring}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isRehiring}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {isRehiring ? 'Creating New Employment...' : 'Confirm Rehire'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

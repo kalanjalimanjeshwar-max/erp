@@ -8,9 +8,11 @@ import { DEFAULT_MONTHLY_LEAVE_ALLOWANCE } from '../services/work-policy.service
 import { isCanonicalUuid } from '../db/tx-safety.js';
 import { AuthUser, EmployeeStatus } from '../../shared/types.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+import { createExitedEmployeeImmutableError } from '../security/exited-employee.policy.js';
 
 const VALID_EMPLOYMENT_TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] as const;
-const VALID_EMPLOYEE_STATUSES = ['ACTIVE', 'INACTIVE', 'EXITED'] as const;
+const VALID_NON_EXITED_EMPLOYEE_STATUSES = ['ACTIVE', 'INACTIVE'] as const;
+const VALID_ROLES = ['SUPER_ADMIN', 'ADMIN', 'BRANCH_ADMIN', 'VICE_ADMIN', 'EMPLOYEE'] as const;
 
 function validationError(message: string): Error & { statusCode: number; code: string } {
   const err = new Error(message) as Error & { statusCode: number; code: string };
@@ -203,13 +205,19 @@ function validateCreateEmployeePayload(body: unknown, permittedAllowances: numbe
     );
   }
 
+  if (body.status === 'EXITED') {
+    throw createExitedEmployeeImmutableError(
+      'Cannot directly create an employee with status EXITED. Use the authorized resignation workflow instead.'
+    );
+  }
+
   if (
     body.status !== undefined &&
     (typeof body.status !== 'string' ||
-      !(VALID_EMPLOYEE_STATUSES as readonly string[]).includes(body.status))
+      !(VALID_NON_EXITED_EMPLOYEE_STATUSES as readonly string[]).includes(body.status))
   ) {
     throw validationError(
-      `Invalid 'status': must be one of ${VALID_EMPLOYEE_STATUSES.join(', ')}.`
+      `Invalid 'status': must be one of ${VALID_NON_EXITED_EMPLOYEE_STATUSES.join(', ')}.`
     );
   }
 
@@ -269,18 +277,101 @@ function validateUpdateEmployeePayload(body: unknown, permittedAllowances: numbe
     );
   }
 
+  if (body.status === 'EXITED') {
+    throw createExitedEmployeeImmutableError(
+      'Cannot transition employee status directly to EXITED via update. Use the authorized resignation workflow (POST /api/employees/:id/resign).'
+    );
+  }
+
   if (
     body.status !== undefined &&
     (typeof body.status !== 'string' ||
-      !(VALID_EMPLOYEE_STATUSES as readonly string[]).includes(body.status))
+      !(VALID_NON_EXITED_EMPLOYEE_STATUSES as readonly string[]).includes(body.status))
   ) {
     throw validationError(
-      `Invalid 'status': must be one of ${VALID_EMPLOYEE_STATUSES.join(', ')}.`
+      `Invalid 'status': must be one of ${VALID_NON_EXITED_EMPLOYEE_STATUSES.join(', ')}.`
     );
   }
 
   validateDailyWorkingHoursField(body.dailyWorkingHours);
   validateMonthlyLeaveAllowanceField(body.monthlyLeaveAllowance, permittedAllowances);
+  validateBiometricMappingsField(body.biometricMappings);
+}
+
+function validateRehireEmployeePayload(body: unknown, permittedAllowances: number[]): void {
+  if (!isPlainObject(body)) {
+    throw validationError('Request body must be a JSON object.');
+  }
+  if (typeof body.employeeCode !== 'string' || !body.employeeCode.trim()) {
+    throw validationError('New employee code is required and must be a non-empty string.');
+  }
+
+  const joiningStr = parseStrictCalendarDate(body.dateOfJoining, 'dateOfJoining');
+
+  if (typeof body.branchId !== 'string' || !body.branchId.trim() || !isCanonicalUuid(body.branchId.trim())) {
+    throw validationError("Field 'branchId' is required and must be a valid canonical UUID.");
+  }
+
+  if (typeof body.loginEmail !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.loginEmail.trim())) {
+    throw validationError("Field 'loginEmail' is required and must be a valid email address.");
+  }
+
+  if (typeof body.loginPassword !== 'string' || body.loginPassword.length < 8) {
+    throw validationError("Field 'loginPassword' is required and must be at least 8 characters long.");
+  }
+
+  if (
+    body.loginRole !== undefined &&
+    (typeof body.loginRole !== 'string' || !(VALID_ROLES as readonly string[]).includes(body.loginRole))
+  ) {
+    throw validationError(`Invalid 'loginRole': must be one of ${VALID_ROLES.join(', ')}.`);
+  }
+
+  if (body.fullName !== undefined && (typeof body.fullName !== 'string' || !body.fullName.trim())) {
+    throw validationError('Employee full name must be a non-empty string when provided.');
+  }
+
+  if (body.dateOfBirth !== undefined && body.dateOfBirth !== null && body.dateOfBirth !== '') {
+    const birthStr = parseStrictCalendarDate(body.dateOfBirth, 'dateOfBirth');
+    if (birthStr >= joiningStr) {
+      throw validationError('Date of birth must be prior to date of joining.');
+    }
+  } else if (body.dateOfBirth !== undefined && body.dateOfBirth !== null && typeof body.dateOfBirth !== 'string') {
+    throw validationError(`Field 'dateOfBirth' must be a calendar date string (YYYY-MM-DD) or null.`);
+  }
+
+  if (body.policyEffectiveFrom !== undefined && body.policyEffectiveFrom !== '') {
+    const policyEffStr = parseStrictCalendarDate(body.policyEffectiveFrom, 'policyEffectiveFrom');
+    if (policyEffStr < joiningStr) {
+      throw validationError('Work policy effective date cannot be earlier than employee date of joining.');
+    }
+  }
+
+  validateOptionalString(body.email, 'email');
+  validateOptionalString(body.phone, 'phone');
+  validateOptionalString(body.address, 'address');
+  validateOptionalString(body.photoUrl, 'photoUrl');
+  validateOptionalString(body.notes, 'notes');
+  validateOptionalString(body.rehireReason, 'rehireReason');
+  validateOptionalString(body.departmentId, 'departmentId');
+  validateOptionalString(body.designationId, 'designationId');
+  validateOptionalString(body.shiftId, 'shiftId');
+
+  if (
+    body.employmentType !== undefined &&
+    (typeof body.employmentType !== 'string' ||
+      !(VALID_EMPLOYMENT_TYPES as readonly string[]).includes(body.employmentType))
+  ) {
+    throw validationError(
+      `Invalid 'employmentType': must be one of ${VALID_EMPLOYMENT_TYPES.join(', ')}.`
+    );
+  }
+
+  validateInitialSalaryField(body.initialSalary);
+  validateDailyWorkingHoursField(body.dailyWorkingHours);
+  validateMonthlyLeaveAllowanceField(body.monthlyLeaveAllowance, permittedAllowances, {
+    requireIfDefaultDisallowed: true,
+  });
   validateBiometricMappingsField(body.biometricMappings);
 }
 
@@ -855,6 +946,88 @@ export class EmployeeController {
             ? 'FORBIDDEN_PERMISSION_DENIED'
             : typedErr.code || 'EMPLOYEE_RESIGN_FAILED',
         { includeForbiddenTimestamp: true }
+      );
+    }
+  }
+
+  static async rehire(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      if (actor.role === 'EMPLOYEE' || actor.role === 'BRANCH_ADMIN') {
+        res.status(403).json({
+          error: {
+            code: 'FORBIDDEN',
+            message: `Role "${actor.role}" is not authorized to execute employee rehires.`,
+          },
+        });
+        return;
+      }
+
+      const previousEmployeeId = req.params.id?.trim();
+      if (!previousEmployeeId || !isCanonicalUuid(previousEmployeeId)) {
+        throw validationError('Valid previous Employee ID (UUID) is required.');
+      }
+
+      const permittedAllowances = isPlainObject(req.body)
+        ? await CompanyService.getPermittedMonthlyLeaveAllowances(actor.companyId)
+        : [4, 5, 6];
+
+      validateRehireEmployeePayload(req.body, permittedAllowances);
+
+      const result = await EmployeeService.rehireEmployee(
+        actor,
+        previousEmployeeId,
+        req.body,
+        req.correlationId || (req.headers['x-correlation-id'] as string)
+      );
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(
+        err,
+        res,
+        next,
+        (status, typedErr) =>
+          typedErr.code === 'FORBIDDEN_PERMISSION_DENIED'
+            ? 'FORBIDDEN_PERMISSION_DENIED'
+            : typedErr.code || mapErrorCode(status, 'EMPLOYEE_REHIRE_FAILED'),
+        { includeForbiddenTimestamp: true }
+      );
+    }
+  }
+
+  static async getEmploymentHistory(req: Request, res: Response, next?: NextFunction): Promise<void> {
+    try {
+      const actor = req.user as AuthUser;
+      const employeeId = req.params.id?.trim();
+      if (!employeeId || !isCanonicalUuid(employeeId)) {
+        throw validationError('Valid Employee ID (UUID) is required.');
+      }
+
+      if (actor.role === 'EMPLOYEE') {
+        const selfProfile = await EmployeeService.getEmployeeForSelf(
+          actor.companyId,
+          actor.userId || actor.id
+        );
+        if (selfProfile.id !== employeeId) {
+          res.status(403).json({
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Employees are only permitted to view their own employment history.',
+            },
+          });
+          return;
+        }
+      } else if (!(await enforceNonEmployeeViewPermission(actor, res))) {
+        return;
+      } else {
+        BranchScopePolicy.resolveReadScope(actor);
+      }
+
+      const history = await EmployeeService.getEmploymentHistory(actor, employeeId);
+      res.json(history);
+    } catch (err: unknown) {
+      handleEmployeeControllerError(err, res, next, (status, typedErr) =>
+        typedErr.code || mapErrorCode(status, 'EMPLOYEE_HISTORY_FAILED')
       );
     }
   }

@@ -102,6 +102,7 @@ describe('Phase 5A: Employee Resignation & Account Deactivation (Unit & Route Se
     vi.spyOn(WorkPolicyService, 'resolveCompanyTimezone').mockResolvedValue('UTC');
     vi.spyOn(WorkPolicyService, 'listRevisionsForEmployee').mockResolvedValue([]);
     vi.spyOn(BiometricMappingService, 'listMappingsForEmployee').mockResolvedValue([]);
+    vi.spyOn(BiometricMappingService, 'deactivateMappingsForEmployee').mockResolvedValue(0);
   });
 
   afterEach(() => {

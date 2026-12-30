@@ -356,6 +356,24 @@ apiRouter.post(
   }),
   EmployeeController.resign
 );
+apiRouter.post(
+  '/employees/:id/rehire',
+  requireAuth,
+  requirePermission('EMPLOYEE', 'CREATE'),
+  requirePermission('USER', 'CREATE'),
+  enforceBranchScope({
+    mode: 'write',
+    validationErrorCode: 'VALIDATION_ERROR',
+    rejectEmptyStringBranchId: true,
+    forbidEmployeeWithCode: 'FORBIDDEN',
+  }),
+  EmployeeController.rehire
+);
+apiRouter.get(
+  '/employees/:id/employment-history',
+  requireAuth,
+  EmployeeController.getEmploymentHistory
+);
 apiRouter.put('/employees/:id/biometric-mappings', requireAuth, requirePermission('EMPLOYEE', 'EDIT'), EmployeeController.updateBiometricMappings);
 apiRouter.post('/employees/:id/deactivate', requireAuth, requirePermission('EMPLOYEE', 'DEACTIVATE'), EmployeeController.deactivate);
 apiRouter.post('/employees/:id/login', requireAuth, requirePermission('USER', 'CREATE'), EmployeeController.createLogin);

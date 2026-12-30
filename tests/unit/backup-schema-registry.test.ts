@@ -79,8 +79,8 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(BACKUP_COMPANY_MODELS).toHaveLength(47);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261229200000_phase5a_branch_access_index_parity');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(35);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230010000_phase5b_employee_rehire');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(36);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');
@@ -168,7 +168,7 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(row.metadata).toEqual({ nested: '12.34', flag: true });
   });
 
-  it('sorts self-referencing AccountGroup and JournalEntry rows parent-before-child', () => {
+  it('sorts self-referencing AccountGroup, JournalEntry, and Employee rehire rows parent-before-child', () => {
     const groups = [
       { id: 'grandchild', parentGroupId: 'child' },
       { id: 'child', parentGroupId: 'root' },
@@ -176,6 +176,14 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     ];
     const sorted = sortSelfReferencingRows(groups, 'id', 'parentGroupId');
     expect(sorted.map((g) => g.id)).toEqual(['root', 'child', 'grandchild']);
+
+    const employees = [
+      { id: 'emp-3', previousEmployeeId: 'emp-2' },
+      { id: 'emp-2', previousEmployeeId: 'emp-1' },
+      { id: 'emp-1', previousEmployeeId: null },
+    ];
+    const sortedEmployees = sortSelfReferencingRows(employees, 'id', 'previousEmployeeId');
+    expect(sortedEmployees.map((e) => e.id)).toEqual(['emp-1', 'emp-2', 'emp-3']);
   });
 
   it('fetches QuotationLine and InvoiceLine via parent relations and rejects cross-company contamination', async () => {

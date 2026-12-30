@@ -4,6 +4,10 @@ import { AuthUser, Role, UserListItem, CreateUserRequest } from '../../shared/ty
 import { PermissionService } from './permission.service.js';
 import { AuditService } from './audit.service.js';
 import { PushSubscriptionService } from './push-subscription.service.js';
+import {
+  assertEmployeeNotExited,
+  assertUserNotPermanentlyDeactivatedByExit,
+} from '../security/exited-employee.policy.js';
 
 export class UserService {
   /**
@@ -56,6 +60,7 @@ export class UserService {
             id: true,
             employeeCode: true,
             fullName: true,
+            status: true,
           },
         },
       },
@@ -122,6 +127,8 @@ export class UserService {
           throw err;
         }
 
+        assertEmployeeNotExited(employee, 'attach a new user account to an exited employee');
+
         if (employee.userId) {
           const err = new Error('Selected employee already has a linked user login account.');
           (err as { statusCode?: number }).statusCode = 409;
@@ -166,11 +173,11 @@ export class UserService {
       },
     });
 
-    let linkedEmployee: { id: string; employeeCode: string; fullName: string } | null = null;
+    let linkedEmployee: { id: string; employeeCode: string; fullName: string; status?: any } | null = null;
     if (input.employeeId) {
       const emp = await prisma.employee.findUnique({
         where: { id: input.employeeId },
-        select: { id: true, employeeCode: true, fullName: true },
+        select: { id: true, employeeCode: true, fullName: true, status: true },
       });
       if (emp) {
         linkedEmployee = emp;
@@ -222,6 +229,14 @@ export class UserService {
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
+
+    // Phase 5B: Permanently deactivated resigned employee accounts cannot have their role modified
+    await assertUserNotPermanentlyDeactivatedByExit(
+      prisma,
+      actor.companyId,
+      targetUserId,
+      'change role for a permanently deactivated resigned employee account'
+    );
 
     // Role assignment authority check
     if (!PermissionService.canAssignRole(actor.role, newRole)) {
@@ -310,6 +325,16 @@ export class UserService {
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
+
+    // Phase 5B: Permanently deactivated resigned employee accounts must never be reactivated or altered
+    await assertUserNotPermanentlyDeactivatedByExit(
+      prisma,
+      actor.companyId,
+      targetUserId,
+      isActive
+        ? 'reactivate a permanently deactivated resigned employee account'
+        : 'modify status of a permanently deactivated resigned employee account'
+    );
 
     // Self-deactivation prevention
     if (actor.id === targetUserId && !isActive) {
@@ -419,6 +444,14 @@ export class UserService {
       (err as { statusCode?: number }).statusCode = 403;
       throw err;
     }
+
+    // Phase 5B: Permanently deactivated resigned employee accounts cannot have their password reset
+    await assertUserNotPermanentlyDeactivatedByExit(
+      prisma,
+      actor.companyId,
+      targetUserId,
+      'reset password for a permanently deactivated resigned employee account'
+    );
 
     // Only SUPER_ADMIN can reset another SUPER_ADMIN's password
     if (targetUser.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {

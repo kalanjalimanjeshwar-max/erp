@@ -1007,11 +1007,8 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
       }) as any);
 
       const adminToken = issueToken(adminUserRecord);
-      const transitions: Array<{ from: 'ACTIVE' | 'INACTIVE' | 'EXITED'; to: 'INACTIVE' | 'EXITED'; payload?: Record<string, unknown> }> = [
+      const transitions: Array<{ from: 'ACTIVE'; to: 'INACTIVE'; payload?: Record<string, unknown> }> = [
         { from: 'ACTIVE', to: 'INACTIVE' },
-        { from: 'ACTIVE', to: 'EXITED' },
-        { from: 'INACTIVE', to: 'EXITED' },
-        { from: 'EXITED', to: 'INACTIVE' },
         {
           from: 'ACTIVE',
           to: 'INACTIVE',
@@ -1064,12 +1061,9 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
       }) as any);
 
       const viceAdminToken = issueToken(viceAdminUserRecord);
-      const transitions: Array<{ from: 'ACTIVE' | 'INACTIVE' | 'EXITED'; to: 'INACTIVE' | 'EXITED'; combined?: boolean }> = [
+      const transitions: Array<{ from: 'ACTIVE'; to: 'INACTIVE'; combined?: boolean }> = [
         { from: 'ACTIVE', to: 'INACTIVE' },
-        { from: 'ACTIVE', to: 'EXITED' },
-        { from: 'INACTIVE', to: 'EXITED' },
-        { from: 'EXITED', to: 'INACTIVE' },
-        { from: 'ACTIVE', to: 'EXITED', combined: true },
+        { from: 'ACTIVE', to: 'INACTIVE', combined: true },
       ];
 
       for (const tc of transitions) {
@@ -1120,13 +1114,12 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
 
       const cases: Array<{
         actor: typeof adminUserRecord | typeof viceAdminUserRecord | typeof superAdminUserRecord;
-        from: 'ACTIVE' | 'INACTIVE' | 'EXITED';
-        to: 'INACTIVE' | 'EXITED';
+        from: 'ACTIVE';
+        to: 'INACTIVE';
       }> = [
         { actor: adminUserRecord, from: 'ACTIVE', to: 'INACTIVE' },
-        { actor: adminUserRecord, from: 'ACTIVE', to: 'EXITED' },
-        { actor: viceAdminUserRecord, from: 'INACTIVE', to: 'EXITED' },
-        { actor: superAdminUserRecord, from: 'EXITED', to: 'INACTIVE' },
+        { actor: viceAdminUserRecord, from: 'ACTIVE', to: 'INACTIVE' },
+        { actor: superAdminUserRecord, from: 'ACTIVE', to: 'INACTIVE' },
       ];
 
       for (const tc of cases) {
@@ -1161,6 +1154,26 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
           expect(rolePermSpy).not.toHaveBeenCalled();
         }
       }
+
+      // Phase 5B: Direct PATCH to EXITED and mutations on EXITED records are blocked even for SUPER_ADMIN
+      const exitedSpies = setupEmployeeStateStore([
+        makePrismaEmployeeRow({ id: EMP_OTHER_A_ID, status: 'EXITED', userId: null }),
+      ]);
+      const superToken = issueToken(superAdminUserRecord);
+      const directExitRes = await request(app)
+        .patch(`/api/employees/${EMP_OTHER_A_ID}`)
+        .set('Authorization', `Bearer ${superToken}`)
+        .send({ status: 'EXITED' });
+      expect(directExitRes.status).toBe(409);
+      expect(directExitRes.body.error.code).toBe('EMPLOYEE_EXITED_IMMUTABLE');
+
+      const mutateExitedRes = await request(app)
+        .patch(`/api/employees/${EMP_OTHER_A_ID}`)
+        .set('Authorization', `Bearer ${superToken}`)
+        .send({ status: 'INACTIVE' });
+      expect(mutateExitedRes.status).toBe(409);
+      expect(mutateExitedRes.body.error.code).toBe('EMPLOYEE_EXITED_IMMUTABLE');
+      expect(exitedSpies.updateSpy).not.toHaveBeenCalled();
     });
 
     it('allows EDIT-only user (DEACTIVATE denied) to update unrelated fields with unchanged INACTIVE, EXITED, or ACTIVE status', async () => {
@@ -1179,7 +1192,7 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
 
       const adminToken = issueToken(adminUserRecord);
 
-      for (const unchangedStatus of ['INACTIVE', 'EXITED', 'ACTIVE'] as const) {
+      for (const unchangedStatus of ['INACTIVE', 'ACTIVE'] as const) {
         rolePermSpy.mockClear();
         const spies = setupEmployeeStateStore([
           makePrismaEmployeeRow({
@@ -1218,6 +1231,24 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
         );
         expect(queriedDeactivate).toBe(false);
       }
+
+      // Phase 5B: Updating unrelated fields on an EXITED employee is blocked with 409 EMPLOYEE_EXITED_IMMUTABLE
+      const exitedSpies = setupEmployeeStateStore([
+        makePrismaEmployeeRow({
+          id: EMP_OTHER_A_ID,
+          status: 'EXITED',
+          phone: '+1-555-0101',
+          notes: 'Frozen note',
+          userId: null,
+        }),
+      ]);
+      const exitedPatchRes = await request(app)
+        .patch(`/api/employees/${EMP_OTHER_A_ID}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ phone: '+1-555-7777', notes: 'Should be rejected' });
+      expect(exitedPatchRes.status).toBe(409);
+      expect(exitedPatchRes.body.error.code).toBe('EMPLOYEE_EXITED_IMMUTABLE');
+      expect(exitedSpies.updateSpy).not.toHaveBeenCalled();
     });
 
     it('preserves EMPLOYEE denial, dedicated activate/deactivate endpoints, and cross-tenant/nonexistent 404 isolation', async () => {
@@ -1281,7 +1312,7 @@ describe('Employee Directory & Biometric Options RBAC Regression Tests', () => {
       const missingPatchRes = await request(app)
         .patch('/api/employees/00000000-0000-4000-8000-000000000000')
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ status: 'EXITED' });
+        .send({ status: 'INACTIVE' });
       expect(missingPatchRes.status).toBe(404);
       expect(missingPatchRes.body.error.code).toBe('EMPLOYEE_NOT_FOUND');
       expect(deniedSpies.updateSpy).not.toHaveBeenCalled();

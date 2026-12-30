@@ -252,24 +252,61 @@ describe('PostgreSQL 16 Integration Test: Phase 5A Atomic Employee Resignation &
     expect(resolvedCtx.allowedBranchIds).toEqual([]);
     expect(resolvedCtx.defaultBranchId).toBeNull();
 
+    // Phase 5B: Resigned user is permanently deactivated and cannot reassign primary branch or be granted new active branch access
     await expect(
       BranchScopePolicy.reassignPrimaryBranch({ companyId, userId: employeeUserId, newPrimaryBranchId: branchId })
-    ).rejects.toMatchObject({ statusCode: 404, code: 'BRANCH_ACCESS_MISSING' });
+    ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
 
-    // Re-assigning the SAME branch as primary creates a new active row while keeping historical inactive row
+    await expect(
+      BranchScopePolicy.assignUserBranchAccess({
+        companyId,
+        userId: employeeUserId,
+        branchId,
+        isPrimary: true,
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
+
+    // For a non-exited user, promoting an inactive row is rejected (404), and re-assigning the SAME branch
+    // as primary after soft-revocation creates a new active row while keeping the historical inactive row intact
+    const nonExitedUserId = crypto.randomUUID();
+    const oldAccessId = crypto.randomUUID();
+    await testPrisma.user.create({
+      data: {
+        id: nonExitedUserId,
+        companyId,
+        email: `active_${nonExitedUserId.slice(0, 8)}@coreerp.local`,
+        fullName: 'Active Branch User',
+        passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
+        role: 'BRANCH_ADMIN',
+        isActive: true,
+      },
+    });
+    await testPrisma.userBranchAccess.create({
+      data: {
+        id: oldAccessId,
+        companyId,
+        userId: nonExitedUserId,
+        branchId,
+        isPrimary: true,
+        isActive: false,
+      },
+    });
+    await expect(
+      BranchScopePolicy.reassignPrimaryBranch({ companyId, userId: nonExitedUserId, newPrimaryBranchId: branchId })
+    ).rejects.toMatchObject({ statusCode: 404, code: 'BRANCH_ACCESS_MISSING' });
     const newlyAssigned = await BranchScopePolicy.assignUserBranchAccess({
       companyId,
-      userId: employeeUserId,
+      userId: nonExitedUserId,
       branchId,
       isPrimary: true,
     });
-    expect(newlyAssigned.id).not.toBe(accessId);
+    expect(newlyAssigned.id).not.toBe(oldAccessId);
     const allRowsAfterReassign = await testPrisma.userBranchAccess.findMany({
-      where: { companyId, userId: employeeUserId },
+      where: { companyId, userId: nonExitedUserId },
       orderBy: { createdAt: 'asc' },
     });
     expect(allRowsAfterReassign).toHaveLength(2);
-    expect(allRowsAfterReassign.find((r) => r.id === accessId)).toMatchObject({ isActive: false, isPrimary: true });
+    expect(allRowsAfterReassign.find((r) => r.id === oldAccessId)).toMatchObject({ isActive: false, isPrimary: true });
     expect(allRowsAfterReassign.find((r) => r.id === newlyAssigned.id)).toMatchObject({ isActive: true, isPrimary: true });
   });
 

@@ -617,6 +617,17 @@ function validatePostgreSqlConstraints(
     (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
   );
 
+  const employeesForUniqueCheck = hydratedRowsByModel.get('Employee') ?? [];
+  assertUniqueNonNull(
+    'Employee',
+    'Employee_companyId_previousEmployeeId_not_null_key',
+    employeesForUniqueCheck,
+    (r) =>
+      typeof r.previousEmployeeId === 'string' && r.previousEmployeeId.trim().length > 0
+        ? `${String(r.companyId)}:${r.previousEmployeeId}`
+        : null
+  );
+
   const workPolicyRevisions = hydratedRowsByModel.get('EmployeeWorkPolicyRevision') ?? [];
   assertUniqueNonNull(
     'EmployeeWorkPolicyRevision',
@@ -757,7 +768,7 @@ function validatePostgreSqlConstraints(
     }
   }
 
-  // 8 & 9: Employee work policy bounds
+  // 8 & 9: Employee work policy bounds & Phase 5B rehire CHECK constraints
   for (const row of hydratedRowsByModel.get('Employee') ?? []) {
     const hours = asOptionalDecimal(row.dailyWorkingHours);
     if (hours !== null && (hours.lte(ZERO_DEC) || hours.gt(TWENTY_FOUR_DEC))) {
@@ -772,6 +783,37 @@ function validatePostgreSqlConstraints(
       throw new RestoreValidationError(
         'INVALID_FIELD_VALUE',
         `Employee("${String(row.id)}").monthlyLeaveAllowance must be >= 0 and <= 31.`,
+        422
+      );
+    }
+    const prevEmpId =
+      typeof row.previousEmployeeId === 'string' && row.previousEmployeeId.trim().length > 0
+        ? row.previousEmployeeId
+        : null;
+    if (prevEmpId !== null && prevEmpId === String(row.id)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Employee("${String(row.id)}").previousEmployeeId cannot reference itself.`,
+        422
+      );
+    }
+    const hasRehireApprovedBy =
+      row.rehireApprovedById !== null && row.rehireApprovedById !== undefined;
+    const hasRehireApprovedAt =
+      row.rehireApprovedAt !== null && row.rehireApprovedAt !== undefined;
+    const hasRehireReason = row.rehireReason !== null && row.rehireReason !== undefined;
+    if (prevEmpId === null) {
+      if (hasRehireApprovedBy || hasRehireApprovedAt || hasRehireReason) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `Employee("${String(row.id)}") has rehire metadata without previousEmployeeId.`,
+          422
+        );
+      }
+    } else if (!hasRehireApprovedAt) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `Employee("${String(row.id)}") with previousEmployeeId requires rehireApprovedAt.`,
         422
       );
     }
@@ -1325,6 +1367,8 @@ export class RestoreValidatorService {
           detectSelfReferenceCycle('AccountGroup', hydratedRows, 'id', 'parentGroupId');
         } else if (descriptor.modelName === 'JournalEntry') {
           detectSelfReferenceCycle('JournalEntry', hydratedRows, 'id', 'reversalOfId');
+        } else if (descriptor.modelName === 'Employee') {
+          detectSelfReferenceCycle('Employee', hydratedRows, 'id', 'previousEmployeeId');
         }
 
         const orderedRows =
@@ -1332,7 +1376,9 @@ export class RestoreValidatorService {
             ? sortSelfReferencingRows(hydratedRows, 'id', 'parentGroupId')
             : descriptor.modelName === 'JournalEntry'
               ? sortSelfReferencingRows(hydratedRows, 'id', 'reversalOfId')
-              : hydratedRows;
+              : descriptor.modelName === 'Employee'
+                ? sortSelfReferencingRows(hydratedRows, 'id', 'previousEmployeeId')
+                : hydratedRows;
 
         hydratedRowsByModel.set(descriptor.modelName, orderedRows);
         primaryKeySetsByModel.set(descriptor.modelName, pkSet);

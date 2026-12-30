@@ -802,6 +802,38 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('UserBranchAccess_companyId_userId_branchId_active_key');
     expect(schemaContent).toContain('UserBranchAccess_companyId_userId_single_primary_key');
   });
+
+  it('should include additive Phase 5B Employee Rehire Lineage migration with tenant-safe FK, partial unique index, and CHECK constraints', () => {
+    const rehireDir = path.join(migrationsDir, '20261230010000_phase5b_employee_rehire');
+    expect(fs.existsSync(rehireDir)).toBe(true);
+    const rehireSql = fs.readFileSync(path.join(rehireDir, 'migration.sql'), 'utf-8');
+
+    expect(rehireSql).toContain(`SET lock_timeout = '3s';`);
+    expect(rehireSql).toContain(`RESET lock_timeout;`);
+    expect(rehireSql).toContain('ALTER TABLE "Employee"');
+    expect(rehireSql).toContain('"previousEmployeeId"');
+    expect(rehireSql).toContain('"rehireReason"');
+    expect(rehireSql).toContain('"rehireApprovedById"');
+    expect(rehireSql).toContain('"rehireApprovedAt"');
+    expect(rehireSql).toContain('"Employee_companyId_previousEmployeeId_idx"');
+    expect(rehireSql).toContain('"Employee_companyId_previousEmployeeId_not_null_key"');
+    expect(rehireSql).toContain('WHERE "previousEmployeeId" IS NOT NULL;');
+    expect(rehireSql).toContain('"Employee_previousEmployeeId_companyId_fkey"');
+    expect(rehireSql).toContain('ON DELETE RESTRICT ON UPDATE CASCADE');
+    expect(rehireSql).toContain('"Employee_rehireApprovedById_fkey"');
+    expect(rehireSql).toContain('ON DELETE SET NULL ON UPDATE CASCADE');
+    expect(rehireSql).toContain('"Employee_previousEmployeeId_not_self_chk"');
+    expect(rehireSql).toContain('"Employee_rehire_metadata_consistency_chk"');
+    expect(rehireSql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(rehireSql).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const schemaPath = path.resolve(migrationsDir, '..', 'schema.prisma');
+    const schemaContent = fs.readFileSync(schemaPath, 'utf-8');
+    expect(schemaContent).toContain('previousEmployeeId');
+    expect(schemaContent).toContain('EmployeeRehireLineage');
+    expect(schemaContent).toContain('EmployeeRehireApprovedBy');
+    expect(schemaContent).toContain('@@index([companyId, previousEmployeeId])');
+  });
 });
 
 

@@ -906,6 +906,11 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
               indexdef:
                 'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
             },
+            {
+              indexname: 'Employee_companyId_previousEmployeeId_not_null_key',
+              indexdef:
+                'CREATE UNIQUE INDEX "Employee_companyId_previousEmployeeId_not_null_key" ON public."Employee" USING btree ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)',
+            },
           ];
         }
         return [{ acquired: true, id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' }];

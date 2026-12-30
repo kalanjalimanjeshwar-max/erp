@@ -232,8 +232,9 @@ model User {
   targetedNotifications Notification[]          @relation("NotificationTargetUser")
 
   // Phase 2A: Mobile Web Push Subscriptions (Environment-Ephemeral)
-  pushSubscriptions PushSubscription[] @relation("UserPushSubscriptions")
-  resignedEmployees Employee[]         @relation("EmployeeResignationApprovedBy")
+  pushSubscriptions        PushSubscription[] @relation("UserPushSubscriptions")
+  resignedEmployees        Employee[]         @relation("EmployeeResignationApprovedBy")
+  rehiredEmployeesApproved Employee[]         @relation("EmployeeRehireApprovedBy")
 
   // Phase 2.1: Settings Change Request Relations (Maker-Checker)
   settingsChangeRequestsCreated  CompanySettingsChangeRequest[] @relation("SettingsChangeRequestCreatedByUser")
@@ -1088,6 +1089,11 @@ model UserBranchAccess {
 }
 
 /// Company-scoped Employee Record
+/// DRIFT GUARD (SQL-only partial unique index & CHECK constraints managed in migration 20261230010000_phase5b_employee_rehire):
+///   - Employee_companyId_previousEmployeeId_not_null_key: UNIQUE ("companyId", "previousEmployeeId") WHERE "previousEmployeeId" IS NOT NULL
+///   - Employee_previousEmployeeId_not_self_chk: CHECK ("previousEmployeeId" IS NULL OR "previousEmployeeId" <> "id")
+///   - Employee_rehire_metadata_consistency_chk: CHECK (("previousEmployeeId" IS NULL AND "rehireApprovedById" IS NULL AND "rehireApprovedAt" IS NULL AND "rehireReason" IS NULL) OR ("previousEmployeeId" IS NOT NULL AND "rehireApprovedAt" IS NOT NULL))
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these constraints or index.
 model Employee {
   id                String         @id @default(uuid()) @db.Uuid
   companyId         String         @db.Uuid
@@ -1114,14 +1120,22 @@ model Employee {
   user              User?          @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
   ledgerId          String?        @unique @db.Uuid // 1-to-1 link to AccountLedger
   ledger            AccountLedger? @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
-  resignationDate   DateTime?      @db.Date
-  lastWorkingDate   DateTime?      @db.Date
-  resignationReason String?        @db.Text
-  approvedById      String?        @db.Uuid
-  approvedBy        User?          @relation("EmployeeResignationApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
-  approvedAt        DateTime?      @db.Timestamptz(6)
-  createdAt         DateTime       @default(now()) @db.Timestamptz(6)
-  updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
+  resignationDate    DateTime?      @db.Date
+  lastWorkingDate    DateTime?      @db.Date
+  resignationReason  String?        @db.Text
+  approvedById       String?        @db.Uuid
+  approvedBy         User?          @relation("EmployeeResignationApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt         DateTime?      @db.Timestamptz(6)
+  // Phase 5B: Rehire Policy Enforcement & Self-Referential Employment Lineage
+  previousEmployeeId String?        @db.Uuid
+  previousEmployee   Employee?      @relation("EmployeeRehireLineage", fields: [previousEmployeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  rehiredEmployees   Employee[]     @relation("EmployeeRehireLineage")
+  rehireReason       String?        @db.Text
+  rehireApprovedById String?        @db.Uuid
+  rehireApprovedBy   User?          @relation("EmployeeRehireApprovedBy", fields: [rehireApprovedById], references: [id], onDelete: SetNull)
+  rehireApprovedAt   DateTime?      @db.Timestamptz(6)
+  createdAt          DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime       @updatedAt @db.Timestamptz(6)
 
   salaryRevisions SalaryRevision[]
 
@@ -1154,6 +1168,7 @@ model Employee {
   @@index([shiftId])
   @@index([status])
   @@index([dateOfJoining])
+  @@index([companyId, previousEmployeeId])
 }
 
 /// Effective-Dated Employee Working Hours, Shift, and Monthly Leave Allowance History

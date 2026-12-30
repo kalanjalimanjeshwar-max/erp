@@ -16,6 +16,7 @@ import { Prisma } from '@prisma/client';
  * - `InvoiceLine`: no `companyId` column; scoped via `invoice: { companyId }` + parent ID verification.
  * - `AccountGroup`: topologically ordered parent-before-child on `parentGroupId`.
  * - `JournalEntry`: topologically ordered original-before-reversal on `reversalOfId`.
+ * - `Employee`: topologically ordered previous-before-rehired on `previousEmployeeId`.
  * - `EmployeeWorkPolicyRevision`: ordered by `(employeeId ASC, effectiveFrom ASC)` for trigger safety.
  *
  * Canonical Value Preservation:
@@ -25,8 +26,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261229200000_phase5a_branch_access_index_parity';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 35;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230010000_phase5b_employee_rehire';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 36;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -244,8 +245,8 @@ export function serializeBackupRow(row: Record<string, unknown>): Record<string,
 }
 
 /**
- * Topologically sorts self-referencing records (`AccountGroup.parentGroupId`, `JournalEntry.reversalOfId`)
- * so parents/originals always precede children/reversals in the exported NDJSON stream.
+ * Topologically sorts self-referencing records (`AccountGroup.parentGroupId`, `JournalEntry.reversalOfId`, `Employee.previousEmployeeId`)
+ * so parents/originals/previous employments always precede children/reversals/rehires in the exported NDJSON stream.
  */
 export function sortSelfReferencingRows<T extends Record<string, unknown>>(
   rows: T[],
@@ -398,6 +399,8 @@ export async function fetchScopedModelRows(params: {
     orderedRows = sortSelfReferencingRows(rawRows, 'id', 'parentGroupId');
   } else if (descriptor.modelName === 'JournalEntry') {
     orderedRows = sortSelfReferencingRows(rawRows, 'id', 'reversalOfId');
+  } else if (descriptor.modelName === 'Employee') {
+    orderedRows = sortSelfReferencingRows(rawRows, 'id', 'previousEmployeeId');
   }
 
   return orderedRows.map((row) => serializeBackupRow(row));

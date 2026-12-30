@@ -80,6 +80,10 @@ import {
   EmployeeAccountStatementReport,
   CreateEmployeeRequest,
   UpdateEmployeeRequest,
+  ResignEmployeeRequest,
+  RehireEmployeeRequest,
+  RehireEmployeeResponse,
+  EmploymentHistoryPeriodItem,
   CreateEmployeeLoginRequest,
   LinkEmployeeLedgerRequest,
   SalaryRevisionItem,
@@ -1465,6 +1469,18 @@ export const api = {
     request<EmployeeItem>(`/api/employees/${id}/deactivate`, {
       method: 'POST',
     }),
+  resignEmployee: (id: string, data: ResignEmployeeRequest) =>
+    request<EmployeeItem>(`/api/employees/${id}/resign`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  rehireEmployee: (previousEmployeeId: string, data: RehireEmployeeRequest) =>
+    request<RehireEmployeeResponse>(`/api/employees/${previousEmployeeId}/rehire`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  getEmployeeEmploymentHistory: (id: string) =>
+    request<EmploymentHistoryPeriodItem[]>(`/api/employees/${id}/employment-history`),
   createEmployeeLogin: (id: string, data: CreateEmployeeLoginRequest) =>
     request<EmployeeItem>(`/api/employees/${id}/login`, {
       method: 'POST',

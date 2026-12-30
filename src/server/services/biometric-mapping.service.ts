@@ -13,6 +13,7 @@ import {
 import { AuditService } from './audit.service.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { createBiometricSafetyError } from './biometric-safety.js';
+import { assertEmployeeNotExited } from '../security/exited-employee.policy.js';
 
 export const BIOMETRIC_MAPPINGS_SETTING_KEY = 'BIOMETRIC_EMPLOYEE_MAPPINGS_V1';
 export const BIOMETRIC_DEVICE_USERS_SETTING_KEY = 'BIOMETRIC_DEVICE_USERS_V1';
@@ -749,6 +750,9 @@ export class BiometricMappingService {
         throw err;
       }
 
+      // Phase 5B: Exited employees are immutable and cannot have biometric mappings modified
+      assertEmployeeNotExited(employee, 'modify biometric terminal mappings for an exited employee');
+
       BranchScopePolicy.assertCanAccessRecordBranch(actor, employee.branchId, {
         action: 'WRITE',
         resourceName: 'employee biometric mappings',
@@ -864,11 +868,16 @@ export class BiometricMappingService {
       }
 
       const nowIso = new Date().toISOString();
-      // Keep records belonging to other employees untouched
+      // Keep records belonging to other employees untouched (including inactive historical mappings)
       const otherEmployeesRecords = existingRecords.filter((r) => r.employeeId !== employeeId);
 
       // Preserve createdAt for continuing (terminalId, enrollmentId) pairs of this employee
+      // and retain any prior inactive historical mappings for auditability.
       const prevForEmp = existingRecords.filter((r) => r.employeeId === employeeId);
+      const nextPairKeys = new Set(activeInputs.map((i) => `${i.terminalId}::${i.enrollmentId}`));
+      const preservedInactiveForEmp = prevForEmp.filter(
+        (p) => !p.isActive && !nextPairKeys.has(`${p.terminalId}::${p.enrollmentId}`)
+      );
       const nextForEmp: StoredBiometricMappingRecord[] = activeInputs.map((item) => {
         const prevMatch = prevForEmp.find(
           (p) => p.terminalId === item.terminalId && p.enrollmentId === item.enrollmentId
@@ -886,7 +895,11 @@ export class BiometricMappingService {
         };
       });
 
-      const mergedRecords = [...otherEmployeesRecords, ...nextForEmp];
+      const mergedRecords = [
+        ...otherEmployeesRecords,
+        ...preservedInactiveForEmp,
+        ...nextForEmp,
+      ];
       await this.writeCompanyMappings(actor.companyId, mergedRecords, tx);
 
       if (options?.syncEmployeeBiometricField !== false) {
@@ -973,6 +986,13 @@ export class BiometricMappingService {
       if (seenIds.has(candidate.id)) continue;
       seenIds.add(candidate.id);
       matches.push(candidate);
+    }
+
+    if (matches.length > 1) {
+      const nonExitedMatches = matches.filter((m) => m.status !== 'EXITED');
+      if (nonExitedMatches.length > 0) {
+        return nonExitedMatches;
+      }
     }
 
     return matches;
@@ -1151,6 +1171,8 @@ export class BiometricMappingService {
     for (const emp of legacyEmployees || []) {
       if (!emp || typeof emp.id !== 'string' || !emp.biometricDeviceId) continue;
       if (emp.companyId !== undefined && emp.companyId !== companyId) continue;
+      // Phase 5B: Never let EXITED employee legacy biometricDeviceId block or conflict with a rehired ACTIVE employee
+      if (emp.status === 'EXITED') continue;
       if (employeesWithExplicitMappings.has(emp.id)) continue;
       const normalizedKey = this.normalizeEnrollmentId(String(emp.biometricDeviceId));
       if (!normalizedKey) continue;
@@ -1173,5 +1195,56 @@ export class BiometricMappingService {
     }
 
     return resolved;
+  }
+
+  /**
+   * Phase 5B: Soft-deactivates all active biometric terminal mappings for an employee
+   * (preserving every historical mapping record with `isActive: false`, never deleting them).
+   * Prevents exited employee mappings from colliding with a rehired employment period while
+   * keeping historical RawPunchLog and Attendance attribution strictly tied to the old Employee UUID.
+   */
+  static async deactivateMappingsForEmployee(
+    companyId: string,
+    employeeId: string,
+    txClient?: any
+  ): Promise<number> {
+    const db = txClient || prisma;
+    if (
+      !db?.companySetting ||
+      typeof db.companySetting.findUnique !== 'function' ||
+      typeof db.companySetting.upsert !== 'function'
+    ) {
+      return 0;
+    }
+
+    const execute = async (client: any): Promise<number> => {
+      const existingRecords = await this.readCompanyMappings(companyId, client);
+      let deactivatedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      const updatedRecords = existingRecords.map((record) => {
+        if (record.employeeId === employeeId && record.isActive) {
+          deactivatedCount += 1;
+          return {
+            ...record,
+            isActive: false,
+            updatedAt: nowIso,
+          };
+        }
+        return record;
+      });
+
+      if (deactivatedCount > 0) {
+        await this.writeCompanyMappings(companyId, updatedRecords, client);
+      }
+
+      return deactivatedCount;
+    };
+
+    if (txClient) {
+      return execute(txClient);
+    }
+
+    return this.withCompanyWriteLock(companyId, async () => execute(prisma));
   }
 }

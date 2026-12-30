@@ -1,6 +1,7 @@
 import { prisma } from '../db/client.js';
 import { AuthUser, Role, UserBranchContext } from '../../shared/types.js';
 import { isCanonicalUuid, isPgUniqueViolation } from '../db/tx-safety.js';
+import { assertUserNotPermanentlyDeactivatedByExit } from './exited-employee.policy.js';
 
 export type BranchScopeErrorCode =
   | 'AUTH_REQUIRED'
@@ -736,6 +737,14 @@ export class BranchScopePolicy {
         throw err;
       }
 
+      // Phase 5B: Permanently deactivated resigned employee accounts must never receive new active branch access
+      await assertUserNotPermanentlyDeactivatedByExit(
+        tx,
+        companyId,
+        userId,
+        'assign active branch access to a permanently deactivated resigned employee account'
+      );
+
       if (!branch) {
         const err = new Error('Target active branch not found in this company.');
         (err as { statusCode?: number; code?: string }).statusCode = 404;
@@ -860,6 +869,15 @@ export class BranchScopePolicy {
           companyId
         );
       }
+
+      // Phase 5B: A User linked to an EXITED Employee is permanently deactivated
+      // and must never have primary branch access reassigned or reactivated.
+      await assertUserNotPermanentlyDeactivatedByExit(
+        tx,
+        companyId,
+        userId,
+        'reassign primary branch for a permanently deactivated resigned employee account'
+      );
 
       const targetAccess = await tx.userBranchAccess.findFirst({
         where: {

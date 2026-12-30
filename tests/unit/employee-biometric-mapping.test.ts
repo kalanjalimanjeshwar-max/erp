@@ -232,7 +232,7 @@ describe('Employee Biometric Enrollment Mapping, Activation & Targeted Reconcili
       expect(JSON.parse(rawSetting!)).toHaveLength(2);
     });
 
-    it('supports explicitly creating an employee with status INACTIVE or EXITED', async () => {
+    it('supports explicitly creating an employee with status INACTIVE and rejects direct EXITED creation (Phase 5B)', async () => {
       createInMemorySettingStore();
       let storedEmp: any = null;
 
@@ -266,6 +266,18 @@ describe('Employee Biometric Enrollment Mapping, Activation & Targeted Reconcili
       });
 
       expect(created.status).toBe('INACTIVE');
+
+      await expect(
+        EmployeeService.createEmployee(adminActor, {
+          employeeCode: '102',
+          fullName: 'Direct Exited Blocked',
+          dateOfJoining: '2026-09-01',
+          status: 'EXITED',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'EMPLOYEE_EXITED_IMMUTABLE',
+      });
     });
   });
 

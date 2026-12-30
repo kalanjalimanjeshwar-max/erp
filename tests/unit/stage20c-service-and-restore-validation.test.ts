@@ -971,6 +971,41 @@ describe('Stage 2.0C: Service-Level Authorization & Restore Validation Hardening
           },
         ],
       },
+      {
+        label: 'missing Employee_companyId_previousEmployeeId_not_null_key while UserBranchAccess indexes are valid',
+        rows: [
+          {
+            indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
+          },
+          {
+            indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+          },
+        ],
+      },
+      {
+        label: 'Employee_companyId_previousEmployeeId_not_null_key missing WHERE previousEmployeeId IS NOT NULL predicate',
+        rows: [
+          {
+            indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
+          },
+          {
+            indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+          },
+          {
+            indexname: 'Employee_companyId_previousEmployeeId_not_null_key',
+            indexdef:
+              'CREATE UNIQUE INDEX "Employee_companyId_previousEmployeeId_not_null_key" ON public."Employee" USING btree ("companyId", "previousEmployeeId")',
+          },
+        ],
+      },
     ];
 
     vi.spyOn(BackupService, 'createBackup').mockResolvedValue({
