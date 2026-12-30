@@ -913,25 +913,27 @@ export class BiometricMappingService {
       }
 
       if (!options?.skipAudit) {
-        await AuditService.log({
-          companyId: actor.companyId,
-          userId: actor.userId || actor.id,
-          action: 'EMPLOYEE_BIOMETRIC_MAPPING_UPDATE',
-          entity: 'Employee',
-          entityId: employeeId,
-          correlationId: options?.correlationId,
-          details: {
-            mappings: nextForEmp.map((m) => ({
-              terminalId: m.terminalId,
-              enrollmentId: m.enrollmentId,
-              source: m.source,
-            })),
+        await AuditService.log(
+          {
+            companyId: actor.companyId,
+            userId: actor.userId || actor.id,
+            action: 'EMPLOYEE_BIOMETRIC_MAPPING_UPDATE',
+            entity: 'Employee',
+            entityId: employeeId,
+            correlationId: options?.correlationId,
+            details: {
+              mappings: nextForEmp.map((m) => ({
+                terminalId: m.terminalId,
+                enrollmentId: m.enrollmentId,
+                source: m.source,
+              })),
+            },
           },
-        });
+          tx
+        );
       }
 
-      const fullTerminalMeta = await this.buildTerminalMetaMap(actor.companyId, tx);
-      return nextForEmp.map((m) => this.enrichMapping(m, fullTerminalMeta));
+      return nextForEmp.map((m) => this.enrichMapping(m, terminalMap));
     };
 
     if (options?.tx) {

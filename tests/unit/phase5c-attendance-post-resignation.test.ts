@@ -706,7 +706,7 @@ describe('CoreERP Phase 5C — Attendance Post-Resignation Punch Protection', ()
       expect(e3Punch.priorSlotDeactivatedAt).toBe('2026-06-30T14:00:00.000Z');
     });
 
-    it('acquires Company FOR UPDATE lock in deactivateMappingsForEmployee to prevent lost-update resurrection', async () => {
+    it('acquires Company FOR NO KEY UPDATE lock in deactivateMappingsForEmployee to prevent lost-update resurrection without blocking FOR KEY SHARE FK checks', async () => {
       const queryRawCalls: string[] = [];
       const mockTx: any = {
         $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
@@ -741,11 +741,87 @@ describe('CoreERP Phase 5C — Attendance Post-Resignation Punch Protection', ()
       );
 
       expect(count).toBe(1);
-      expect(queryRawCalls.some((q) => q.includes('"Company"') && q.includes('FOR UPDATE'))).toBe(true);
+      expect(
+        queryRawCalls.some((q) => q.includes('"Company"') && q.includes('FOR NO KEY UPDATE'))
+      ).toBe(true);
       expect(mockTx.companySetting.upsert).toHaveBeenCalledTimes(1);
       const savedJson = mockTx.companySetting.upsert.mock.calls[0][0].update.value;
       const savedMappings = JSON.parse(savedJson);
       expect(savedMappings[0].isActive).toBe(false);
+    });
+
+    it('passes interactive tx to AuditService.log in replaceEmployeeMappings (preventing cross-connection self-deadlock) and reuses terminalMap without redundant query', async () => {
+      vi.restoreAllMocks();
+      const queryRawCalls: string[] = [];
+      const findManySpy = vi.fn(async () => [
+        {
+          id: TERMINAL_PRIMARY,
+          companyId: COMPANY_ID,
+          branchId: BRANCH_A,
+          name: 'Primary Gate',
+          terminalModel: 'eSSL X2008',
+          deviceSerialNumber: 'SN-P-01',
+          isActive: true,
+          status: 'ONLINE',
+        },
+      ]);
+      const auditCreateSpy = vi.fn(async () => ({ id: 'audit-1' }));
+
+      const mockTx: any = {
+        $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+          queryRawCalls.push(strings.join('?'));
+          return [{ id: COMPANY_ID }];
+        }),
+        employee: {
+          findUnique: vi.fn(async () => ({
+            id: EMP_E1_ID,
+            companyId: COMPANY_ID,
+            branchId: BRANCH_A,
+            status: 'ACTIVE',
+            employeeCode: 'E1',
+            fullName: 'Active Worker',
+          })),
+          update: vi.fn(async () => ({ id: EMP_E1_ID })),
+        },
+        biometricTerminal: {
+          findMany: findManySpy,
+        },
+        companySetting: {
+          findUnique: vi.fn(async () => null),
+          upsert: vi.fn(async () => ({})),
+        },
+        auditLog: {
+          create: auditCreateSpy,
+        },
+      };
+
+      const auditLogSpy = vi.spyOn(AuditService, 'log');
+      vi.spyOn(prisma, '$transaction').mockImplementation((async (fn: any) => fn(mockTx)) as any);
+
+      const enriched = await BiometricMappingService.replaceEmployeeMappings(
+        adminActor,
+        EMP_E1_ID,
+        [{ terminalId: TERMINAL_PRIMARY, enrollmentId: '101' }]
+      );
+
+      expect(
+        queryRawCalls.some((q) => q.includes('"Company"') && q.includes('FOR NO KEY UPDATE'))
+      ).toBe(true);
+      // AuditService.log MUST receive the exact same interactive tx client (never fallback to root prisma)
+      expect(auditLogSpy).toHaveBeenCalledTimes(1);
+      expect(auditLogSpy.mock.calls[0][1]).toBe(mockTx);
+      expect(auditCreateSpy).toHaveBeenCalledTimes(1);
+      // Only a single terminal lookup inside tx (no redundant buildTerminalMetaMap scan)
+      expect(findManySpy).toHaveBeenCalledTimes(1);
+      expect(enriched).toHaveLength(1);
+      expect(enriched[0]).toMatchObject({
+        terminalId: TERMINAL_PRIMARY,
+        enrollmentId: '101',
+        terminalName: 'Primary Gate',
+        terminalModel: 'eSSL X2008',
+        deviceSerialNumber: 'SN-P-01',
+        terminalIsActive: true,
+      });
     });
   });
 

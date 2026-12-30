@@ -280,10 +280,20 @@ export async function lockAccountingRowForShare(
 }
 
 /**
- * Fail-closed PostgreSQL row-level exclusive lock on the tenant `"Company"` row.
- * Canonical lock order across CoreERP: `Company FOR UPDATE` MUST always be acquired
- * BEFORE `Employee FOR UPDATE` / `FOR SHARE` to eliminate AB-BA deadlock cycles
- * between resignation/rehire and company-wide biometric mapping updates.
+ * Fail-closed PostgreSQL row-level exclusive lock on the tenant `"Company"` row
+ * using `FOR NO KEY UPDATE`.
+ *
+ * Why `FOR NO KEY UPDATE` (instead of `FOR UPDATE`):
+ * - `FOR NO KEY UPDATE` is strictly mutually exclusive with `FOR NO KEY UPDATE`,
+ *   `FOR UPDATE` (e.g. RestoreService), and `FOR SHARE`, fully serializing concurrent
+ *   resignation, rehire, and company-wide biometric mapping updates with zero lost updates.
+ * - Unlike `FOR UPDATE`, `FOR NO KEY UPDATE` does NOT block PostgreSQL's implicit
+ *   `FOR KEY SHARE` locks acquired by foreign-key checks on child inserts/updates
+ *   (`Attendance`, `LeaveRequest`, `AuditLog`, `RawPunchLog`), eliminating AB-BA deadlocks
+ *   with transactions holding `Employee FOR SHARE`.
+ *
+ * Canonical lock order across CoreERP: `Company FOR NO KEY UPDATE` MUST always be acquired
+ * BEFORE `Employee FOR UPDATE` / `FOR NO KEY UPDATE` / `FOR SHARE`.
  */
 export async function lockCompanyRowForUpdate(tx: any, companyId: string): Promise<void> {
   const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
@@ -292,7 +302,7 @@ export async function lockCompanyRowForUpdate(tx: any, companyId: string): Promi
       return;
     }
     const err = new Error(
-      'Transactional row locking (Company FOR UPDATE) is unavailable on the active database client.'
+      'Transactional row locking (Company FOR NO KEY UPDATE) is unavailable on the active database client.'
     );
     (err as { statusCode?: number; code?: string }).statusCode = 500;
     (err as { statusCode?: number; code?: string }).code = 'ROW_LOCK_UNAVAILABLE';
@@ -310,12 +320,12 @@ export async function lockCompanyRowForUpdate(tx: any, companyId: string): Promi
     SELECT "id"
     FROM "Company"
     WHERE "id" = ${companyId}::uuid
-    FOR UPDATE
+    FOR NO KEY UPDATE
   `;
 }
 
 /**
- * Acquires `Company FOR UPDATE` unconditionally in production and real PostgreSQL
+ * Acquires `Company FOR NO KEY UPDATE` unconditionally in production and real PostgreSQL
  * interactive transactions (where `tx !== rootClient`), while avoiding unmocked
  * `$queryRaw` calls in unit tests that forward the root Prisma client directly.
  */

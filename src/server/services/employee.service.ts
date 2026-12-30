@@ -1143,6 +1143,11 @@ export class EmployeeService {
 
     if (input.biometricMappings !== undefined || hasPolicyInput) {
       await prisma.$transaction(async (tx) => {
+        if (input.biometricMappings !== undefined) {
+          // Canonical lock order: acquire Company FOR NO KEY UPDATE before updating Employee
+          await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        }
+
         if (Object.keys(updateData).length > 0) {
           await tx.employee.update({
             where: { id },
