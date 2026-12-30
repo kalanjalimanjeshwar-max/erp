@@ -43,6 +43,7 @@ import {
   CURRENT_BACKUP_MIGRATION_COUNT,
   CURRENT_BACKUP_SCHEMA_VERSION,
   EXCLUDED_GLOBAL_MODELS,
+  serializeDecimalCanonical,
 } from '../../src/server/services/backup-schema-registry.js';
 import { RestoreAccountingVerifier } from '../../src/server/services/restore-accounting-verifier.service.js';
 import {
@@ -1111,9 +1112,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
         paymentVoucherLineId: pvl1AId,
         advanceLedgerId: advanceLedgerAId,
         currency: 'USD',
-        allocatedAmount: '350.0000',
-        recoveredAmount: '350.0000',
-        remainingAmount: '0.0000',
+        allocatedAmount: serializeDecimalCanonical(new Prisma.Decimal('350.0000')),
+        recoveredAmount: serializeDecimalCanonical(new Prisma.Decimal('350.0000')),
+        remainingAmount: serializeDecimalCanonical(new Prisma.Decimal('0.0000')),
         status: 'RECOVERED',
         createdByUserId: makerUserAId,
         approvedByUserId: checkerUserAId,
@@ -1125,9 +1126,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
         paymentVoucherId: pv1AId,
         paymentVoucherLineId: pvl2AId,
         advanceLedgerId: advanceLedgerAId,
-        allocatedAmount: '300.0000',
-        recoveredAmount: '125.5000',
-        remainingAmount: '174.5000',
+        allocatedAmount: serializeDecimalCanonical(new Prisma.Decimal('300.0000')),
+        recoveredAmount: serializeDecimalCanonical(new Prisma.Decimal('125.5000')),
+        remainingAmount: serializeDecimalCanonical(new Prisma.Decimal('174.5000')),
         status: 'PARTIALLY_RECOVERED',
         createdByUserId: makerUserAId,
         approvedByUserId: checkerUserAId,
@@ -1136,9 +1137,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
         id: allocApprovedId,
         paymentVoucherId: pv2AId,
         paymentVoucherLineId: null,
-        allocatedAmount: '400.0000',
-        recoveredAmount: '0.0000',
-        remainingAmount: '400.0000',
+        allocatedAmount: serializeDecimalCanonical(new Prisma.Decimal('400.0000')),
+        recoveredAmount: serializeDecimalCanonical(new Prisma.Decimal('0.0000')),
+        remainingAmount: serializeDecimalCanonical(new Prisma.Decimal('400.0000')),
         status: 'APPROVED',
         approvedByUserId: checkerUserAId,
       });
@@ -1146,9 +1147,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
         id: allocDraftId,
         paymentVoucherId: pv2AId,
         paymentVoucherLineId: null,
-        allocatedAmount: '200.0000',
-        recoveredAmount: '0.0000',
-        remainingAmount: '200.0000',
+        allocatedAmount: serializeDecimalCanonical(new Prisma.Decimal('200.0000')),
+        recoveredAmount: serializeDecimalCanonical(new Prisma.Decimal('0.0000')),
+        remainingAmount: serializeDecimalCanonical(new Prisma.Decimal('200.0000')),
         status: 'DRAFT',
         approvedByUserId: null,
         approvedAt: null,
@@ -1175,19 +1176,19 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
         finalSettlementId: fs1AId,
         paymentVoucherId: pv1AId,
         advanceAllocationId: allocRecoveredId,
-        recoveryAmount: '350.0000',
+        recoveryAmount: serializeDecimalCanonical(new Prisma.Decimal('350.0000')),
       });
       expect(recById.get(recLinkedPartialId)).toMatchObject({
         finalSettlementId: fs2AId,
         paymentVoucherId: pv1AId,
         advanceAllocationId: allocPartialId,
-        recoveryAmount: '125.5000',
+        recoveryAmount: serializeDecimalCanonical(new Prisma.Decimal('125.5000')),
       });
       expect(recById.get(recLegacyNullId)).toMatchObject({
         finalSettlementId: fs1AId,
         paymentVoucherId: pv3AId,
         advanceAllocationId: null,
-        recoveryAmount: '200.0000',
+        recoveryAmount: serializeDecimalCanonical(new Prisma.Decimal('200.0000')),
       });
 
       // Strict tenant isolation: Company B records must never appear anywhere in Company A's archive
