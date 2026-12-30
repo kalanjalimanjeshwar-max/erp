@@ -362,10 +362,110 @@ describe('Integration-Test Environment Loading & Isolation Safety (DB-Free)', ()
       expect(unitProjectMatch![1]).not.toContain('integration-setup');
       expect(unitProjectMatch![1]).toContain('./tests/setup.ts');
 
+      // Contract project must NOT include integration-setup.ts and must cover all 3 DB-independent contract suites
+      const contractProjectMatch = vitestConfigSource.match(/name:\s*'contract'[\s\S]*?setupFiles:\s*\[([^\]]+)\]/);
+      expect(contractProjectMatch).not.toBeNull();
+      expect(contractProjectMatch![1]).not.toContain('integration-setup');
+      expect(contractProjectMatch![1]).toContain('./tests/setup.ts');
+      expect(vitestConfigSource).toContain("'tests/integration/api-error-handling.test.ts'");
+      expect(vitestConfigSource).toContain("'tests/integration/database-unavailable.test.ts'");
+      expect(vitestConfigSource).toContain("'tests/integration/health-endpoints.test.ts'");
+
+      // Integration project must exclude DB_INDEPENDENT_CONTRACT_TESTS so they are never forced into PG integration mode
+      const integrationProjectMatch = vitestConfigSource.match(/name:\s*'integration'[\s\S]*?setupFiles:\s*\[([^\]]+)\]/);
+      expect(integrationProjectMatch).not.toBeNull();
+      expect(integrationProjectMatch![0]).toContain('...DB_INDEPENDENT_CONTRACT_TESTS');
+      expect(integrationProjectMatch![1]).toContain('./tests/integration-setup.ts');
+
       // .env.integration-test remains excluded from Git
       const gitignoreSource = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf-8');
       expect(gitignoreSource).toMatch(/^\.env\.integration-test$/m);
     });
+
+    it('classifies every file under tests/integration/ accurately between DB-independent contract tests and genuine PostgreSQL integration tests', () => {
+      const dbIndependentSet = new Set([
+        'api-error-handling.test.ts',
+        'database-unavailable.test.ts',
+        'health-endpoints.test.ts',
+      ]);
+
+      const integrationDir = path.resolve(process.cwd(), 'tests/integration');
+      const integrationFiles = fs
+        .readdirSync(integrationDir)
+        .filter((f) => f.endsWith('.test.ts') || f.endsWith('.test.tsx'))
+        .sort();
+
+      expect(integrationFiles.length).toBeGreaterThan(dbIndependentSet.size);
+
+      for (const file of integrationFiles) {
+        const source = fs.readFileSync(path.join(integrationDir, file), 'utf-8');
+        const usesPgIntegrationHarness =
+          /COREERP_INTEGRATION_TEST_MODE|validateIntegrationDatabaseTarget|TEST_DATABASE_URL|configureIntegrationPrismaClient/.test(
+            source
+          );
+
+        if (dbIndependentSet.has(file)) {
+          // DB-independent contract tests must never require PostgreSQL integration mode or TEST_DATABASE_URL
+          expect(usesPgIntegrationHarness, `${file} should remain DB-independent`).toBe(false);
+        } else {
+          // Every non-contract file in tests/integration/ must be a genuine PostgreSQL integration test
+          expect(
+            usesPgIntegrationHarness,
+            `${file} in tests/integration/ must be a genuine PG integration test or be listed in DB_INDEPENDENT_CONTRACT_TESTS`
+          ).toBe(true);
+        }
+      }
+    });
+
+    it('verifies clean CI contract tests succeed without TEST_DATABASE_URL while genuine PostgreSQL integration tests still fail closed when TEST_DATABASE_URL is missing', async () => {
+      const { spawnSync } = await import('node:child_process');
+      const { resolveVitestCliPath } = await import('../../scripts/run-integration-tests.mjs');
+      const vitestCli = resolveVitestCliPath();
+
+      // Build a clean CI-like environment with NO TEST_DATABASE_URL, NO DATABASE_URL, and NO COREERP_INTEGRATION_TEST_MODE
+      const cleanCiEnv: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'test' };
+      for (const key of Object.keys(cleanCiEnv)) {
+        const upper = key.toUpperCase();
+        if (
+          upper === 'TEST_DATABASE_URL' ||
+          upper === 'DATABASE_URL' ||
+          upper === 'COREERP_INTEGRATION_TEST_MODE'
+        ) {
+          delete cleanCiEnv[key];
+        }
+      }
+
+      // 1. All 3 DB-independent contract tests pass without TEST_DATABASE_URL
+      const contractRun = spawnSync(
+        process.execPath,
+        [
+          vitestCli,
+          'run',
+          'tests/integration/api-error-handling.test.ts',
+          'tests/integration/database-unavailable.test.ts',
+          'tests/integration/health-endpoints.test.ts',
+        ],
+        {
+          cwd: process.cwd(),
+          env: cleanCiEnv,
+          encoding: 'utf-8',
+        }
+      );
+      expect(contractRun.status, contractRun.stderr || contractRun.stdout).toBe(0);
+      expect(contractRun.stdout).not.toContain('TEST_DATABASE_URL is required');
+
+      // 2. Genuine PostgreSQL integration test still fails closed when TEST_DATABASE_URL is missing
+      const tmpNoEnvRoot = makeTempRoot();
+      const missingConfigEnv: NodeJS.ProcessEnv = { NODE_ENV: 'test' };
+      loadIntegrationTestEnv(missingConfigEnv, {
+        projectRoot: tmpNoEnvRoot,
+        enableIntegrationMode: true,
+      });
+      expect(missingConfigEnv.COREERP_INTEGRATION_TEST_MODE).toBe('true');
+      expect(() =>
+        configureTestEnvironment(missingConfigEnv, { config: vi.fn() }, tmpNoEnvRoot)
+      ).toThrow(/\[DATABASE SAFETY VIOLATION\] TEST_DATABASE_URL is required in integration test mode/);
+    }, 30000);
 
     it('parses quoted, unquoted, export-prefixed, and commented env lines accurately', () => {
       expect(parseEnvValue('  "hello world"  # trailing')).toBe('hello world');
