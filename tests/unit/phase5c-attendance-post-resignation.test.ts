@@ -220,6 +220,42 @@ describe('CoreERP Phase 5C — Attendance Post-Resignation Punch Protection', ()
       });
       expect(nextNightStart.allowed).toBe(false);
       expect(nextNightStart.reasonCode).toBe('POST_RESIGNATION_PUNCH_IGNORED');
+
+      // FIND-01: Next-day morning punch WITHOUT an existing open attendance record on
+      // lastWorkingDate MUST NEVER be allowed (even when approvedAt is null or later)
+      for (const empVariant of [
+        exitedEmployee,
+        { ...exitedEmployee, approvedAt: null },
+        { ...exitedEmployee, approvedAt: '2026-07-01T08:00:00.000Z' },
+      ]) {
+        const orphanMorning = evaluateAttendanceEligibility({
+          employee: empVariant,
+          workDate: '2026-06-30',
+          punchTime: '2026-07-01T06:15:00.000Z',
+          operation: 'BIOMETRIC_RECONCILE',
+          isOvernightShift: true,
+          punchLocalDate: '2026-07-01',
+          punchLocalHour: 6,
+          hasExistingOpenAttendanceOnWorkDate: false,
+        });
+        expect(orphanMorning.allowed).toBe(false);
+        expect(orphanMorning.reasonCode).toBe('POST_RESIGNATION_PUNCH_IGNORED');
+        expect(orphanMorning.message).toContain('[POST_RESIGNATION_PUNCH_IGNORED]');
+      }
+
+      // FIND-01: Non-overnight shift or afternoon punch (>= 12) on lastWorkingDate + 1 rejected
+      const nonOvernightMorning = evaluateAttendanceEligibility({
+        employee: exitedEmployee,
+        workDate: '2026-06-30',
+        punchTime: '2026-07-01T06:15:00.000Z',
+        operation: 'BIOMETRIC_RECONCILE',
+        isOvernightShift: false,
+        punchLocalDate: '2026-07-01',
+        punchLocalHour: 6,
+        hasExistingOpenAttendanceOnWorkDate: true,
+      });
+      expect(nonOvernightMorning.allowed).toBe(false);
+      expect(nonOvernightMorning.reasonCode).toBe('POST_RESIGNATION_PUNCH_IGNORED');
     });
 
     it('Rule 5: allows AUTO_CHECKOUT on/before lastWorkingDate for EXITED employee, blocks > lastWorkingDate and INACTIVE', () => {
@@ -1044,6 +1080,156 @@ describe('CoreERP Phase 5C — Attendance Post-Resignation Punch Protection', ()
       expect(res.workDate).toBe(yesterdayStr);
       expect(res.matchedEmployeeId).toBe(EMP_E1_ID);
       expect(attendanceUpdates.length).toBeGreaterThan(0);
+    });
+
+    it('FIND-01: rejects and never creates Attendance for next-day 06:15 overnight punch of EXITED employee without an open lastWorkingDate record (or closed / SYSTEM_GENERATED / ON_LEAVE)', async () => {
+      const now = new Date();
+      const todayStr = now.toISOString().split('T')[0];
+      const punchTime = new Date(`${todayStr}T06:15:00.000Z`);
+      const yesterdayStr = new Date(punchTime.getTime() - 24 * 60 * 60 * 1000)
+        .toISOString()
+        .split('T')[0];
+
+      const nightShift = {
+        id: 'shift-night',
+        code: 'NIGHT',
+        name: 'Night Shift',
+        startTime: '22:00',
+        endTime: '06:00',
+        isOvernight: true,
+        graceMinutes: 15,
+        halfDayMinutes: 240,
+      };
+
+      const scenarios = [
+        { label: 'no existing Attendance row on LWD', attendanceRow: null, approvedAt: new Date(`${yesterdayStr}T23:00:00.000Z`) },
+        { label: 'no existing Attendance row on LWD and null approvedAt', attendanceRow: null, approvedAt: null },
+        {
+          label: 'already closed Attendance row on LWD',
+          attendanceRow: {
+            id: 'att-closed-lwd',
+            companyId: COMPANY_ID,
+            employeeId: EMP_E1_ID,
+            workDate: new Date(`${yesterdayStr}T00:00:00.000Z`),
+            checkIn: new Date(`${yesterdayStr}T22:00:00.000Z`),
+            checkOut: new Date(`${todayStr}T05:30:00.000Z`),
+            hasIncompletePunch: false,
+            source: 'BIOMETRIC',
+            status: 'PRESENT',
+          },
+          approvedAt: new Date(`${yesterdayStr}T23:00:00.000Z`),
+        },
+        {
+          label: 'SYSTEM_GENERATED auto-checked-out Attendance row on LWD',
+          attendanceRow: {
+            id: 'att-sys-lwd',
+            companyId: COMPANY_ID,
+            employeeId: EMP_E1_ID,
+            workDate: new Date(`${yesterdayStr}T00:00:00.000Z`),
+            checkIn: new Date(`${yesterdayStr}T22:00:00.000Z`),
+            checkOut: null,
+            hasIncompletePunch: true,
+            source: 'SYSTEM_GENERATED',
+            status: 'PRESENT',
+          },
+          approvedAt: new Date(`${yesterdayStr}T23:00:00.000Z`),
+        },
+        {
+          label: 'ON_LEAVE Attendance row on LWD',
+          attendanceRow: {
+            id: 'att-leave-lwd',
+            companyId: COMPANY_ID,
+            employeeId: EMP_E1_ID,
+            workDate: new Date(`${yesterdayStr}T00:00:00.000Z`),
+            checkIn: new Date(`${yesterdayStr}T22:00:00.000Z`),
+            checkOut: null,
+            hasIncompletePunch: true,
+            source: 'MANUAL',
+            status: 'ON_LEAVE',
+          },
+          approvedAt: new Date(`${yesterdayStr}T23:00:00.000Z`),
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        const exitedEmp = {
+          id: EMP_E1_ID,
+          companyId: COMPANY_ID,
+          branchId: BRANCH_A,
+          employeeCode: 'EMP-101',
+          fullName: 'Night Worker',
+          status: 'EXITED',
+          dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+          lastWorkingDate: new Date(`${yesterdayStr}T00:00:00.000Z`),
+          approvedAt: scenario.approvedAt,
+          dailyWorkingHours: 8,
+          shiftId: nightShift.id,
+          shift: nightShift,
+        };
+
+        const punchId = '66666666-6666-4666-8666-666666666699';
+        const attendanceCreateSpy = vi.fn();
+        const attendanceUpdateSpy = vi.fn();
+        const rawPunchUpdates: any[] = [];
+
+        const mockTx: any = {
+          $queryRaw: vi.fn(async () => [{ id: punchId }]),
+          $executeRaw: vi.fn(async () => 1),
+          company: {
+            findUnique: vi.fn(async () => ({ id: COMPANY_ID, timezone: 'UTC' })),
+          },
+          rawPunchLog: {
+            findUnique: vi.fn(async () => ({
+              id: punchId,
+              companyId: COMPANY_ID,
+              terminalId: TERMINAL_PRIMARY,
+              userEnrollmentId: '101',
+              punchTime,
+              inOutMode: 'CHECK_IN',
+              syncStatus: 'PENDING',
+              matchedEmployeeId: null,
+              matchedEmployee: null,
+              company: { id: COMPANY_ID, timezone: 'UTC' },
+              terminal: { id: TERMINAL_PRIMARY, name: 'Main', location: 'HQ', branchId: BRANCH_A },
+            })),
+            update: vi.fn(async (args: any) => {
+              rawPunchUpdates.push(args.data);
+              return args.data;
+            }),
+          },
+          employee: {
+            findUnique: vi.fn(async () => exitedEmp),
+          },
+          employeeWorkPolicyRevision: {
+            findMany: vi.fn(async () => []),
+          },
+          attendance: {
+            findUnique: vi.fn(async () => scenario.attendanceRow),
+            create: attendanceCreateSpy,
+            update: attendanceUpdateSpy,
+          },
+        };
+
+        vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(mockTx));
+        vi.spyOn(BiometricMappingService, 'resolveEmployeeForPunch').mockResolvedValue({
+          employee: exitedEmp as any,
+          matchedVia: 'INACTIVE_MAPPING',
+        });
+
+        const res = await PunchReconciliationService.reconcilePunch(punchId, `corr-find01-${scenario.label}`, {
+          expectedCompanyId: COMPANY_ID,
+          enforcedTimeWindow: {
+            effectiveFrom: new Date(`${todayStr}T00:00:00.000Z`),
+            effectiveTo: new Date(`${todayStr}T23:59:59.000Z`),
+          },
+        });
+
+        expect(res.status, scenario.label).toBe('IGNORED');
+        expect(res.message, scenario.label).toContain('[POST_RESIGNATION_PUNCH_IGNORED]');
+        expect(attendanceCreateSpy, scenario.label).not.toHaveBeenCalled();
+        expect(attendanceUpdateSpy, scenario.label).not.toHaveBeenCalled();
+        expect(rawPunchUpdates[rawPunchUpdates.length - 1]?.syncStatus, scenario.label).toBe('IGNORED');
+      }
     });
 
     it('preserves idempotent replay when an already IGNORED post-resignation punch is re-reconciled', async () => {

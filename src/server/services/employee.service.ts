@@ -46,12 +46,16 @@ import {
 import { getDefaultAccountNature } from '../../shared/account-nature.js';
 import {
   acquireCompanyUpdateLockSafely,
+  acquireEmployeeShareLockSafely,
+  acquireEmployeeUpdateLockSafely,
+  acquireUserUpdateLockSafely,
   executeInPgSavepoint,
   isCanonicalUuid,
   isPgUniqueViolation,
   isRetryablePgTransactionError,
   lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
+  shouldReloadInTx,
 } from '../db/tx-safety.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import {
@@ -1141,60 +1145,95 @@ export class EmployeeService {
 
     let policyResult: Awaited<ReturnType<typeof WorkPolicyService.applyWorkPolicyUpdateTx>> | null = null;
 
-    if (input.biometricMappings !== undefined || hasPolicyInput) {
-      await prisma.$transaction(async (tx) => {
-        if (input.biometricMappings !== undefined) {
-          // Canonical lock order: acquire Company FOR NO KEY UPDATE before updating Employee
+    if (input.biometricMappings !== undefined || hasPolicyInput || Object.keys(updateData).length > 0) {
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR UPDATE
           await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
-        }
+          await acquireEmployeeUpdateLockSafely(tx, prisma, actor.companyId, id);
 
-        if (Object.keys(updateData).length > 0) {
-          await tx.employee.update({
-            where: { id },
-            data: updateData,
+          const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+            ? await tx.employee.findUnique({ where: { id } })
+            : existing;
+
+          if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+            const err = new Error('Employee record not found in this company.');
+            (err as { statusCode?: number }).statusCode = 404;
+            throw err;
+          }
+
+          BranchScopePolicy.assertCanAccessRecordBranch(actor, freshEmployee.branchId, {
+            action: 'WRITE',
+            resourceName: 'employee',
           });
-        }
 
-        if (hasPolicyInput) {
-          policyResult = await WorkPolicyService.applyWorkPolicyUpdateTx(tx, {
-            companyId: actor.companyId,
-            employee: {
-              id: existing.id,
-              dateOfJoining: updateData.dateOfJoining || existing.dateOfJoining,
-              shiftId: existing.shiftId,
-              dailyWorkingHours: (existing as any).dailyWorkingHours,
-              monthlyLeaveAllowance: (existing as any).monthlyLeaveAllowance,
-            },
-            nextShiftId: nextShiftIdParam,
-            nextDailyWorkingHours: nextDailyHoursParam,
-            nextMonthlyLeaveAllowance: nextMonthlyAllowanceParam,
-            allowAllowanceReversionToCurrent: isAllowanceOnlyUpdate,
-            workPolicyEffectiveFrom: input.policyEffectiveFrom,
-            revisionReason: input.policyRevisionReason,
-            notes: input.policyRevisionNotes,
-            createdByUserId: actor.userId || actor.id,
-          });
-        }
+          assertEmployeeNotExited(freshEmployee, 'modify or reactivate an exited employee');
 
-        if (input.biometricMappings !== undefined) {
-          await BiometricMappingService.replaceEmployeeMappings(
-            actor,
-            id,
-            input.biometricMappings!,
-            {
-              tx,
-              correlationId,
-              skipAudit: true,
-              syncEmployeeBiometricField: true,
+          if (
+            updateData.employeeCode &&
+            updateData.employeeCode !== freshEmployee.employeeCode &&
+            shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+          ) {
+            const dupInTx = await tx.employee.findUnique({
+              where: {
+                companyId_employeeCode: {
+                  companyId: actor.companyId,
+                  employeeCode: updateData.employeeCode,
+                },
+              },
+            });
+            if (dupInTx && dupInTx.id !== freshEmployee.id) {
+              const err = new Error(
+                `Employee code '${updateData.employeeCode}' already exists in this company.`
+              );
+              (err as { statusCode?: number }).statusCode = 409;
+              throw err;
             }
-          );
-        }
-      });
-    } else if (Object.keys(updateData).length > 0) {
-      await prisma.employee.update({
-        where: { id },
-        data: updateData,
-      });
+          }
+
+          if (Object.keys(updateData).length > 0) {
+            await tx.employee.update({
+              where: { id },
+              data: updateData,
+            });
+          }
+
+          if (hasPolicyInput) {
+            policyResult = await WorkPolicyService.applyWorkPolicyUpdateTx(tx, {
+              companyId: actor.companyId,
+              employee: {
+                id: freshEmployee.id,
+                dateOfJoining: updateData.dateOfJoining || freshEmployee.dateOfJoining,
+                shiftId: freshEmployee.shiftId,
+                dailyWorkingHours: (freshEmployee as any).dailyWorkingHours,
+                monthlyLeaveAllowance: (freshEmployee as any).monthlyLeaveAllowance,
+              },
+              nextShiftId: nextShiftIdParam,
+              nextDailyWorkingHours: nextDailyHoursParam,
+              nextMonthlyLeaveAllowance: nextMonthlyAllowanceParam,
+              allowAllowanceReversionToCurrent: isAllowanceOnlyUpdate,
+              workPolicyEffectiveFrom: input.policyEffectiveFrom,
+              revisionReason: input.policyRevisionReason,
+              notes: input.policyRevisionNotes,
+              createdByUserId: actor.userId || actor.id,
+            });
+          }
+
+          if (input.biometricMappings !== undefined) {
+            await BiometricMappingService.replaceEmployeeMappings(
+              actor,
+              id,
+              input.biometricMappings!,
+              {
+                tx,
+                correlationId,
+                skipAudit: true,
+                syncEmployeeBiometricField: true,
+              }
+            );
+          }
+        })
+      );
     }
 
     const statusChanged = input.status !== undefined && input.status !== existing.status;
@@ -2519,25 +2558,46 @@ export class EmployeeService {
     }
 
     const fullChain = [...ancestors, current, ...descendants];
+    const actorBranchCtx = BranchScopePolicy.getActorBranchContext(actor);
+    const allowedBranchSet = actorBranchCtx.isCompanyWide
+      ? null
+      : new Set(actorBranchCtx.allowedBranchIds);
 
-    return fullChain.map((row) => ({
-      employeeId: row.id,
-      employeeCode: row.employeeCode,
-      fullName: row.fullName,
-      status: row.status,
-      dateOfJoining: row.dateOfJoining.toISOString().split('T')[0],
-      resignationDate: row.resignationDate ? row.resignationDate.toISOString().split('T')[0] : null,
-      lastWorkingDate: row.lastWorkingDate ? row.lastWorkingDate.toISOString().split('T')[0] : null,
-      branchId: row.branchId ?? null,
-      branchName: row.branch?.name ?? null,
-      userId: row.userId ?? null,
-      userEmail: row.user?.email ?? null,
-      userActive: row.user?.isActive ?? false,
-      previousEmployeeId: row.previousEmployeeId ?? null,
-      rehireApprovedAt: row.rehireApprovedAt ? row.rehireApprovedAt.toISOString() : null,
-      rehireReason: row.rehireReason ?? null,
-      isCurrentRecord: row.id === current.id,
-    }));
+    return fullChain.map((row) => {
+      // FIND-05: For branch-scoped actors (BRANCH_ADMIN), redact sensitive user, resignation,
+      // and rehire lifecycle metadata on historical periods outside their authorized branches.
+      const isPeriodAuthorized =
+        allowedBranchSet === null ||
+        (typeof row.branchId === 'string' && allowedBranchSet.has(row.branchId));
+
+      return {
+        employeeId: row.id,
+        employeeCode: row.employeeCode,
+        fullName: row.fullName,
+        status: row.status,
+        dateOfJoining: row.dateOfJoining.toISOString().split('T')[0],
+        resignationDate:
+          isPeriodAuthorized && row.resignationDate
+            ? row.resignationDate.toISOString().split('T')[0]
+            : null,
+        lastWorkingDate:
+          isPeriodAuthorized && row.lastWorkingDate
+            ? row.lastWorkingDate.toISOString().split('T')[0]
+            : null,
+        branchId: row.branchId ?? null,
+        branchName: row.branch?.name ?? null,
+        userId: isPeriodAuthorized ? (row.userId ?? null) : null,
+        userEmail: isPeriodAuthorized ? (row.user?.email ?? null) : null,
+        userActive: isPeriodAuthorized ? (row.user?.isActive ?? false) : false,
+        previousEmployeeId: row.previousEmployeeId ?? null,
+        rehireApprovedAt:
+          isPeriodAuthorized && row.rehireApprovedAt
+            ? row.rehireApprovedAt.toISOString()
+            : null,
+        rehireReason: isPeriodAuthorized ? (row.rehireReason ?? null) : null,
+        isCurrentRecord: row.id === current.id,
+      };
+    });
   }
 
   /**
@@ -2606,25 +2666,83 @@ export class EmployeeService {
       throw err;
     }
 
+    // Compute bcrypt hash BEFORE acquiring database locks
     const passwordHash = await bcrypt.hash(input.password, 12);
 
-    await prisma.$transaction(async (tx) => {
-      const newUser = await tx.user.create({
-        data: {
-          companyId: actor.companyId,
-          email: trimmedEmail,
-          fullName: employee.fullName,
-          passwordHash,
-          role: targetRole,
-          isActive: true,
-        },
-      });
+    try {
+      await runWithPgTransactionRetry(() =>
+        prisma.$transaction(async (tx: any) => {
+          // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR UPDATE
+          await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+          await acquireEmployeeUpdateLockSafely(tx, prisma, actor.companyId, employeeId);
 
-      await tx.employee.update({
-        where: { id: employeeId },
-        data: { userId: newUser.id },
-      });
-    });
+          const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+            ? await tx.employee.findUnique({ where: { id: employeeId }, include: { user: true } })
+            : employee;
+
+          if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+            const err = new Error('Employee not found in this company.');
+            (err as { statusCode?: number }).statusCode = 404;
+            throw err;
+          }
+
+          BranchScopePolicy.assertCanAccessRecordBranch(actor, freshEmployee.branchId, {
+            action: 'WRITE',
+            resourceName: 'employee login',
+          });
+
+          assertEmployeeNotExited(freshEmployee, 'create a login account for an exited employee');
+
+          if (freshEmployee.userId) {
+            const err = new Error('This employee already has a linked user account.');
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+
+          if (shouldReloadInTx(tx, prisma, 'user', 'findUnique')) {
+            const existingUserInTx = await tx.user.findUnique({
+              where: { companyId_email: { companyId: actor.companyId, email: trimmedEmail } },
+            });
+            if (existingUserInTx) {
+              const err = new Error(`User email '${trimmedEmail}' is already registered in this company.`);
+              (err as { statusCode?: number }).statusCode = 409;
+              throw err;
+            }
+          }
+
+          const newUser = await tx.user.create({
+            data: {
+              companyId: actor.companyId,
+              email: trimmedEmail,
+              fullName: freshEmployee.fullName,
+              passwordHash,
+              role: targetRole,
+              isActive: true,
+            },
+          });
+
+          await tx.employee.update({
+            where: { id: employeeId },
+            data: { userId: newUser.id },
+          });
+        })
+      );
+    } catch (err: any) {
+      if (isPgUniqueViolation(err)) {
+        const targetMeta = Array.isArray(err?.meta?.target)
+          ? err.meta.target.join(',').toLowerCase()
+          : String(err?.meta?.target || err?.message || '').toLowerCase();
+        if (targetMeta.includes('email')) {
+          const dupErr = new Error(`User email '${trimmedEmail}' is already registered in this company.`);
+          (dupErr as { statusCode?: number }).statusCode = 409;
+          throw dupErr;
+        }
+        const conflictErr = new Error('This employee already has a linked user account.');
+        (conflictErr as { statusCode?: number }).statusCode = 409;
+        throw conflictErr;
+      }
+      throw err;
+    }
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -2696,44 +2814,94 @@ export class EmployeeService {
       throw err;
     }
 
-    if (
-      !isActive &&
-      typeof prisma.$transaction === 'function' &&
-      typeof prisma.pushSubscription?.updateMany === 'function'
-    ) {
-      await prisma.$transaction(async (tx) => {
+    const linkedUserId = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, employeeId);
+
+        const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+          ? await tx.employee.findUnique({ where: { id: employeeId }, include: { user: true } })
+          : employee;
+
+        if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, freshEmployee.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee login',
+        });
+
+        const freshUserId = freshEmployee.userId;
+        if (!freshUserId) {
+          const err = new Error('This employee does not have a linked user account.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        if (freshEmployee.status === 'EXITED') {
+          throw createPermanentlyDeactivatedUserError(
+            `User account for exited employee '${freshEmployee.employeeCode}' is permanently deactivated and cannot be reactivated or modified. Use the Rehire workflow to create a new login identity.`
+          );
+        }
+
+        await acquireUserUpdateLockSafely(tx, prisma, actor.companyId, freshUserId);
+
+        const freshUser = shouldReloadInTx(tx, prisma, 'user', 'findUnique')
+          ? await tx.user.findUnique({ where: { id: freshUserId } })
+          : freshEmployee.user;
+
+        if (!freshUser) {
+          const err = new Error('This employee does not have a linked user account.');
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        await assertUserNotPermanentlyDeactivatedByExit(
+          tx,
+          actor.companyId,
+          freshUserId,
+          isActive
+            ? 'reactivate a permanently deactivated resigned employee account'
+            : 'modify login status for a permanently deactivated resigned employee account'
+        );
+
+        if (freshUser.role && !PermissionService.canAssignRole(actor.role, freshUser.role as Role)) {
+          const err = new Error(
+            `Role '${actor.role}' is not authorized to change login status for role '${freshUser.role}'.`
+          );
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
         await tx.user.update({
-          where: { id: employee.userId! },
+          where: { id: freshUserId },
           data: {
             isActive,
             tokenVersion: { increment: 1 },
           },
         });
-        await PushSubscriptionService.deactivateAllForUserDeactivation({
-          companyId: actor.companyId,
-          userId: employee.userId!,
-          actorUserId: actor.userId || actor.id,
-          correlationId,
-          tx,
-        });
-      });
-    } else {
-      await prisma.user.update({
-        where: { id: employee.userId },
-        data: {
-          isActive,
-          tokenVersion: { increment: 1 },
-        },
-      });
-      if (!isActive) {
-        await PushSubscriptionService.deactivateAllForUserDeactivation({
-          companyId: actor.companyId,
-          userId: employee.userId,
-          actorUserId: actor.userId || actor.id,
-          correlationId,
-        });
-      }
-    }
+
+        const hasPushDelegateInTx =
+          Boolean(tx?.pushSubscription && typeof tx.pushSubscription.updateMany === 'function') &&
+          (tx !== prisma ||
+            typeof (tx.pushSubscription.updateMany as { mock?: unknown }).mock === 'object');
+        if (!isActive && hasPushDelegateInTx) {
+          await PushSubscriptionService.deactivateAllForUserDeactivation({
+            companyId: actor.companyId,
+            userId: freshUserId,
+            actorUserId: actor.userId || actor.id,
+            correlationId,
+            tx,
+          });
+        }
+
+        return freshUserId;
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -2742,7 +2910,7 @@ export class EmployeeService {
       entity: 'Employee',
       entityId: employeeId,
       correlationId,
-      details: { userId: employee.userId, isActive },
+      details: { userId: linkedUserId, isActive },
     });
 
     return this.getEmployeeById(actor.companyId, employeeId, {
@@ -2960,6 +3128,7 @@ export class EmployeeService {
         employeeCode: string;
         fullName: string;
         ledgerId?: string | null;
+        status?: string | null;
       };
       actorUserId?: string | null;
       correlationId?: string | null;
@@ -2991,6 +3160,10 @@ export class EmployeeService {
     createdLedger: boolean;
   }> {
     const { companyId, employee, explicitGroupId, operation } = params;
+
+    if (employee.status === 'EXITED') {
+      assertEmployeeNotExited(employee, 'provision or link a main ledger for an exited employee');
+    }
 
     if (employee.ledgerId) {
       const err = new Error(
@@ -4228,46 +4401,93 @@ export class EmployeeService {
       throw err;
     }
 
-    // Atomically close previous open revision and insert new revision
-    const created = await prisma.$transaction(async (tx) => {
-      // Find open revision (effectiveTo is null or >= effFrom)
-      const previousOpen = await tx.salaryRevision.findFirst({
-        where: {
-          companyId: actor.companyId,
-          employeeId,
-          effectiveFrom: { lt: effFrom },
-          OR: [{ effectiveTo: null }, { effectiveTo: { gte: effFrom } }],
-        },
-        orderBy: { effectiveFrom: 'desc' },
-      });
+    // Atomically close previous open revision and insert new revision under Company -> Employee locks
+    const created = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeUpdateLockSafely(tx, prisma, actor.companyId, employeeId);
 
-      if (previousOpen) {
-        // Set previous open revision's effectiveTo to 1 day before new effectiveFrom
-        const dayBefore = new Date(effFrom);
-        dayBefore.setDate(dayBefore.getDate() - 1);
+        const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+          ? await tx.employee.findUnique({ where: { id: employeeId } })
+          : employee;
 
-        await tx.salaryRevision.update({
-          where: { id: previousOpen.id },
-          data: { effectiveTo: dayBefore },
+        if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, freshEmployee.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee salary revision',
         });
-      }
 
-      return tx.salaryRevision.create({
-        data: {
-          companyId: actor.companyId,
-          employeeId,
-          fixedSalary: salaryDecimal,
-          effectiveFrom: effFrom,
-          effectiveTo: effTo,
-          revisionReason: input.revisionReason?.trim() || 'Salary Revision',
-          notes: input.notes?.trim() || null,
-          createdByUserId: actor.userId || actor.id,
-        },
-        include: {
-          createdByUser: { select: { fullName: true } },
-        },
-      });
-    });
+        assertEmployeeNotExited(freshEmployee, 'add a salary revision to an exited employee');
+
+        if (effFrom < freshEmployee.dateOfJoining) {
+          const err = new Error(
+            `Salary effective date (${input.effectiveFrom}) cannot be earlier than employee date of joining (${freshEmployee.dateOfJoining.toISOString().split('T')[0]}).`
+          );
+          (err as { statusCode?: number }).statusCode = 400;
+          throw err;
+        }
+
+        if (shouldReloadInTx(tx, prisma, 'salaryRevision', 'findFirst')) {
+          const txConflict = await tx.salaryRevision.findFirst({
+            where: {
+              companyId: actor.companyId,
+              employeeId,
+              effectiveFrom: effFrom,
+            },
+          });
+          if (txConflict) {
+            const err = new Error(
+              `A salary revision already exists with effective date '${input.effectiveFrom}'.`
+            );
+            (err as { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+        }
+
+        // Find open revision (effectiveTo is null or >= effFrom)
+        const previousOpen = await tx.salaryRevision.findFirst({
+          where: {
+            companyId: actor.companyId,
+            employeeId,
+            effectiveFrom: { lt: effFrom },
+            OR: [{ effectiveTo: null }, { effectiveTo: { gte: effFrom } }],
+          },
+          orderBy: { effectiveFrom: 'desc' },
+        });
+
+        if (previousOpen) {
+          // Set previous open revision's effectiveTo to 1 day before new effectiveFrom
+          const dayBefore = new Date(effFrom);
+          dayBefore.setDate(dayBefore.getDate() - 1);
+
+          await tx.salaryRevision.update({
+            where: { id: previousOpen.id },
+            data: { effectiveTo: dayBefore },
+          });
+        }
+
+        return tx.salaryRevision.create({
+          data: {
+            companyId: actor.companyId,
+            employeeId,
+            fixedSalary: salaryDecimal,
+            effectiveFrom: effFrom,
+            effectiveTo: effTo,
+            revisionReason: input.revisionReason?.trim() || 'Salary Revision',
+            notes: input.notes?.trim() || null,
+            createdByUserId: actor.userId || actor.id,
+          },
+          include: {
+            createdByUser: { select: { fullName: true } },
+          },
+        });
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -4405,26 +4625,49 @@ export class EmployeeService {
       );
     }
 
-    const result = await prisma.$transaction(async (tx) => {
-      return WorkPolicyService.applyWorkPolicyUpdateTx(tx, {
-        companyId: actor.companyId,
-        employee: {
-          id: employee.id,
-          dateOfJoining: employee.dateOfJoining,
-          shiftId: employee.shiftId,
-          dailyWorkingHours: (employee as any).dailyWorkingHours,
-          monthlyLeaveAllowance: (employee as any).monthlyLeaveAllowance,
-        },
-        nextShiftId: nextShiftIdParam,
-        nextDailyWorkingHours: nextDailyHoursParam,
-        nextMonthlyLeaveAllowance: nextMonthlyAllowanceParam,
-        allowAllowanceReversionToCurrent: true,
-        workPolicyEffectiveFrom: input.effectiveFrom,
-        revisionReason: input.revisionReason,
-        notes: input.notes,
-        createdByUserId: actor.userId || actor.id,
-      });
-    });
+    const result = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR UPDATE
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeUpdateLockSafely(tx, prisma, actor.companyId, employeeId);
+
+        const freshEmployee = shouldReloadInTx(tx, prisma, 'employee', 'findUnique')
+          ? await tx.employee.findUnique({ where: { id: employeeId } })
+          : employee;
+
+        if (!freshEmployee || freshEmployee.companyId !== actor.companyId) {
+          const err = new Error('Employee not found in this company.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        BranchScopePolicy.assertCanAccessRecordBranch(actor, freshEmployee.branchId, {
+          action: 'WRITE',
+          resourceName: 'employee work policy revision',
+        });
+
+        assertEmployeeNotExited(freshEmployee, 'add a work policy revision to an exited employee');
+
+        return WorkPolicyService.applyWorkPolicyUpdateTx(tx, {
+          companyId: actor.companyId,
+          employee: {
+            id: freshEmployee.id,
+            dateOfJoining: freshEmployee.dateOfJoining,
+            shiftId: freshEmployee.shiftId,
+            dailyWorkingHours: (freshEmployee as any).dailyWorkingHours,
+            monthlyLeaveAllowance: (freshEmployee as any).monthlyLeaveAllowance,
+          },
+          nextShiftId: nextShiftIdParam,
+          nextDailyWorkingHours: nextDailyHoursParam,
+          nextMonthlyLeaveAllowance: nextMonthlyAllowanceParam,
+          allowAllowanceReversionToCurrent: true,
+          workPolicyEffectiveFrom: input.effectiveFrom,
+          revisionReason: input.revisionReason,
+          notes: input.notes,
+          createdByUserId: actor.userId || actor.id,
+        });
+      })
+    );
 
     if (result.applied) {
       await AuditService.log({
@@ -4445,7 +4688,10 @@ export class EmployeeService {
     }
 
     const [updatedEmployee, revisions] = await Promise.all([
-      this.getEmployeeById(actor.companyId, employeeId),
+      this.getEmployeeById(actor.companyId, employeeId, {
+        actor,
+        redactFinancials: actor.role === 'BRANCH_ADMIN',
+      }),
       this.listWorkPolicyRevisions(actor, employeeId),
     ]);
 

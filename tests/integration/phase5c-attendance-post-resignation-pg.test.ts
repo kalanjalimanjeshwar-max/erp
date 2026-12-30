@@ -508,4 +508,97 @@ describe('PostgreSQL 16 Integration Test: Phase 5C Attendance Post-Resignation P
     );
     expect(activeMappingsAfter).toHaveLength(0);
   });
+
+  it('4. FIND-01: Never creates Attendance on next-day morning punch for EXITED overnight employee without open lastWorkingDate check-in, while closing valid open overnight interval', async (ctx: any) => {
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) return;
+
+    const env = await seedCompanyFoundation(testPrisma, 'P5CF1');
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+    const yesterdayDate = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const yesterdayStr = yesterdayDate.toISOString().split('T')[0];
+    const morningCutoffPunchIso = `${todayStr}T06:15:00.000Z`;
+
+    // Case A: EXITED overnight worker WITHOUT prior open attendance on lastWorkingDate
+    const noOpenEmp = await EmployeeService.createEmployee(env.superActor, {
+      employeeCode: 'EMP-F1-NOOPEN',
+      fullName: 'Overnight Absent Checkin',
+      dateOfJoining: '2025-01-01',
+      branchId: env.branchA,
+      shiftId: env.nightShiftId,
+      dailyWorkingHours: 8,
+    });
+    await BiometricMappingService.replaceEmployeeMappings(env.superActor, noOpenEmp.id, [
+      { terminalId: env.terminalPrimary.id, enrollmentId: '701' },
+    ]);
+    await EmployeeService.resignEmployee(env.superActor, noOpenEmp.id, {
+      resignationDate: yesterdayStr,
+      lastWorkingDate: yesterdayStr,
+      resignationReason: 'Night shift absence',
+    });
+
+    const ingestNoOpen = await BiometricService.ingestPunches(env.terminalPrimary, {
+      punches: [{ userEnrollmentId: '701', punchTime: morningCutoffPunchIso, inOutMode: 'CHECK_IN' }],
+    });
+    expect(ingestNoOpen.success).toBe(true);
+
+    const noOpenLogs = await testPrisma.rawPunchLog.findMany({
+      where: { companyId: env.companyId, userEnrollmentId: '701' },
+    });
+    expect(noOpenLogs).toHaveLength(1);
+    expect(noOpenLogs[0].syncStatus).toBe('IGNORED');
+    expect(noOpenLogs[0].errorMessage).toContain('[POST_RESIGNATION_PUNCH_IGNORED]');
+
+    const createdForAbsent = await testPrisma.attendance.findMany({
+      where: { companyId: env.companyId, employeeId: noOpenEmp.id },
+    });
+    expect(createdForAbsent).toHaveLength(0);
+
+    // Case B: EXITED overnight worker WITH valid open checkIn on lastWorkingDate -> closes existing row
+    const validOpenEmp = await EmployeeService.createEmployee(env.superActor, {
+      employeeCode: 'EMP-F1-OPEN',
+      fullName: 'Overnight Valid Checkout',
+      dateOfJoining: '2025-01-01',
+      branchId: env.branchA,
+      shiftId: env.nightShiftId,
+      dailyWorkingHours: 8,
+    });
+    await BiometricMappingService.replaceEmployeeMappings(env.superActor, validOpenEmp.id, [
+      { terminalId: env.terminalPrimary.id, enrollmentId: '702' },
+    ]);
+    await testPrisma.attendance.create({
+      data: {
+        companyId: env.companyId,
+        employeeId: validOpenEmp.id,
+        workDate: new Date(`${yesterdayStr}T00:00:00.000Z`),
+        checkIn: new Date(`${yesterdayStr}T22:00:00.000Z`),
+        checkOut: null,
+        hasIncompletePunch: true,
+        status: 'PRESENT',
+        source: 'BIOMETRIC',
+        shiftId: env.nightShiftId,
+      },
+    });
+    await EmployeeService.resignEmployee(env.superActor, validOpenEmp.id, {
+      resignationDate: yesterdayStr,
+      lastWorkingDate: yesterdayStr,
+      resignationReason: 'Night shift completion',
+    });
+
+    const ingestValidOpen = await BiometricService.ingestPunches(env.terminalPrimary, {
+      punches: [{ userEnrollmentId: '702', punchTime: morningCutoffPunchIso, inOutMode: 'CHECK_OUT' }],
+    });
+    expect(ingestValidOpen.success).toBe(true);
+
+    const closedAtt = await testPrisma.attendance.findMany({
+      where: { companyId: env.companyId, employeeId: validOpenEmp.id },
+    });
+    expect(closedAtt).toHaveLength(1);
+    expect(closedAtt[0].checkOut).not.toBeNull();
+  });
 });
+

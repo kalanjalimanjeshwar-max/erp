@@ -310,6 +310,7 @@ export class EmployeeLedgerBackfillService {
       companyId: string;
       employeeCode: string;
       fullName: string;
+      status?: string | null;
       ledgerId: string | null;
       ledger?: any | null;
     },
@@ -497,6 +498,21 @@ export class EmployeeLedgerBackfillService {
       return {
         caseType: 'A_CONSISTENT',
         ledger: linkedLedger,
+      };
+    }
+
+    // Phase 5C FIND-06: EXITED employees are permanently immutable historical records.
+    // Preserve already-consistent historical links (Case A above), but NEVER repair one-sided
+    // links or provision/link new Employee Main Ledgers for EXITED employees.
+    if (employee.status === 'EXITED') {
+      const candidate = ownedLedgers.length === 1 ? ownedLedgers[0] : null;
+      return {
+        caseType: 'D_ANOMALY',
+        anomalyCode: 'EMPLOYEE_EXITED_IMMUTABLE',
+        reason: `Employee '${employee.employeeCode}' has status EXITED and is immutable. Skipping ledger provisioning or link repair without altering accounting history.`,
+        ledgerId: candidate?.id ?? null,
+        ledgerCode: candidate?.code ?? null,
+        ledgerName: candidate?.name ?? null,
       };
     }
 
@@ -779,6 +795,17 @@ export class EmployeeLedgerBackfillService {
                   };
                 }
 
+                if (freshEmp.status === 'EXITED') {
+                  return {
+                    action: 'SKIPPED_ANOMALY' as const,
+                    anomalyCode: 'EMPLOYEE_EXITED_IMMUTABLE',
+                    ledgerId: freshEmp.ledgerId ?? null,
+                    ledgerCode: null,
+                    ledgerName: null,
+                    reason: `Employee '${freshEmp.employeeCode}' has status EXITED and is immutable. Skipping one-sided ledger link repair.`,
+                  };
+                }
+
                 const txPayrollLedgerId = await this.loadConfiguredPayrollPayableLedgerId(
                   tx,
                   companyId
@@ -972,6 +999,17 @@ export class EmployeeLedgerBackfillService {
                   ledgerCode: null,
                   ledgerName: null,
                   reason: 'Employee disappeared or belongs to another company.',
+                };
+              }
+
+              if (freshEmp.status === 'EXITED') {
+                return {
+                  action: 'SKIPPED_ANOMALY' as const,
+                  anomalyCode: 'EMPLOYEE_EXITED_IMMUTABLE',
+                  ledgerId: freshEmp.ledgerId ?? null,
+                  ledgerCode: null,
+                  ledgerName: null,
+                  reason: `Employee '${freshEmp.employeeCode}' has status EXITED and is immutable. Skipping ledger creation.`,
                 };
               }
 

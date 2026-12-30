@@ -1311,4 +1311,530 @@ describe('Phase 5B: Complete Rehire Policy Enforcement (Unit & Contract Suite)',
       }
     });
   });
+
+  describe('7. Phase 5 Security Remediations (FIND-02 to FIND-06)', () => {
+    it('FIND-02: prevents TOCTOU EXITED mutations and enforces canonical Company -> Employee -> User lock order in UserService & EmployeeService', async () => {
+      const superActor = makeActor({ id: USER_SUPER, role: 'SUPER_ADMIN' });
+      const activeEmpRow = makeExitedEmployee({
+        id: EMP_NEW_ID,
+        status: 'ACTIVE',
+        resignationDate: null,
+        lastWorkingDate: null,
+        approvedAt: null,
+        userId: USER_NEW_EMP,
+        user: { id: USER_NEW_EMP, email: 'anita.new@acme.test', isActive: true, role: 'EMPLOYEE' as Role },
+      });
+      const exitedEmpRow = makeExitedEmployee({
+        id: EMP_NEW_ID,
+        userId: USER_NEW_EMP,
+        user: { id: USER_NEW_EMP, email: 'anita.new@acme.test', isActive: false, role: 'EMPLOYEE' as Role },
+      });
+      const activeUserRow = {
+        id: USER_NEW_EMP,
+        companyId: COMPANY_A,
+        email: 'anita.new@acme.test',
+        fullName: 'Anita Rao',
+        role: 'EMPLOYEE' as Role,
+        isActive: true,
+        tokenVersion: 1,
+        employee: activeEmpRow,
+      };
+      const exitedUserRow = {
+        ...activeUserRow,
+        isActive: false,
+        employee: exitedEmpRow,
+      };
+
+      const makeTrackingTx = (mode: 'USER' | 'EMP') => {
+        const sqlCalls: string[] = [];
+        const userUpdateSpy = vi.fn();
+        const empUpdateSpy = vi.fn();
+        const tx: any = {
+          $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+            sqlCalls.push(strings.join('?'));
+            return [{ id: 'locked' }];
+          }),
+          $queryRawUnsafe: vi.fn(async (sql: string) => {
+            sqlCalls.push(sql);
+            return [{ id: 'locked' }];
+          }),
+          user: {
+            findFirst: vi.fn(async () => exitedUserRow),
+            findUnique: vi.fn(async () => (mode === 'USER' ? exitedUserRow : null)),
+            count: vi.fn(async () => 2),
+            update: userUpdateSpy,
+          },
+          employee: {
+            findUnique: vi.fn(async () => exitedEmpRow),
+            findFirst: vi.fn(async () => exitedEmpRow),
+            update: empUpdateSpy,
+          },
+          salaryRevision: {
+            create: vi.fn(),
+          },
+          employeeWorkPolicyRevision: {
+            findMany: vi.fn(async () => []),
+            create: vi.fn(),
+          },
+          pushSubscription: {
+            findMany: vi.fn(async () => []),
+            updateMany: vi.fn(async () => ({ count: 0 })),
+          },
+        };
+        return { tx, sqlCalls, userUpdateSpy, empUpdateSpy };
+      };
+
+      // Pre-tx reads see ACTIVE before concurrent resign commits EXITED
+      vi.spyOn(prisma.user, 'findFirst').mockResolvedValue(activeUserRow as any);
+      vi.spyOn(prisma.user, 'findUnique').mockImplementation((async (args: any) => {
+        if (args?.where?.id === USER_NEW_EMP) return activeUserRow as any;
+        return null;
+      }) as any);
+      vi.spyOn(prisma.employee, 'findFirst').mockResolvedValue(null);
+      vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue(activeEmpRow as any);
+      vi.spyOn(prisma.shift, 'findUnique').mockResolvedValue(null);
+      vi.spyOn(prisma.salaryRevision, 'findFirst').mockResolvedValue(null);
+
+      // 1. UserService.updateUserStatus(true)
+      {
+        const { tx, sqlCalls, userUpdateSpy } = makeTrackingTx('USER');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          UserService.updateUserStatus(superActor, USER_NEW_EMP, true)
+        ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
+        expect(userUpdateSpy).not.toHaveBeenCalled();
+        const companyIdx = sqlCalls.findIndex((s) => s.includes('"Company"'));
+        const empIdx = sqlCalls.findIndex((s) => s.includes('"Employee"') && s.includes('FOR SHARE'));
+        const userIdx = sqlCalls.findIndex((s) => s.includes('"User"') && s.includes('FOR UPDATE'));
+        expect(companyIdx).toBe(0);
+        expect(empIdx).toBeGreaterThan(companyIdx);
+        expect(userIdx).toBeGreaterThan(empIdx);
+      }
+
+      // 2. UserService.updateUserRole
+      {
+        const { tx, sqlCalls, userUpdateSpy } = makeTrackingTx('USER');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          UserService.updateUserRole(superActor, USER_NEW_EMP, 'BRANCH_ADMIN')
+        ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
+        expect(userUpdateSpy).not.toHaveBeenCalled();
+        expect(sqlCalls.findIndex((s) => s.includes('"Company"'))).toBe(0);
+      }
+
+      // 3. UserService.resetUserPassword
+      {
+        const { tx, sqlCalls, userUpdateSpy } = makeTrackingTx('USER');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          UserService.resetUserPassword(superActor, USER_NEW_EMP, 'StrongPass!23')
+        ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
+        expect(userUpdateSpy).not.toHaveBeenCalled();
+        expect(sqlCalls.findIndex((s) => s.includes('"Company"'))).toBe(0);
+      }
+
+      // 4. EmployeeService.toggleEmployeeLoginStatus
+      {
+        const { tx, sqlCalls, userUpdateSpy } = makeTrackingTx('EMP');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          EmployeeService.toggleEmployeeLoginStatus(superActor, EMP_NEW_ID, true)
+        ).rejects.toMatchObject({ statusCode: 409, code: 'USER_PERMANENTLY_DEACTIVATED_RESIGNED' });
+        expect(userUpdateSpy).not.toHaveBeenCalled();
+        const companyIdx = sqlCalls.findIndex((s) => s.includes('"Company"'));
+        const empIdx = sqlCalls.findIndex((s) => s.includes('"Employee"') && s.includes('FOR SHARE'));
+        const userIdx = sqlCalls.findIndex((s) => s.includes('"User"') && s.includes('FOR UPDATE'));
+        expect(companyIdx).toBe(0);
+        expect(empIdx).toBeGreaterThan(companyIdx);
+        if (userIdx !== -1) {
+          expect(userIdx).toBeGreaterThan(empIdx);
+        }
+      }
+
+      // 5. EmployeeService.createEmployeeLogin
+      {
+        const activeNoUser = { ...activeEmpRow, userId: null, user: null };
+        const exitedNoUser = { ...exitedEmpRow, userId: null, user: null };
+        vi.spyOn(prisma.employee, 'findUnique').mockResolvedValueOnce(activeNoUser as any);
+        const { tx, userUpdateSpy, empUpdateSpy } = makeTrackingTx('EMP');
+        tx.employee.findUnique = vi.fn(async () => exitedNoUser);
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          EmployeeService.createEmployeeLogin(superActor, EMP_NEW_ID, {
+            email: 'anita.new@acme.test',
+            password: 'StrongPass!23',
+            role: 'EMPLOYEE',
+          })
+        ).rejects.toMatchObject({ statusCode: 409, code: 'EMPLOYEE_EXITED_IMMUTABLE' });
+        expect(userUpdateSpy).not.toHaveBeenCalled();
+        expect(empUpdateSpy).not.toHaveBeenCalled();
+      }
+
+      // 6. EmployeeService.updateEmployee (scalar edit)
+      {
+        vi.spyOn(prisma.employee, 'findUnique').mockResolvedValueOnce(activeEmpRow as any);
+        const { tx, empUpdateSpy } = makeTrackingTx('EMP');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          EmployeeService.updateEmployee(superActor, EMP_NEW_ID, { fullName: 'Race Edit' })
+        ).rejects.toMatchObject({ statusCode: 409, code: 'EMPLOYEE_EXITED_IMMUTABLE' });
+        expect(empUpdateSpy).not.toHaveBeenCalled();
+      }
+
+      // 7. EmployeeService.createSalaryRevision
+      {
+        vi.spyOn(prisma.employee, 'findUnique').mockResolvedValueOnce(activeEmpRow as any);
+        const { tx } = makeTrackingTx('EMP');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          EmployeeService.createSalaryRevision(superActor, EMP_NEW_ID, {
+            fixedSalary: 60000,
+            effectiveFrom: '2026-08-01',
+            revisionReason: 'Race hike',
+          })
+        ).rejects.toMatchObject({ statusCode: 409, code: 'EMPLOYEE_EXITED_IMMUTABLE' });
+        expect(tx.salaryRevision.create).not.toHaveBeenCalled();
+      }
+
+      // 8. EmployeeService.createWorkPolicyRevision
+      {
+        vi.spyOn(prisma.employee, 'findUnique').mockResolvedValueOnce(activeEmpRow as any);
+        const { tx } = makeTrackingTx('EMP');
+        vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(tx));
+        await expect(
+          EmployeeService.createWorkPolicyRevision(superActor, EMP_NEW_ID, {
+            dailyWorkingHours: 9,
+            effectiveFrom: '2026-08-01',
+            revisionReason: 'Race policy',
+          })
+        ).rejects.toMatchObject({ statusCode: 409, code: 'EMPLOYEE_EXITED_IMMUTABLE' });
+        expect(tx.employeeWorkPolicyRevision.create).not.toHaveBeenCalled();
+      }
+    });
+
+    it('FIND-03: redacts financial fields for BRANCH_ADMIN and returns full financials for ADMIN in EmployeeService.createWorkPolicyRevision', async () => {
+      const branchAdmin = makeActor({
+        id: USER_BRANCH_ADMIN,
+        role: 'BRANCH_ADMIN',
+        allowedBranchIds: [BRANCH_A],
+        isCompanyWide: false,
+      });
+      const adminActor = makeActor({ id: USER_ADMIN, role: 'ADMIN' });
+
+      const activeEmpRow = makeExitedEmployee({
+        id: EMP_NEW_ID,
+        status: 'ACTIVE',
+        resignationDate: null,
+        lastWorkingDate: null,
+        approvedAt: null,
+        branchId: BRANCH_A,
+        dailyWorkingHours: 8,
+        monthlyLeaveAllowance: 4,
+      });
+
+      vi.spyOn(prisma.employee, 'findUnique').mockResolvedValue(activeEmpRow as any);
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) =>
+        cb({
+          $queryRaw: vi.fn(async () => [{ id: EMP_NEW_ID }]),
+          employee: { findUnique: vi.fn(async () => activeEmpRow), update: vi.fn() },
+        })
+      );
+      vi.spyOn(WorkPolicyService, 'applyWorkPolicyUpdateTx').mockResolvedValue({
+        applied: true,
+        workPolicyEffectiveFrom: '2026-08-01',
+        allowanceEffectiveFrom: null,
+      } as any);
+      vi.spyOn(WorkPolicyService, 'listRevisionsForEmployee').mockResolvedValue([]);
+      vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+      vi.spyOn(EmployeeService, 'getEmployeeById').mockImplementation((async (
+        _companyId: string,
+        _id: string,
+        opts?: any
+      ) => ({
+        id: EMP_NEW_ID,
+        companyId: COMPANY_A,
+        employeeCode: 'EMP-201',
+        fullName: 'Anita Rao',
+        status: 'ACTIVE',
+        ledgerId: opts?.redactFinancials ? null : LEDGER_NEW_ID,
+        ledgerCode: opts?.redactFinancials ? null : 'EMP-201',
+        ledgerName: opts?.redactFinancials ? null : 'Anita Rao (EMP-201)',
+        currentSalary: opts?.redactFinancials ? null : 75000,
+        salaryRevisionsCount: opts?.redactFinancials ? 0 : 2,
+      })) as any);
+
+      const branchRes = await EmployeeService.createWorkPolicyRevision(branchAdmin, EMP_NEW_ID, {
+        dailyWorkingHours: 9,
+        effectiveFrom: '2026-08-01',
+      });
+      expect(branchRes.employee.ledgerId).toBeNull();
+      expect(branchRes.employee.ledgerCode).toBeNull();
+      expect(branchRes.employee.ledgerName).toBeNull();
+      expect(branchRes.employee.currentSalary).toBeNull();
+      expect(branchRes.employee.salaryRevisionsCount).toBe(0);
+
+      const adminRes = await EmployeeService.createWorkPolicyRevision(adminActor, EMP_NEW_ID, {
+        dailyWorkingHours: 9,
+        effectiveFrom: '2026-08-01',
+      });
+      expect(adminRes.employee.ledgerId).toBe(LEDGER_NEW_ID);
+      expect(adminRes.employee.ledgerCode).toBe('EMP-201');
+      expect(adminRes.employee.currentSalary).toBe(75000);
+      expect(adminRes.employee.salaryRevisionsCount).toBe(2);
+    });
+
+    it('FIND-04: blocks ADMIN from activating or deactivating SUPER_ADMIN even when multiple SUPER_ADMINs exist, while preserving SUPER_ADMIN control and sole-active protection', async () => {
+      const adminActor = makeActor({ id: USER_ADMIN, role: 'ADMIN' });
+      const superActor = makeActor({ id: USER_SUPER, role: 'SUPER_ADMIN' });
+      const targetSuperId = '10000000-0000-4000-8000-000000000099';
+
+      const targetSuperUser = {
+        id: targetSuperId,
+        companyId: COMPANY_A,
+        email: 'super2@acme.test',
+        fullName: 'Second Super Admin',
+        role: 'SUPER_ADMIN' as Role,
+        isActive: true,
+        tokenVersion: 1,
+        employee: null,
+      };
+
+      let txUpdateCount = 0;
+      const mockTx: any = {
+        $queryRaw: vi.fn(async () => [{ id: targetSuperId }]),
+        $queryRawUnsafe: vi.fn(async () => [{ id: targetSuperId }]),
+        user: {
+          findFirst: vi.fn(async () => targetSuperUser),
+          count: vi.fn(async () => 2),
+          update: vi.fn(async (args: any) => {
+            txUpdateCount++;
+            return { ...targetSuperUser, ...args.data };
+          }),
+        },
+        employee: {
+          findFirst: vi.fn(async () => null),
+        },
+        pushSubscription: {
+          findMany: vi.fn(async () => []),
+          updateMany: vi.fn(async () => ({ count: 0 })),
+        },
+      };
+
+      vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as any);
+      vi.spyOn(prisma.employee, 'findFirst').mockResolvedValue(null);
+      vi.spyOn(prisma.user, 'findFirst').mockResolvedValue(targetSuperUser as any);
+      vi.spyOn(prisma.user, 'findUnique').mockResolvedValue(targetSuperUser as any);
+      vi.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(mockTx));
+
+      // ADMIN cannot deactivate a SUPER_ADMIN
+      await expect(
+        UserService.updateUserStatus(adminActor, targetSuperId, false)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      expect(txUpdateCount).toBe(0);
+
+      // ADMIN cannot activate an inactive SUPER_ADMIN
+      targetSuperUser.isActive = false;
+      await expect(
+        UserService.updateUserStatus(adminActor, targetSuperId, true)
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      expect(txUpdateCount).toBe(0);
+
+      // SUPER_ADMIN can deactivate one of two active SUPER_ADMINs
+      targetSuperUser.isActive = true;
+      await expect(
+        UserService.updateUserStatus(superActor, targetSuperId, false)
+      ).resolves.toBeUndefined();
+      expect(txUpdateCount).toBe(1);
+
+      // Sole active SUPER_ADMIN remains protected even for SUPER_ADMIN
+      mockTx.user.count = vi.fn(async () => 1);
+      await expect(
+        UserService.updateUserStatus(superActor, targetSuperId, false)
+      ).rejects.toMatchObject({ statusCode: 400 });
+    });
+
+    it('FIND-05: redacts cross-branch periods in getEmploymentHistory for BRANCH_ADMIN while preserving full history for authorized branches and ADMIN', async () => {
+      const branchBAdmin = makeActor({
+        id: USER_BRANCH_ADMIN,
+        role: 'BRANCH_ADMIN',
+        allowedBranchIds: [BRANCH_B],
+        defaultBranchId: BRANCH_B,
+        isCompanyWide: false,
+      });
+      const adminActor = makeActor({ id: USER_ADMIN, role: 'ADMIN' });
+
+      const e1 = {
+        id: EMP_OLD_ID,
+        companyId: COMPANY_A,
+        employeeCode: 'EMP-101',
+        fullName: 'Anita Rao',
+        status: 'EXITED',
+        dateOfJoining: new Date('2023-01-01T00:00:00.000Z'),
+        resignationDate: new Date('2024-06-01T00:00:00.000Z'),
+        lastWorkingDate: new Date('2024-06-30T00:00:00.000Z'),
+        branchId: BRANCH_A,
+        branch: { name: 'Branch A' },
+        userId: USER_OLD_EMP,
+        user: { email: 'anita1@acme.test', isActive: false },
+        previousEmployeeId: null,
+        rehireApprovedAt: null,
+        rehireReason: null,
+      };
+      const e2 = {
+        id: EMP_NEW_ID,
+        companyId: COMPANY_A,
+        employeeCode: 'EMP-201',
+        fullName: 'Anita Rao',
+        status: 'EXITED',
+        dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+        resignationDate: new Date('2025-11-01T00:00:00.000Z'),
+        lastWorkingDate: new Date('2025-11-30T00:00:00.000Z'),
+        branchId: BRANCH_B,
+        branch: { name: 'Branch B' },
+        userId: USER_NEW_EMP,
+        user: { email: 'anita2@acme.test', isActive: false },
+        previousEmployeeId: EMP_OLD_ID,
+        rehireApprovedAt: new Date('2025-01-01T00:00:00.000Z'),
+        rehireReason: 'Branch B period',
+      };
+      const e3 = {
+        id: EMP_THIRD_ID,
+        companyId: COMPANY_A,
+        employeeCode: 'EMP-301',
+        fullName: 'Anita Rao',
+        status: 'ACTIVE',
+        dateOfJoining: new Date('2026-08-01T00:00:00.000Z'),
+        resignationDate: null,
+        lastWorkingDate: null,
+        branchId: BRANCH_A,
+        branch: { name: 'Branch A' },
+        userId: '10000000-0000-4000-8000-000000000030',
+        user: { email: 'anita3@acme.test', isActive: true },
+        previousEmployeeId: EMP_NEW_ID,
+        rehireApprovedAt: new Date('2026-08-01T00:00:00.000Z'),
+        rehireReason: 'Branch A period',
+      };
+      const rows = [e1, e2, e3];
+
+      vi.spyOn(prisma.employee, 'findFirst').mockImplementation((async (args: any) => {
+        if (args?.where?.id) return rows.find((r) => r.id === args.where.id) ?? null;
+        if (args?.where?.previousEmployeeId) {
+          return rows.find((r) => r.previousEmployeeId === args.where.previousEmployeeId) ?? null;
+        }
+        return null;
+      }) as any);
+
+      const branchHistory = await EmployeeService.getEmploymentHistory(branchBAdmin, EMP_NEW_ID);
+      expect(branchHistory).toHaveLength(3);
+      // Cross-branch E1 & E3 have sensitive account & exit/rehire metadata redacted
+      expect(branchHistory[0].userId).toBeNull();
+      expect(branchHistory[0].userEmail).toBeNull();
+      expect(branchHistory[0].resignationDate).toBeNull();
+      expect(branchHistory[0].lastWorkingDate).toBeNull();
+      // Authorized E2 remains intact
+      expect(branchHistory[1].userId).toBe(USER_NEW_EMP);
+      expect(branchHistory[1].userEmail).toBe('anita2@acme.test');
+      expect(branchHistory[1].rehireReason).toBe('Branch B period');
+      expect(branchHistory[1].resignationDate).toBe('2025-11-01');
+      expect(branchHistory[1].lastWorkingDate).toBe('2025-11-30');
+      // Cross-branch E3 redacted
+      expect(branchHistory[2].userId).toBeNull();
+      expect(branchHistory[2].userEmail).toBeNull();
+      expect(branchHistory[2].rehireReason).toBeNull();
+      expect(branchHistory[2].rehireApprovedAt).toBeNull();
+
+      // Company-wide ADMIN sees complete unredacted history
+      const adminHistory = await EmployeeService.getEmploymentHistory(adminActor, EMP_NEW_ID);
+      expect(adminHistory[0].userEmail).toBe('anita1@acme.test');
+      expect(adminHistory[1].userEmail).toBe('anita2@acme.test');
+      expect(adminHistory[2].userEmail).toBe('anita3@acme.test');
+      expect(adminHistory[2].rehireReason).toBe('Branch A period');
+    });
+
+    it('FIND-06: BranchScopePolicy.assignUserBranchAccess and reassignPrimaryBranch acquire Company -> Employee FOR SHARE -> User FOR UPDATE in canonical order', async () => {
+      for (const method of ['assign', 'reassign'] as const) {
+        const sqlOrder: string[] = [];
+        const mockTx: any = {
+          $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+            sqlOrder.push(strings.join('?'));
+            return [{ id: 'locked' }];
+          }),
+          $queryRawUnsafe: vi.fn(async (sql: string) => {
+            sqlOrder.push(sql);
+            return [{ id: 'locked' }];
+          }),
+          user: {
+            findFirst: vi.fn(async () => ({ id: USER_NEW_EMP, companyId: COMPANY_A })),
+          },
+          branch: {
+            findFirst: vi.fn(async () => ({ id: BRANCH_B, companyId: COMPANY_A, isActive: true })),
+          },
+          userBranchAccess: {
+            findFirst: vi.fn(async () =>
+              method === 'reassign'
+                ? {
+                    id: 'uba-1',
+                    companyId: COMPANY_A,
+                    userId: USER_NEW_EMP,
+                    branchId: BRANCH_B,
+                    isPrimary: false,
+                    isActive: true,
+                  }
+                : null
+            ),
+            updateMany: vi.fn(async () => ({ count: 0 })),
+            update: vi.fn(async () => ({
+              id: 'uba-1',
+              companyId: COMPANY_A,
+              userId: USER_NEW_EMP,
+              branchId: BRANCH_B,
+              isPrimary: true,
+            })),
+            create: vi.fn(async () => ({
+              id: 'uba-1',
+              companyId: COMPANY_A,
+              userId: USER_NEW_EMP,
+              branchId: BRANCH_B,
+              isPrimary: true,
+            })),
+            upsert: vi.fn(async () => ({
+              id: 'uba-1',
+              companyId: COMPANY_A,
+              userId: USER_NEW_EMP,
+              branchId: BRANCH_B,
+              isPrimary: true,
+            })),
+          },
+        };
+
+        if (method === 'assign') {
+          await BranchScopePolicy.assignUserBranchAccess(
+            {
+              companyId: COMPANY_A,
+              userId: USER_NEW_EMP,
+              branchId: BRANCH_B,
+              isPrimary: true,
+            },
+            mockTx
+          );
+        } else {
+          await BranchScopePolicy.reassignPrimaryBranch(
+            {
+              companyId: COMPANY_A,
+              userId: USER_NEW_EMP,
+              newPrimaryBranchId: BRANCH_B,
+            },
+            mockTx
+          );
+        }
+
+        const companyIdx = sqlOrder.findIndex((s) => s.includes('"Company"'));
+        const empShareIdx = sqlOrder.findIndex((s) => s.includes('"Employee"') && s.includes('FOR SHARE'));
+        const userUpdateIdx = sqlOrder.findIndex((s) => s.includes('"User"') && s.includes('FOR UPDATE'));
+        expect(companyIdx).toBe(0);
+        expect(empShareIdx).toBeGreaterThan(companyIdx);
+        expect(userUpdateIdx).toBeGreaterThan(empShareIdx);
+      }
+    });
+  });
 });

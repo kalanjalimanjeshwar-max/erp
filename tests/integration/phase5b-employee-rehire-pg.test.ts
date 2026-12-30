@@ -20,6 +20,7 @@ import {
 import { BackupService } from '../../src/server/services/backup.service.js';
 import { RestoreService } from '../../src/server/services/restore.service.js';
 import { BranchScopePolicy } from '../../src/server/security/branch-scope.policy.js';
+import { EmployeeLedgerBackfillService } from '../../src/server/accounting/employee-ledger-backfill.service.js';
 import { EncryptionService } from '../../src/server/security/encryption.service.js';
 import { sanitizeDatabaseError } from '../../src/server/db/health.js';
 import { AuthUser, Role } from '../../src/shared/types.js';
@@ -719,4 +720,175 @@ describe('PostgreSQL 16 Integration Test: Phase 5B Complete Rehire Policy Enforc
     expect(historyAfterRestore[1].previousEmployeeId).toBe(e1.id);
     expect(historyAfterRestore[2].previousEmployeeId).toBe(e2Res.employee.id);
   });
+
+  it('6. Enforces Phase 5 security remediations FIND-02 to FIND-06 on real PostgreSQL 16', async (ctx: any) => {
+    assertIntegrationDbReady(ctx, {
+      isDbConnected: isDbConnected && Boolean(testPrisma),
+      blockedReason: blockedReason || undefined,
+    });
+    if (!testPrisma) return;
+
+    const env = await seedCompanyFoundation(testPrisma, 'SEC6');
+
+    // Provision second SUPER_ADMIN and an ADMIN actor for FIND-04 check
+    const adminUser = await UserService.createUser(env.superActor, {
+      email: `adm_${env.companyId.slice(0, 6)}@coreerp.local`,
+      fullName: 'Company Admin',
+      password: 'AdminPass#2026!',
+      role: 'ADMIN',
+    });
+    const superTwoUser = await UserService.createUser(env.superActor, {
+      email: `sup2_${env.companyId.slice(0, 6)}@coreerp.local`,
+      fullName: 'Super Admin Two',
+      password: 'SuperTwoPass#2026!',
+      role: 'SUPER_ADMIN',
+    });
+    const adminActor = buildActor({ id: adminUser.id, companyId: env.companyId, role: 'ADMIN' });
+
+    // FIND-04: ADMIN cannot deactivate or activate SUPER_ADMIN even when 2 active SUPER_ADMINs exist
+    await expect(
+      UserService.updateUserStatus(adminActor, superTwoUser.id, false)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+    await UserService.updateUserStatus(env.superActor, superTwoUser.id, false);
+    await expect(
+      UserService.updateUserStatus(adminActor, superTwoUser.id, true)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+    // Provision BRANCH_ADMIN scoped only to branchB for FIND-03 & FIND-05
+    const branchBUser = await UserService.createUser(env.superActor, {
+      email: `ba_b_${env.companyId.slice(0, 6)}@coreerp.local`,
+      fullName: 'Branch B Admin',
+      password: 'BranchAdminPass#2026!',
+      role: 'BRANCH_ADMIN',
+    });
+    await BranchScopePolicy.assignUserBranchAccess({
+      companyId: env.companyId,
+      userId: branchBUser.id,
+      branchId: env.branchB,
+      isPrimary: true,
+    });
+    const branchBActor = buildActor({
+      id: branchBUser.id,
+      companyId: env.companyId,
+      role: 'BRANCH_ADMIN',
+      allowedBranchIds: [env.branchB],
+      defaultBranchId: env.branchB,
+      isCompanyWide: false,
+    });
+
+    // Multi-branch employee chain: E1 (Branch A, EXITED) -> E2 (Branch B, ACTIVE)
+    const emp1 = await EmployeeService.createEmployee(env.superActor, {
+      employeeCode: 'SEC-E1',
+      fullName: 'Multi Branch Worker',
+      dateOfJoining: '2024-01-01',
+      branchId: env.branchA,
+      dailyWorkingHours: 8,
+    });
+    await EmployeeService.resignEmployee(env.superActor, emp1.id, {
+      resignationDate: '2025-05-01',
+      lastWorkingDate: '2025-05-31',
+      resignationReason: 'Transferred out',
+    });
+
+    const emp2Res = await EmployeeService.rehireEmployee(env.superActor, emp1.id, {
+      employeeCode: 'SEC-E2',
+      dateOfJoining: '2026-01-01',
+      branchId: env.branchB,
+      rehireReason: 'Joined Branch B',
+      dailyWorkingHours: 8,
+      loginEmail: `sec_e2_${env.companyId.slice(0, 6)}@coreerp.local`,
+      loginPassword: 'SecEmployeePass#2026!',
+      loginRole: 'EMPLOYEE',
+      initialSalary: 70000,
+    });
+    const emp2 = emp2Res.employee;
+
+    // FIND-03: BRANCH_ADMIN calling createWorkPolicyRevision gets redacted financial fields
+    const wpBranchRes = await EmployeeService.createWorkPolicyRevision(branchBActor, emp2.id, {
+      dailyWorkingHours: 9,
+      effectiveFrom: '2026-02-01',
+      revisionReason: 'Branch adjustment',
+    });
+    expect(wpBranchRes.employee.ledgerId).toBeNull();
+    expect(wpBranchRes.employee.ledgerCode).toBeNull();
+    expect(wpBranchRes.employee.currentSalary).toBeNull();
+    expect(wpBranchRes.employee.salaryRevisionsCount).toBe(0);
+
+    // FIND-05: getEmploymentHistory redacts Branch A period E1 for Branch B admin while exposing full E2
+    const branchHist = await EmployeeService.getEmploymentHistory(branchBActor, emp2.id);
+    expect(branchHist).toHaveLength(2);
+    expect(branchHist[0].resignationDate).toBeNull();
+    expect(branchHist[0].lastWorkingDate).toBeNull();
+    expect(branchHist[1].userEmail).toContain('sec_e2_');
+    expect(branchHist[1].rehireReason).toBe('Joined Branch B');
+
+    // FIND-02 & FIND-06: Parallel resignEmployee vs mutations & BranchScopePolicy serialize with ZERO deadlocks
+    const raceResults = await Promise.allSettled([
+      EmployeeService.resignEmployee(env.superActor, emp2.id, {
+        resignationDate: '2026-10-01',
+        lastWorkingDate: '2026-10-31',
+        resignationReason: 'Concurrent exit race',
+      }),
+      EmployeeService.updateEmployee(env.superActor, emp2.id, { fullName: 'Race Renamed' }),
+      EmployeeService.toggleEmployeeLoginStatus(env.superActor, emp2.id, true),
+      EmployeeService.createSalaryRevision(env.superActor, emp2.id, {
+        fixedSalary: 95000,
+        effectiveFrom: '2026-11-01',
+        revisionReason: 'Race revision',
+      }),
+      EmployeeService.createWorkPolicyRevision(env.superActor, emp2.id, {
+        dailyWorkingHours: 10,
+        effectiveFrom: '2026-11-01',
+      }),
+      UserService.updateUserStatus(env.superActor, emp2.userId!, true),
+      UserService.updateUserRole(env.superActor, emp2.userId!, 'BRANCH_ADMIN'),
+      UserService.resetUserPassword(env.superActor, emp2.userId!, 'RaceResetPass#2026!'),
+      BranchScopePolicy.assignUserBranchAccess({
+        companyId: env.companyId,
+        userId: emp2.userId!,
+        branchId: env.branchA,
+        isPrimary: false,
+      }),
+    ]);
+
+    for (const outcome of raceResults) {
+      if (outcome.status === 'rejected') {
+        expect(String(outcome.reason?.message || outcome.reason)).not.toMatch(/deadlock|40P01/i);
+      }
+    }
+    expect(raceResults[0].status).toBe('fulfilled');
+
+    const emp2Final = await testPrisma.employee.findUnique({ where: { id: emp2.id } });
+    const user2Final = await testPrisma.user.findUnique({ where: { id: emp2.userId! } });
+    expect(emp2Final?.status).toBe('EXITED');
+    expect(user2Final?.isActive).toBe(false);
+
+    // FIND-06: EmployeeLedgerBackfillService skips unlinked EXITED employee with EMPLOYEE_EXITED_IMMUTABLE
+    const exitedUnlinked = await testPrisma.employee.create({
+      data: {
+        id: crypto.randomUUID(),
+        companyId: env.companyId,
+        employeeCode: 'SEC-UNLINKED',
+        fullName: 'Exited Without Ledger',
+        dateOfJoining: new Date('2023-01-01'),
+        branchId: env.branchA,
+        status: 'EXITED',
+        resignationDate: new Date('2024-01-01'),
+        lastWorkingDate: new Date('2024-01-31'),
+        ledgerId: null,
+      },
+    });
+    const backfillRes = await EmployeeLedgerBackfillService.backfillCompanyEmployeeLedgers({
+      companyId: env.companyId,
+      dryRun: false,
+      actorUserId: env.superAdminId,
+    });
+    const unlinkedItem = backfillRes.items.find((i) => i.employeeId === exitedUnlinked.id);
+    expect(unlinkedItem?.action).toBe('SKIPPED_ANOMALY');
+    expect(unlinkedItem?.anomalyCode).toBe('EMPLOYEE_EXITED_IMMUTABLE');
+
+    const refreshedUnlinked = await testPrisma.employee.findUnique({ where: { id: exitedUnlinked.id } });
+    expect(refreshedUnlinked?.ledgerId).toBeNull();
+  });
 });
+

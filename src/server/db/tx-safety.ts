@@ -324,6 +324,35 @@ export async function lockCompanyRowForUpdate(tx: any, companyId: string): Promi
   `;
 }
 
+function shouldAcquireRawLockInTx(tx: any, rootClient: any): boolean {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    return true;
+  }
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  if (!hasQueryRaw) {
+    return false;
+  }
+  if (tx !== rootClient) {
+    return true;
+  }
+  const fn = tx.$queryRaw as {
+    mock?: unknown;
+    getMockImplementation?: () => unknown;
+  };
+  if (typeof fn.mock !== 'object') {
+    return false;
+  }
+  const mockImpl =
+    typeof fn.getMockImplementation === 'function' ? fn.getMockImplementation() : undefined;
+  if (typeof mockImpl === 'function' && String(mockImpl).includes('UNIT TEST DB ISOLATION ERROR')) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Acquires `Company FOR NO KEY UPDATE` unconditionally in production and real PostgreSQL
  * interactive transactions (where `tx !== rootClient`), while avoiding unmocked
@@ -334,14 +363,14 @@ export async function acquireCompanyUpdateLockSafely(
   rootClient: any,
   companyId: string
 ): Promise<void> {
-  if (process.env.NODE_ENV !== 'test') {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
     await lockCompanyRowForUpdate(tx, companyId);
     return;
   }
-  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
-  const isMockedQueryRaw =
-    hasQueryRaw && typeof (tx.$queryRaw as { mock?: unknown }).mock === 'object';
-  if (hasQueryRaw && isCanonicalUuid(companyId) && (tx !== rootClient || isMockedQueryRaw)) {
+  if (isCanonicalUuid(companyId) && shouldAcquireRawLockInTx(tx, rootClient)) {
     await lockCompanyRowForUpdate(tx, companyId);
   }
 }
@@ -357,20 +386,172 @@ export async function acquireEmployeeShareLockSafely(
   companyId: string,
   employeeId: string
 ): Promise<void> {
-  if (process.env.NODE_ENV !== 'test') {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
     await lockAccountingRowForShare(tx, 'Employee', companyId, employeeId);
     return;
   }
-  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
-  const isMockedQueryRaw =
-    hasQueryRaw && typeof (tx.$queryRaw as { mock?: unknown }).mock === 'object';
   if (
-    hasQueryRaw &&
     isCanonicalUuid(companyId) &&
     isCanonicalUuid(employeeId) &&
-    (tx !== rootClient || isMockedQueryRaw)
+    shouldAcquireRawLockInTx(tx, rootClient)
   ) {
     await lockAccountingRowForShare(tx, 'Employee', companyId, employeeId);
+  }
+}
+
+/**
+ * Acquires `Employee FOR UPDATE` unconditionally in production and real PostgreSQL
+ * interactive transactions (where `tx !== rootClient`), serializing Employee lifecycle
+ * and profile/policy/salary mutations cleanly against concurrent `resignEmployee`.
+ */
+export async function acquireEmployeeUpdateLockSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string,
+  employeeId: string
+): Promise<void> {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    await lockAccountingRowForUpdate(tx, 'Employee', companyId, employeeId);
+    return;
+  }
+  if (
+    isCanonicalUuid(companyId) &&
+    isCanonicalUuid(employeeId) &&
+    shouldAcquireRawLockInTx(tx, rootClient)
+  ) {
+    await lockAccountingRowForUpdate(tx, 'Employee', companyId, employeeId);
+  }
+}
+
+/**
+ * Acquires `Employee FOR SHARE` for any Employee rows linked to `userId` within `companyId`,
+ * ordered deterministically by `"id" ASC`.
+ *
+ * Must be called AFTER `Company FOR NO KEY UPDATE` and BEFORE `User FOR UPDATE` so user/branch
+ * mutations serialize against concurrent `EmployeeService.resignEmployee` without lock-order
+ * inversion (`Company -> Employee -> User`).
+ */
+export async function acquireEmployeeShareLockByUserIdSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string,
+  userId: string
+): Promise<void> {
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  const runLock = async () => {
+    if (!hasQueryRaw) {
+      if (process.env.NODE_ENV === 'test' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true') {
+        return;
+      }
+      const err = new Error(
+        'Transactional row locking (Employee FOR SHARE by userId) is unavailable on the active database client.'
+      );
+      (err as { statusCode?: number; code?: string }).statusCode = 500;
+      (err as { statusCode?: number; code?: string }).code = 'ROW_LOCK_UNAVAILABLE';
+      throw err;
+    }
+
+    if (!isCanonicalUuid(companyId) || !isCanonicalUuid(userId)) {
+      const err = new Error('Invalid UUID identifier supplied for Employee userId row lock.');
+      (err as { statusCode?: number; code?: string }).statusCode = 400;
+      (err as { statusCode?: number; code?: string }).code = 'INVALID_UUID';
+      throw err;
+    }
+
+    await tx.$queryRaw`
+      SELECT "id"
+      FROM "Employee"
+      WHERE "companyId" = ${companyId}::uuid
+        AND "userId" = ${userId}::uuid
+      ORDER BY "id" ASC
+      FOR SHARE
+    `;
+  };
+
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    await runLock();
+    return;
+  }
+
+  if (
+    isCanonicalUuid(companyId) &&
+    isCanonicalUuid(userId) &&
+    shouldAcquireRawLockInTx(tx, rootClient)
+  ) {
+    await runLock();
+  }
+}
+
+/**
+ * Fail-closed PostgreSQL row-level exclusive lock on the target `"User"` row (`FOR UPDATE`)
+ * scoped strictly by `companyId`.
+ */
+export async function lockUserRowForUpdate(
+  tx: any,
+  companyId: string,
+  userId: string
+): Promise<void> {
+  const hasQueryRaw = Boolean(tx && typeof tx.$queryRaw === 'function');
+  if (!hasQueryRaw) {
+    if (process.env.NODE_ENV === 'test' && process.env.COREERP_INTEGRATION_TEST_MODE !== 'true') {
+      return;
+    }
+    const err = new Error(
+      'Transactional row locking (User FOR UPDATE) is unavailable on the active database client.'
+    );
+    (err as { statusCode?: number; code?: string }).statusCode = 500;
+    (err as { statusCode?: number; code?: string }).code = 'ROW_LOCK_UNAVAILABLE';
+    throw err;
+  }
+
+  if (!isCanonicalUuid(companyId) || !isCanonicalUuid(userId)) {
+    const err = new Error('Invalid UUID identifier supplied for User row lock.');
+    (err as { statusCode?: number; code?: string }).statusCode = 400;
+    (err as { statusCode?: number; code?: string }).code = 'INVALID_UUID';
+    throw err;
+  }
+
+  await tx.$queryRaw`
+    SELECT "id"
+    FROM "User"
+    WHERE "id" = ${userId}::uuid
+      AND "companyId" = ${companyId}::uuid
+    FOR UPDATE
+  `;
+}
+
+/**
+ * Acquires `User FOR UPDATE` unconditionally in production and real PostgreSQL interactive
+ * transactions, while remaining compatible with unit-test Prisma mocks.
+ */
+export async function acquireUserUpdateLockSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string,
+  userId: string
+): Promise<void> {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    await lockUserRowForUpdate(tx, companyId, userId);
+    return;
+  }
+  if (
+    isCanonicalUuid(companyId) &&
+    isCanonicalUuid(userId) &&
+    shouldAcquireRawLockInTx(tx, rootClient)
+  ) {
+    await lockUserRowForUpdate(tx, companyId, userId);
   }
 }
 

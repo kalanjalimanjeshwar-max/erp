@@ -8,6 +8,13 @@ import {
   assertEmployeeNotExited,
   assertUserNotPermanentlyDeactivatedByExit,
 } from '../security/exited-employee.policy.js';
+import {
+  acquireCompanyUpdateLockSafely,
+  acquireEmployeeShareLockByUserIdSafely,
+  acquireUserUpdateLockSafely,
+  runWithPgTransactionRetry,
+  shouldReloadInTx,
+} from '../db/tx-safety.js';
 
 export class UserService {
   /**
@@ -252,30 +259,75 @@ export class UserService {
       throw err;
     }
 
-    // Final SUPER_ADMIN protection: cannot downgrade the last SUPER_ADMIN in the company
-    if (targetUser.role === 'SUPER_ADMIN' && newRole !== 'SUPER_ADMIN') {
-      const superAdminCount = await prisma.user.count({
-        where: {
-          companyId: actor.companyId,
-          role: 'SUPER_ADMIN',
-          isActive: true,
-        },
-      });
+    const updatedMeta = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeShareLockByUserIdSafely(tx, prisma, actor.companyId, targetUserId);
+        await acquireUserUpdateLockSafely(tx, prisma, actor.companyId, targetUserId);
 
-      if (superAdminCount <= 1) {
-        const err = new Error('Cannot downgrade the final active Super Administrator. Assign another Super Admin first.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    }
+        const freshUser = shouldReloadInTx(tx, prisma, 'user', 'findUnique')
+          ? await tx.user.findUnique({ where: { id: targetUserId } })
+          : targetUser;
 
-    await prisma.user.update({
-      where: { id: targetUserId },
-      data: {
-        role: newRole,
-        tokenVersion: { increment: 1 }, // Invalidate sessions on role change
-      },
-    });
+        if (!freshUser) {
+          const err = new Error('User not found.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (freshUser.companyId !== actor.companyId) {
+          const err = new Error('Access denied. Cannot modify a user from another company.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        await assertUserNotPermanentlyDeactivatedByExit(
+          tx,
+          actor.companyId,
+          targetUserId,
+          'change role for a permanently deactivated resigned employee account'
+        );
+
+        if (freshUser.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+          const err = new Error('Only a Super Admin can modify the role of another Super Admin.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        // Final SUPER_ADMIN protection under Company + User locks: cannot downgrade the last active SUPER_ADMIN
+        if (freshUser.role === 'SUPER_ADMIN' && newRole !== 'SUPER_ADMIN') {
+          const superAdminCount = await tx.user.count({
+            where: {
+              companyId: actor.companyId,
+              role: 'SUPER_ADMIN',
+              isActive: true,
+            },
+          });
+
+          if (superAdminCount <= 1) {
+            const err = new Error(
+              'Cannot downgrade the final active Super Administrator. Assign another Super Admin first.'
+            );
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+        }
+
+        await tx.user.update({
+          where: { id: targetUserId },
+          data: {
+            role: newRole,
+            tokenVersion: { increment: 1 }, // Invalidate sessions on role change
+          },
+        });
+
+        return {
+          email: freshUser.email,
+          oldRole: freshUser.role,
+        };
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -286,8 +338,8 @@ export class UserService {
       severity: 'WARN',
       correlationId,
       metadata: {
-        targetUserEmail: targetUser.email,
-        oldRole: targetUser.role,
+        targetUserEmail: updatedMeta.email,
+        oldRole: updatedMeta.oldRole,
         newRole,
       },
     });
@@ -295,7 +347,7 @@ export class UserService {
 
   /**
    * Toggles active/inactive status (soft deactivation)
-   * Protects the final SUPER_ADMIN from deactivation
+   * Protects SUPER_ADMIN from non-SUPER_ADMIN mutations and protects the final active SUPER_ADMIN
    */
   static async updateUserStatus(
     actor: AuthUser,
@@ -326,6 +378,14 @@ export class UserService {
       throw err;
     }
 
+    // FIND-04: Only SUPER_ADMIN can activate or deactivate a SUPER_ADMIN account (even when multiple exist)
+    if (targetUser.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+      const err = new Error('Only a Super Admin can change the status of a Super Admin.');
+      (err as { statusCode?: number; code?: string }).statusCode = 403;
+      (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+      throw err;
+    }
+
     // Phase 5B: Permanently deactivated resigned employee accounts must never be reactivated or altered
     await assertUserNotPermanentlyDeactivatedByExit(
       prisma,
@@ -343,29 +403,62 @@ export class UserService {
       throw err;
     }
 
-    // Final SUPER_ADMIN protection
-    if (targetUser.role === 'SUPER_ADMIN' && !isActive) {
-      const activeSuperAdminCount = await prisma.user.count({
-        where: {
-          companyId: actor.companyId,
-          role: 'SUPER_ADMIN',
-          isActive: true,
-        },
-      });
+    const updatedMeta = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeShareLockByUserIdSafely(tx, prisma, actor.companyId, targetUserId);
+        await acquireUserUpdateLockSafely(tx, prisma, actor.companyId, targetUserId);
 
-      if (activeSuperAdminCount <= 1) {
-        const err = new Error('Cannot deactivate the sole active Super Administrator.');
-        (err as { statusCode?: number }).statusCode = 400;
-        throw err;
-      }
-    }
+        const freshUser = shouldReloadInTx(tx, prisma, 'user', 'findUnique')
+          ? await tx.user.findUnique({ where: { id: targetUserId } })
+          : targetUser;
 
-    if (
-      !isActive &&
-      typeof prisma.$transaction === 'function' &&
-      typeof prisma.pushSubscription?.updateMany === 'function'
-    ) {
-      await prisma.$transaction(async (tx) => {
+        if (!freshUser) {
+          const err = new Error('User not found.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (freshUser.companyId !== actor.companyId) {
+          const err = new Error('Access denied. Cannot modify a user from another company.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        if (freshUser.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+          const err = new Error('Only a Super Admin can change the status of a Super Admin.');
+          (err as { statusCode?: number; code?: string }).statusCode = 403;
+          (err as { statusCode?: number; code?: string }).code = 'FORBIDDEN';
+          throw err;
+        }
+
+        await assertUserNotPermanentlyDeactivatedByExit(
+          tx,
+          actor.companyId,
+          targetUserId,
+          isActive
+            ? 'reactivate a permanently deactivated resigned employee account'
+            : 'modify status of a permanently deactivated resigned employee account'
+        );
+
+        // Final SUPER_ADMIN protection under Company + User locks
+        if (freshUser.role === 'SUPER_ADMIN' && !isActive) {
+          const activeSuperAdminCount = await tx.user.count({
+            where: {
+              companyId: actor.companyId,
+              role: 'SUPER_ADMIN',
+              isActive: true,
+            },
+          });
+
+          if (activeSuperAdminCount <= 1) {
+            const err = new Error('Cannot deactivate the sole active Super Administrator.');
+            (err as { statusCode?: number }).statusCode = 400;
+            throw err;
+          }
+        }
+
         await tx.user.update({
           where: { id: targetUserId },
           data: {
@@ -373,31 +466,24 @@ export class UserService {
             tokenVersion: { increment: 1 }, // Revoke all active sessions
           },
         });
-        await PushSubscriptionService.deactivateAllForUserDeactivation({
-          companyId: actor.companyId,
-          userId: targetUserId,
-          actorUserId: actor.id,
-          correlationId,
-          tx,
-        });
-      });
-    } else {
-      await prisma.user.update({
-        where: { id: targetUserId },
-        data: {
-          isActive,
-          tokenVersion: { increment: 1 }, // Revoke all active sessions
-        },
-      });
-      if (!isActive) {
-        await PushSubscriptionService.deactivateAllForUserDeactivation({
-          companyId: actor.companyId,
-          userId: targetUserId,
-          actorUserId: actor.id,
-          correlationId,
-        });
-      }
-    }
+
+        const hasPushDelegateInTx =
+          Boolean(tx?.pushSubscription && typeof tx.pushSubscription.updateMany === 'function') &&
+          (tx !== prisma ||
+            typeof (tx.pushSubscription.updateMany as { mock?: unknown }).mock === 'object');
+        if (!isActive && hasPushDelegateInTx) {
+          await PushSubscriptionService.deactivateAllForUserDeactivation({
+            companyId: actor.companyId,
+            userId: targetUserId,
+            actorUserId: actor.id,
+            correlationId,
+            tx,
+          });
+        }
+
+        return { email: freshUser.email };
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -408,7 +494,7 @@ export class UserService {
       severity: 'WARN',
       correlationId,
       metadata: {
-        targetUserEmail: targetUser.email,
+        targetUserEmail: updatedMeta.email,
         newStatus: isActive ? 'ACTIVE' : 'INACTIVE',
       },
     });
@@ -460,17 +546,58 @@ export class UserService {
       throw err;
     }
 
+    // Compute bcrypt hash BEFORE acquiring PostgreSQL row locks to minimize lock hold duration
     const saltRounds = 12;
     const passwordHash = await bcrypt.hash(newPassword, saltRounds);
 
-    await prisma.user.update({
-      where: { id: targetUserId },
-      data: {
-        passwordHash,
-        passwordChangedAt: new Date(),
-        tokenVersion: { increment: 1 }, // Revoke old sessions
-      },
-    });
+    const updatedMeta = await runWithPgTransactionRetry(() =>
+      prisma.$transaction(async (tx: any) => {
+        // Canonical lock order: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE
+        await acquireCompanyUpdateLockSafely(tx, prisma, actor.companyId);
+        await acquireEmployeeShareLockByUserIdSafely(tx, prisma, actor.companyId, targetUserId);
+        await acquireUserUpdateLockSafely(tx, prisma, actor.companyId, targetUserId);
+
+        const freshUser = shouldReloadInTx(tx, prisma, 'user', 'findUnique')
+          ? await tx.user.findUnique({ where: { id: targetUserId } })
+          : targetUser;
+
+        if (!freshUser) {
+          const err = new Error('User not found.');
+          (err as { statusCode?: number }).statusCode = 404;
+          throw err;
+        }
+
+        if (freshUser.companyId !== actor.companyId) {
+          const err = new Error('Access denied.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        await assertUserNotPermanentlyDeactivatedByExit(
+          tx,
+          actor.companyId,
+          targetUserId,
+          'reset password for a permanently deactivated resigned employee account'
+        );
+
+        if (freshUser.role === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+          const err = new Error('Only a Super Admin can reset the password of another Super Admin.');
+          (err as { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        await tx.user.update({
+          where: { id: targetUserId },
+          data: {
+            passwordHash,
+            passwordChangedAt: new Date(),
+            tokenVersion: { increment: 1 }, // Revoke old sessions
+          },
+        });
+
+        return { email: freshUser.email };
+      })
+    );
 
     await AuditService.log({
       companyId: actor.companyId,
@@ -481,7 +608,7 @@ export class UserService {
       severity: 'WARN',
       correlationId,
       metadata: {
-        targetUserEmail: targetUser.email,
+        targetUserEmail: updatedMeta.email,
         resetBy: actor.email,
       },
     });

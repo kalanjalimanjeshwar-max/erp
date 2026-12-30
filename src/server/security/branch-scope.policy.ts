@@ -1,6 +1,12 @@
 import { prisma } from '../db/client.js';
 import { AuthUser, Role, UserBranchContext } from '../../shared/types.js';
-import { isCanonicalUuid, isPgUniqueViolation } from '../db/tx-safety.js';
+import {
+  acquireCompanyUpdateLockSafely,
+  acquireEmployeeShareLockByUserIdSafely,
+  isCanonicalUuid,
+  isPgUniqueViolation,
+  runWithPgTransactionRetry,
+} from '../db/tx-safety.js';
 import { assertUserNotPermanentlyDeactivatedByExit } from './exited-employee.policy.js';
 
 export type BranchScopeErrorCode =
@@ -711,6 +717,13 @@ export class BranchScopePolicy {
     }
 
     const execute = async (tx: any) => {
+      // Canonical lock order across CoreERP: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE.
+      // Company FOR NO KEY UPDATE serializes safely with EmployeeService.resignEmployee & rehireEmployee;
+      // Employee FOR SHARE serializes cleanly against Employee FOR UPDATE in resignEmployee without
+      // acquiring Employee locks after User locks.
+      await acquireCompanyUpdateLockSafely(tx, prisma, companyId);
+      await acquireEmployeeShareLockByUserIdSafely(tx, prisma, companyId, userId);
+
       if (typeof tx.$queryRawUnsafe === 'function') {
         await tx.$queryRawUnsafe(
           'SELECT id FROM "User" WHERE id = $1::uuid AND "companyId" = $2::uuid FOR UPDATE',
@@ -813,7 +826,7 @@ export class BranchScopePolicy {
       if (txClient) {
         return await execute(txClient);
       }
-      return await prisma.$transaction(async (tx) => execute(tx));
+      return await runWithPgTransactionRetry(() => prisma.$transaction(async (tx) => execute(tx)));
     } catch (err: unknown) {
       if (isPgUniqueViolation(err)) {
         throw new BranchScopeError(
@@ -862,6 +875,10 @@ export class BranchScopePolicy {
     }
 
     const execute = async (tx: any) => {
+      // Canonical lock order across CoreERP: Company FOR NO KEY UPDATE -> Employee FOR SHARE -> User FOR UPDATE.
+      await acquireCompanyUpdateLockSafely(tx, prisma, companyId);
+      await acquireEmployeeShareLockByUserIdSafely(tx, prisma, companyId, userId);
+
       if (typeof tx.$queryRawUnsafe === 'function') {
         await tx.$queryRawUnsafe(
           'SELECT id FROM "User" WHERE id = $1::uuid AND "companyId" = $2::uuid FOR UPDATE',
@@ -935,7 +952,7 @@ export class BranchScopePolicy {
       if (txClient) {
         return await execute(txClient);
       }
-      return await prisma.$transaction(async (tx) => execute(tx));
+      return await runWithPgTransactionRetry(() => prisma.$transaction(async (tx) => execute(tx)));
     } catch (err: unknown) {
       if (isPgUniqueViolation(err)) {
         throw new BranchScopeError(

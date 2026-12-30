@@ -103,6 +103,8 @@ export interface AttendanceEligibilityDecision {
   autoCheckoutSkipReason?: string;
   /** True when the punch was accepted solely as a delayed pre-resignation or overnight checkout for an EXITED employee */
   isHistoricalExitedException?: boolean;
+  /** True when the punch was accepted solely as a Rule 4 overnight checkout completing an open lastWorkingDate interval */
+  isOvernightCheckoutException?: boolean;
 }
 
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -130,6 +132,14 @@ export function normalizePolicyDateOnly(value: Date | string | null | undefined)
     }
   }
   return null;
+}
+
+function addDaysToDateOnly(dateOnly: string, days: number): string | null {
+  if (!DATE_ONLY_REGEX.test(dateOnly)) return null;
+  const parsed = new Date(`${dateOnly}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return null;
+  parsed.setUTCDate(parsed.getUTCDate() + days);
+  return parsed.toISOString().split('T')[0];
 }
 
 export function normalizePolicyTimestampMs(value: Date | string | null | undefined): number | null {
@@ -419,30 +429,51 @@ export function evaluateAttendanceEligibility(
     // workDateStr <= lastWorkingDateStr (and >= dateOfJoiningStr when recorded)
     const punchMs = normalizePolicyTimestampMs(input.punchTime);
     const resignationApprovedMs = normalizePolicyTimestampMs(employee.approvedAt);
+    const punchLocalDateStr =
+      typeof input.punchLocalDate === 'string' && DATE_ONLY_REGEX.test(input.punchLocalDate.trim())
+        ? input.punchLocalDate.trim()
+        : null;
+    const isPunchOnCalendarDayAfterLastWorkingDate =
+      punchLocalDateStr !== null && punchLocalDateStr > lastWorkingDateStr;
 
-    // Rule 4: Legitimate overnight checkout for a night shift beginning on lastWorkingDate
-    // attributed to lastWorkingDate under the existing night-shift workDate attribution rules.
+    // Rule 4 (FIND-01 hardened): Legitimate overnight checkout for a night shift beginning on
+    // lastWorkingDate MUST satisfy ALL conditions simultaneously:
+    // 1. The resolved shift for lastWorkingDate is an overnight shift.
+    // 2. workDateStr equals lastWorkingDateStr.
+    // 3. An open attendance record already exists on lastWorkingDate (never create a brand-new row).
+    // 4. The punch occurred on the exact next calendar day (lastWorkingDate + 1).
+    // 5. The punch local hour is within the valid morning checkout window [0, 12).
+    const nextCalendarDayAfterLwd = addDaysToDateOnly(lastWorkingDateStr, 1);
     const isOvernightCheckoutOnLastWorkingDate =
       input.isOvernightShift === true &&
       workDateStr === lastWorkingDateStr &&
-      ((typeof input.punchLocalHour === 'number' &&
-        input.punchLocalHour < 12 &&
-        typeof input.punchLocalDate === 'string' &&
-        input.punchLocalDate > workDateStr) ||
-        input.hasExistingOpenAttendanceOnWorkDate === true);
+      input.hasExistingOpenAttendanceOnWorkDate === true &&
+      punchLocalDateStr !== null &&
+      nextCalendarDayAfterLwd !== null &&
+      punchLocalDateStr === nextCalendarDayAfterLwd &&
+      typeof input.punchLocalHour === 'number' &&
+      Number.isFinite(input.punchLocalHour) &&
+      input.punchLocalHour >= 0 &&
+      input.punchLocalHour < 12;
 
     if (isOvernightCheckoutOnLastWorkingDate) {
       return {
         allowed: true,
         reasonCode: 'ALLOWED',
         isHistoricalExitedException: true,
-        message: `Legitimate overnight shift checkout attributed to lastWorkingDate (${lastWorkingDateStr}) accepted.`,
+        isOvernightCheckoutException: true,
+        message: `Legitimate overnight shift checkout attributed to lastWorkingDate (${lastWorkingDateStr}) accepted to close existing open attendance.`,
       };
     }
 
     // Rule 3: Delayed biometric punch whose original timestamp occurred on or before
-    // resignation approval and belongs to a valid employment date <= lastWorkingDate.
-    if (resignationApprovedMs === null || punchMs === null || punchMs <= resignationApprovedMs) {
+    // resignation approval and whose local calendar date is on or before lastWorkingDate.
+    // Punches occurring on a calendar day strictly after lastWorkingDate (e.g. lastWorkingDate + 1
+    // morning without an existing open overnight interval) MUST NOT slip through Rule 3.
+    if (
+      !isPunchOnCalendarDayAfterLastWorkingDate &&
+      (resignationApprovedMs === null || punchMs === null || punchMs <= resignationApprovedMs)
+    ) {
       return {
         allowed: true,
         reasonCode: 'ALLOWED',
@@ -451,11 +482,17 @@ export function evaluateAttendanceEligibility(
       };
     }
 
-    // Rule 1 & Rule 6: Employee already transitioned to EXITED before this physical punch occurred
+    // Rule 1, Rule 4 & Rule 6: Post-resignation physical punch without an eligible open overnight
+    // checkout on lastWorkingDate must be ignored and must never create or modify attendance.
+    const approvedDetail =
+      resignationApprovedMs !== null
+        ? `resignation approved at ${new Date(resignationApprovedMs).toISOString()}`
+        : `last working date ${lastWorkingDateStr}`;
+    const punchDetail = punchMs !== null ? ` at ${new Date(punchMs).toISOString()}` : '';
     return {
       allowed: false,
       reasonCode: 'POST_RESIGNATION_PUNCH_IGNORED',
-      message: `[POST_RESIGNATION_PUNCH_IGNORED] Employee '${label}' has status 'EXITED' (resignation approved at ${new Date(resignationApprovedMs).toISOString()}). Post-resignation punch at ${new Date(punchMs).toISOString()} ignored.`,
+      message: `[POST_RESIGNATION_PUNCH_IGNORED] Employee '${label}' has status 'EXITED' (${approvedDetail}). Post-resignation punch${punchDetail} ignored.`,
     };
   }
 

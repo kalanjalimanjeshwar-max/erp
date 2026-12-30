@@ -1134,4 +1134,143 @@ describe('Batch 2 — Legacy Employee Main Ledger Backfill Service & CLI', () =>
       ).toBe(false);
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // 8. Phase 5 FIND-06: EXITED Employee Ledger Backfill Immutability
+  // ---------------------------------------------------------------------------
+  describe('FIND-06: EXITED employee ledger immutability in EmployeeLedgerBackfillService', () => {
+    it('skips EXITED employees missing or unlinked from ledgers with EMPLOYEE_EXITED_IMMUTABLE while keeping consistent EXITED links and zero DB writes', async () => {
+      const exitedMissingId = '30000000-0000-4000-8000-000000000001';
+      const exitedOneSidedId = '30000000-0000-4000-8000-000000000002';
+      const exitedConsistentId = '30000000-0000-4000-8000-000000000003';
+      const oneSidedLedgerId = '40000000-0000-4000-8000-000000000002';
+      const consistentLedgerId = '40000000-0000-4000-8000-000000000003';
+
+      ledgers.push(
+        {
+          id: oneSidedLedgerId,
+          companyId: companyA,
+          groupId: 'grp-a-2100',
+          code: 'EMP-EX2',
+          name: 'Exited OneSided (EX2)',
+          employeeId: exitedOneSidedId,
+          paymentClassification: 'EMPLOYEE_PAYABLE',
+          openingBalance: 0,
+          openingBalanceType: 'CREDIT',
+          currency: 'INR',
+          isActive: true,
+          isSystem: false,
+        },
+        {
+          id: consistentLedgerId,
+          companyId: companyA,
+          groupId: 'grp-a-2100',
+          code: 'EMP-EX3',
+          name: 'Exited Consistent (EX3)',
+          employeeId: exitedConsistentId,
+          paymentClassification: 'EMPLOYEE_PAYABLE',
+          openingBalance: 0,
+          openingBalanceType: 'CREDIT',
+          currency: 'INR',
+          isActive: true,
+          isSystem: false,
+        }
+      );
+
+      employees.push(
+        {
+          id: exitedMissingId,
+          companyId: companyA,
+          employeeCode: 'EX1',
+          fullName: 'Exited Missing',
+          status: 'EXITED',
+          ledgerId: null,
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        } as MockEmployee & { status: string },
+        {
+          id: exitedOneSidedId,
+          companyId: companyA,
+          employeeCode: 'EX2',
+          fullName: 'Exited OneSided',
+          status: 'EXITED',
+          ledgerId: null,
+          createdAt: new Date('2026-01-02T00:00:00.000Z'),
+        } as MockEmployee & { status: string },
+        {
+          id: exitedConsistentId,
+          companyId: companyA,
+          employeeCode: 'EX3',
+          fullName: 'Exited Consistent',
+          status: 'EXITED',
+          ledgerId: consistentLedgerId,
+          createdAt: new Date('2026-01-03T00:00:00.000Z'),
+        } as MockEmployee & { status: string }
+      );
+
+      const drySummary = await EmployeeLedgerBackfillService.backfillCompanyEmployeeLedgers({
+        companyId: companyA,
+        dryRun: true,
+      });
+
+      expect(drySummary.totalScanned).toBe(3);
+      expect(drySummary.wouldCreateCount).toBe(0);
+      expect(drySummary.wouldRepairLinkCount).toBe(0);
+      expect(drySummary.skippedAlreadyLinkedCount).toBe(1);
+      expect(drySummary.anomalyCount).toBe(2);
+      expect(drySummary.errorCount).toBe(0);
+      expect(
+        drySummary.items.filter((i) => i.anomalyCode === 'EMPLOYEE_EXITED_IMMUTABLE').map((i) => i.employeeCode)
+      ).toEqual(['EX1', 'EX2']);
+
+      const liveSummary = await EmployeeLedgerBackfillService.backfillCompanyEmployeeLedgers({
+        companyId: companyA,
+        dryRun: false,
+        actorUserId: '10000000-0000-4000-8000-000000000099',
+      });
+
+      expect(liveSummary.createdCount).toBe(0);
+      expect(liveSummary.repairedLinkCount).toBe(0);
+      expect(liveSummary.skippedAlreadyLinkedCount).toBe(1);
+      expect(liveSummary.anomalyCount).toBe(2);
+      expect(liveSummary.errorCount).toBe(0);
+      expect(ledgerCreateSpy).not.toHaveBeenCalled();
+      expect(employeeUpdateSpy).not.toHaveBeenCalled();
+      expect(employeeUpdateManySpy).not.toHaveBeenCalled();
+      expect(journalEntryCreateSpy).not.toHaveBeenCalled();
+      expect(journalLineCreateSpy).not.toHaveBeenCalled();
+    });
+
+    it('aborts ledger creation if an ACTIVE employee concurrently transitions to EXITED before the tx lock check', async () => {
+      const raceEmpId = '30000000-0000-4000-8000-000000000009';
+      employees.push({
+        id: raceEmpId,
+        companyId: companyA,
+        employeeCode: 'EXR1',
+        fullName: 'Concurrent Exit',
+        status: 'ACTIVE',
+        ledgerId: null,
+        createdAt: new Date('2026-01-05T00:00:00.000Z'),
+      } as MockEmployee & { status: string });
+
+      // Simulate concurrent resign committing EXITED right when tx acquires FOR UPDATE
+      vi.spyOn(prisma, '$queryRaw').mockImplementation((async () => {
+        (employees[0] as any).status = 'EXITED';
+        return [{ id: raceEmpId }] as any;
+      }) as any);
+
+      const summary = await EmployeeLedgerBackfillService.backfillCompanyEmployeeLedgers({
+        companyId: companyA,
+        dryRun: false,
+        actorUserId: '10000000-0000-4000-8000-000000000099',
+      });
+
+      expect(summary.createdCount).toBe(0);
+      expect(summary.anomalyCount).toBe(1);
+      expect(summary.items[0].action).toBe('SKIPPED_ANOMALY');
+      expect(summary.items[0].anomalyCode).toBe('EMPLOYEE_EXITED_IMMUTABLE');
+      expect(ledgerCreateSpy).not.toHaveBeenCalled();
+      expect(employeeUpdateManySpy).not.toHaveBeenCalled();
+    });
+  });
 });
+

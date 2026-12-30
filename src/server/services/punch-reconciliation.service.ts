@@ -51,6 +51,7 @@ import { BranchScopeError } from '../security/branch-scope.policy.js';
 import {
   evaluateAttendanceEligibility,
   normalizePolicyDateOnly,
+  normalizePolicyTimestampMs,
 } from '../security/attendance-eligibility.policy.js';
 import {
   acquireEmployeeShareLockSafely,
@@ -1347,12 +1348,23 @@ export class PunchReconciliationService {
               workDate: workDateObj,
             },
           },
-          select: { id: true, checkIn: true, checkOut: true, hasIncompletePunch: true },
+          select: {
+            id: true,
+            checkIn: true,
+            checkOut: true,
+            hasIncompletePunch: true,
+            source: true,
+            status: true,
+          },
         });
+        const openCheckInMs = normalizePolicyTimestampMs(openCheck?.checkIn);
         hasExistingOpenAttendanceOnWorkDate = Boolean(
           openCheck &&
-            openCheck.checkIn &&
-            (openCheck.checkOut === null || openCheck.hasIncompletePunch === true)
+            openCheckInMs !== null &&
+            openCheckInMs < punch.punchTime.getTime() &&
+            (openCheck.checkOut === null || openCheck.hasIncompletePunch === true) &&
+            openCheck.source !== 'SYSTEM_GENERATED' &&
+            openCheck.status !== 'ON_LEAVE'
         );
       }
 
@@ -1554,6 +1566,50 @@ export class PunchReconciliationService {
           status: 'IGNORED',
           message: reason,
         };
+      }
+
+      // E4. Phase 5C FIND-01 Defense-in-Depth Guard (under Employee FOR SHARE + advisory lock):
+      // A post-resignation / Rule 4 overnight checkout punch for an EXITED employee must NEVER
+      // create a brand-new Attendance row and may ONLY close an already-open Attendance record
+      // whose checkIn strictly precedes punchTime.
+      if (employee.status === 'EXITED') {
+        const resignationApprovedMs = normalizePolicyTimestampMs(
+          (employee as { approvedAt?: Date | string | null }).approvedAt
+        );
+        const isPostApprovalPunch =
+          resignationApprovedMs !== null && punch.punchTime.getTime() > resignationApprovedMs;
+        const isOvernightCheckoutException = eligibility.isOvernightCheckoutException === true;
+
+        if (isOvernightCheckoutException || isPostApprovalPunch) {
+          const existingCheckInMs = normalizePolicyTimestampMs(existingAttendance?.checkIn);
+          const hasLockedOpenAttendance = Boolean(
+            existingAttendance &&
+              existingCheckInMs !== null &&
+              existingCheckInMs < punch.punchTime.getTime() &&
+              (existingAttendance.checkOut === null || existingAttendance.hasIncompletePunch === true)
+          );
+
+          if (!existingAttendance || !hasLockedOpenAttendance) {
+            const empLabel = employee.fullName || employee.employeeCode || employee.id;
+            const reason = `[POST_RESIGNATION_PUNCH_IGNORED] Employee '${empLabel}' has status 'EXITED'. Post-resignation punch cannot create a new attendance record or modify a closed workday (${workDateStr}).`;
+            await tx.rawPunchLog.update({
+              where: { id: punch.id },
+              data: {
+                matchedEmployeeId: employee.id,
+                syncStatus: 'IGNORED',
+                errorMessage: reason,
+              },
+            });
+            return {
+              punchId: punch.id,
+              userEnrollmentId: punch.userEnrollmentId,
+              matchedEmployeeId: employee.id,
+              workDate: workDateStr,
+              status: 'IGNORED',
+              message: reason,
+            };
+          }
+        }
       }
 
       // F. Process by InOutMode according to explicit business rules
