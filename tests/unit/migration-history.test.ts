@@ -834,6 +834,65 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(schemaContent).toContain('EmployeeRehireApprovedBy');
     expect(schemaContent).toContain('@@index([companyId, previousEmployeeId])');
   });
+
+  it('should include additive Phase 5E-A Final Settlement enum and schema migrations with partial unique indexes, CHECK constraints, and four-eyes SoD', () => {
+    const enumsDir = path.join(migrationsDir, '20261230120000_phase5e_final_settlement_enums');
+    const schemaMigDir = path.join(migrationsDir, '20261230130000_phase5e_final_settlement_schema');
+    expect(fs.existsSync(enumsDir)).toBe(true);
+    expect(fs.existsSync(schemaMigDir)).toBe(true);
+
+    const enumsSql = fs.readFileSync(path.join(enumsDir, 'migration.sql'), 'utf-8');
+    expect(enumsSql).toContain(`SET lock_timeout = '3s';`);
+    expect(enumsSql).toContain(`RESET lock_timeout;`);
+    expect(enumsSql).toContain(`ALTER TYPE "DocumentNumberType" ADD VALUE IF NOT EXISTS 'FINAL_SETTLEMENT';`);
+    expect(enumsSql).toContain(`ALTER TYPE "PaymentLedgerClassification" ADD VALUE IF NOT EXISTS 'EMPLOYEE_RECOVERABLE';`);
+    expect(enumsSql).toContain(`CREATE TYPE "FinalSettlementStatus"`);
+    expect(enumsSql).toContain(`CREATE TYPE "FinalSettlementOutcome"`);
+    expect(enumsSql).toContain(`CREATE TYPE "FinalSettlementLineType"`);
+    expect(enumsSql).toContain(`CREATE TYPE "FinalSettlementWriteOffStatus"`);
+    expect(enumsSql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(enumsSql).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+
+    const sql = fs.readFileSync(path.join(schemaMigDir, 'migration.sql'), 'utf-8');
+    expect(sql).toContain(`SET lock_timeout = '3s';`);
+    expect(sql).toContain(`RESET lock_timeout;`);
+    expect(sql).toContain(`CREATE TABLE "FinalSettlement"`);
+    expect(sql).toContain(`CREATE TABLE "FinalSettlementLine"`);
+    expect(sql).toContain(`CREATE TABLE "FinalSettlementAdvanceRecovery"`);
+    expect(sql).toContain(`CREATE TABLE "FinalSettlementWriteOff"`);
+    expect(sql).toContain(`CREATE TABLE "EmployeeRecoveryReceipt"`);
+    expect(sql).toContain(`ALTER TABLE "PaymentVoucher" ADD COLUMN "finalSettlementId" UUID;`);
+
+    // Must NOT alter CustomerReceipt.customerId nullability or AccountLedger employeeId unique constraint
+    expect(sql).not.toContain('ALTER TABLE "CustomerReceipt"');
+    expect(sql).not.toContain('ALTER TABLE "AccountLedger"');
+
+    // Partial unique indexes
+    expect(sql).toContain('"FinalSettlement_companyId_employeeId_active_key"');
+    expect(sql).toContain(`WHERE "status" NOT IN ('CANCELLED', 'REVERSED')`);
+    expect(sql).toContain('"FinalSettlement_journalEntryId_unique_not_null"');
+    expect(sql).toContain('"FinalSettlement_reversalJournalEntryId_unique_not_null"');
+    expect(sql).toContain('"FinalSettlementWriteOff_journalEntryId_unique_not_null"');
+    expect(sql).toContain('"FinalSettlementWriteOff_reversalJournalEntryId_unique_not_null"');
+    expect(sql).toContain('"EmployeeRecoveryReceipt_journalEntryId_unique_not_null"');
+    expect(sql).toContain('"EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null"');
+
+    // Four-eyes & math CHECK constraints
+    expect(sql).toContain('"FinalSettlement_four_eyes_post_chk"');
+    expect(sql).toContain('"FinalSettlement_posted_actor_chk"');
+    expect(sql).toContain('"FinalSettlement_net_math_chk"');
+    expect(sql).toContain('"FinalSettlement_outcome_consistency_chk"');
+    expect(sql).toContain('"FinalSettlement_settled_paid_bounds_chk"');
+    expect(sql).toContain('"FinalSettlement_recoverable_math_chk"');
+    expect(sql).toContain('"FinalSettlementAdvanceRecovery_amount_bounds_chk"');
+    expect(sql).toContain('"FinalSettlementWriteOff_four_eyes_chk"');
+    expect(sql).toContain('"FinalSettlementWriteOff_approved_actor_chk"');
+    expect(sql).toContain('"EmployeeRecoveryReceipt_amount_positive_chk"');
+
+    // Non-destructive guardrails
+    expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(sql).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
+  });
 });
 
 

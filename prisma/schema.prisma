@@ -174,6 +174,13 @@ model Company {
   // Phase 5B: Multi-Ledger Customer Receipt Lines Relation
   receiptLines CustomerReceiptLine[]
 
+  // Phase 5E-A: Final Settlement (Full & Final / F&F) Foundation Relations
+  finalSettlements                 FinalSettlement[]
+  finalSettlementLines             FinalSettlementLine[]
+  finalSettlementAdvanceRecoveries FinalSettlementAdvanceRecovery[]
+  finalSettlementWriteOffs         FinalSettlementWriteOff[]
+  employeeRecoveryReceipts         EmployeeRecoveryReceipt[]
+
   @@index([code])
 }
 
@@ -256,6 +263,20 @@ model User {
   // Multi-Branch Phase 1A: User-to-Branch Access Assignments
   branchAccesses UserBranchAccess[]
 
+  // Phase 5E-A: Final Settlement Audit Actor Relations
+  finalSettlementsCreated           FinalSettlement[]         @relation("FinalSettlementCreatedByUser")
+  finalSettlementsCalculated        FinalSettlement[]         @relation("FinalSettlementCalculatedByUser")
+  finalSettlementsAccountsApproved  FinalSettlement[]         @relation("FinalSettlementAccountsApprovedByUser")
+  finalSettlementsPosted            FinalSettlement[]         @relation("FinalSettlementPostedByUser")
+  finalSettlementsCancelled         FinalSettlement[]         @relation("FinalSettlementCancelledByUser")
+  finalSettlementsReversed          FinalSettlement[]         @relation("FinalSettlementReversedByUser")
+  finalSettlementWriteOffsRequested FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffRequestedByUser")
+  finalSettlementWriteOffsApproved  FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffApprovedByUser")
+  finalSettlementWriteOffsRejected  FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffRejectedByUser")
+  finalSettlementWriteOffsReversed  FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffReversedByUser")
+  employeeRecoveryReceiptsCreated   EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptCreatedByUser")
+  employeeRecoveryReceiptsVoided    EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptVoidedByUser")
+
   @@unique([companyId, email])
   @@unique([id, companyId])
   @@index([companyId])
@@ -315,8 +336,9 @@ model FiscalPeriod {
   createdAt      DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime           @updatedAt @db.Timestamptz(6)
 
-  journals        JournalEntry[]
-  paymentVouchers PaymentVoucher[]
+  journals         JournalEntry[]
+  paymentVouchers  PaymentVoucher[]
+  finalSettlements FinalSettlement[]
 
   @@unique([companyId, fiscalYear, periodNumber])
   @@index([companyId])
@@ -399,6 +421,16 @@ model AccountLedger {
   paymentVoucherLines        PaymentVoucherLine[] @relation("PaymentVoucherLineLedger")
   paymentVoucherLineAdvances PaymentVoucherLine[] @relation("PaymentVoucherLineAdvanceLedger")
 
+  // Phase 5E-A: Final Settlement (F&F) Foundation relations
+  finalSettlementsPayable             FinalSettlement[]                @relation("FinalSettlementPayableLedger")
+  finalSettlementsRecoverable         FinalSettlement[]                @relation("FinalSettlementRecoverableLedger")
+  finalSettlementLines                FinalSettlementLine[]            @relation("FinalSettlementLineLedger")
+  finalSettlementAdvanceRecoveries    FinalSettlementAdvanceRecovery[] @relation("FinalSettlementAdvanceLedger")
+  finalSettlementWriteOffsExpense     FinalSettlementWriteOff[]        @relation("FinalSettlementWriteOffExpenseLedger")
+  finalSettlementWriteOffsRecoverable FinalSettlementWriteOff[]        @relation("FinalSettlementWriteOffRecoverableLedger")
+  employeeRecoveryReceiptsReceiving   EmployeeRecoveryReceipt[]        @relation("EmployeeRecoveryReceiptReceivingLedger")
+  employeeRecoveryReceiptsRecoverable EmployeeRecoveryReceipt[]        @relation("EmployeeRecoveryReceiptRecoverableLedger")
+
   @@unique([companyId, name])
   @@unique([companyId, code])
   @@unique([companyId, employeeId])
@@ -455,6 +487,14 @@ model JournalEntry {
   // Phase 2: General Payment Vouchers relations
   paymentVouchers         PaymentVoucher[] @relation("PaymentVoucherJournalEntry")
   paymentVoucherReversals PaymentVoucher[] @relation("PaymentVoucherReversalJournalEntry")
+
+  // Phase 5E-A: Final Settlement (F&F) Foundation relations
+  finalSettlements                 FinalSettlement[]         @relation("FinalSettlementJournalEntry")
+  finalSettlementReversals         FinalSettlement[]         @relation("FinalSettlementReversalJournalEntry")
+  finalSettlementWriteOffs         FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffJournalEntry")
+  finalSettlementWriteOffReversals FinalSettlementWriteOff[] @relation("FinalSettlementWriteOffReversalJournalEntry")
+  employeeRecoveryReceipts         EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptJournalEntry")
+  employeeRecoveryReceiptReversals EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptReversalJournalEntry")
 
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
@@ -534,6 +574,7 @@ enum DocumentNumberType {
   EXPENSE_CLAIM
   CONTRA_VOUCHER
   PAYMENT_VOUCHER
+  FINAL_SETTLEMENT
 }
 
 /// Phase 2.1 & Phase 4A: Multiple company bank accounts with active HQ and per-branch defaults
@@ -1041,20 +1082,22 @@ model Branch {
   createdAt      DateTime @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime @updatedAt @db.Timestamptz(6)
 
-  employees               Employee[]
-  biometricTerminals      BiometricTerminal[]
-  userAccesses            UserBranchAccess[]
-  accountLedgers          AccountLedger[]
-  companyBankAccounts     CompanyBankAccount[]
-  documentNumberSequences DocumentNumberSequence[]
-  customers               Customer[]
-  quotations              Quotation[]
-  invoices                Invoice[]
-  customerReceipts        CustomerReceipt[]
-  paymentVouchers         PaymentVoucher[]
-  journalEntries          JournalEntry[]
-  journalLines            JournalLine[]
-  expenseClaims           ExpenseClaim[]
+  employees                Employee[]
+  biometricTerminals       BiometricTerminal[]
+  userAccesses             UserBranchAccess[]
+  accountLedgers           AccountLedger[]
+  companyBankAccounts      CompanyBankAccount[]
+  documentNumberSequences  DocumentNumberSequence[]
+  customers                Customer[]
+  quotations               Quotation[]
+  invoices                 Invoice[]
+  customerReceipts         CustomerReceipt[]
+  paymentVouchers          PaymentVoucher[]
+  journalEntries           JournalEntry[]
+  journalLines             JournalLine[]
+  expenseClaims            ExpenseClaim[]
+  finalSettlements         FinalSettlement[]
+  employeeRecoveryReceipts EmployeeRecoveryReceipt[]
 
   @@unique([companyId, code])
   @@unique([companyId, name])
@@ -1095,31 +1138,31 @@ model UserBranchAccess {
 ///   - Employee_rehire_metadata_consistency_chk: CHECK (("previousEmployeeId" IS NULL AND "rehireApprovedById" IS NULL AND "rehireApprovedAt" IS NULL AND "rehireReason" IS NULL) OR ("previousEmployeeId" IS NOT NULL AND "rehireApprovedAt" IS NOT NULL))
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these constraints or index.
 model Employee {
-  id                String         @id @default(uuid()) @db.Uuid
-  companyId         String         @db.Uuid
-  company           Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  employeeCode      String         @db.VarChar(32)
-  fullName          String         @db.VarChar(128)
-  email             String?        @db.VarChar(255)
-  phone             String?        @db.VarChar(32)
-  address           String?        @db.VarChar(255)
-  photoUrl          String?        @db.VarChar(512)
-  dateOfBirth       DateTime?      @db.Date
-  dateOfJoining     DateTime       @db.Date
-  departmentId      String?        @db.Uuid
-  department        Department?    @relation(fields: [departmentId], references: [id], onDelete: Restrict)
-  designationId     String?        @db.Uuid
-  designation       Designation?   @relation(fields: [designationId], references: [id], onDelete: Restrict)
-  branchId          String?        @db.Uuid
-  branch            Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
-  employmentType    EmploymentType @default(FULL_TIME)
-  status            EmployeeStatus @default(ACTIVE)
-  notes             String?        @db.Text
-  biometricDeviceId String?        @db.VarChar(64) // Kept separate from ERP employee ID
-  userId            String?        @unique @db.Uuid // 1-to-1 link to User login
-  user              User?          @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
-  ledgerId          String?        @unique @db.Uuid // 1-to-1 link to AccountLedger
-  ledger            AccountLedger? @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  id                 String         @id @default(uuid()) @db.Uuid
+  companyId          String         @db.Uuid
+  company            Company        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  employeeCode       String         @db.VarChar(32)
+  fullName           String         @db.VarChar(128)
+  email              String?        @db.VarChar(255)
+  phone              String?        @db.VarChar(32)
+  address            String?        @db.VarChar(255)
+  photoUrl           String?        @db.VarChar(512)
+  dateOfBirth        DateTime?      @db.Date
+  dateOfJoining      DateTime       @db.Date
+  departmentId       String?        @db.Uuid
+  department         Department?    @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  designationId      String?        @db.Uuid
+  designation        Designation?   @relation(fields: [designationId], references: [id], onDelete: Restrict)
+  branchId           String?        @db.Uuid
+  branch             Branch?        @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  employmentType     EmploymentType @default(FULL_TIME)
+  status             EmployeeStatus @default(ACTIVE)
+  notes              String?        @db.Text
+  biometricDeviceId  String?        @db.VarChar(64) // Kept separate from ERP employee ID
+  userId             String?        @unique @db.Uuid // 1-to-1 link to User login
+  user               User?          @relation("EmployeeUser", fields: [userId], references: [id], onDelete: SetNull)
+  ledgerId           String?        @unique @db.Uuid // 1-to-1 link to AccountLedger
+  ledger             AccountLedger? @relation("EmployeeLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
   resignationDate    DateTime?      @db.Date
   lastWorkingDate    DateTime?      @db.Date
   resignationReason  String?        @db.Text
@@ -1158,6 +1201,10 @@ model Employee {
   // Employee Expense Claims Relations
   expenseClaims        ExpenseClaim[] @relation("EmployeeExpenseClaims")
   managedExpenseClaims ExpenseClaim[] @relation("ManagerExpenseClaims")
+
+  // Phase 5E-A: Final Settlement (F&F) Foundation Relations
+  finalSettlements         FinalSettlement[]
+  employeeRecoveryReceipts EmployeeRecoveryReceipt[]
 
   @@unique([companyId, employeeCode])
   @@unique([id, companyId])
@@ -1892,6 +1939,7 @@ enum PaymentLedgerClassification {
   OPERATING_EXPENSE
   OTHER_PAYABLE
   OTHER_PAYMENT_ELIGIBLE
+  EMPLOYEE_RECOVERABLE
 }
 
 /// Supported Payment Voucher categories (selected first to filter eligible existing active ledgers)
@@ -1962,6 +2010,8 @@ model PaymentVoucher {
   idempotencyKey             String?                @db.VarChar(64)
   fiscalPeriodId             String?                @db.Uuid
   fiscalPeriod               FiscalPeriod?          @relation(fields: [fiscalPeriodId], references: [id], onDelete: Restrict)
+  finalSettlementId          String?                @db.Uuid
+  finalSettlement            FinalSettlement?       @relation("PaymentVoucherFinalSettlement", fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
   journalEntryId             String?                @db.Uuid
   journalEntry               JournalEntry?          @relation("PaymentVoucherJournalEntry", fields: [journalEntryId], references: [id], onDelete: Restrict)
   reversalJournalEntryId     String?                @db.Uuid
@@ -1981,7 +2031,8 @@ model PaymentVoucher {
   createdAt                  DateTime               @default(now()) @db.Timestamptz(6)
   updatedAt                  DateTime               @updatedAt @db.Timestamptz(6)
 
-  lines PaymentVoucherLine[]
+  lines                     PaymentVoucherLine[]
+  finalSettlementRecoveries FinalSettlementAdvanceRecovery[]
 
   @@unique([companyId, voucherNumber])
   @@unique([companyId, idempotencyKey])
@@ -1994,6 +2045,7 @@ model PaymentVoucher {
   @@index([paidToLedgerId])
   @@index([bankAccountId])
   @@index([paymentFromLedgerId])
+  @@index([companyId, finalSettlementId])
   @@index([journalEntryId])
 }
 
@@ -2023,4 +2075,337 @@ model PaymentVoucherLine {
   @@index([companyId])
   @@index([ledgerId])
   @@index([advanceLedgerId])
+}
+
+// ============================================================================
+// PHASE 5E-A: FINAL SETTLEMENT (FULL & FINAL / F&F) SCHEMA FOUNDATION
+// ============================================================================
+
+/// Lifecycle status for an Employee Full & Final (F&F) settlement record
+enum FinalSettlementStatus {
+  DRAFT
+  CALCULATED
+  ACCOUNTS_APPROVED
+  POSTED
+  SETTLED
+  REVERSED
+  CANCELLED
+}
+
+/// Net financial outcome classification of an F&F settlement
+enum FinalSettlementOutcome {
+  PAYABLE
+  ZERO
+  RECOVERABLE
+}
+
+/// Itemized line categories for an F&F settlement breakdown
+/// Note: LEAVE_ENCASHMENT, NOTICE_PAY, NOTICE_RECOVERY, and GRATUITY remain OFF by default
+/// and require explicit contractual company policy and approval.
+enum FinalSettlementLineType {
+  PRORATED_SALARY
+  EARNING_ALLOWANCE
+  OVERTIME
+  EXPENSE_REIMBURSEMENT
+  LEAVE_ENCASHMENT
+  NOTICE_PAY
+  GRATUITY
+  UNPAID_LEAVE_DEDUCTION
+  ABSENCE_DEDUCTION
+  ADVANCE_RECOVERY
+  NOTICE_RECOVERY
+  OTHER_EARNING
+  OTHER_DEDUCTION
+}
+
+/// Controlled approval lifecycle status for F&F recoverable balance write-offs
+enum FinalSettlementWriteOffStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REVERSED
+  CANCELLED
+}
+
+/// Full & Final (F&F) Settlement Header scoped strictly to a single Employee employment record (E1/E2/E3 isolated)
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+/// Prisma schema syntax cannot represent PostgreSQL partial unique indexes or CHECK constraints directly.
+/// The following database constraints exist in PostgreSQL and MUST be preserved in all future migrations:
+///   1. Partial Unique Index `FinalSettlement_companyId_employeeId_active_key`
+///      ON "FinalSettlement"("companyId", "employeeId") WHERE "status" NOT IN ('CANCELLED', 'REVERSED')
+///   2. Partial Unique Index `FinalSettlement_journalEntryId_unique_not_null`
+///      ON "FinalSettlement"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
+///   3. Partial Unique Index `FinalSettlement_reversalJournalEntryId_unique_not_null`
+///      ON "FinalSettlement"("reversalJournalEntryId") WHERE "reversalJournalEntryId" IS NOT NULL
+///   4. CHECK `FinalSettlement_dates_chk`: ("lastWorkingDate" >= "periodStartDate")
+///   5. CHECK `FinalSettlement_totals_nonneg_chk`: non-negative bounds on all gross/deduction/advance/payable/recoverable columns
+///   6. CHECK `FinalSettlement_net_math_chk`: ("netSettlementAmount" = "grossEarnings" - "totalDeductions" - "advanceRecoveryTotal")
+///   7. CHECK `FinalSettlement_outcome_consistency_chk`: PAYABLE/ZERO/RECOVERABLE sign & bucket parity
+///   8. CHECK `FinalSettlement_settled_paid_bounds_chk`: ("settledPaidAmount" <= "netPayableAmount")
+///   9. CHECK `FinalSettlement_recoverable_math_chk`: ("recoverableRemainingAmount" = "recoverableInitialAmount" - "recoverableCollectedAmount" - "recoverableWrittenOffAmount")
+///  10. CHECK `FinalSettlement_four_eyes_post_chk`: ("accountsApprovedByUserId" IS NULL OR "postedByUserId" IS NULL OR "accountsApprovedByUserId" <> "postedByUserId")
+///  11. CHECK `FinalSettlement_posted_actor_chk`: ("status" NOT IN ('POSTED', 'SETTLED', 'REVERSED') OR ("accountsApprovedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL))
+///  12. CHECK `FinalSettlement_posted_journal_chk`: ("status" NOT IN ('POSTED', 'SETTLED', 'REVERSED') OR "journalEntryId" IS NOT NULL)
+///  13. CHECK `FinalSettlement_reversed_journal_chk`: ("status" <> 'REVERSED' OR "reversalJournalEntryId" IS NOT NULL)
+/// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
+model FinalSettlement {
+  id                          String                 @id @default(uuid()) @db.Uuid
+  companyId                   String                 @db.Uuid
+  company                     Company                @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId                    String?                @db.Uuid
+  branch                      Branch?                @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  settlementNumber            String                 @db.VarChar(64)
+  employeeId                  String                 @db.Uuid
+  employee                    Employee               @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  status                      FinalSettlementStatus  @default(DRAFT)
+  outcome                     FinalSettlementOutcome @default(ZERO)
+  currency                    String                 @default("USD") @db.VarChar(3)
+  periodStartDate             DateTime               @db.Date
+  lastWorkingDate             DateTime               @db.Date
+  settlementDate              DateTime               @db.Date
+  postingDate                 DateTime?              @db.Date
+  fiscalPeriodId              String?                @db.Uuid
+  fiscalPeriod                FiscalPeriod?          @relation(fields: [fiscalPeriodId], references: [id], onDelete: Restrict)
+  employeePayableLedgerId     String?                @db.Uuid
+  employeePayableLedger       AccountLedger?         @relation("FinalSettlementPayableLedger", fields: [employeePayableLedgerId], references: [id], onDelete: Restrict)
+  recoverableLedgerId         String?                @db.Uuid
+  recoverableLedger           AccountLedger?         @relation("FinalSettlementRecoverableLedger", fields: [recoverableLedgerId], references: [id], onDelete: Restrict)
+  grossEarnings               Decimal                @default(0.0000) @db.Decimal(18, 4)
+  totalDeductions             Decimal                @default(0.0000) @db.Decimal(18, 4)
+  advanceRecoveryTotal        Decimal                @default(0.0000) @db.Decimal(18, 4)
+  netSettlementAmount         Decimal                @default(0.0000) @db.Decimal(18, 4)
+  netPayableAmount            Decimal                @default(0.0000) @db.Decimal(18, 4)
+  settledPaidAmount           Decimal                @default(0.0000) @db.Decimal(18, 4)
+  recoverableInitialAmount    Decimal                @default(0.0000) @db.Decimal(18, 4)
+  recoverableCollectedAmount  Decimal                @default(0.0000) @db.Decimal(18, 4)
+  recoverableWrittenOffAmount Decimal                @default(0.0000) @db.Decimal(18, 4)
+  recoverableRemainingAmount  Decimal                @default(0.0000) @db.Decimal(18, 4)
+  leaveEncashmentEnabled      Boolean                @default(false)
+  noticePayEnabled            Boolean                @default(false)
+  noticeRecoveryEnabled       Boolean                @default(false)
+  gratuityEnabled             Boolean                @default(false)
+  calculationSnapshot         Json?
+  idempotencyKey              String?                @db.VarChar(64)
+  notes                       String?                @db.Text
+  journalEntryId              String?                @db.Uuid
+  journalEntry                JournalEntry?          @relation("FinalSettlementJournalEntry", fields: [journalEntryId], references: [id], onDelete: Restrict)
+  reversalJournalEntryId      String?                @db.Uuid
+  reversalJournalEntry        JournalEntry?          @relation("FinalSettlementReversalJournalEntry", fields: [reversalJournalEntryId], references: [id], onDelete: Restrict)
+  createdByUserId             String                 @db.Uuid
+  createdByUser               User                   @relation("FinalSettlementCreatedByUser", fields: [createdByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  calculatedByUserId          String?                @db.Uuid
+  calculatedByUser            User?                  @relation("FinalSettlementCalculatedByUser", fields: [calculatedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  calculatedAt                DateTime?              @db.Timestamptz(6)
+  accountsApprovedByUserId    String?                @db.Uuid
+  accountsApprovedByUser      User?                  @relation("FinalSettlementAccountsApprovedByUser", fields: [accountsApprovedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  accountsApprovedAt          DateTime?              @db.Timestamptz(6)
+  accountsApprovalNotes       String?                @db.Text
+  postedByUserId              String?                @db.Uuid
+  postedByUser                User?                  @relation("FinalSettlementPostedByUser", fields: [postedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  postedAt                    DateTime?              @db.Timestamptz(6)
+  settledAt                   DateTime?              @db.Timestamptz(6)
+  cancelledByUserId           String?                @db.Uuid
+  cancelledByUser             User?                  @relation("FinalSettlementCancelledByUser", fields: [cancelledByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  cancelledAt                 DateTime?              @db.Timestamptz(6)
+  cancellationReason          String?                @db.Text
+  reversedByUserId            String?                @db.Uuid
+  reversedByUser              User?                  @relation("FinalSettlementReversedByUser", fields: [reversedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  reversedAt                  DateTime?              @db.Timestamptz(6)
+  reversalReason              String?                @db.Text
+  createdAt                   DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt                   DateTime               @updatedAt @db.Timestamptz(6)
+
+  lines             FinalSettlementLine[]
+  advanceRecoveries FinalSettlementAdvanceRecovery[]
+  writeOffs         FinalSettlementWriteOff[]
+  recoveryReceipts  EmployeeRecoveryReceipt[]
+  paymentVouchers   PaymentVoucher[]                 @relation("PaymentVoucherFinalSettlement")
+
+  @@unique([companyId, settlementNumber])
+  @@unique([companyId, idempotencyKey])
+  @@unique([id, companyId])
+  @@index([companyId])
+  @@index([companyId, status])
+  @@index([companyId, employeeId])
+  @@index([companyId, lastWorkingDate])
+  @@index([companyId, branchId, settlementDate])
+  @@index([fiscalPeriodId])
+  @@index([journalEntryId])
+  @@index([reversalJournalEntryId])
+}
+
+/// Immutable itemized earnings and deductions snapshot line within a FinalSettlement
+///
+/// DRIFT GUARD — SQL-ONLY CHECK CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+///   1. CHECK `FinalSettlementLine_lineNumber_pos_chk`: ("lineNumber" >= 1)
+///   2. CHECK `FinalSettlementLine_amount_positive_chk`: ("amount" > 0)
+model FinalSettlementLine {
+  id                String                  @id @default(uuid()) @db.Uuid
+  companyId         String                  @db.Uuid
+  company           Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  finalSettlementId String                  @db.Uuid
+  finalSettlement   FinalSettlement         @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  lineNumber        Int
+  lineType          FinalSettlementLineType
+  description       String                  @db.VarChar(255)
+  ledgerId          String?                 @db.Uuid
+  ledger            AccountLedger?          @relation("FinalSettlementLineLedger", fields: [ledgerId], references: [id], onDelete: Restrict)
+  isDeduction       Boolean                 @default(false)
+  amount            Decimal                 @db.Decimal(18, 4)
+  sourceEntityType  String?                 @db.VarChar(64)
+  sourceEntityId    String?                 @db.Uuid
+  metadata          Json?
+  createdAt         DateTime                @default(now()) @db.Timestamptz(6)
+
+  @@unique([finalSettlementId, lineNumber])
+  @@index([companyId])
+  @@index([finalSettlementId])
+  @@index([ledgerId])
+  @@index([companyId, lineType])
+}
+
+/// Explicit voucher-level salary advance recovery linked to a FinalSettlement
+/// (Pooled EMPLOYEE_ADVANCE ledgers must never be recovered automatically without voucher selection)
+///
+/// DRIFT GUARD — SQL-ONLY CHECK CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+///   1. CHECK `FinalSettlementAdvanceRecovery_voucher_amount_pos_chk`: ("voucherAmountSnapshot" > 0)
+///   2. CHECK `FinalSettlementAdvanceRecovery_amount_bounds_chk`: ("recoveryAmount" > 0 AND "recoveryAmount" <= "voucherAmountSnapshot")
+model FinalSettlementAdvanceRecovery {
+  id                    String          @id @default(uuid()) @db.Uuid
+  companyId             String          @db.Uuid
+  company               Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  finalSettlementId     String          @db.Uuid
+  finalSettlement       FinalSettlement @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  paymentVoucherId      String          @db.Uuid
+  paymentVoucher        PaymentVoucher  @relation(fields: [paymentVoucherId], references: [id], onDelete: Restrict)
+  advanceLedgerId       String          @db.Uuid
+  advanceLedger         AccountLedger   @relation("FinalSettlementAdvanceLedger", fields: [advanceLedgerId], references: [id], onDelete: Restrict)
+  voucherAmountSnapshot Decimal         @db.Decimal(18, 4)
+  recoveryAmount        Decimal         @db.Decimal(18, 4)
+  notes                 String?         @db.Text
+  createdAt             DateTime        @default(now()) @db.Timestamptz(6)
+
+  @@unique([finalSettlementId, paymentVoucherId])
+  @@index([companyId])
+  @@index([finalSettlementId])
+  @@index([paymentVoucherId])
+  @@index([advanceLedgerId])
+}
+
+/// Controlled write-off request and four-eyes approval record for uncollectible F&F recoverable balances
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+///   1. Partial Unique Index `FinalSettlementWriteOff_journalEntryId_unique_not_null`
+///      ON "FinalSettlementWriteOff"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
+///   2. Partial Unique Index `FinalSettlementWriteOff_reversalJournalEntryId_unique_not_null`
+///      ON "FinalSettlementWriteOff"("reversalJournalEntryId") WHERE "reversalJournalEntryId" IS NOT NULL
+///   3. CHECK `FinalSettlementWriteOff_amount_positive_chk`: ("amount" > 0)
+///   4. CHECK `FinalSettlementWriteOff_four_eyes_chk`: ("approvedByUserId" IS NULL OR "requestedByUserId" <> "approvedByUserId")
+///   5. CHECK `FinalSettlementWriteOff_approved_actor_chk`: ("status" NOT IN ('APPROVED', 'REVERSED') OR "approvedByUserId" IS NOT NULL)
+///   6. CHECK `FinalSettlementWriteOff_approved_journal_chk`: ("status" NOT IN ('APPROVED', 'REVERSED') OR "journalEntryId" IS NOT NULL)
+///   7. CHECK `FinalSettlementWriteOff_reversed_journal_chk`: ("status" <> 'REVERSED' OR "reversalJournalEntryId" IS NOT NULL)
+model FinalSettlementWriteOff {
+  id                     String                        @id @default(uuid()) @db.Uuid
+  companyId              String                        @db.Uuid
+  company                Company                       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  finalSettlementId      String                        @db.Uuid
+  finalSettlement        FinalSettlement               @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  writeOffNumber         String                        @db.VarChar(64)
+  amount                 Decimal                       @db.Decimal(18, 4)
+  writeOffDate           DateTime                      @db.Date
+  reason                 String                        @db.Text
+  expenseLedgerId        String                        @db.Uuid
+  expenseLedger          AccountLedger                 @relation("FinalSettlementWriteOffExpenseLedger", fields: [expenseLedgerId], references: [id], onDelete: Restrict)
+  recoverableLedgerId    String                        @db.Uuid
+  recoverableLedger      AccountLedger                 @relation("FinalSettlementWriteOffRecoverableLedger", fields: [recoverableLedgerId], references: [id], onDelete: Restrict)
+  status                 FinalSettlementWriteOffStatus @default(PENDING)
+  journalEntryId         String?                       @db.Uuid
+  journalEntry           JournalEntry?                 @relation("FinalSettlementWriteOffJournalEntry", fields: [journalEntryId], references: [id], onDelete: Restrict)
+  reversalJournalEntryId String?                       @db.Uuid
+  reversalJournalEntry   JournalEntry?                 @relation("FinalSettlementWriteOffReversalJournalEntry", fields: [reversalJournalEntryId], references: [id], onDelete: Restrict)
+  idempotencyKey         String?                       @db.VarChar(64)
+  requestedByUserId      String                        @db.Uuid
+  requestedByUser        User                          @relation("FinalSettlementWriteOffRequestedByUser", fields: [requestedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  requestedAt            DateTime                      @default(now()) @db.Timestamptz(6)
+  approvedByUserId       String?                       @db.Uuid
+  approvedByUser         User?                         @relation("FinalSettlementWriteOffApprovedByUser", fields: [approvedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  approvedAt             DateTime?                     @db.Timestamptz(6)
+  approvalNotes          String?                       @db.Text
+  rejectedByUserId       String?                       @db.Uuid
+  rejectedByUser         User?                         @relation("FinalSettlementWriteOffRejectedByUser", fields: [rejectedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  rejectedAt             DateTime?                     @db.Timestamptz(6)
+  rejectionReason        String?                       @db.Text
+  reversedByUserId       String?                       @db.Uuid
+  reversedByUser         User?                         @relation("FinalSettlementWriteOffReversedByUser", fields: [reversedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  reversedAt             DateTime?                     @db.Timestamptz(6)
+  reversalReason         String?                       @db.Text
+  createdAt              DateTime                      @default(now()) @db.Timestamptz(6)
+  updatedAt              DateTime                      @updatedAt @db.Timestamptz(6)
+
+  @@unique([companyId, writeOffNumber])
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId])
+  @@index([companyId, status])
+  @@index([finalSettlementId])
+  @@index([journalEntryId])
+  @@index([reversalJournalEntryId])
+}
+
+/// Separate Employee Recovery Receipt for collecting negative F&F balances against EMPLOYEE_RECOVERABLE control ledger
+/// (Keeps CustomerReceipt.customerId strictly NOT NULL and isolated from employee recovery flows)
+///
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+///   1. Partial Unique Index `EmployeeRecoveryReceipt_journalEntryId_unique_not_null`
+///      ON "EmployeeRecoveryReceipt"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
+///   2. Partial Unique Index `EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null`
+///      ON "EmployeeRecoveryReceipt"("reversalJournalEntryId") WHERE "reversalJournalEntryId" IS NOT NULL
+///   3. CHECK `EmployeeRecoveryReceipt_amount_positive_chk`: ("amount" > 0)
+///   4. CHECK `EmployeeRecoveryReceipt_posted_journal_chk`: ("status" <> 'POSTED' OR "journalEntryId" IS NOT NULL)
+///   5. CHECK `EmployeeRecoveryReceipt_void_journal_chk`: ("status" <> 'VOID' OR "reversalJournalEntryId" IS NOT NULL)
+model EmployeeRecoveryReceipt {
+  id                     String          @id @default(uuid()) @db.Uuid
+  companyId              String          @db.Uuid
+  company                Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId               String?         @db.Uuid
+  branch                 Branch?         @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  receiptNumber          String          @db.VarChar(64)
+  receiptDate            DateTime        @db.Date
+  employeeId             String          @db.Uuid
+  employee               Employee        @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  finalSettlementId      String          @db.Uuid
+  finalSettlement        FinalSettlement @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  amount                 Decimal         @db.Decimal(18, 4)
+  paymentMethod          PaymentMethod   @default(BANK_TRANSFER)
+  referenceNumber        String?         @db.VarChar(128)
+  receivingLedgerId      String          @db.Uuid
+  receivingLedger        AccountLedger   @relation("EmployeeRecoveryReceiptReceivingLedger", fields: [receivingLedgerId], references: [id], onDelete: Restrict)
+  recoverableLedgerId    String          @db.Uuid
+  recoverableLedger      AccountLedger   @relation("EmployeeRecoveryReceiptRecoverableLedger", fields: [recoverableLedgerId], references: [id], onDelete: Restrict)
+  journalEntryId         String?         @db.Uuid
+  journalEntry           JournalEntry?   @relation("EmployeeRecoveryReceiptJournalEntry", fields: [journalEntryId], references: [id], onDelete: Restrict)
+  reversalJournalEntryId String?         @db.Uuid
+  reversalJournalEntry   JournalEntry?   @relation("EmployeeRecoveryReceiptReversalJournalEntry", fields: [reversalJournalEntryId], references: [id], onDelete: Restrict)
+  status                 ReceiptStatus   @default(POSTED)
+  idempotencyKey         String?         @db.VarChar(64)
+  notes                  String?         @db.Text
+  createdByUserId        String          @db.Uuid
+  createdByUser          User            @relation("EmployeeRecoveryReceiptCreatedByUser", fields: [createdByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  voidedByUserId         String?         @db.Uuid
+  voidedByUser           User?           @relation("EmployeeRecoveryReceiptVoidedByUser", fields: [voidedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  voidedAt               DateTime?       @db.Timestamptz(6)
+  voidReason             String?         @db.Text
+  createdAt              DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt              DateTime        @updatedAt @db.Timestamptz(6)
+
+  @@unique([companyId, receiptNumber])
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId])
+  @@index([branchId])
+  @@index([companyId, branchId, receiptDate])
+  @@index([companyId, employeeId])
+  @@index([finalSettlementId])
+  @@index([status])
+  @@index([journalEntryId])
+  @@index([reversalJournalEntryId])
 }

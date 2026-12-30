@@ -41,6 +41,12 @@ describe('Phase 2.2: Centralized Document Sequence Engine', () => {
       expect(num).toBe('CV-2026-0001');
     });
 
+    it('should register FINAL_SETTLEMENT with FNF prefix and format 5-digit FNF-YYYY-00001 numbers', () => {
+      expect(DEFAULT_DOCUMENT_PREFIXES.FINAL_SETTLEMENT).toBe('FNF');
+      const num = DocumentSequenceService.formatDocumentNumber('FNF', '2026', 1);
+      expect(num).toBe('FNF-2026-00001');
+    });
+
     it('should parse valid document numbers back into constituent components', () => {
       const parsed = DocumentSequenceService.parseDocumentNumber('INV-2026-00042');
       expect(parsed).not.toBeNull();

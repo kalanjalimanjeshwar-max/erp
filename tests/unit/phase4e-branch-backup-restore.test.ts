@@ -22,8 +22,8 @@ describe('CoreERP Phase 4E — Multi-Branch Accounting Backup, Restore & Data In
     expect(claimIndex).toBeGreaterThan(branchIndex);
   });
 
-  it('preserves all 47 company-scoped models including branch and multi-branch accounting tables', () => {
-    expect(BACKUP_COMPANY_MODELS.length).toBe(47);
+  it('preserves all 52 company-scoped models including branch, multi-branch accounting, and Phase 5E-A F&F tables', () => {
+    expect(BACKUP_COMPANY_MODELS.length).toBe(52);
     const modelNames = BACKUP_COMPANY_MODELS.map((m) => m.modelName);
     expect(modelNames).toContain('Branch');
     expect(modelNames).toContain('UserBranchAccess');
@@ -36,5 +36,10 @@ describe('CoreERP Phase 4E — Multi-Branch Accounting Backup, Restore & Data In
     expect(modelNames).toContain('CustomerReceipt');
     expect(modelNames).toContain('PaymentVoucher');
     expect(modelNames).toContain('ExpenseClaim');
+    expect(modelNames).toContain('FinalSettlement');
+    expect(modelNames).toContain('FinalSettlementLine');
+    expect(modelNames).toContain('FinalSettlementAdvanceRecovery');
+    expect(modelNames).toContain('FinalSettlementWriteOff');
+    expect(modelNames).toContain('EmployeeRecoveryReceipt');
   });
 });

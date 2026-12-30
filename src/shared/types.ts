@@ -607,7 +607,41 @@ export type PaymentLedgerClassification =
   | 'PURCHASE_DIRECT'
   | 'OPERATING_EXPENSE'
   | 'OTHER_PAYABLE'
-  | 'OTHER_PAYMENT_ELIGIBLE';
+  | 'OTHER_PAYMENT_ELIGIBLE'
+  | 'EMPLOYEE_RECOVERABLE';
+
+export type FinalSettlementStatus =
+  | 'DRAFT'
+  | 'CALCULATED'
+  | 'ACCOUNTS_APPROVED'
+  | 'POSTED'
+  | 'SETTLED'
+  | 'REVERSED'
+  | 'CANCELLED';
+
+export type FinalSettlementOutcome = 'PAYABLE' | 'ZERO' | 'RECOVERABLE';
+
+export type FinalSettlementLineType =
+  | 'PRORATED_SALARY'
+  | 'EARNING_ALLOWANCE'
+  | 'OVERTIME'
+  | 'EXPENSE_REIMBURSEMENT'
+  | 'LEAVE_ENCASHMENT'
+  | 'NOTICE_PAY'
+  | 'GRATUITY'
+  | 'UNPAID_LEAVE_DEDUCTION'
+  | 'ABSENCE_DEDUCTION'
+  | 'ADVANCE_RECOVERY'
+  | 'NOTICE_RECOVERY'
+  | 'OTHER_EARNING'
+  | 'OTHER_DEDUCTION';
+
+export type FinalSettlementWriteOffStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'REVERSED'
+  | 'CANCELLED';
 
 export interface AccountLedgerItem {
   id: string;

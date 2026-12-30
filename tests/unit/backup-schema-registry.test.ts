@@ -76,11 +76,11 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
 
     // Verify PushSubscription is explicitly in EXCLUDED_EPHEMERAL_COMPANY_MODELS and NOT in BACKUP_COMPANY_MODELS or EXCLUDED_GLOBAL_MODELS
     expect(EXCLUDED_EPHEMERAL_COMPANY_MODELS.map((m) => m.modelName)).toEqual(['PushSubscription']);
-    expect(BACKUP_COMPANY_MODELS).toHaveLength(47);
+    expect(BACKUP_COMPANY_MODELS).toHaveLength(52);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230010000_phase5b_employee_rehire');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(36);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230130000_phase5e_final_settlement_schema');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(38);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');
@@ -136,6 +136,16 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(idx('ExpenseClaim')).toBeLessThan(idx('ExpenseClaimAttachment'));
     expect(idx('ExpenseClaimAttachment')).toBeLessThan(idx('ExpenseClaimLine'));
     expect(idx('PaymentVoucher')).toBeLessThan(idx('PaymentVoucherLine'));
+    expect(idx('Employee')).toBeLessThan(idx('FinalSettlement'));
+    expect(idx('AccountLedger')).toBeLessThan(idx('FinalSettlement'));
+    expect(idx('JournalEntry')).toBeLessThan(idx('FinalSettlement'));
+    expect(idx('FinalSettlement')).toBeLessThan(idx('FinalSettlementLine'));
+    expect(idx('FinalSettlement')).toBeLessThan(idx('PaymentVoucher'));
+    expect(idx('FinalSettlement')).toBeLessThan(idx('FinalSettlementAdvanceRecovery'));
+    expect(idx('PaymentVoucher')).toBeLessThan(idx('FinalSettlementAdvanceRecovery'));
+    expect(idx('FinalSettlement')).toBeLessThan(idx('FinalSettlementWriteOff'));
+    expect(idx('FinalSettlement')).toBeLessThan(idx('EmployeeRecoveryReceipt'));
+    expect(idx('Employee')).toBeLessThan(idx('EmployeeRecoveryReceipt'));
     expect(idx('Notification')).toBeLessThan(idx('NotificationUserState'));
   });
 

@@ -691,7 +691,59 @@ function validatePostgreSqlConstraints(
     (r) => (typeof r.convertedToInvoiceId === 'string' ? r.convertedToInvoiceId : null)
   );
 
-  // === 2. All 20 PostgreSQL CHECK Constraints ===
+  // Phase 5E-A: FinalSettlement, FinalSettlementWriteOff & EmployeeRecoveryReceipt partial unique indexes
+  const finalSettlements = hydratedRowsByModel.get('FinalSettlement') ?? [];
+  assertUniqueNonNull(
+    'FinalSettlement',
+    'FinalSettlement_companyId_employeeId_active_key',
+    finalSettlements,
+    (r) =>
+      r.status !== 'CANCELLED' && r.status !== 'REVERSED'
+        ? `${String(r.companyId)}:${String(r.employeeId)}`
+        : null
+  );
+  assertUniqueNonNull(
+    'FinalSettlement',
+    'FinalSettlement_journalEntryId_unique_not_null',
+    finalSettlements,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+  assertUniqueNonNull(
+    'FinalSettlement',
+    'FinalSettlement_reversalJournalEntryId_unique_not_null',
+    finalSettlements,
+    (r) => (typeof r.reversalJournalEntryId === 'string' ? r.reversalJournalEntryId : null)
+  );
+
+  const finalSettlementWriteOffs = hydratedRowsByModel.get('FinalSettlementWriteOff') ?? [];
+  assertUniqueNonNull(
+    'FinalSettlementWriteOff',
+    'FinalSettlementWriteOff_journalEntryId_unique_not_null',
+    finalSettlementWriteOffs,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+  assertUniqueNonNull(
+    'FinalSettlementWriteOff',
+    'FinalSettlementWriteOff_reversalJournalEntryId_unique_not_null',
+    finalSettlementWriteOffs,
+    (r) => (typeof r.reversalJournalEntryId === 'string' ? r.reversalJournalEntryId : null)
+  );
+
+  const employeeRecoveryReceipts = hydratedRowsByModel.get('EmployeeRecoveryReceipt') ?? [];
+  assertUniqueNonNull(
+    'EmployeeRecoveryReceipt',
+    'EmployeeRecoveryReceipt_journalEntryId_unique_not_null',
+    employeeRecoveryReceipts,
+    (r) => (typeof r.journalEntryId === 'string' ? r.journalEntryId : null)
+  );
+  assertUniqueNonNull(
+    'EmployeeRecoveryReceipt',
+    'EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null',
+    employeeRecoveryReceipts,
+    (r) => (typeof r.reversalJournalEntryId === 'string' ? r.reversalJournalEntryId : null)
+  );
+
+  // === 2. All PostgreSQL CHECK Constraints ===
   // 1 & 2: Attendance
   for (const row of hydratedRowsByModel.get('Attendance') ?? []) {
     const worked = asOptionalNumber(row.actualWorkedMinutes);
@@ -964,6 +1016,256 @@ function validatePostgreSqlConstraints(
       throw new RestoreValidationError(
         'INVALID_FIELD_VALUE',
         `Notification("${String(row.id)}") with audience TARGET_USER must specify a non-null targetUserId (Notification_audience_target_chk).`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-A: FinalSettlement CHECK constraints
+  for (const row of finalSettlements) {
+    const id = String(row.id);
+    const periodStart = asOptionalDate(row.periodStartDate);
+    const lastWorking = asOptionalDate(row.lastWorkingDate);
+    if (periodStart && lastWorking && lastWorking.getTime() < periodStart.getTime()) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") lastWorkingDate must be >= periodStartDate (FinalSettlement_dates_chk).`,
+        422
+      );
+    }
+
+    const grossEarnings = asOptionalDecimal(row.grossEarnings) ?? ZERO_DEC;
+    const totalDeductions = asOptionalDecimal(row.totalDeductions) ?? ZERO_DEC;
+    const advanceRecoveryTotal = asOptionalDecimal(row.advanceRecoveryTotal) ?? ZERO_DEC;
+    const netSettlementAmount = asOptionalDecimal(row.netSettlementAmount) ?? ZERO_DEC;
+    const netPayableAmount = asOptionalDecimal(row.netPayableAmount) ?? ZERO_DEC;
+    const settledPaidAmount = asOptionalDecimal(row.settledPaidAmount) ?? ZERO_DEC;
+    const recoverableInitialAmount = asOptionalDecimal(row.recoverableInitialAmount) ?? ZERO_DEC;
+    const recoverableCollectedAmount = asOptionalDecimal(row.recoverableCollectedAmount) ?? ZERO_DEC;
+    const recoverableWrittenOffAmount = asOptionalDecimal(row.recoverableWrittenOffAmount) ?? ZERO_DEC;
+    const recoverableRemainingAmount = asOptionalDecimal(row.recoverableRemainingAmount) ?? ZERO_DEC;
+
+    const nonNegFields: Array<[string, typeof grossEarnings]> = [
+      ['grossEarnings', grossEarnings],
+      ['totalDeductions', totalDeductions],
+      ['advanceRecoveryTotal', advanceRecoveryTotal],
+      ['netPayableAmount', netPayableAmount],
+      ['settledPaidAmount', settledPaidAmount],
+      ['recoverableInitialAmount', recoverableInitialAmount],
+      ['recoverableCollectedAmount', recoverableCollectedAmount],
+      ['recoverableWrittenOffAmount', recoverableWrittenOffAmount],
+      ['recoverableRemainingAmount', recoverableRemainingAmount],
+    ];
+    for (const [field, val] of nonNegFields) {
+      if (val.lt(ZERO_DEC)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlement("${id}").${field} must be >= 0 (FinalSettlement_totals_nonneg_chk).`,
+          422
+        );
+      }
+    }
+
+    if (!netSettlementAmount.equals(grossEarnings.minus(totalDeductions).minus(advanceRecoveryTotal))) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}").netSettlementAmount must equal grossEarnings - totalDeductions - advanceRecoveryTotal (FinalSettlement_net_math_chk).`,
+        422
+      );
+    }
+
+    const outcome = String(row.outcome ?? 'ZERO');
+    const validOutcome =
+      (outcome === 'PAYABLE' &&
+        netSettlementAmount.gt(ZERO_DEC) &&
+        netPayableAmount.equals(netSettlementAmount) &&
+        recoverableInitialAmount.equals(ZERO_DEC)) ||
+      (outcome === 'ZERO' &&
+        netSettlementAmount.equals(ZERO_DEC) &&
+        netPayableAmount.equals(ZERO_DEC) &&
+        recoverableInitialAmount.equals(ZERO_DEC)) ||
+      (outcome === 'RECOVERABLE' &&
+        netSettlementAmount.lt(ZERO_DEC) &&
+        netPayableAmount.equals(ZERO_DEC) &&
+        recoverableInitialAmount.equals(netSettlementAmount.neg()));
+    if (!validOutcome) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") outcome "${outcome}" is inconsistent with netSettlementAmount/netPayableAmount/recoverableInitialAmount (FinalSettlement_outcome_consistency_chk).`,
+        422
+      );
+    }
+
+    if (settledPaidAmount.gt(netPayableAmount)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}").settledPaidAmount must be <= netPayableAmount (FinalSettlement_settled_paid_bounds_chk).`,
+        422
+      );
+    }
+
+    if (
+      !recoverableRemainingAmount.equals(
+        recoverableInitialAmount.minus(recoverableCollectedAmount).minus(recoverableWrittenOffAmount)
+      )
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}").recoverableRemainingAmount must equal recoverableInitialAmount - recoverableCollectedAmount - recoverableWrittenOffAmount (FinalSettlement_recoverable_math_chk).`,
+        422
+      );
+    }
+
+    const accountsApprovedBy =
+      typeof row.accountsApprovedByUserId === 'string' ? row.accountsApprovedByUserId : null;
+    const postedBy = typeof row.postedByUserId === 'string' ? row.postedByUserId : null;
+    if (accountsApprovedBy !== null && postedBy !== null && accountsApprovedBy === postedBy) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") violates four-eyes separation: accountsApprovedByUserId must differ from postedByUserId (FinalSettlement_four_eyes_post_chk).`,
+        422
+      );
+    }
+
+    const status = String(row.status ?? 'DRAFT');
+    if (status === 'POSTED' || status === 'SETTLED' || status === 'REVERSED') {
+      if (accountsApprovedBy === null || postedBy === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlement("${id}") in status ${status} requires both accountsApprovedByUserId and postedByUserId (FinalSettlement_posted_actor_chk).`,
+          422
+        );
+      }
+      if (typeof row.journalEntryId !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlement("${id}") in status ${status} requires journalEntryId (FinalSettlement_posted_journal_chk).`,
+          422
+        );
+      }
+    }
+    if (status === 'REVERSED' && typeof row.reversalJournalEntryId !== 'string') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") in status REVERSED requires reversalJournalEntryId (FinalSettlement_reversed_journal_chk).`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-A: FinalSettlementLine CHECK constraints
+  for (const row of hydratedRowsByModel.get('FinalSettlementLine') ?? []) {
+    const lineNumber = asOptionalNumber(row.lineNumber);
+    if (lineNumber === null || lineNumber < 1) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementLine("${String(row.id)}").lineNumber must be >= 1.`,
+        422
+      );
+    }
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementLine("${String(row.id)}").amount must be > 0.`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-A: FinalSettlementAdvanceRecovery CHECK constraints
+  for (const row of hydratedRowsByModel.get('FinalSettlementAdvanceRecovery') ?? []) {
+    const voucherAmountSnapshot = asOptionalDecimal(row.voucherAmountSnapshot);
+    if (voucherAmountSnapshot === null || voucherAmountSnapshot.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementAdvanceRecovery("${String(row.id)}").voucherAmountSnapshot must be > 0.`,
+        422
+      );
+    }
+    const recoveryAmount = asOptionalDecimal(row.recoveryAmount);
+    if (
+      recoveryAmount === null ||
+      recoveryAmount.lte(ZERO_DEC) ||
+      recoveryAmount.gt(voucherAmountSnapshot)
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementAdvanceRecovery("${String(row.id)}").recoveryAmount must satisfy 0 < recoveryAmount <= voucherAmountSnapshot.`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-A: FinalSettlementWriteOff CHECK constraints
+  for (const row of finalSettlementWriteOffs) {
+    const id = String(row.id);
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementWriteOff("${id}").amount must be > 0.`,
+        422
+      );
+    }
+    const requestedBy = typeof row.requestedByUserId === 'string' ? row.requestedByUserId : null;
+    const approvedBy = typeof row.approvedByUserId === 'string' ? row.approvedByUserId : null;
+    if (requestedBy !== null && approvedBy !== null && requestedBy === approvedBy) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementWriteOff("${id}") violates four-eyes separation: requestedByUserId must differ from approvedByUserId (FinalSettlementWriteOff_four_eyes_chk).`,
+        422
+      );
+    }
+    const status = String(row.status ?? 'PENDING');
+    if (status === 'APPROVED' || status === 'REVERSED') {
+      if (approvedBy === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status ${status} requires approvedByUserId (FinalSettlementWriteOff_approved_actor_chk).`,
+          422
+        );
+      }
+      if (typeof row.journalEntryId !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status ${status} requires journalEntryId (FinalSettlementWriteOff_approved_journal_chk).`,
+          422
+        );
+      }
+    }
+    if (status === 'REVERSED' && typeof row.reversalJournalEntryId !== 'string') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementWriteOff("${id}") in status REVERSED requires reversalJournalEntryId (FinalSettlementWriteOff_reversed_journal_chk).`,
+        422
+      );
+    }
+  }
+
+  // Phase 5E-A: EmployeeRecoveryReceipt CHECK constraints
+  for (const row of employeeRecoveryReceipts) {
+    const id = String(row.id);
+    const amount = asOptionalDecimal(row.amount);
+    if (amount === null || amount.lte(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}").amount must be > 0.`,
+        422
+      );
+    }
+    const status = String(row.status ?? 'POSTED');
+    if (status === 'POSTED' && typeof row.journalEntryId !== 'string') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}") in status POSTED requires journalEntryId (EmployeeRecoveryReceipt_posted_journal_chk).`,
+        422
+      );
+    }
+    if (status === 'VOID' && typeof row.reversalJournalEntryId !== 'string') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}") in status VOID requires reversalJournalEntryId (EmployeeRecoveryReceipt_void_journal_chk).`,
         422
       );
     }

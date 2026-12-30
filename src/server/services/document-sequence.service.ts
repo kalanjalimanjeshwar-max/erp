@@ -38,6 +38,7 @@ export const DEFAULT_DOCUMENT_PREFIXES: Readonly<Record<DocumentNumberType, stri
   EXPENSE_CLAIM: 'EXP',
   CONTRA_VOUCHER: 'CV',
   PAYMENT_VOUCHER: 'PV',
+  FINAL_SETTLEMENT: 'FNF',
 });
 
 export const DEFAULT_PADDING_ZEROS = 5;
@@ -220,6 +221,7 @@ export class DocumentSequenceService {
       'EXPENSE_CLAIM',
       'CONTRA_VOUCHER',
       'PAYMENT_VOUCHER',
+      'FINAL_SETTLEMENT',
     ];
     if (!validTypes.includes(documentType)) {
       throw new Error(

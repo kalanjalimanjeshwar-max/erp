@@ -67,6 +67,13 @@ export const PAYMENT_LEDGER_CLASSIFICATIONS: ReadonlyArray<{
     allowedRootTypes: ['ASSET', 'LIABILITY', 'EQUITY', 'EXPENSE'],
     description: 'Other explicitly permitted ledger for miscellaneous outgoing payments (excluding Income).',
   },
+  {
+    value: 'EMPLOYEE_RECOVERABLE',
+    label: 'Employee Recoverable (Asset)',
+    allowedRootTypes: ['ASSET'],
+    description:
+      'Company-level control asset ledger tracking negative Full & Final (F&F) settlement balances owed by exited employees.',
+  },
 ];
 
 export const PAYMENT_LEDGER_CLASSIFICATION_MAP: Readonly<

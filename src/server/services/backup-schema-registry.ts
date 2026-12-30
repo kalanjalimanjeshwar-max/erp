@@ -3,8 +3,8 @@ import { Prisma } from '@prisma/client';
 /**
  * CoreERP Canonical Backup Schema Registry & Serializer (Phase 11B)
  *
- * Explicitly accounts for EVERY model in `prisma/schema.prisma` (49 total):
- * - 47 company-scoped models in strict topological foreign-key dependency order
+ * Explicitly accounts for EVERY model in `prisma/schema.prisma` (54 total):
+ * - 52 company-scoped models in strict topological foreign-key dependency order
  *   (forward = safe insert order; reverse = safe delete order).
  * - 1 platform-global model (`SystemSetting`) explicitly excluded from company backups.
  * - 1 environment-ephemeral company model (`PushSubscription`) explicitly excluded from
@@ -26,8 +26,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230010000_phase5b_employee_rehire';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 36;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230130000_phase5e_final_settlement_schema';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 38;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -58,7 +58,7 @@ export interface ExcludedEphemeralCompanyModelDescriptor {
 }
 
 /**
- * All 47 company-scoped Prisma models in exact topological FK dependency order.
+ * All 52 company-scoped Prisma models in exact topological FK dependency order.
  */
 export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'Company', delegateName: 'company', scope: 'company_root' },
@@ -119,8 +119,13 @@ export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'ExpenseClaimAttachment', delegateName: 'expenseClaimAttachment', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
   { modelName: 'ExpenseClaimLine', delegateName: 'expenseClaimLine', scope: 'direct_company_id', orderBy: [{ claimId: 'asc' }, { id: 'asc' }] },
   { modelName: 'ExpenseClaimEvent', delegateName: 'expenseClaimEvent', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+  { modelName: 'FinalSettlement', delegateName: 'finalSettlement', scope: 'direct_company_id', orderBy: [{ settlementDate: 'asc' }, { id: 'asc' }] },
+  { modelName: 'FinalSettlementLine', delegateName: 'finalSettlementLine', scope: 'direct_company_id', orderBy: [{ finalSettlementId: 'asc' }, { lineNumber: 'asc' }] },
   { modelName: 'PaymentVoucher', delegateName: 'paymentVoucher', scope: 'direct_company_id', orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }] },
   { modelName: 'PaymentVoucherLine', delegateName: 'paymentVoucherLine', scope: 'direct_company_id', orderBy: [{ paymentVoucherId: 'asc' }, { lineNumber: 'asc' }] },
+  { modelName: 'FinalSettlementAdvanceRecovery', delegateName: 'finalSettlementAdvanceRecovery', scope: 'direct_company_id', orderBy: [{ finalSettlementId: 'asc' }, { paymentVoucherId: 'asc' }] },
+  { modelName: 'FinalSettlementWriteOff', delegateName: 'finalSettlementWriteOff', scope: 'direct_company_id', orderBy: [{ writeOffDate: 'asc' }, { id: 'asc' }] },
+  { modelName: 'EmployeeRecoveryReceipt', delegateName: 'employeeRecoveryReceipt', scope: 'direct_company_id', orderBy: [{ receiptDate: 'asc' }, { id: 'asc' }] },
   { modelName: 'Notification', delegateName: 'notification', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
   { modelName: 'NotificationUserState', delegateName: 'notificationUserState', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
   { modelName: 'AuditLog', delegateName: 'auditLog', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
