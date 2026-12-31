@@ -80,8 +80,8 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(BACKUP_COMPANY_MODELS).toHaveLength(53);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261231010000_phase5e_c2b_audit_hardening');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(42);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261231020000_phase5e_c2c1_schema_registry_hardening');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(43);
     const discoveredMigrations = getExpectedPrismaMigrations();
     expect(discoveredMigrations).toHaveLength(CURRENT_BACKUP_MIGRATION_COUNT);
     expect(discoveredMigrations[discoveredMigrations.length - 1]).toBe(
@@ -157,6 +157,7 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(idx('FinalSettlement')).toBeLessThan(idx('FinalSettlementWriteOff'));
     expect(idx('FinalSettlement')).toBeLessThan(idx('EmployeeRecoveryReceipt'));
     expect(idx('Employee')).toBeLessThan(idx('EmployeeRecoveryReceipt'));
+    expect(idx('CompanyBankAccount')).toBeLessThan(idx('EmployeeRecoveryReceipt'));
     expect(idx('Notification')).toBeLessThan(idx('NotificationUserState'));
   });
 

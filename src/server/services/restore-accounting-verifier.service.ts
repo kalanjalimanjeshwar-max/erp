@@ -359,6 +359,7 @@ export class RestoreAccountingVerifier {
           advanceLedgerId: true,
           bankAccountId: true,
           paymentFromLedgerId: true,
+          finalSettlementId: true,
           journalEntryId: true,
           reversalJournalEntryId: true,
         },
@@ -496,6 +497,8 @@ export class RestoreAccountingVerifier {
         reversalJournalEntryId?: string | null;
         requestedByUserId: string;
         approvedByUserId?: string | null;
+        rejectedByUserId?: string | null;
+        reversedByUserId?: string | null;
       }>(txAny.finalSettlementWriteOff, {
         where: { companyId },
         select: {
@@ -511,6 +514,8 @@ export class RestoreAccountingVerifier {
           reversalJournalEntryId: true,
           requestedByUserId: true,
           approvedByUserId: true,
+          rejectedByUserId: true,
+          reversedByUserId: true,
         },
       }),
       safeFindMany<{
@@ -521,11 +526,14 @@ export class RestoreAccountingVerifier {
         finalSettlementId: string;
         currency?: string;
         amount: Prisma.Decimal;
+        bankAccountId?: string | null;
         receivingLedgerId: string;
         recoverableLedgerId: string;
         journalEntryId?: string | null;
         reversalJournalEntryId?: string | null;
         status: string;
+        createdByUserId?: string;
+        voidedByUserId?: string | null;
       }>(txAny.employeeRecoveryReceipt, {
         where: { companyId },
         select: {
@@ -536,11 +544,14 @@ export class RestoreAccountingVerifier {
           finalSettlementId: true,
           currency: true,
           amount: true,
+          bankAccountId: true,
           receivingLedgerId: true,
           recoverableLedgerId: true,
           journalEntryId: true,
           reversalJournalEntryId: true,
           status: true,
+          createdByUserId: true,
+          voidedByUserId: true,
         },
       }),
     ]);
@@ -1171,6 +1182,17 @@ export class RestoreAccountingVerifier {
           );
         }
       }
+      // Phase 5E-C2-C1: PaymentVoucher_fnf_single_settlement_chk
+      if (
+        (voucher as { finalSettlementId?: string | null }).finalSettlementId &&
+        voucher.excessAdvanceAmount !== null &&
+        voucher.excessAdvanceAmount !== undefined &&
+        !toDecimal(voucher.excessAdvanceAmount).equals(ZERO)
+      ) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk)`
+        );
+      }
 
       const lineAgg = paymentLineSumByVoucher.get(voucher.id);
       if (lineAgg && lineAgg.count > 0 && !lineAgg.sum.equals(amount)) {
@@ -1370,6 +1392,18 @@ export class RestoreAccountingVerifier {
             );
           }
         }
+        // Phase 5E-C2-C1: FinalSettlement_settled_balance_chk
+        if (fs.status === 'SETTLED') {
+          const settledBalanceValid =
+            (fs.outcome === 'PAYABLE' && settledPaid.equals(netPayable)) ||
+            (fs.outcome === 'RECOVERABLE' && recRem.equals(ZERO)) ||
+            (fs.outcome === 'ZERO' && netPayable.equals(ZERO) && recRem.equals(ZERO));
+          if (!settledBalanceValid) {
+            violations.push(
+              `FinalSettlement ${fs.settlementNumber} (SETTLED/${fs.outcome}) violates settled balance consistency (FinalSettlement_settled_balance_chk)`
+            );
+          }
+        }
       }
     }
 
@@ -1448,10 +1482,22 @@ export class RestoreAccountingVerifier {
       if (toDecimal(wo.amount).lte(ZERO)) {
         violations.push(`FinalSettlementWriteOff ${wo.writeOffNumber} has non-positive amount`);
       }
+      if (wo.expenseLedgerId === wo.recoverableLedgerId) {
+        violations.push(
+          `FinalSettlementWriteOff ${wo.writeOffNumber} expenseLedgerId must differ from recoverableLedgerId (FinalSettlementWriteOff_ledgers_distinct_chk)`
+        );
+      }
       if (wo.approvedByUserId && wo.requestedByUserId === wo.approvedByUserId) {
         violations.push(
           `FinalSettlementWriteOff ${wo.writeOffNumber} violates four-eyes rule (requestedByUserId === approvedByUserId)`
         );
+      }
+      if (wo.status === 'REJECTED') {
+        if (!wo.rejectedByUserId || wo.rejectedByUserId === wo.requestedByUserId) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} (REJECTED) requires rejectedByUserId distinct from requestedByUserId (FinalSettlementWriteOff_rejected_actor_chk)`
+          );
+        }
       }
       if (wo.status === 'APPROVED' || wo.status === 'REVERSED') {
         if (!wo.approvedByUserId) {
@@ -1465,10 +1511,21 @@ export class RestoreAccountingVerifier {
           );
         }
       }
-      if (wo.status === 'REVERSED' && !wo.reversalJournalEntryId) {
-        violations.push(
-          `FinalSettlementWriteOff ${wo.writeOffNumber} (REVERSED) is missing required reversalJournalEntryId`
-        );
+      if (wo.status === 'REVERSED') {
+        if (!wo.reversalJournalEntryId) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} (REVERSED) is missing required reversalJournalEntryId`
+          );
+        }
+        if (
+          !wo.reversedByUserId ||
+          !wo.approvedByUserId ||
+          wo.reversedByUserId === wo.approvedByUserId
+        ) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} (REVERSED) requires non-null reversedByUserId and approvedByUserId with distinct IDs (FinalSettlementWriteOff_reversed_actor_sod_chk)`
+          );
+        }
       }
     }
 
@@ -1495,6 +1552,18 @@ export class RestoreAccountingVerifier {
           );
         }
       }
+      if (rcp.bankAccountId) {
+        const bank = bankById.get(rcp.bankAccountId);
+        if (!bank) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing bankAccountId ${rcp.bankAccountId}`
+          );
+        } else if (bank.ledgerId && bank.ledgerId !== rcp.receivingLedgerId) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} receivingLedgerId (${rcp.receivingLedgerId}) does not match CompanyBankAccount ledgerId (${bank.ledgerId})`
+          );
+        }
+      }
       if (!ledgerById.has(rcp.receivingLedgerId)) {
         violations.push(
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing receivingLedgerId ${rcp.receivingLedgerId}`
@@ -1503,6 +1572,11 @@ export class RestoreAccountingVerifier {
       if (!ledgerById.has(rcp.recoverableLedgerId)) {
         violations.push(
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing recoverableLedgerId ${rcp.recoverableLedgerId}`
+        );
+      }
+      if (rcp.receivingLedgerId === rcp.recoverableLedgerId) {
+        violations.push(
+          `EmployeeRecoveryReceipt ${rcp.receiptNumber} receivingLedgerId must differ from recoverableLedgerId (EmployeeRecoveryReceipt_ledgers_distinct_chk)`
         );
       }
       if (rcp.journalEntryId && !journalById.has(rcp.journalEntryId)) {
@@ -1523,10 +1597,20 @@ export class RestoreAccountingVerifier {
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} (POSTED) is missing required journalEntryId`
         );
       }
-      if (rcp.status === 'VOID' && !rcp.reversalJournalEntryId) {
-        violations.push(
-          `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) is missing required reversalJournalEntryId`
-        );
+      if (rcp.status === 'VOID') {
+        if (!rcp.reversalJournalEntryId) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) is missing required reversalJournalEntryId`
+          );
+        }
+        if (
+          !rcp.voidedByUserId ||
+          (rcp.createdByUserId && rcp.voidedByUserId === rcp.createdByUserId)
+        ) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) requires voidedByUserId distinct from createdByUserId (EmployeeRecoveryReceipt_void_actor_chk)`
+          );
+        }
       }
     }
 
@@ -1835,6 +1919,17 @@ export class RestoreAccountingVerifier {
     }
     for (const rcp of employeeRecoveryReceipts) {
       verifyBranchExistsIfPresent('EmployeeRecoveryReceipt', rcp.receiptNumber, rcp.branchId);
+      if (rcp.bankAccountId) {
+        const bank = bankById.get(rcp.bankAccountId);
+        if (bank) {
+          checkBranchCompat(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber}`,
+            rcp.branchId,
+            `CompanyBankAccount ${bank.id}`,
+            (bank as { branchId?: string | null }).branchId
+          );
+        }
+      }
       for (const jeId of [rcp.journalEntryId, rcp.reversalJournalEntryId]) {
         if (!jeId) continue;
         const je = journalById.get(jeId);

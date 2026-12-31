@@ -630,9 +630,11 @@ model CompanyBankAccount {
   createdAt         DateTime       @default(now()) @db.Timestamptz(6)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
 
-  expenseClaims   ExpenseClaim[]
-  paymentVouchers PaymentVoucher[] @relation("PaymentVoucherBankAccount")
+  expenseClaims    ExpenseClaim[]
+  paymentVouchers  PaymentVoucher[]          @relation("PaymentVoucherBankAccount")
+  recoveryReceipts EmployeeRecoveryReceipt[] @relation("EmployeeRecoveryReceiptBankAccount")
 
+  @@unique([id, companyId])
   @@index([companyId])
   @@index([branchId])
   @@index([companyId, isActive])
@@ -1999,6 +2001,8 @@ enum PaymentVoucherStatus {
 ///   - `PaymentVoucherLine_amount_positive_chk`, `_settlement_nonneg_chk`, `_excess_nonneg_chk`, `_settlement_pair_chk`
 /// Plus Phase 6 nullable Cash payment source in `20261222000000_phase6_payment_voucher_cash_source`:
 ///   - `PaymentVoucher.bankAccountId` is nullable for CASH / OTHER Cash-ledger payments (`paymentFromLedgerId` remains NOT NULL).
+/// Plus Phase 5E-C2-C1 SQL CHECK constraint in `20261231020000_phase5e_c2c1_schema_registry_hardening`:
+///   - `PaymentVoucher_fnf_single_settlement_chk`: ("finalSettlementId" IS NULL OR "excessAdvanceAmount" IS NULL OR "excessAdvanceAmount" = 0)
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model PaymentVoucher {
   id                         String                 @id @default(uuid()) @db.Uuid
@@ -2154,7 +2158,7 @@ enum FinalSettlementWriteOffStatus {
 
 /// Full & Final (F&F) Settlement Header scoped strictly to a single Employee employment record (E1/E2/E3 isolated)
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema`, `20261230170000_phase5e_c0_schema_foundation`, `20261231000000_phase5e_c2b_final_settlement_posting_checks`, AND `20261231010000_phase5e_c2b_audit_hardening`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema`, `20261230170000_phase5e_c0_schema_foundation`, `20261231000000_phase5e_c2b_final_settlement_posting_checks`, `20261231010000_phase5e_c2b_audit_hardening`, AND `20261231020000_phase5e_c2c1_schema_registry_hardening`:
 /// Prisma schema syntax cannot represent PostgreSQL partial unique indexes or CHECK constraints directly.
 /// The following database constraints exist in PostgreSQL and MUST be preserved in all future migrations:
 ///   1. Partial Unique Index `FinalSettlement_companyId_employeeId_active_key`
@@ -2178,6 +2182,7 @@ enum FinalSettlementWriteOffStatus {
 ///  14. CHECK `FinalSettlement_new_accruals_nonneg_chk` (Phase 5E-C0): ("newEarningsTotal" >= 0 AND "newDeductionsTotal" >= 0)
 ///  15. CHECK `FinalSettlement_three_person_sod_chk` (Phase 5E-C0): pairwise distinct createdByUserId, accountsApprovedByUserId, postedByUserId (non-null required on ACCOUNTS_APPROVED for approver, and all three on POSTED/SETTLED/REVERSED)
 ///  16. CHECK `FinalSettlement_reversed_actor_sod_chk` (Phase 5E-C2-B F-C2B-02): ("status" <> 'REVERSED' OR ("reversedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL AND "reversedByUserId" <> "postedByUserId"))
+///  17. CHECK `FinalSettlement_settled_balance_chk` (Phase 5E-C2-C1): SETTLED requires settledPaidAmount = netPayableAmount (PAYABLE), recoverableRemainingAmount = 0 (RECOVERABLE), or netPayableAmount = 0 AND recoverableRemainingAmount = 0 (ZERO)
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model FinalSettlement {
   id                          String                 @id @default(uuid()) @db.Uuid
@@ -2334,7 +2339,7 @@ model FinalSettlementAdvanceRecovery {
 
 /// Controlled write-off request and four-eyes approval record for uncollectible F&F recoverable balances
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema` AND `20261231020000_phase5e_c2c1_schema_registry_hardening`:
 ///   1. Partial Unique Index `FinalSettlementWriteOff_journalEntryId_unique_not_null`
 ///      ON "FinalSettlementWriteOff"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
 ///   2. Partial Unique Index `FinalSettlementWriteOff_reversalJournalEntryId_unique_not_null`
@@ -2344,6 +2349,9 @@ model FinalSettlementAdvanceRecovery {
 ///   5. CHECK `FinalSettlementWriteOff_approved_actor_chk`: ("status" NOT IN ('APPROVED', 'REVERSED') OR "approvedByUserId" IS NOT NULL)
 ///   6. CHECK `FinalSettlementWriteOff_approved_journal_chk`: ("status" NOT IN ('APPROVED', 'REVERSED') OR "journalEntryId" IS NOT NULL)
 ///   7. CHECK `FinalSettlementWriteOff_reversed_journal_chk`: ("status" <> 'REVERSED' OR "reversalJournalEntryId" IS NOT NULL)
+///   8. CHECK `FinalSettlementWriteOff_reversed_actor_sod_chk` (Phase 5E-C2-C1): ("status" <> 'REVERSED' OR ("reversedByUserId" IS NOT NULL AND "approvedByUserId" IS NOT NULL AND "reversedByUserId" <> "approvedByUserId"))
+///   9. CHECK `FinalSettlementWriteOff_rejected_actor_chk` (Phase 5E-C2-C1): ("status" <> 'REJECTED' OR ("rejectedByUserId" IS NOT NULL AND "rejectedByUserId" <> "requestedByUserId"))
+///  10. CHECK `FinalSettlementWriteOff_ledgers_distinct_chk` (Phase 5E-C2-C1): ("expenseLedgerId" <> "recoverableLedgerId")
 model FinalSettlementWriteOff {
   id                     String                        @id @default(uuid()) @db.Uuid
   companyId              String                        @db.Uuid
@@ -2395,7 +2403,7 @@ model FinalSettlementWriteOff {
 /// Separate Employee Recovery Receipt for collecting negative F&F balances against EMPLOYEE_RECOVERABLE control ledger
 /// (Keeps CustomerReceipt.customerId strictly NOT NULL and isolated from employee recovery flows)
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATION `20261230130000_phase5e_final_settlement_schema`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema` AND `20261231020000_phase5e_c2c1_schema_registry_hardening`:
 ///   1. Partial Unique Index `EmployeeRecoveryReceipt_journalEntryId_unique_not_null`
 ///      ON "EmployeeRecoveryReceipt"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
 ///   2. Partial Unique Index `EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null`
@@ -2403,41 +2411,45 @@ model FinalSettlementWriteOff {
 ///   3. CHECK `EmployeeRecoveryReceipt_amount_positive_chk`: ("amount" > 0)
 ///   4. CHECK `EmployeeRecoveryReceipt_posted_journal_chk`: ("status" <> 'POSTED' OR "journalEntryId" IS NOT NULL)
 ///   5. CHECK `EmployeeRecoveryReceipt_void_journal_chk`: ("status" <> 'VOID' OR "reversalJournalEntryId" IS NOT NULL)
+///   6. CHECK `EmployeeRecoveryReceipt_void_actor_chk` (Phase 5E-C2-C1): ("status" <> 'VOID' OR ("voidedByUserId" IS NOT NULL AND "voidedByUserId" <> "createdByUserId"))
+///   7. CHECK `EmployeeRecoveryReceipt_ledgers_distinct_chk` (Phase 5E-C2-C1): ("receivingLedgerId" <> "recoverableLedgerId")
 model EmployeeRecoveryReceipt {
-  id                     String          @id @default(uuid()) @db.Uuid
-  companyId              String          @db.Uuid
-  company                Company         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  branchId               String?         @db.Uuid
-  branch                 Branch?         @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
-  receiptNumber          String          @db.VarChar(64)
-  receiptDate            DateTime        @db.Date
-  employeeId             String          @db.Uuid
-  employee               Employee        @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
-  finalSettlementId      String          @db.Uuid
-  finalSettlement        FinalSettlement @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
-  currency               String          @default("USD") @db.VarChar(3)
-  amount                 Decimal         @db.Decimal(18, 4)
-  paymentMethod          PaymentMethod   @default(BANK_TRANSFER)
-  referenceNumber        String?         @db.VarChar(128)
-  receivingLedgerId      String          @db.Uuid
-  receivingLedger        AccountLedger   @relation("EmployeeRecoveryReceiptReceivingLedger", fields: [receivingLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
-  recoverableLedgerId    String          @db.Uuid
-  recoverableLedger      AccountLedger   @relation("EmployeeRecoveryReceiptRecoverableLedger", fields: [recoverableLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
-  journalEntryId         String?         @db.Uuid
-  journalEntry           JournalEntry?   @relation("EmployeeRecoveryReceiptJournalEntry", fields: [journalEntryId, companyId], references: [id, companyId], onDelete: Restrict)
-  reversalJournalEntryId String?         @db.Uuid
-  reversalJournalEntry   JournalEntry?   @relation("EmployeeRecoveryReceiptReversalJournalEntry", fields: [reversalJournalEntryId, companyId], references: [id, companyId], onDelete: Restrict)
-  status                 ReceiptStatus   @default(POSTED)
-  idempotencyKey         String?         @db.VarChar(64)
-  notes                  String?         @db.Text
-  createdByUserId        String          @db.Uuid
-  createdByUser          User            @relation("EmployeeRecoveryReceiptCreatedByUser", fields: [createdByUserId, companyId], references: [id, companyId], onDelete: Restrict)
-  voidedByUserId         String?         @db.Uuid
-  voidedByUser           User?           @relation("EmployeeRecoveryReceiptVoidedByUser", fields: [voidedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
-  voidedAt               DateTime?       @db.Timestamptz(6)
-  voidReason             String?         @db.Text
-  createdAt              DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt              DateTime        @updatedAt @db.Timestamptz(6)
+  id                     String              @id @default(uuid()) @db.Uuid
+  companyId              String              @db.Uuid
+  company                Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId               String?             @db.Uuid
+  branch                 Branch?             @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  receiptNumber          String              @db.VarChar(64)
+  receiptDate            DateTime            @db.Date
+  employeeId             String              @db.Uuid
+  employee               Employee            @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  finalSettlementId      String              @db.Uuid
+  finalSettlement        FinalSettlement     @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  currency               String              @default("USD") @db.VarChar(3)
+  amount                 Decimal             @db.Decimal(18, 4)
+  paymentMethod          PaymentMethod       @default(BANK_TRANSFER)
+  referenceNumber        String?             @db.VarChar(128)
+  bankAccountId          String?             @db.Uuid
+  bankAccount            CompanyBankAccount? @relation("EmployeeRecoveryReceiptBankAccount", fields: [bankAccountId, companyId], references: [id, companyId], onDelete: Restrict)
+  receivingLedgerId      String              @db.Uuid
+  receivingLedger        AccountLedger       @relation("EmployeeRecoveryReceiptReceivingLedger", fields: [receivingLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
+  recoverableLedgerId    String              @db.Uuid
+  recoverableLedger      AccountLedger       @relation("EmployeeRecoveryReceiptRecoverableLedger", fields: [recoverableLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
+  journalEntryId         String?             @db.Uuid
+  journalEntry           JournalEntry?       @relation("EmployeeRecoveryReceiptJournalEntry", fields: [journalEntryId, companyId], references: [id, companyId], onDelete: Restrict)
+  reversalJournalEntryId String?             @db.Uuid
+  reversalJournalEntry   JournalEntry?       @relation("EmployeeRecoveryReceiptReversalJournalEntry", fields: [reversalJournalEntryId, companyId], references: [id, companyId], onDelete: Restrict)
+  status                 ReceiptStatus       @default(POSTED)
+  idempotencyKey         String?             @db.VarChar(64)
+  notes                  String?             @db.Text
+  createdByUserId        String              @db.Uuid
+  createdByUser          User                @relation("EmployeeRecoveryReceiptCreatedByUser", fields: [createdByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  voidedByUserId         String?             @db.Uuid
+  voidedByUser           User?               @relation("EmployeeRecoveryReceiptVoidedByUser", fields: [voidedByUserId, companyId], references: [id, companyId], onDelete: Restrict)
+  voidedAt               DateTime?           @db.Timestamptz(6)
+  voidReason             String?             @db.Text
+  createdAt              DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt              DateTime            @updatedAt @db.Timestamptz(6)
 
   @@unique([companyId, receiptNumber])
   @@unique([companyId, idempotencyKey])
@@ -2446,6 +2458,7 @@ model EmployeeRecoveryReceipt {
   @@index([companyId, branchId, receiptDate])
   @@index([companyId, employeeId])
   @@index([finalSettlementId])
+  @@index([bankAccountId])
   @@index([status])
   @@index([journalEntryId])
   @@index([reversalJournalEntryId])

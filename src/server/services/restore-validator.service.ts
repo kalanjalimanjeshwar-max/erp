@@ -1018,6 +1018,19 @@ function validatePostgreSqlConstraints(
         422
       );
     }
+    // Phase 5E-C2-C1: PaymentVoucher_fnf_single_settlement_chk
+    if (
+      typeof row.finalSettlementId === 'string' &&
+      row.finalSettlementId.length > 0 &&
+      excess !== null &&
+      !excess.equals(ZERO_DEC)
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${String(row.id)}") linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk).`,
+        422
+      );
+    }
   }
 
   // 16, 17, 18, 19: PaymentVoucherLine
@@ -1298,6 +1311,22 @@ function validatePostgreSqlConstraints(
           );
         }
       }
+      // Phase 5E-C2-C1: FinalSettlement_settled_balance_chk
+      if (status === 'SETTLED') {
+        const settledBalanceValid =
+          (outcome === 'PAYABLE' && settledPaidAmount.equals(netPayableAmount)) ||
+          (outcome === 'RECOVERABLE' && recoverableRemainingAmount.equals(ZERO_DEC)) ||
+          (outcome === 'ZERO' &&
+            netPayableAmount.equals(ZERO_DEC) &&
+            recoverableRemainingAmount.equals(ZERO_DEC));
+        if (!settledBalanceValid) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `FinalSettlement("${id}") in status SETTLED (${outcome}) violates settled balance consistency (FinalSettlement_settled_balance_chk).`,
+            422
+          );
+        }
+      }
     }
   }
 
@@ -1354,7 +1383,15 @@ function validatePostgreSqlConstraints(
   }
   const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
 
-  // Phase 5E-A: FinalSettlementWriteOff CHECK constraints
+  // Phase 5E-C2-C1: CompanyBankAccount lookup for EmployeeRecoveryReceipt.bankAccountId validation
+  const companyBankAccountsById = new Map<string, Record<string, unknown>>();
+  for (const bank of hydratedRowsByModel.get('CompanyBankAccount') ?? []) {
+    if (typeof bank.id === 'string') {
+      companyBankAccountsById.set(bank.id, bank);
+    }
+  }
+
+  // Phase 5E-A & C2-C1: FinalSettlementWriteOff CHECK constraints
   for (const row of finalSettlementWriteOffs) {
     const id = String(row.id);
     if (row.currency !== undefined && row.currency !== null) {
@@ -1386,8 +1423,24 @@ function validatePostgreSqlConstraints(
         422
       );
     }
+    const expenseLedgerId = typeof row.expenseLedgerId === 'string' ? row.expenseLedgerId : null;
+    const recoverableLedgerId =
+      typeof row.recoverableLedgerId === 'string' ? row.recoverableLedgerId : null;
+    if (
+      expenseLedgerId !== null &&
+      recoverableLedgerId !== null &&
+      expenseLedgerId === recoverableLedgerId
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlementWriteOff("${id}") requires expenseLedgerId to differ from recoverableLedgerId (FinalSettlementWriteOff_ledgers_distinct_chk).`,
+        422
+      );
+    }
     const requestedBy = typeof row.requestedByUserId === 'string' ? row.requestedByUserId : null;
     const approvedBy = typeof row.approvedByUserId === 'string' ? row.approvedByUserId : null;
+    const rejectedBy = typeof row.rejectedByUserId === 'string' ? row.rejectedByUserId : null;
+    const reversedBy = typeof row.reversedByUserId === 'string' ? row.reversedByUserId : null;
     if (requestedBy !== null && approvedBy !== null && requestedBy === approvedBy) {
       throw new RestoreValidationError(
         'INVALID_FIELD_VALUE',
@@ -1396,6 +1449,15 @@ function validatePostgreSqlConstraints(
       );
     }
     const status = String(row.status ?? 'PENDING');
+    if (status === 'REJECTED') {
+      if (rejectedBy === null || (requestedBy !== null && rejectedBy === requestedBy)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status REJECTED requires rejectedByUserId distinct from requestedByUserId (FinalSettlementWriteOff_rejected_actor_chk).`,
+          422
+        );
+      }
+    }
     if (status === 'APPROVED' || status === 'REVERSED') {
       if (approvedBy === null) {
         throw new RestoreValidationError(
@@ -1412,16 +1474,25 @@ function validatePostgreSqlConstraints(
         );
       }
     }
-    if (status === 'REVERSED' && typeof row.reversalJournalEntryId !== 'string') {
-      throw new RestoreValidationError(
-        'INVALID_FIELD_VALUE',
-        `FinalSettlementWriteOff("${id}") in status REVERSED requires reversalJournalEntryId (FinalSettlementWriteOff_reversed_journal_chk).`,
-        422
-      );
+    if (status === 'REVERSED') {
+      if (typeof row.reversalJournalEntryId !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status REVERSED requires reversalJournalEntryId (FinalSettlementWriteOff_reversed_journal_chk).`,
+          422
+        );
+      }
+      if (reversedBy === null || approvedBy === null || reversedBy === approvedBy) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status REVERSED requires non-null reversedByUserId and approvedByUserId with distinct IDs (FinalSettlementWriteOff_reversed_actor_sod_chk).`,
+          422
+        );
+      }
     }
   }
 
-  // Phase 5E-A: EmployeeRecoveryReceipt CHECK constraints
+  // Phase 5E-A & C2-C1: EmployeeRecoveryReceipt CHECK constraints & bankAccountId relation
   for (const row of employeeRecoveryReceipts) {
     const id = String(row.id);
     if (row.currency !== undefined && row.currency !== null) {
@@ -1453,6 +1524,56 @@ function validatePostgreSqlConstraints(
         422
       );
     }
+    const receivingLedgerId =
+      typeof row.receivingLedgerId === 'string' ? row.receivingLedgerId : null;
+    const recoverableLedgerId =
+      typeof row.recoverableLedgerId === 'string' ? row.recoverableLedgerId : null;
+    if (
+      receivingLedgerId !== null &&
+      recoverableLedgerId !== null &&
+      receivingLedgerId === recoverableLedgerId
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}") requires receivingLedgerId to differ from recoverableLedgerId (EmployeeRecoveryReceipt_ledgers_distinct_chk).`,
+        422
+      );
+    }
+    if (row.bankAccountId !== undefined && row.bankAccountId !== null) {
+      const bankAccountId = String(row.bankAccountId);
+      const bankAccount = companyBankAccountsById.get(bankAccountId);
+      if (!bankAccount) {
+        throw new RestoreValidationError(
+          'FOREIGN_KEY_VIOLATION',
+          `EmployeeRecoveryReceipt("${id}") references missing CompanyBankAccount("${bankAccountId}").`,
+          422
+        );
+      }
+      if (
+        typeof bankAccount.companyId === 'string' &&
+        typeof row.companyId === 'string' &&
+        bankAccount.companyId !== row.companyId
+      ) {
+        throw new RestoreValidationError(
+          'COMPANY_ISOLATION_VIOLATION',
+          `EmployeeRecoveryReceipt("${id}") references CompanyBankAccount("${bankAccountId}") belonging to a different company.`,
+          422
+        );
+      }
+      if (
+        typeof bankAccount.ledgerId === 'string' &&
+        receivingLedgerId !== null &&
+        bankAccount.ledgerId !== receivingLedgerId
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}").receivingLedgerId ("${receivingLedgerId}") does not match CompanyBankAccount("${bankAccountId}").ledgerId ("${bankAccount.ledgerId}").`,
+          422
+        );
+      }
+    }
+    const createdBy = typeof row.createdByUserId === 'string' ? row.createdByUserId : null;
+    const voidedBy = typeof row.voidedByUserId === 'string' ? row.voidedByUserId : null;
     const status = String(row.status ?? 'POSTED');
     if (status === 'POSTED' && typeof row.journalEntryId !== 'string') {
       throw new RestoreValidationError(
@@ -1461,12 +1582,21 @@ function validatePostgreSqlConstraints(
         422
       );
     }
-    if (status === 'VOID' && typeof row.reversalJournalEntryId !== 'string') {
-      throw new RestoreValidationError(
-        'INVALID_FIELD_VALUE',
-        `EmployeeRecoveryReceipt("${id}") in status VOID requires reversalJournalEntryId (EmployeeRecoveryReceipt_void_journal_chk).`,
-        422
-      );
+    if (status === 'VOID') {
+      if (typeof row.reversalJournalEntryId !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") in status VOID requires reversalJournalEntryId (EmployeeRecoveryReceipt_void_journal_chk).`,
+          422
+        );
+      }
+      if (voidedBy === null || (createdBy !== null && voidedBy === createdBy)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") in status VOID requires voidedByUserId distinct from createdByUserId (EmployeeRecoveryReceipt_void_actor_chk).`,
+          422
+        );
+      }
     }
   }
 
