@@ -1560,7 +1560,7 @@ describe('Phase 5E-C2-B: Subledger Protection Guards (JournalService & PaymentVo
     }
   });
 
-  it('blocks PaymentVoucherService.reversePaymentVoucher when an active FinalSettlementAdvanceRecovery references the voucher', async () => {
+  it('blocks PaymentVoucherService.reversePaymentVoucher with PAYMENT_VOUCHER_HAS_ACTIVE_FINAL_SETTLEMENT_RECOVERY even when an active EmployeeAdvanceAllocation also exists', async () => {
     const mockVoucher = {
       id: VOUCHER_ID,
       companyId: COMPANY_ID,
@@ -1574,24 +1574,29 @@ describe('Phase 5E-C2-B: Subledger Protection Guards (JournalService & PaymentVo
       companyBankAccountId: null,
       lines: [],
     };
+    const allocFindFirst = vi.fn().mockResolvedValue({
+      id: 'alloc-1',
+      status: EmployeeAdvanceAllocationStatus.PARTIALLY_RECOVERED,
+    });
+    const recoveryFindFirst = vi.fn().mockResolvedValue({
+      id: 'rec-1',
+      recoveryAmount: new Decimal('300.0000'),
+      finalSettlement: {
+        id: SETTLEMENT_ID,
+        settlementNumber: 'FNF-2026-0001',
+        status: FinalSettlementStatus.POSTED,
+      },
+    });
     const tx = {
       paymentVoucher: {
         findFirst: vi.fn().mockResolvedValue(mockVoucher),
         findUnique: vi.fn().mockResolvedValue(mockVoucher),
       },
       employeeAdvanceAllocation: {
-        findMany: vi.fn().mockResolvedValue([]),
+        findFirst: allocFindFirst,
       },
       finalSettlementAdvanceRecovery: {
-        findFirst: vi.fn().mockResolvedValue({
-          id: 'rec-1',
-          recoveryAmount: new Decimal('300.0000'),
-          finalSettlement: {
-            id: SETTLEMENT_ID,
-            settlementNumber: 'FNF-2026-0001',
-            status: FinalSettlementStatus.POSTED,
-          },
-        }),
+        findFirst: recoveryFindFirst,
       },
     };
     vi.spyOn(prisma, '$transaction').mockImplementation(async (fn: any) => fn(tx));
@@ -1606,6 +1611,22 @@ describe('Phase 5E-C2-B: Subledger Protection Guards (JournalService & PaymentVo
       statusCode: 409,
       code: 'PAYMENT_VOUCHER_HAS_ACTIVE_FINAL_SETTLEMENT_RECOVERY',
     });
+    expect(recoveryFindFirst).toHaveBeenCalledTimes(1);
+    expect(allocFindFirst).not.toHaveBeenCalled();
+
+    // Preserves generic PAYMENT_VOUCHER_HAS_ACTIVE_ALLOCATIONS when no active F&F recovery exists
+    recoveryFindFirst.mockResolvedValueOnce(null);
+    await expect(
+      PaymentVoucherService.reversePaymentVoucher(
+        makeActor(REVERSER_ID),
+        VOUCHER_ID,
+        'Attempt to reverse advance voucher with only active allocation'
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'PAYMENT_VOUCHER_HAS_ACTIVE_ALLOCATIONS',
+    });
+    expect(allocFindFirst).toHaveBeenCalledTimes(1);
   });
 });
 

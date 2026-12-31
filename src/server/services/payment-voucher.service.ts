@@ -4584,36 +4584,11 @@ export class PaymentVoucherService {
           );
         }
 
-        // H-1: Block reversal while any active EmployeeAdvanceAllocation references this voucher.
-        // Safe lock order: PaymentVoucher FOR UPDATE is already held above, matching
-        // EmployeeAdvanceAllocationService (PaymentVoucher -> EmployeeAdvanceAllocation).
-        if (typeof tx.employeeAdvanceAllocation?.findFirst === 'function') {
-          const activeAllocation = await tx.employeeAdvanceAllocation.findFirst({
-            where: {
-              companyId: actor.companyId,
-              paymentVoucherId: voucher.id,
-              status: {
-                in: ['DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED'],
-              },
-            },
-            select: {
-              id: true,
-              status: true,
-            },
-          });
-
-          if (activeAllocation) {
-            throw createHttpError(
-              `Cannot reverse payment voucher ${voucher.voucherNumber} while active employee advance allocation (${activeAllocation.status}) exists. Release, void, or reverse linked recoveries first.`,
-              409,
-              'PAYMENT_VOUCHER_HAS_ACTIVE_ALLOCATIONS'
-            );
-          }
-        }
-
-        // Phase 5E-C2-B: Block reversal while any active (non-CANCELLED, non-REVERSED)
-        // FinalSettlementAdvanceRecovery references this voucher (covers both header-level
-        // employee-owned vouchers and allocation-backed recoveries).
+        // Phase 5E-C2-B: Check the more specific FinalSettlementAdvanceRecovery guard first
+        // so callers see PAYMENT_VOUCHER_HAS_ACTIVE_FINAL_SETTLEMENT_RECOVERY whenever an
+        // active (non-CANCELLED, non-REVERSED) Final Settlement references this voucher
+        // (covers both header-level employee-owned vouchers and allocation-backed recoveries).
+        // Safe lock order: PaymentVoucher FOR UPDATE is already held above.
         if (typeof tx.finalSettlementAdvanceRecovery?.findFirst === 'function') {
           const activeFinalSettlementRecovery =
             await tx.finalSettlementAdvanceRecovery.findFirst({
@@ -4644,6 +4619,33 @@ export class PaymentVoucherService {
               `Cannot reverse payment voucher ${voucher.voucherNumber} while it is referenced by active Final Settlement ${activeFinalSettlementRecovery.finalSettlement.settlementNumber} (${activeFinalSettlementRecovery.finalSettlement.status}). Cancel or reverse the Final Settlement first.`,
               409,
               'PAYMENT_VOUCHER_HAS_ACTIVE_FINAL_SETTLEMENT_RECOVERY'
+            );
+          }
+        }
+
+        // H-1: Block reversal while any active EmployeeAdvanceAllocation references this voucher.
+        // Safe lock order: PaymentVoucher FOR UPDATE is already held above, matching
+        // EmployeeAdvanceAllocationService (PaymentVoucher -> EmployeeAdvanceAllocation).
+        if (typeof tx.employeeAdvanceAllocation?.findFirst === 'function') {
+          const activeAllocation = await tx.employeeAdvanceAllocation.findFirst({
+            where: {
+              companyId: actor.companyId,
+              paymentVoucherId: voucher.id,
+              status: {
+                in: ['DRAFT', 'APPROVED', 'PARTIALLY_RECOVERED', 'RECOVERED'],
+              },
+            },
+            select: {
+              id: true,
+              status: true,
+            },
+          });
+
+          if (activeAllocation) {
+            throw createHttpError(
+              `Cannot reverse payment voucher ${voucher.voucherNumber} while active employee advance allocation (${activeAllocation.status}) exists. Release, void, or reverse linked recoveries first.`,
+              409,
+              'PAYMENT_VOUCHER_HAS_ACTIVE_ALLOCATIONS'
             );
           }
         }
