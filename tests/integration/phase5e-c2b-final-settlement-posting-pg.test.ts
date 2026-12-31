@@ -96,6 +96,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
     const assetGroupId = crypto.randomUUID();
     const expGroupId = crypto.randomUUID();
     const bankLedgerId = crypto.randomUUID();
+    const bankAccountId = crypto.randomUUID();
     const expLedgerId = crypto.randomUUID();
     const travelExpLedgerId = crypto.randomUUID();
     const payControlLedgerId = crypto.randomUUID();
@@ -197,6 +198,21 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       ],
     });
 
+    await client.companyBankAccount.create({
+      data: {
+        id: bankAccountId,
+        companyId,
+        bankName: 'Phase5EC2B Operating Bank',
+        accountHolderName: `Phase5EC2B ${prefix} Corp`,
+        accountNumber: EncryptionService.encrypt(`C2B-${companyId.slice(0, 8)}-001`),
+        accountType: 'CURRENT',
+        currency: 'USD',
+        isDefault: true,
+        isActive: true,
+        ledgerId: bankLedgerId,
+      },
+    });
+
     await client.fiscalPeriod.createMany({
       data: [
         {
@@ -237,6 +253,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       companyId,
       branchId,
       bankLedgerId,
+      bankAccountId,
       expLedgerId,
       travelExpLedgerId,
       pooledAdvLedgerId,
@@ -297,6 +314,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       { label: 'employeeAdvanceAllocation', run: () => client.employeeAdvanceAllocation.deleteMany({ where: { companyId } }) },
       { label: 'paymentVoucherLine', run: () => client.paymentVoucherLine.deleteMany({ where: { companyId } }) },
       { label: 'paymentVoucher', run: () => client.paymentVoucher.deleteMany({ where: { companyId } }) },
+      { label: 'companyBankAccount', run: () => client.companyBankAccount.deleteMany({ where: { companyId } }) },
       { label: 'payslip', run: () => client.payslip.deleteMany({ where: { companyId } }) },
       { label: 'payrollPeriod', run: () => client.payrollPeriod.deleteMany({ where: { companyId } }) },
       { label: 'companySetting', run: () => client.companySetting.deleteMany({ where: { companyId } }) },
@@ -417,7 +435,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       voucherDate: '2026-03-05',
       category: 'EMPLOYEE_ADVANCE',
       paidToLedgerId: env.pooledAdvLedgerId,
-      paymentFromLedgerId: env.bankLedgerId,
+      bankAccountId: env.bankAccountId,
       paymentMethod: 'BANK_TRANSFER',
       amount: '800.0000',
       narration: 'Pooled salary advance disbursement',
@@ -563,7 +581,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       voucherDate: '2026-03-02',
       category: 'EMPLOYEE_ADVANCE',
       paidToLedgerId: env.pooledAdvLedgerId,
-      paymentFromLedgerId: env.bankLedgerId,
+      bankAccountId: env.bankAccountId,
       paymentMethod: 'BANK_TRANSFER',
       amount: '900.0000',
       narration: 'Advance for Bob',
@@ -636,7 +654,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-B Final Settlement Posting
       voucherDate: '2026-03-02',
       category: 'EMPLOYEE_ADVANCE',
       paidToLedgerId: env.pooledAdvLedgerId,
-      paymentFromLedgerId: env.bankLedgerId,
+      bankAccountId: env.bankAccountId,
       paymentMethod: 'BANK_TRANSFER',
       amount: '1000.0000',
       narration: 'Advance for Dan',
