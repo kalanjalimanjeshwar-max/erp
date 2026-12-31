@@ -29,6 +29,7 @@ const VALID_JOURNAL_SOURCE_MODULES = new Set<JournalSourceModule>([
   'PAYMENT_VOUCHER',
   'EXPENSE_CLAIM',
   'PAYROLL',
+  'FINAL_SETTLEMENT',
 ]);
 
 export class AccountingController {

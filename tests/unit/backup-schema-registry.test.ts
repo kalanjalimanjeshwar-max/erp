@@ -23,6 +23,7 @@ import {
 } from '../../src/server/security/backup-secret-bridge.js';
 import { EncryptionService } from '../../src/server/security/encryption.service.js';
 import { DOCUMENT_BRANDING_SNAPSHOT_PREFIX } from '../../src/shared/branding.js';
+import { getExpectedPrismaMigrations } from '../../src/server/db/staging-safety.js';
 
 const COMPANY_A = '11111111-1111-4111-8111-111111111111';
 const COMPANY_B = '22222222-2222-4222-8222-222222222222';
@@ -79,8 +80,13 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(BACKUP_COMPANY_MODELS).toHaveLength(53);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230170000_phase5e_c0_schema_foundation');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(40);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261231010000_phase5e_c2b_audit_hardening');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(42);
+    const discoveredMigrations = getExpectedPrismaMigrations();
+    expect(discoveredMigrations).toHaveLength(CURRENT_BACKUP_MIGRATION_COUNT);
+    expect(discoveredMigrations[discoveredMigrations.length - 1]).toBe(
+      CURRENT_BACKUP_SCHEMA_VERSION
+    );
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');

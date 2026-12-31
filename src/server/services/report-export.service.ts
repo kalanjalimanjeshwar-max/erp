@@ -37,6 +37,7 @@ const VALID_DAY_BOOK_SOURCE_MODULES = new Set<JournalSourceModule>([
   'PAYMENT_VOUCHER',
   'EXPENSE_CLAIM',
   'PAYROLL',
+  'FINAL_SETTLEMENT',
 ]);
 
 export interface TabularReportExportModel {

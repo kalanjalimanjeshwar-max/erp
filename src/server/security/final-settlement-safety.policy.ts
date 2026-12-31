@@ -256,6 +256,49 @@ export function assertThreePersonSeparationOfDuties(
   }
 }
 
+/**
+ * Enforces Reversal Separation of Duties (Phase 5E-C2-B Decision #6):
+ * The authorized Finance user reversing a posted Final Settlement MUST be distinct
+ * from the original poster (`postedByUserId`). Fails closed if either identity is missing.
+ */
+export function assertCanReverseFinalSettlement(actors: {
+  postedByUserId?: string | null;
+  reversedByUserId?: string | null;
+}): void {
+  const posterId = normalizeUserId(actors.postedByUserId);
+  const reverserId = normalizeUserId(actors.reversedByUserId);
+
+  if (!posterId) {
+    throw new FinalSettlementSafetyError(
+      'Cannot reverse final settlement: missing original poster identity (postedByUserId). Separation of duties cannot be verified.',
+      403,
+      'MISSING_SOD_ACTOR_IDENTITY',
+      { missingField: 'postedByUserId' }
+    );
+  }
+
+  if (!reverserId) {
+    throw new FinalSettlementSafetyError(
+      'Cannot reverse final settlement: missing reversal actor identity.',
+      401,
+      'MISSING_ACTOR_IDENTITY'
+    );
+  }
+
+  if (posterId === reverserId) {
+    throw new FinalSettlementSafetyError(
+      'Separation of Duties Violation: The user who posted this final settlement cannot reverse it. A different authorized Finance user must perform the reversal.',
+      403,
+      'FINAL_SETTLEMENT_REVERSAL_SOD_VIOLATION',
+      {
+        conflict: 'POSTER_EQUALS_REVERSER',
+        postedByUserId: posterId,
+        reversedByUserId: reverserId,
+      }
+    );
+  }
+}
+
 // ============================================================================
 // H-6 Employee Ledger Balance Separation Policy — Phase 5E-C1
 // ============================================================================
@@ -835,6 +878,9 @@ export function mapFinalSettlementToItem(
     recoverableWrittenOffAmount: redact ? null : formatDecimal4(row.recoverableWrittenOffAmount),
     recoverableRemainingAmount: redact ? null : formatDecimal4(row.recoverableRemainingAmount),
     ...(redact ? { financialRedacted: true } : {}),
+    postingDate: toDateOnlyStringOrNull(row.postingDate),
+    fiscalPeriodId: redact ? null : (row.fiscalPeriodId ?? null),
+    recoverableLedgerId: redact ? null : (row.recoverableLedgerId ?? null),
     journalEntryId: redact ? null : (row.journalEntryId ?? null),
     reversalJournalEntryId: redact ? null : (row.reversalJournalEntryId ?? null),
     payoutPaymentVoucherId: redact ? null : (row.payoutPaymentVoucherId ?? null),

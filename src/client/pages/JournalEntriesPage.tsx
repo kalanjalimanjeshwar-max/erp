@@ -68,6 +68,7 @@ const SOURCE_MODULE_LABELS: Record<JournalSourceModule, string> = {
   PAYMENT_VOUCHER: 'Payment Voucher',
   EXPENSE_CLAIM: 'Expense Claim',
   PAYROLL: 'Payroll',
+  FINAL_SETTLEMENT: 'Final Settlement',
 };
 
 function resolveJournalSourceModule(journal: JournalEntryItem): JournalSourceModule {

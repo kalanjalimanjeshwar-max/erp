@@ -1026,6 +1026,7 @@ describe('CoreERP Phase 5E-B2 — EmployeeAdvanceAllocation Backup & Restore Val
       createdByUserId: USER_1,
       accountsApprovedByUserId: USER_2,
       postedByUserId: USER_3,
+      reversedByUserId: USER_2,
       createdAt: nowIso,
       updatedAt: nowIso,
     });

@@ -4611,6 +4611,43 @@ export class PaymentVoucherService {
           }
         }
 
+        // Phase 5E-C2-B: Block reversal while any active (non-CANCELLED, non-REVERSED)
+        // FinalSettlementAdvanceRecovery references this voucher (covers both header-level
+        // employee-owned vouchers and allocation-backed recoveries).
+        if (typeof tx.finalSettlementAdvanceRecovery?.findFirst === 'function') {
+          const activeFinalSettlementRecovery =
+            await tx.finalSettlementAdvanceRecovery.findFirst({
+              where: {
+                companyId: actor.companyId,
+                paymentVoucherId: voucher.id,
+                finalSettlement: {
+                  companyId: actor.companyId,
+                  status: {
+                    notIn: ['CANCELLED', 'REVERSED'],
+                  },
+                },
+              },
+              select: {
+                id: true,
+                finalSettlement: {
+                  select: {
+                    id: true,
+                    settlementNumber: true,
+                    status: true,
+                  },
+                },
+              },
+            });
+
+          if (activeFinalSettlementRecovery?.finalSettlement) {
+            throw createHttpError(
+              `Cannot reverse payment voucher ${voucher.voucherNumber} while it is referenced by active Final Settlement ${activeFinalSettlementRecovery.finalSettlement.settlementNumber} (${activeFinalSettlementRecovery.finalSettlement.status}). Cancel or reverse the Final Settlement first.`,
+              409,
+              'PAYMENT_VOUCHER_HAS_ACTIVE_FINAL_SETTLEMENT_RECOVERY'
+            );
+          }
+        }
+
         // Delegate accounting reversal to JournalService inside the same transaction
         const { reversal } = await JournalService.reverseJournal(
           actor,

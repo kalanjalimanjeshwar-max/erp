@@ -48,6 +48,8 @@ function getSourceStyle(sourceType: EmployeeStatementSourceType): string {
       return 'text-indigo-300';
     case 'SALARY_SETTLEMENT':
       return 'text-emerald-300';
+    case 'FINAL_SETTLEMENT':
+      return 'text-violet-300';
     case 'EXPENSE_CLAIM_ACCRUAL':
       return 'text-sky-300';
     case 'EXPENSE_CLAIM_PAYMENT':

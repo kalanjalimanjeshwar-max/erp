@@ -407,6 +407,7 @@ export class RestoreAccountingVerifier {
         recoverableWrittenOffAmount: Prisma.Decimal;
         recoverableRemainingAmount: Prisma.Decimal;
         currency?: string;
+        priorLedgerBalanceSnapshot?: Prisma.Decimal;
         newEarningsTotal?: Prisma.Decimal;
         newDeductionsTotal?: Prisma.Decimal;
         journalEntryId?: string | null;
@@ -414,6 +415,7 @@ export class RestoreAccountingVerifier {
         createdByUserId?: string;
         accountsApprovedByUserId?: string | null;
         postedByUserId?: string | null;
+        reversedByUserId?: string | null;
       }>(txAny.finalSettlement, {
         where: { companyId },
         select: {
@@ -429,6 +431,7 @@ export class RestoreAccountingVerifier {
           grossEarnings: true,
           totalDeductions: true,
           advanceRecoveryTotal: true,
+          priorLedgerBalanceSnapshot: true,
           newEarningsTotal: true,
           newDeductionsTotal: true,
           netSettlementAmount: true,
@@ -443,6 +446,7 @@ export class RestoreAccountingVerifier {
           createdByUserId: true,
           accountsApprovedByUserId: true,
           postedByUserId: true,
+          reversedByUserId: true,
         },
       }),
       safeFindMany<{
@@ -1269,6 +1273,7 @@ export class RestoreAccountingVerifier {
           `FinalSettlement ${fs.settlementNumber} recoverableRemainingAmount must equal initial - collected - writtenOff and be >= 0`
         );
       }
+      const priorBalance = toDecimal(fs.priorLedgerBalanceSnapshot);
       const newEarnings = toDecimal(fs.newEarningsTotal);
       const newDeductions = toDecimal(fs.newDeductionsTotal);
       if (newEarnings.lt(ZERO) || newDeductions.lt(ZERO)) {
@@ -1314,9 +1319,12 @@ export class RestoreAccountingVerifier {
             `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required approval/posting actor IDs`
           );
         }
+        const hasJournal = Boolean(fs.journalEntryId);
+        const hasReversalJournal = Boolean(fs.reversalJournalEntryId);
         const isPureZeroAllowed =
           (fs.status === 'POSTED' || fs.status === 'SETTLED') &&
           fs.outcome === 'ZERO' &&
+          priorBalance.equals(ZERO) &&
           gross.equals(ZERO) &&
           deductions.equals(ZERO) &&
           advRecovery.equals(ZERO) &&
@@ -1325,17 +1333,43 @@ export class RestoreAccountingVerifier {
           net.equals(ZERO) &&
           netPayable.equals(ZERO) &&
           recInit.equals(ZERO) &&
-          !fs.reversalJournalEntryId;
-        if (!fs.journalEntryId && !isPureZeroAllowed) {
+          !hasReversalJournal;
+        const isPriorBalanceOnlyPayableAllowed =
+          fs.outcome === 'PAYABLE' &&
+          priorBalance.gt(ZERO) &&
+          newEarnings.equals(ZERO) &&
+          newDeductions.equals(ZERO) &&
+          advRecovery.equals(ZERO) &&
+          gross.equals(priorBalance) &&
+          deductions.equals(ZERO) &&
+          net.equals(priorBalance) &&
+          netPayable.equals(priorBalance) &&
+          recInit.equals(ZERO) &&
+          !hasReversalJournal;
+        if (!hasJournal && !isPureZeroAllowed && !isPriorBalanceOnlyPayableAllowed) {
           violations.push(
-            `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required journalEntryId (non-pure-ZERO settlement)`
+            `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required journalEntryId (FinalSettlement_posted_journal_chk)`
           );
         }
-      }
-      if (fs.status === 'REVERSED' && !fs.reversalJournalEntryId) {
-        violations.push(
-          `FinalSettlement ${fs.settlementNumber} (REVERSED) is missing required reversalJournalEntryId`
-        );
+        if (fs.status === 'REVERSED') {
+          if (!fs.postedByUserId || !fs.reversedByUserId) {
+            violations.push(
+              `FinalSettlement ${fs.settlementNumber} (REVERSED) requires both postedByUserId and reversedByUserId (FinalSettlement_reversed_actor_sod_chk)`
+            );
+          } else if (fs.reversedByUserId === fs.postedByUserId) {
+            violations.push(
+              `FinalSettlement ${fs.settlementNumber} (REVERSED) violates reversal SoD: reversedByUserId must differ from postedByUserId (FinalSettlement_reversed_actor_sod_chk)`
+            );
+          }
+          const reversedJournalValid =
+            (hasJournal && hasReversalJournal) ||
+            (!hasJournal && !hasReversalJournal && isPriorBalanceOnlyPayableAllowed);
+          if (!reversedJournalValid) {
+            violations.push(
+              `FinalSettlement ${fs.settlementNumber} (REVERSED) requires both journalEntryId and reversalJournalEntryId unless it is a prior-balance-only PAYABLE settlement (FinalSettlement_reversed_journal_chk)`
+            );
+          }
+        }
       }
     }
 

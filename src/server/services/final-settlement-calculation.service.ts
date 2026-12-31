@@ -38,6 +38,7 @@ export type SettlementOutcomeClassification = 'POSITIVE' | 'ZERO' | 'NEGATIVE';
 
 export interface SelectedAdvanceRecoveryInput {
   paymentVoucherId: string;
+  advanceAllocationId?: string | null;
   recoveryAmount: Decimal | string | number;
   notes?: string | null;
 }
@@ -74,12 +75,17 @@ export interface CalculatedSalaryIntervalSummary {
 
 export interface CalculatedAdvanceRecoverySummary {
   paymentVoucherId: string;
+  advanceAllocationId: string | null;
   voucherNumber: string;
   voucherDate: string;
   advanceLedgerId: string;
   advanceLedgerName: string;
   advanceLedgerClassification: string | null;
-  attributionBasis: 'HEADER_ADVANCE_LEDGER' | 'HEADER_PAID_TO_LEDGER' | 'LINE_ALLOCATION';
+  attributionBasis:
+    | 'HEADER_ADVANCE_LEDGER'
+    | 'HEADER_PAID_TO_LEDGER'
+    | 'LINE_ALLOCATION'
+    | 'ADVANCE_ALLOCATION';
   voucherAmountSnapshot: Decimal;
   employeeAttributedAmount: Decimal;
   alreadyRecoveredAmount: Decimal;
@@ -421,13 +427,15 @@ export class FinalSettlementCalculationService {
         ? input.calculatedAt
         : new Date();
 
-    // Pre-validate, deduplicate, and deterministically sort selected advance recovery voucher IDs
-    // BEFORE acquiring any database locks so Level-1 PaymentVoucher locks always precede
-    // Employee and AccountLedger locks (eliminates AB-BA deadlock vs PaymentVoucherService.postVoucher).
+    // Pre-validate, deduplicate, and deterministically sort selected advance recovery voucher/allocation IDs
+    // BEFORE acquiring any database locks so Level-1 PaymentVoucher and Level-2 EmployeeAdvanceAllocation
+    // locks always precede Employee and AccountLedger locks (eliminates AB-BA deadlocks).
     const requestedRecoveries = Array.isArray(input.selectedAdvanceRecoveries)
       ? input.selectedAdvanceRecoveries
       : [];
-    const seenVoucherIds = new Set<string>();
+    const seenHeaderVoucherIds = new Set<string>();
+    const seenAllocationIds = new Set<string>();
+    const normalizedRecoveries: Array<SelectedAdvanceRecoveryInput & { normalizedAllocationId: string | null }> = [];
     for (const req of requestedRecoveries) {
       if (!req || !req.paymentVoucherId || typeof req.paymentVoucherId !== 'string') {
         throw new FinalSettlementCalculationError(
@@ -436,18 +444,61 @@ export class FinalSettlementCalculationService {
           'INVALID_ADVANCE_VOUCHER'
         );
       }
-      if (seenVoucherIds.has(req.paymentVoucherId)) {
-        throw new FinalSettlementCalculationError(
-          `Duplicate advance recovery selection for payment voucher '${req.paymentVoucherId}'.`,
-          400,
-          'DUPLICATE_ADVANCE_VOUCHER'
-        );
+      const trimmedVoucherId = req.paymentVoucherId.trim();
+      const rawAllocId =
+        typeof req.advanceAllocationId === 'string' && req.advanceAllocationId.trim().length > 0
+          ? req.advanceAllocationId.trim()
+          : null;
+      if (rawAllocId) {
+        if (!isCanonicalUuid(rawAllocId)) {
+          throw new FinalSettlementCalculationError(
+            `Invalid advanceAllocationId '${rawAllocId}': canonical UUID required.`,
+            400,
+            'INVALID_ADVANCE_ALLOCATION'
+          );
+        }
+        if (seenAllocationIds.has(rawAllocId)) {
+          throw new FinalSettlementCalculationError(
+            `Duplicate advance recovery selection for allocation '${rawAllocId}'.`,
+            400,
+            'DUPLICATE_ADVANCE_ALLOCATION'
+          );
+        }
+        seenAllocationIds.add(rawAllocId);
+      } else {
+        if (seenHeaderVoucherIds.has(trimmedVoucherId)) {
+          throw new FinalSettlementCalculationError(
+            `Duplicate advance recovery selection for payment voucher '${trimmedVoucherId}'.`,
+            400,
+            'DUPLICATE_ADVANCE_VOUCHER'
+          );
+        }
+        seenHeaderVoucherIds.add(trimmedVoucherId);
       }
-      seenVoucherIds.add(req.paymentVoucherId);
+      normalizedRecoveries.push({
+        ...req,
+        paymentVoucherId: trimmedVoucherId,
+        advanceAllocationId: rawAllocId,
+        normalizedAllocationId: rawAllocId,
+      });
     }
-    const sortedRecoveries = requestedRecoveries
+    const sortedRecoveries = normalizedRecoveries
       .slice()
-      .sort((a, b) => a.paymentVoucherId.localeCompare(b.paymentVoucherId));
+      .sort(
+        (a, b) =>
+          a.paymentVoucherId.localeCompare(b.paymentVoucherId) ||
+          (a.normalizedAllocationId || '').localeCompare(b.normalizedAllocationId || '')
+      );
+    const uniqueSortedVoucherIds = Array.from(
+      new Set(sortedRecoveries.map((r) => r.paymentVoucherId))
+    ).sort();
+    const uniqueSortedAllocationIds = Array.from(
+      new Set(
+        sortedRecoveries
+          .map((r) => r.normalizedAllocationId)
+          .filter((id): id is string => Boolean(id))
+      )
+    ).sort();
 
     return runInReadOnlySnapshot(txOverride, async (tx) => {
       const warnings: string[] = [];
@@ -522,16 +573,22 @@ export class FinalSettlementCalculationService {
       }
 
       // 3. Canonical deadlock-free lock order (FOR SHARE only — read-only):
-      //    Level 1: PaymentVoucher (sorted UUIDs) -> matches PaymentVoucherService.postVoucher (PV -> AccountLedger)
-      //    Level 2: Employee                      -> matches EmployeeService/PayrollService (Employee -> AccountLedger)
-      //    Level 3: AccountLedger                 -> acquired below after Employee.ledgerId is validated
-      for (const req of sortedRecoveries) {
-        if (shouldAcquireShareLock(tx, actor.companyId, req.paymentVoucherId)) {
+      //    Level 1: PaymentVoucher (sorted UUIDs)            -> matches PaymentVoucherService / AllocationService
+      //    Level 2: EmployeeAdvanceAllocation (sorted UUIDs) -> matches EmployeeAdvanceAllocationService
+      //    Level 3: Employee                                 -> matches EmployeeService / PayrollService
+      //    Level 4: AccountLedger                            -> acquired below after Employee.ledgerId is validated
+      for (const voucherId of uniqueSortedVoucherIds) {
+        if (shouldAcquireShareLock(tx, actor.companyId, voucherId)) {
+          await lockAccountingRowForShare(tx, 'PaymentVoucher', actor.companyId, voucherId);
+        }
+      }
+      for (const allocationId of uniqueSortedAllocationIds) {
+        if (shouldAcquireShareLock(tx, actor.companyId, allocationId)) {
           await lockAccountingRowForShare(
             tx,
-            'PaymentVoucher',
+            'EmployeeAdvanceAllocation',
             actor.companyId,
-            req.paymentVoucherId
+            allocationId
           );
         }
       }
@@ -1161,6 +1218,206 @@ export class FinalSettlementCalculationService {
           }
 
           const isAdvanceCategory = voucher.category === 'EMPLOYEE_ADVANCE';
+          if (voucher.currency && voucher.currency.toUpperCase() !== currency.toUpperCase()) {
+            throw new FinalSettlementCalculationError(
+              `Currency mismatch: Payment voucher '${voucher.voucherNumber}' currency (${voucher.currency}) does not match Final Settlement currency (${currency}).`,
+              400,
+              'CURRENCY_MISMATCH'
+            );
+          }
+
+          const voucherDateUtc = toUtcDateOnly(voucher.voucherDate);
+          const voucherDateStr = isNaN(voucherDateUtc.getTime())
+            ? String(voucher.voucherDate)
+            : formatUtcDateOnly(voucherDateUtc);
+
+          // Phase 5E-C2-B: Explicit EmployeeAdvanceAllocation attribution path (supports pooled
+          // EMPLOYEE_ADVANCE ledgers cleanly via approved allocation records).
+          if (req.normalizedAllocationId) {
+            if (typeof tx.employeeAdvanceAllocation?.findFirst !== 'function') {
+              throw new FinalSettlementCalculationError(
+                'EmployeeAdvanceAllocation repository is unavailable to validate selected advance allocation.',
+                500,
+                'ADVANCE_VALIDATION_UNAVAILABLE'
+              );
+            }
+
+            const allocation = await tx.employeeAdvanceAllocation.findFirst({
+              where: {
+                id: req.normalizedAllocationId,
+                companyId: actor.companyId,
+              },
+              include: {
+                advanceLedger: {
+                  select: {
+                    id: true,
+                    companyId: true,
+                    name: true,
+                    employeeId: true,
+                    paymentClassification: true,
+                    isActive: true,
+                    currency: true,
+                  },
+                },
+              },
+            });
+
+            if (!allocation) {
+              throw new FinalSettlementCalculationError(
+                `Selected advance allocation '${req.normalizedAllocationId}' was not found in this company.`,
+                404,
+                'ADVANCE_ALLOCATION_NOT_FOUND'
+              );
+            }
+
+            if (allocation.paymentVoucherId !== voucher.id) {
+              throw new FinalSettlementCalculationError(
+                `Advance allocation '${allocation.id}' does not belong to payment voucher '${voucher.voucherNumber}'.`,
+                400,
+                'ADVANCE_ALLOCATION_VOUCHER_MISMATCH'
+              );
+            }
+
+            if (allocation.employeeId !== employee.id) {
+              throw new FinalSettlementCalculationError(
+                `Advance allocation '${allocation.id}' does not belong to employee ${employeeLabel}.`,
+                400,
+                'ADVANCE_ALLOCATION_EMPLOYEE_MISMATCH'
+              );
+            }
+
+            if (
+              allocation.status !== 'APPROVED' &&
+              allocation.status !== 'PARTIALLY_RECOVERED'
+            ) {
+              throw new FinalSettlementCalculationError(
+                `Advance allocation '${allocation.id}' in status '${allocation.status}' is not eligible for recovery. Only APPROVED or PARTIALLY_RECOVERED allocations may be recovered.`,
+                409,
+                'ALLOCATION_NOT_RECOVERABLE'
+              );
+            }
+
+            if (
+              allocation.currency &&
+              allocation.currency.toUpperCase() !== currency.toUpperCase()
+            ) {
+              throw new FinalSettlementCalculationError(
+                `Currency mismatch: Advance allocation '${allocation.id}' currency (${allocation.currency}) does not match Final Settlement currency (${currency}).`,
+                400,
+                'CURRENCY_MISMATCH'
+              );
+            }
+
+            const advLedger = allocation.advanceLedger;
+            if (
+              !advLedger ||
+              advLedger.paymentClassification !== 'EMPLOYEE_ADVANCE' ||
+              advLedger.isActive === false
+            ) {
+              throw new FinalSettlementCalculationError(
+                `Advance allocation '${allocation.id}' does not reference an active EMPLOYEE_ADVANCE ledger.`,
+                400,
+                'INVALID_ADVANCE_LEDGER'
+              );
+            }
+
+            if (advLedger.currency && advLedger.currency.toUpperCase() !== currency.toUpperCase()) {
+              throw new FinalSettlementCalculationError(
+                `Currency mismatch: Advance ledger '${advLedger.name}' currency (${advLedger.currency}) does not match Final Settlement currency (${currency}).`,
+                400,
+                'CURRENCY_MISMATCH'
+              );
+            }
+
+            const allocatedAmount = roundCurrency(AccountingMath.from(allocation.allocatedAmount));
+            const alreadyAppliedRecovered = roundCurrency(
+              AccountingMath.from(allocation.recoveredAmount || 0)
+            );
+            const allocationRemaining = roundCurrency(
+              AccountingMath.from(allocation.remainingAmount)
+            );
+
+            // Also reserve against any OTHER unposted active settlements referencing this allocation
+            const otherPendingAllocRecoveries = await tx.finalSettlementAdvanceRecovery.findMany({
+              where: {
+                companyId: actor.companyId,
+                advanceAllocationId: allocation.id,
+                ...(input.finalSettlementId
+                  ? { finalSettlementId: { not: input.finalSettlementId } }
+                  : {}),
+                finalSettlement: {
+                  status: {
+                    in: [
+                      FinalSettlementStatus.DRAFT,
+                      FinalSettlementStatus.CALCULATED,
+                      FinalSettlementStatus.ACCOUNTS_APPROVED,
+                    ],
+                  },
+                },
+              },
+              select: {
+                recoveryAmount: true,
+              },
+            });
+
+            let pendingReservedAmount = new Decimal(0);
+            for (const pr of otherPendingAllocRecoveries || []) {
+              pendingReservedAmount = pendingReservedAmount.plus(
+                AccountingMath.from(pr.recoveryAmount || 0)
+              );
+            }
+            pendingReservedAmount = roundCurrency(pendingReservedAmount);
+
+            const effectiveRemainingBefore = roundCurrency(
+              allocationRemaining.minus(pendingReservedAmount)
+            );
+
+            if (
+              AccountingMath.gt(requestedAmount, voucherAmountSnapshot) ||
+              AccountingMath.gt(requestedAmount, effectiveRemainingBefore)
+            ) {
+              throw new FinalSettlementCalculationError(
+                `Advance recovery (${formatCurrency(requestedAmount)}) for allocation '${allocation.id}' exceeds remaining recoverable allocation balance (${formatCurrency(Decimal.max(0, effectiveRemainingBefore))}).`,
+                400,
+                'ADVANCE_RECOVERY_EXCEEDS_AVAILABLE'
+              );
+            }
+
+            const remainingRecoverableAfter = roundCurrency(
+              effectiveRemainingBefore.minus(requestedAmount)
+            );
+
+            advanceRecoveries.push({
+              paymentVoucherId: voucher.id,
+              advanceAllocationId: allocation.id,
+              voucherNumber: voucher.voucherNumber,
+              voucherDate: voucherDateStr,
+              advanceLedgerId: advLedger.id,
+              advanceLedgerName: advLedger.name,
+              advanceLedgerClassification: advLedger.paymentClassification ?? null,
+              attributionBasis: 'ADVANCE_ALLOCATION',
+              voucherAmountSnapshot,
+              employeeAttributedAmount: allocatedAmount,
+              alreadyRecoveredAmount: roundCurrency(
+                alreadyAppliedRecovered.plus(pendingReservedAmount)
+              ),
+              remainingRecoverableBefore: effectiveRemainingBefore,
+              recoveryAmount: requestedAmount,
+              remainingRecoverableAfter,
+              notes: req.notes?.trim() || null,
+              formatted: {
+                voucherAmountSnapshot: formatCurrency(voucherAmountSnapshot),
+                employeeAttributedAmount: formatCurrency(allocatedAmount),
+                alreadyRecoveredAmount: formatCurrency(
+                  roundCurrency(alreadyAppliedRecovered.plus(pendingReservedAmount))
+                ),
+                remainingRecoverableBefore: formatCurrency(effectiveRemainingBefore),
+                recoveryAmount: formatCurrency(requestedAmount),
+                remainingRecoverableAfter: formatCurrency(remainingRecoverableAfter),
+              },
+            });
+            continue;
+          }
 
           // Strict attribution: reject pooled EMPLOYEE_ADVANCE ledgers, cross-employee vouchers,
           // and non-advance vouchers where advance intent cannot be proven from category or ledger classification.
@@ -1372,13 +1629,9 @@ export class FinalSettlementCalculationService {
             remainingRecoverableBefore.minus(requestedAmount)
           );
 
-          const voucherDateUtc = toUtcDateOnly(voucher.voucherDate);
-          const voucherDateStr = isNaN(voucherDateUtc.getTime())
-            ? String(voucher.voucherDate)
-            : formatUtcDateOnly(voucherDateUtc);
-
           advanceRecoveries.push({
             paymentVoucherId: voucher.id,
+            advanceAllocationId: null,
             voucherNumber: voucher.voucherNumber,
             voucherDate: voucherDateStr,
             advanceLedgerId: resolvedAdvanceLedger.id,
@@ -1520,15 +1773,19 @@ export class FinalSettlementCalculationService {
       for (const adv of advanceRecoveries) {
         pushLine({
           lineType: FinalSettlementLineType.ADVANCE_RECOVERY,
-          description: `Explicit advance recovery from Payment Voucher ${adv.voucherNumber}`,
+          description: adv.advanceAllocationId
+            ? `Explicit advance recovery from Payment Voucher ${adv.voucherNumber} (Allocation ${adv.advanceAllocationId})`
+            : `Explicit advance recovery from Payment Voucher ${adv.voucherNumber}`,
           ledgerId: adv.advanceLedgerId,
           isDeduction: true,
           amount: adv.recoveryAmount,
-          sourceEntityType: 'PAYMENT_VOUCHER',
-          sourceEntityId: adv.paymentVoucherId,
+          sourceEntityType: adv.advanceAllocationId ? 'EMPLOYEE_ADVANCE_ALLOCATION' : 'PAYMENT_VOUCHER',
+          sourceEntityId: adv.advanceAllocationId ?? adv.paymentVoucherId,
           metadata: {
             voucherNumber: adv.voucherNumber,
             voucherDate: adv.voucherDate,
+            paymentVoucherId: adv.paymentVoucherId,
+            advanceAllocationId: adv.advanceAllocationId,
             attributionBasis: adv.attributionBasis,
             voucherAmountSnapshot: adv.formatted.voucherAmountSnapshot,
             alreadyRecoveredAmount: adv.formatted.alreadyRecoveredAmount,

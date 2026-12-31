@@ -575,7 +575,7 @@ apiRouter.get('/payroll/payslips/:id', requireAuth, requirePermission('PAYROLL',
 // 20. Employee Self-Service Payroll Endpoint (Phase 7.3B)
 apiRouter.get('/payroll/my-payslips', requireAuth, PayrollController.listMyPayslips);
 
-// 20B. Final Settlement (F&F) Core Safety Plumbing Endpoints (Phase 5E-C1 — Pre-Posting Only)
+// 20B. Final Settlement (F&F) Safety Plumbing & Posting Endpoints (Phase 5E-C1 / 5E-C2-B)
 apiRouter.get(
   '/final-settlements',
   requireAuth,
@@ -616,6 +616,20 @@ apiRouter.post(
   requirePermission('FINAL_SETTLEMENT', 'EDIT'),
   enforceBranchScope({ requireCompanyWide: true }),
   FinalSettlementController.cancel
+);
+apiRouter.post(
+  '/final-settlements/:id/post',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.post
+);
+apiRouter.post(
+  '/final-settlements/:id/reverse',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.reverse
 );
 
 // 21. Biometric Hardware LAN Bridge & Terminal Management Endpoints (Phase 8.1)

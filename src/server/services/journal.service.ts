@@ -31,6 +31,7 @@ const TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN = Symbol(
 
 export type TrustedInternalJournalSource =
   | 'PAYROLL'
+  | 'FINAL_SETTLEMENT'
   | 'BILLING'
   | 'PAYMENT_VOUCHER'
   | 'EXPENSE_CLAIM'
@@ -52,7 +53,7 @@ export function createTrustedInternalJournalContext(
   return Object.freeze({
     [TRUSTED_INTERNAL_JOURNAL_CONTEXT_TOKEN]: true as const,
     source,
-    allowPayrollExpenseDebit: source === 'PAYROLL',
+    allowPayrollExpenseDebit: source === 'PAYROLL' || source === 'FINAL_SETTLEMENT',
   });
 }
 
@@ -525,6 +526,12 @@ export class JournalService {
     expensePaymentClaims: { select: { id: true }, take: 1 },
     paymentVouchers: { select: { id: true }, take: 1 },
     paymentVoucherReversals: { select: { id: true }, take: 1 },
+    finalSettlements: { select: { id: true }, take: 1 },
+    finalSettlementReversals: { select: { id: true }, take: 1 },
+    finalSettlementWriteOffs: { select: { id: true }, take: 1 },
+    finalSettlementWriteOffReversals: { select: { id: true }, take: 1 },
+    employeeRecoveryReceipts: { select: { id: true }, take: 1 },
+    employeeRecoveryReceiptReversals: { select: { id: true }, take: 1 },
   };
 
   /**
@@ -540,6 +547,12 @@ export class JournalService {
     expensePaymentClaims?: Array<{ id: string }>;
     paymentVouchers?: Array<{ id: string }>;
     paymentVoucherReversals?: Array<{ id: string }>;
+    finalSettlements?: Array<{ id: string }>;
+    finalSettlementReversals?: Array<{ id: string }>;
+    finalSettlementWriteOffs?: Array<{ id: string }>;
+    finalSettlementWriteOffReversals?: Array<{ id: string }>;
+    employeeRecoveryReceipts?: Array<{ id: string }>;
+    employeeRecoveryReceiptReversals?: Array<{ id: string }>;
   }): JournalSourceModule {
     if (typeof j.voucherNumber === 'string' && j.voucherNumber.startsWith('CV-')) {
       return 'CONTRA';
@@ -551,6 +564,21 @@ export class JournalService {
       idemKey.startsWith('PV_POST:')
     ) {
       return 'PAYMENT_VOUCHER';
+    }
+    if (
+      (Array.isArray(j.finalSettlements) && j.finalSettlements.length > 0) ||
+      (Array.isArray(j.finalSettlementReversals) && j.finalSettlementReversals.length > 0) ||
+      (Array.isArray(j.finalSettlementWriteOffs) && j.finalSettlementWriteOffs.length > 0) ||
+      (Array.isArray(j.finalSettlementWriteOffReversals) &&
+        j.finalSettlementWriteOffReversals.length > 0) ||
+      (Array.isArray(j.employeeRecoveryReceipts) && j.employeeRecoveryReceipts.length > 0) ||
+      (Array.isArray(j.employeeRecoveryReceiptReversals) &&
+        j.employeeRecoveryReceiptReversals.length > 0) ||
+      idemKey.startsWith('FNF_POST:') ||
+      idemKey.startsWith('FNF_WO:') ||
+      idemKey.startsWith('FNF_REC:')
+    ) {
+      return 'FINAL_SETTLEMENT';
     }
     if (
       (Array.isArray(j.expenseClaims) && j.expenseClaims.length > 0) ||
@@ -585,10 +613,18 @@ export class JournalService {
   /**
    * Builds a SQL NULL-safe Prisma filter clause for JournalEntry.sourceModule that is
    * mathematically equivalent to `deriveSourceModule()` under the strict precedence order:
-   * CONTRA > PAYMENT_VOUCHER > EXPENSE_CLAIM > INVOICE > RECEIPT > PAYROLL > MANUAL.
+   * CONTRA > PAYMENT_VOUCHER > FINAL_SETTLEMENT > EXPENSE_CLAIM > INVOICE > RECEIPT > PAYROLL > MANUAL.
    */
   static buildSourceModuleWhereClause(sourceModule: JournalSourceModule): Record<string, any> {
     const notContra = { NOT: { voucherNumber: { startsWith: 'CV-' } } };
+    const notFinalSettlementRelations = [
+      { finalSettlements: { none: {} } },
+      { finalSettlementReversals: { none: {} } },
+      { finalSettlementWriteOffs: { none: {} } },
+      { finalSettlementWriteOffReversals: { none: {} } },
+      { employeeRecoveryReceipts: { none: {} } },
+      { employeeRecoveryReceiptReversals: { none: {} } },
+    ];
     const excludeIdempotencyPrefixes = (prefixes: string[]) => ({
       OR: [
         { idempotencyKey: null },
@@ -616,13 +652,36 @@ export class JournalService {
             },
           ],
         };
-      case 'EXPENSE_CLAIM':
+      case 'FINAL_SETTLEMENT':
         return {
           AND: [
             notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
             excludeIdempotencyPrefixes(['PV_POST:']),
+            {
+              OR: [
+                { finalSettlements: { some: {} } },
+                { finalSettlementReversals: { some: {} } },
+                { finalSettlementWriteOffs: { some: {} } },
+                { finalSettlementWriteOffReversals: { some: {} } },
+                { employeeRecoveryReceipts: { some: {} } },
+                { employeeRecoveryReceiptReversals: { some: {} } },
+                { idempotencyKey: { startsWith: 'FNF_POST:' } },
+                { idempotencyKey: { startsWith: 'FNF_WO:' } },
+                { idempotencyKey: { startsWith: 'FNF_REC:' } },
+              ],
+            },
+          ],
+        };
+      case 'EXPENSE_CLAIM':
+        return {
+          AND: [
+            notContra,
+            { paymentVouchers: { none: {} } },
+            { paymentVoucherReversals: { none: {} } },
+            ...notFinalSettlementRelations,
+            excludeIdempotencyPrefixes(['PV_POST:', 'FNF_POST:', 'FNF_WO:', 'FNF_REC:']),
             {
               OR: [
                 { expenseClaims: { some: {} } },
@@ -639,9 +698,17 @@ export class JournalService {
             notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
+            ...notFinalSettlementRelations,
             { expenseClaims: { none: {} } },
             { expensePaymentClaims: { none: {} } },
-            excludeIdempotencyPrefixes(['PV_POST:', 'EXPENSE_AP:', 'EXPENSE_PAY:']),
+            excludeIdempotencyPrefixes([
+              'PV_POST:',
+              'FNF_POST:',
+              'FNF_WO:',
+              'FNF_REC:',
+              'EXPENSE_AP:',
+              'EXPENSE_PAY:',
+            ]),
             {
               OR: [
                 { invoices: { some: {} } },
@@ -656,10 +723,19 @@ export class JournalService {
             notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
+            ...notFinalSettlementRelations,
             { expenseClaims: { none: {} } },
             { expensePaymentClaims: { none: {} } },
             { invoices: { none: {} } },
-            excludeIdempotencyPrefixes(['PV_POST:', 'EXPENSE_AP:', 'EXPENSE_PAY:', 'INVOICE_ISSUE:']),
+            excludeIdempotencyPrefixes([
+              'PV_POST:',
+              'FNF_POST:',
+              'FNF_WO:',
+              'FNF_REC:',
+              'EXPENSE_AP:',
+              'EXPENSE_PAY:',
+              'INVOICE_ISSUE:',
+            ]),
             {
               OR: [
                 { receipts: { some: {} } },
@@ -675,12 +751,16 @@ export class JournalService {
             notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
+            ...notFinalSettlementRelations,
             { expenseClaims: { none: {} } },
             { expensePaymentClaims: { none: {} } },
             { invoices: { none: {} } },
             { receipts: { none: {} } },
             excludeIdempotencyPrefixes([
               'PV_POST:',
+              'FNF_POST:',
+              'FNF_WO:',
+              'FNF_REC:',
               'EXPENSE_AP:',
               'EXPENSE_PAY:',
               'INVOICE_ISSUE:',
@@ -702,6 +782,7 @@ export class JournalService {
             notContra,
             { paymentVouchers: { none: {} } },
             { paymentVoucherReversals: { none: {} } },
+            ...notFinalSettlementRelations,
             { expenseClaims: { none: {} } },
             { expensePaymentClaims: { none: {} } },
             { invoices: { none: {} } },
@@ -709,6 +790,9 @@ export class JournalService {
             { payslips: { none: {} } },
             excludeIdempotencyPrefixes([
               'PV_POST:',
+              'FNF_POST:',
+              'FNF_WO:',
+              'FNF_REC:',
               'EXPENSE_AP:',
               'EXPENSE_PAY:',
               'INVOICE_ISSUE:',
@@ -1432,7 +1516,15 @@ export class JournalService {
             receipts: { select: { id: true }, take: 1 },
             payslips: { select: { id: true }, take: 1 },
             expenseClaims: { select: { id: true }, take: 1 },
+            expensePaymentClaims: { select: { id: true }, take: 1 },
             paymentVouchers: { select: { id: true }, take: 1 },
+            paymentVoucherReversals: { select: { id: true }, take: 1 },
+            finalSettlements: { select: { id: true }, take: 1 },
+            finalSettlementReversals: { select: { id: true }, take: 1 },
+            finalSettlementWriteOffs: { select: { id: true }, take: 1 },
+            finalSettlementWriteOffReversals: { select: { id: true }, take: 1 },
+            employeeRecoveryReceipts: { select: { id: true }, take: 1 },
+            employeeRecoveryReceiptReversals: { select: { id: true }, take: 1 },
           },
         });
 
@@ -1460,12 +1552,24 @@ export class JournalService {
           throw err;
         }
 
+        const existingIdemKey = typeof existing.idempotencyKey === 'string' ? existing.idempotencyKey : '';
         const hasSubledgerLink =
           (existing.invoices?.length || 0) > 0 ||
           (existing.receipts?.length || 0) > 0 ||
           (existing.payslips?.length || 0) > 0 ||
           (existing.expenseClaims?.length || 0) > 0 ||
-          (existing.paymentVouchers?.length || 0) > 0;
+          (existing.expensePaymentClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0 ||
+          (existing.paymentVoucherReversals?.length || 0) > 0 ||
+          (existing.finalSettlements?.length || 0) > 0 ||
+          (existing.finalSettlementReversals?.length || 0) > 0 ||
+          (existing.finalSettlementWriteOffs?.length || 0) > 0 ||
+          (existing.finalSettlementWriteOffReversals?.length || 0) > 0 ||
+          (existing.employeeRecoveryReceipts?.length || 0) > 0 ||
+          (existing.employeeRecoveryReceiptReversals?.length || 0) > 0 ||
+          existingIdemKey.startsWith('FNF_POST:') ||
+          existingIdemKey.startsWith('FNF_WO:') ||
+          existingIdemKey.startsWith('FNF_REC:');
         if (hasSubledgerLink) {
           const err = new Error(
             `Journal ${existing.voucherNumber} is a subledger-linked entry and cannot be edited directly.`
@@ -1640,7 +1744,15 @@ export class JournalService {
             receipts: { select: { id: true }, take: 1 },
             payslips: { select: { id: true }, take: 1 },
             expenseClaims: { select: { id: true }, take: 1 },
+            expensePaymentClaims: { select: { id: true }, take: 1 },
             paymentVouchers: { select: { id: true }, take: 1 },
+            paymentVoucherReversals: { select: { id: true }, take: 1 },
+            finalSettlements: { select: { id: true }, take: 1 },
+            finalSettlementReversals: { select: { id: true }, take: 1 },
+            finalSettlementWriteOffs: { select: { id: true }, take: 1 },
+            finalSettlementWriteOffReversals: { select: { id: true }, take: 1 },
+            employeeRecoveryReceipts: { select: { id: true }, take: 1 },
+            employeeRecoveryReceiptReversals: { select: { id: true }, take: 1 },
           },
         });
 
@@ -1668,12 +1780,24 @@ export class JournalService {
           throw err;
         }
 
+        const existingIdemKey = typeof existing.idempotencyKey === 'string' ? existing.idempotencyKey : '';
         const hasSubledgerLink =
           (existing.invoices?.length || 0) > 0 ||
           (existing.receipts?.length || 0) > 0 ||
           (existing.payslips?.length || 0) > 0 ||
           (existing.expenseClaims?.length || 0) > 0 ||
-          (existing.paymentVouchers?.length || 0) > 0;
+          (existing.expensePaymentClaims?.length || 0) > 0 ||
+          (existing.paymentVouchers?.length || 0) > 0 ||
+          (existing.paymentVoucherReversals?.length || 0) > 0 ||
+          (existing.finalSettlements?.length || 0) > 0 ||
+          (existing.finalSettlementReversals?.length || 0) > 0 ||
+          (existing.finalSettlementWriteOffs?.length || 0) > 0 ||
+          (existing.finalSettlementWriteOffReversals?.length || 0) > 0 ||
+          (existing.employeeRecoveryReceipts?.length || 0) > 0 ||
+          (existing.employeeRecoveryReceiptReversals?.length || 0) > 0 ||
+          existingIdemKey.startsWith('FNF_POST:') ||
+          existingIdemKey.startsWith('FNF_WO:') ||
+          existingIdemKey.startsWith('FNF_REC:');
         if (hasSubledgerLink) {
           const err = new Error(
             `Journal ${existing.voucherNumber} is a subledger-linked entry and cannot be deleted directly.`
@@ -1777,6 +1901,21 @@ export class JournalService {
         );
         (err as { statusCode?: number; code?: string }).statusCode = 400;
         (err as { statusCode?: number; code?: string }).code = 'CONTRA_JOURNAL_POST_FORBIDDEN';
+        throw err;
+      }
+
+      // F-C2B-03: Block manual posting of Final Settlement subledger journals (FNF_POST:, FNF_WO:, FNF_REC:)
+      const journalIdemKey = typeof journal.idempotencyKey === 'string' ? journal.idempotencyKey : '';
+      if (
+        journalIdemKey.startsWith('FNF_POST:') ||
+        journalIdemKey.startsWith('FNF_WO:') ||
+        journalIdemKey.startsWith('FNF_REC:')
+      ) {
+        const err = new Error(
+          `Journal ${journal.voucherNumber} is a Final Settlement subledger entry and cannot be posted directly through the General Journal endpoint. Post it through the Final Settlements workflow instead.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'SUBLEDGER_LINKED_VOUCHER';
         throw err;
       }
 
@@ -2165,12 +2304,83 @@ export class JournalService {
           }
         }
 
+        if (typeof tx.finalSettlement?.findFirst === 'function') {
+          const owningSettlement = await tx.finalSettlement.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { journalEntryId: original.id },
+                { reversalJournalEntryId: original.id },
+              ],
+            },
+            select: { id: true, settlementNumber: true },
+          });
+          if (owningSettlement) {
+            throwSubledgerReversalError(
+              'Final Settlement',
+              owningSettlement.settlementNumber,
+              'Reverse it through the Final Settlements module workflow.'
+            );
+          }
+        }
+
+        if (typeof tx.finalSettlementWriteOff?.findFirst === 'function') {
+          const owningWriteOff = await tx.finalSettlementWriteOff.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { journalEntryId: original.id },
+                { reversalJournalEntryId: original.id },
+              ],
+            },
+            select: { id: true, writeOffNumber: true },
+          });
+          if (owningWriteOff) {
+            throwSubledgerReversalError(
+              'Final Settlement Write-Off',
+              owningWriteOff.writeOffNumber,
+              'Reverse it through the Final Settlement Write-Off workflow.'
+            );
+          }
+        }
+
+        if (typeof tx.employeeRecoveryReceipt?.findFirst === 'function') {
+          const owningRecoveryReceipt = await tx.employeeRecoveryReceipt.findFirst({
+            where: {
+              companyId: actor.companyId,
+              OR: [
+                { journalEntryId: original.id },
+                { reversalJournalEntryId: original.id },
+              ],
+            },
+            select: { id: true, receiptNumber: true },
+          });
+          if (owningRecoveryReceipt) {
+            throwSubledgerReversalError(
+              'Employee Recovery Receipt',
+              owningRecoveryReceipt.receiptNumber,
+              'Void it through the Employee Recovery Receipts workflow.'
+            );
+          }
+        }
+
         // Defense-in-depth: deterministic subledger idempotency keys
         if (idemKey.startsWith('PV_POST:')) {
           throwSubledgerReversalError(
             'Payment Voucher',
             original.reference || original.voucherNumber,
             'Reverse it through the Payment Vouchers module workflow.'
+          );
+        }
+        if (
+          idemKey.startsWith('FNF_POST:') ||
+          idemKey.startsWith('FNF_WO:') ||
+          idemKey.startsWith('FNF_REC:')
+        ) {
+          throwSubledgerReversalError(
+            'Final Settlement',
+            original.reference || original.voucherNumber,
+            'Reverse it through the Final Settlements module workflow.'
           );
         }
         if (idemKey.startsWith('EXPENSE_AP:') || idemKey.startsWith('EXPENSE_PAY:')) {

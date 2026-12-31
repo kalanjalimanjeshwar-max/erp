@@ -40,6 +40,11 @@ const createFinalSettlementSchema = z
   })
   .strict();
 
+const calendarDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format.');
+
 const calculateFinalSettlementSchema = z
   .object({
     selectedAdvanceRecoveries: z
@@ -47,6 +52,7 @@ const calculateFinalSettlementSchema = z
         z
           .object({
             paymentVoucherId: canonicalUuidSchema,
+            advanceAllocationId: canonicalUuidSchema.nullable().optional(),
             recoveryAmount: positiveDecimalSchema,
             notes: z.string().max(1000).nullable().optional(),
           })
@@ -74,6 +80,27 @@ const cancelSettlementSchema = z
   })
   .strict();
 
+const postSettlementSchema = z
+  .object({
+    postingDate: calendarDateSchema,
+    payrollExpenseLedgerId: canonicalUuidSchema.nullable().optional(),
+    deductionsLedgerId: canonicalUuidSchema.nullable().optional(),
+    recoverableLedgerId: canonicalUuidSchema.nullable().optional(),
+    fiscalPeriodId: canonicalUuidSchema.nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+const reverseSettlementSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(1, 'A non-blank reversal reason is required.')
+      .max(1000, 'Reversal reason must not exceed 1000 characters.'),
+  })
+  .strict();
+
 function readOptionalQueryString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -92,10 +119,10 @@ function assertParamUuid(id: unknown, label = 'final settlement id'): string {
 }
 
 /**
- * CoreERP Phase 5E-C1 Final Settlement Controller.
- * Exposes ONLY pre-posting safety-plumbing endpoints (list, detail, create draft,
- * calculate & save, accounts approval, cancel). Posting/reversal/recovery/write-off/payout
- * endpoints are explicitly deferred to Phase 5E-C2+.
+ * CoreERP Phase 5E-C1 / 5E-C2-B Final Settlement Controller.
+ * Exposes lifecycle endpoints (list, detail, create draft, calculate & save,
+ * accounts approval, cancel, GL posting, and GL reversal). Payout, recovery receipt,
+ * and write-off endpoints remain deferred to Phase 5E-C2-C+.
  */
 export class FinalSettlementController {
   static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -192,6 +219,45 @@ export class FinalSettlementController {
         req.correlationId
       );
       res.status(200).json(cancelled);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async post(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = postSettlementSchema.parse(req.body ?? {});
+      const posted = await FinalSettlementService.postSettlement(
+        req.user!,
+        id,
+        {
+          postingDate: parsed.postingDate,
+          payrollExpenseLedgerId: parsed.payrollExpenseLedgerId ?? null,
+          deductionsLedgerId: parsed.deductionsLedgerId ?? null,
+          recoverableLedgerId: parsed.recoverableLedgerId ?? null,
+          fiscalPeriodId: parsed.fiscalPeriodId ?? null,
+          notes: parsed.notes,
+        },
+        req.correlationId
+      );
+      res.status(200).json(posted);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async reverse(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = reverseSettlementSchema.parse(req.body ?? {});
+      const reversed = await FinalSettlementService.reverseSettlement(
+        req.user!,
+        id,
+        { reason: parsed.reason },
+        req.correlationId
+      );
+      res.status(200).json(reversed);
     } catch (error) {
       next(error);
     }

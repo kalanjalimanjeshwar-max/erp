@@ -2154,7 +2154,7 @@ enum FinalSettlementWriteOffStatus {
 
 /// Full & Final (F&F) Settlement Header scoped strictly to a single Employee employment record (E1/E2/E3 isolated)
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema` AND `20261230170000_phase5e_c0_schema_foundation`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema`, `20261230170000_phase5e_c0_schema_foundation`, `20261231000000_phase5e_c2b_final_settlement_posting_checks`, AND `20261231010000_phase5e_c2b_audit_hardening`:
 /// Prisma schema syntax cannot represent PostgreSQL partial unique indexes or CHECK constraints directly.
 /// The following database constraints exist in PostgreSQL and MUST be preserved in all future migrations:
 ///   1. Partial Unique Index `FinalSettlement_companyId_employeeId_active_key`
@@ -2171,11 +2171,13 @@ enum FinalSettlementWriteOffStatus {
 ///   9. CHECK `FinalSettlement_recoverable_math_chk`: ("recoverableRemainingAmount" = "recoverableInitialAmount" - "recoverableCollectedAmount" - "recoverableWrittenOffAmount")
 ///  10. CHECK `FinalSettlement_four_eyes_post_chk`: ("accountsApprovedByUserId" IS NULL OR "postedByUserId" IS NULL OR "accountsApprovedByUserId" <> "postedByUserId")
 ///  11. CHECK `FinalSettlement_posted_actor_chk`: ("status" NOT IN ('POSTED', 'SETTLED', 'REVERSED') OR ("accountsApprovedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL))
-///  12. CHECK `FinalSettlement_posted_journal_chk` (Phase 5E-C0 pure-ZERO exception):
-///      POSTED/SETTLED/REVERSED require "journalEntryId" IS NOT NULL, except genuinely zero-activity ZERO settlements in POSTED/SETTLED with all earnings/deductions/advances/new-accruals/net/payable/recoverable amounts = 0 and "reversalJournalEntryId" IS NULL
-///  13. CHECK `FinalSettlement_reversed_journal_chk`: ("status" <> 'REVERSED' OR "reversalJournalEntryId" IS NOT NULL)
+///  12. CHECK `FinalSettlement_posted_journal_chk` (Phase 5E-C0 + C2-B + F-C2B-01):
+///      POSTED/SETTLED/REVERSED require "journalEntryId" IS NOT NULL, except (a) genuinely zero-activity ZERO settlements in POSTED/SETTLED with priorLedgerBalanceSnapshot = 0, all amounts = 0, and "reversalJournalEntryId" IS NULL, or (b) prior-balance-only PAYABLE settlements (priorLedgerBalanceSnapshot > 0, zero new earnings/deductions/advances, grossEarnings = netSettlementAmount = netPayableAmount = priorLedgerBalanceSnapshot) with "reversalJournalEntryId" IS NULL
+///  13. CHECK `FinalSettlement_reversed_journal_chk` (Phase 5E-C2-B):
+///      REVERSED requires both "journalEntryId" IS NOT NULL and "reversalJournalEntryId" IS NOT NULL, except prior-balance-only PAYABLE settlements with both journal columns NULL
 ///  14. CHECK `FinalSettlement_new_accruals_nonneg_chk` (Phase 5E-C0): ("newEarningsTotal" >= 0 AND "newDeductionsTotal" >= 0)
 ///  15. CHECK `FinalSettlement_three_person_sod_chk` (Phase 5E-C0): pairwise distinct createdByUserId, accountsApprovedByUserId, postedByUserId (non-null required on ACCOUNTS_APPROVED for approver, and all three on POSTED/SETTLED/REVERSED)
+///  16. CHECK `FinalSettlement_reversed_actor_sod_chk` (Phase 5E-C2-B F-C2B-02): ("status" <> 'REVERSED' OR ("reversedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL AND "reversedByUserId" <> "postedByUserId"))
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model FinalSettlement {
   id                          String                 @id @default(uuid()) @db.Uuid

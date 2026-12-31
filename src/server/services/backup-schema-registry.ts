@@ -26,8 +26,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230170000_phase5e_c0_schema_foundation';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 40;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261231010000_phase5e_c2b_audit_hardening';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 42;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 

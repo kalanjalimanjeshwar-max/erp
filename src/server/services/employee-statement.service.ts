@@ -28,11 +28,14 @@ interface EmployeeStatementJournalRow {
   expensePaymentClaims?: Array<{ id: string }>;
   paymentVouchers?: Array<{ id: string; category?: string | null }>;
   paymentVoucherReversals?: Array<{ id: string }>;
+  finalSettlements?: Array<{ id: string }>;
+  finalSettlementReversals?: Array<{ id: string }>;
 }
 
 const SOURCE_LABELS: Record<EmployeeStatementSourceType, string> = {
   SALARY_POSTING: 'Salary Posting',
   SALARY_SETTLEMENT: 'Salary Settlement',
+  FINAL_SETTLEMENT: 'Final Settlement',
   EXPENSE_CLAIM_ACCRUAL: 'Expense Claim Payable',
   EXPENSE_CLAIM_PAYMENT: 'Expense Reimbursement',
   PAYMENT_VOUCHER: 'Payment Voucher',
@@ -73,7 +76,8 @@ export function classifyEmployeeStatementSource(journal: EmployeeStatementJourna
   const isReversalEntry = Boolean(
     journal.reversalOfId ||
       key.startsWith('JOURNAL_REV:') ||
-      (journal.paymentVoucherReversals && journal.paymentVoucherReversals.length > 0)
+      (journal.paymentVoucherReversals && journal.paymentVoucherReversals.length > 0) ||
+      (journal.finalSettlementReversals && journal.finalSettlementReversals.length > 0)
   );
 
   if (isReversalEntry) {
@@ -82,6 +86,15 @@ export function classifyEmployeeStatementSource(journal: EmployeeStatementJourna
       sourceLabel: SOURCE_LABELS.REVERSAL,
       isReversedOriginal,
       isReversalEntry: true,
+    };
+  }
+
+  if (key.startsWith('FNF_POST:') || (journal.finalSettlements && journal.finalSettlements.length > 0)) {
+    return {
+      sourceType: 'FINAL_SETTLEMENT',
+      sourceLabel: SOURCE_LABELS.FINAL_SETTLEMENT,
+      isReversedOriginal,
+      isReversalEntry: false,
     };
   }
 
@@ -305,6 +318,8 @@ export class EmployeeStatementService {
               expensePaymentClaims: { select: { id: true }, take: 1 },
               paymentVouchers: { select: { id: true, category: true }, take: 1 },
               paymentVoucherReversals: { select: { id: true }, take: 1 },
+              finalSettlements: { select: { id: true }, take: 1 },
+              finalSettlementReversals: { select: { id: true }, take: 1 },
             },
           },
         },

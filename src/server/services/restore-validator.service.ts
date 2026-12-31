@@ -1177,6 +1177,7 @@ function validatePostgreSqlConstraints(
       );
     }
 
+    const priorLedgerBalanceSnapshot = asOptionalDecimal(row.priorLedgerBalanceSnapshot) ?? ZERO_DEC;
     const newEarningsTotal = asOptionalDecimal(row.newEarningsTotal) ?? ZERO_DEC;
     const newDeductionsTotal = asOptionalDecimal(row.newDeductionsTotal) ?? ZERO_DEC;
     if (newEarningsTotal.lt(ZERO_DEC)) {
@@ -1198,6 +1199,7 @@ function validatePostgreSqlConstraints(
     const accountsApprovedBy =
       typeof row.accountsApprovedByUserId === 'string' ? row.accountsApprovedByUserId : null;
     const postedBy = typeof row.postedByUserId === 'string' ? row.postedByUserId : null;
+    const reversedBy = typeof row.reversedByUserId === 'string' ? row.reversedByUserId : null;
     if (accountsApprovedBy !== null && postedBy !== null && accountsApprovedBy === postedBy) {
       throw new RestoreValidationError(
         'INVALID_FIELD_VALUE',
@@ -1241,6 +1243,7 @@ function validatePostgreSqlConstraints(
       const isPureZeroAllowed =
         (status === 'POSTED' || status === 'SETTLED') &&
         outcome === 'ZERO' &&
+        priorLedgerBalanceSnapshot.equals(ZERO_DEC) &&
         grossEarnings.equals(ZERO_DEC) &&
         totalDeductions.equals(ZERO_DEC) &&
         advanceRecoveryTotal.equals(ZERO_DEC) &&
@@ -1250,20 +1253,51 @@ function validatePostgreSqlConstraints(
         netPayableAmount.equals(ZERO_DEC) &&
         recoverableInitialAmount.equals(ZERO_DEC) &&
         !hasReversalJournal;
-      if (!hasJournal && !isPureZeroAllowed) {
+      const isPriorBalanceOnlyPayableAllowed =
+        outcome === 'PAYABLE' &&
+        priorLedgerBalanceSnapshot.gt(ZERO_DEC) &&
+        newEarningsTotal.equals(ZERO_DEC) &&
+        newDeductionsTotal.equals(ZERO_DEC) &&
+        advanceRecoveryTotal.equals(ZERO_DEC) &&
+        grossEarnings.equals(priorLedgerBalanceSnapshot) &&
+        totalDeductions.equals(ZERO_DEC) &&
+        netSettlementAmount.equals(priorLedgerBalanceSnapshot) &&
+        netPayableAmount.equals(priorLedgerBalanceSnapshot) &&
+        recoverableInitialAmount.equals(ZERO_DEC) &&
+        !hasReversalJournal;
+      if (!hasJournal && !isPureZeroAllowed && !isPriorBalanceOnlyPayableAllowed) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
-          `FinalSettlement("${id}") in status ${status} requires journalEntryId unless it is a pure zero-activity ZERO settlement (FinalSettlement_posted_journal_chk).`,
+          `FinalSettlement("${id}") in status ${status} requires journalEntryId unless it is a pure zero-activity ZERO settlement or a prior-balance-only PAYABLE settlement (FinalSettlement_posted_journal_chk).`,
           422
         );
       }
-    }
-    if (status === 'REVERSED' && typeof row.reversalJournalEntryId !== 'string') {
-      throw new RestoreValidationError(
-        'INVALID_FIELD_VALUE',
-        `FinalSettlement("${id}") in status REVERSED requires reversalJournalEntryId (FinalSettlement_reversed_journal_chk).`,
-        422
-      );
+      if (status === 'REVERSED') {
+        if (reversedBy === null || postedBy === null) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `FinalSettlement("${id}") in status REVERSED requires both postedByUserId and reversedByUserId (FinalSettlement_reversed_actor_sod_chk).`,
+            422
+          );
+        }
+        if (reversedBy === postedBy) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `FinalSettlement("${id}") violates reversal separation of duties: reversedByUserId must differ from postedByUserId (FinalSettlement_reversed_actor_sod_chk).`,
+            422
+          );
+        }
+        const reversedValid =
+          (hasJournal && hasReversalJournal) ||
+          (!hasJournal && !hasReversalJournal && isPriorBalanceOnlyPayableAllowed);
+        if (!reversedValid) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `FinalSettlement("${id}") in status REVERSED requires both journalEntryId and reversalJournalEntryId unless it is a prior-balance-only PAYABLE settlement (FinalSettlement_reversed_journal_chk).`,
+            422
+          );
+        }
+      }
     }
   }
 

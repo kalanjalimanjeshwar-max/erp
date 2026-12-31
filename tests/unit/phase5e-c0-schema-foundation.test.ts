@@ -360,9 +360,9 @@ describe('Phase 5E-C0 — Additive Schema & Migration Foundation', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('registers Phase 5E-C0 schema version, migration count, DocumentNumberType prefixes, and AppModule FINAL_SETTLEMENT', () => {
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230170000_phase5e_c0_schema_foundation');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(40);
+  it('registers current schema version, migration count, DocumentNumberType prefixes, and AppModule FINAL_SETTLEMENT', () => {
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261231010000_phase5e_c2b_audit_hardening');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(42);
     expect(DEFAULT_DOCUMENT_PREFIXES.FINAL_SETTLEMENT).toBe('FNF');
     expect(DEFAULT_DOCUMENT_PREFIXES.FINAL_SETTLEMENT_WRITE_OFF).toBe('WO');
     expect(DEFAULT_DOCUMENT_PREFIXES.EMPLOYEE_RECOVERY_RECEIPT).toBe('ERR');
@@ -941,5 +941,529 @@ describe('Phase 5E-C0 — Additive Schema & Migration Foundation', () => {
         COMPANY_A
       )
     ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+  });
+
+  it('F-C2B-01: RestoreValidatorService rejects no-journal ZERO settlement with non-zero priorLedgerBalanceSnapshot', async () => {
+    const invalidPureZero = baseRows();
+    invalidPureZero.set('FinalSettlement', [
+      makeSettlement({
+        status: 'SETTLED',
+        outcome: 'ZERO',
+        priorLedgerBalanceSnapshot: '50.0000',
+        grossEarnings: '0.0000',
+        totalDeductions: '0.0000',
+        advanceRecoveryTotal: '0.0000',
+        newEarningsTotal: '0.0000',
+        newDeductionsTotal: '0.0000',
+        netSettlementAmount: '0.0000',
+        netPayableAmount: '0.0000',
+        recoverableInitialAmount: '0.0000',
+        journalEntryId: null,
+        reversalJournalEntryId: null,
+      }),
+    ]);
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(tempDir, invalidPureZero),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/FinalSettlement_posted_journal_chk/);
+
+    // Genuine pure-ZERO with priorLedgerBalanceSnapshot = 0 remains accepted
+    const validPureZero = baseRows();
+    validPureZero.set('FinalSettlement', [
+      makeSettlement({
+        status: 'SETTLED',
+        outcome: 'ZERO',
+        priorLedgerBalanceSnapshot: '0.0000',
+        grossEarnings: '0.0000',
+        totalDeductions: '0.0000',
+        advanceRecoveryTotal: '0.0000',
+        newEarningsTotal: '0.0000',
+        newDeductionsTotal: '0.0000',
+        netSettlementAmount: '0.0000',
+        netPayableAmount: '0.0000',
+        recoverableInitialAmount: '0.0000',
+        journalEntryId: null,
+        reversalJournalEntryId: null,
+      }),
+    ]);
+
+    const parsed = await RestoreValidatorService.validateAndParseArchive({
+      archivePath: await buildArchive(tempDir, validPureZero),
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A,
+    });
+    expect(parsed.hydratedRowsByModel.get('FinalSettlement')).toHaveLength(1);
+    parsed.dispose();
+  });
+
+  it('F-C2B-02: RestoreValidatorService enforces FinalSettlement_reversed_actor_sod_chk on REVERSED rows', async () => {
+    // 1. REVERSED with reversedByUserId = null must fail
+    const missingReverser = baseRows();
+    missingReverser.set('FinalSettlement', [
+      makeSettlement({
+        status: 'REVERSED',
+        outcome: 'PAYABLE',
+        priorLedgerBalanceSnapshot: '600.0000',
+        newEarningsTotal: '0.0000',
+        newDeductionsTotal: '0.0000',
+        grossEarnings: '600.0000',
+        totalDeductions: '0.0000',
+        advanceRecoveryTotal: '0.0000',
+        netSettlementAmount: '600.0000',
+        netPayableAmount: '600.0000',
+        journalEntryId: null,
+        reversalJournalEntryId: null,
+        createdByUserId: USER_1,
+        accountsApprovedByUserId: USER_2,
+        postedByUserId: USER_3,
+        reversedByUserId: null,
+      }),
+    ]);
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(tempDir, missingReverser),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/FinalSettlement_reversed_actor_sod_chk/);
+
+    // 2. REVERSED with reversedByUserId === postedByUserId must fail
+    const selfReversal = baseRows();
+    selfReversal.set('FinalSettlement', [
+      makeSettlement({
+        status: 'REVERSED',
+        outcome: 'PAYABLE',
+        priorLedgerBalanceSnapshot: '600.0000',
+        newEarningsTotal: '0.0000',
+        newDeductionsTotal: '0.0000',
+        grossEarnings: '600.0000',
+        totalDeductions: '0.0000',
+        advanceRecoveryTotal: '0.0000',
+        netSettlementAmount: '600.0000',
+        netPayableAmount: '600.0000',
+        journalEntryId: null,
+        reversalJournalEntryId: null,
+        createdByUserId: USER_1,
+        accountsApprovedByUserId: USER_2,
+        postedByUserId: USER_3,
+        reversedByUserId: USER_3,
+      }),
+    ]);
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(tempDir, selfReversal),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/FinalSettlement_reversed_actor_sod_chk/);
+
+    // 3. REVERSED with distinct reversedByUserId passes while preserving three-person posting SoD
+    const validReversed = baseRows();
+    validReversed.set('FinalSettlement', [
+      makeSettlement({
+        status: 'REVERSED',
+        outcome: 'PAYABLE',
+        priorLedgerBalanceSnapshot: '600.0000',
+        newEarningsTotal: '0.0000',
+        newDeductionsTotal: '0.0000',
+        grossEarnings: '600.0000',
+        totalDeductions: '0.0000',
+        advanceRecoveryTotal: '0.0000',
+        netSettlementAmount: '600.0000',
+        netPayableAmount: '600.0000',
+        journalEntryId: null,
+        reversalJournalEntryId: null,
+        createdByUserId: USER_1,
+        accountsApprovedByUserId: USER_2,
+        postedByUserId: USER_3,
+        reversedByUserId: USER_2,
+      }),
+    ]);
+
+    const parsed = await RestoreValidatorService.validateAndParseArchive({
+      archivePath: await buildArchive(tempDir, validReversed),
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A,
+    });
+    expect(parsed.hydratedRowsByModel.get('FinalSettlement')).toHaveLength(1);
+    parsed.dispose();
+  });
+
+  it('R-01: RestoreAccountingVerifier enforces exact FinalSettlement C2-B parity (pure-ZERO prior balance, prior-balance-only PAYABLE POSTED/REVERSED, REVERSED actor SoD, reversal journal, and 3-person SoD)', async () => {
+    const makeVerifierTx = (overrides: {
+      fs?: Record<string, unknown>;
+      journals?: Record<string, unknown>[];
+      journalLines?: Record<string, unknown>[];
+    }) => ({
+      branch: { findMany: async () => [] },
+      accountGroup: { findMany: async () => [{ id: GROUP_ASSET, parentGroupId: null }] },
+      accountLedger: {
+        findMany: async () => [
+          {
+            id: LEDGER_BANK,
+            branchId: null,
+            groupId: GROUP_ASSET,
+            name: 'Main Bank',
+            currency: 'USD',
+            openingBalance: new Prisma.Decimal('0.0000'),
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+          },
+          {
+            id: LEDGER_RECOVERABLE,
+            branchId: null,
+            groupId: GROUP_ASSET,
+            name: 'Recoverable',
+            currency: 'USD',
+            openingBalance: new Prisma.Decimal('0.0000'),
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+          },
+        ],
+      },
+      companyBankAccount: { findMany: async () => [] },
+      journalEntry: { findMany: async () => overrides.journals ?? [] },
+      journalLine: { findMany: async () => overrides.journalLines ?? [] },
+      customer: { findMany: async () => [] },
+      quotation: { findMany: async () => [] },
+      quotationLine: { findMany: async () => [] },
+      invoice: { findMany: async () => [] },
+      invoiceLine: { findMany: async () => [] },
+      customerReceipt: { findMany: async () => [] },
+      customerReceiptLine: { findMany: async () => [] },
+      receiptAllocation: { findMany: async () => [] },
+      employee: { findMany: async () => [{ id: EMP_1, employeeCode: 'E1-001', ledgerId: null }] },
+      payslip: { findMany: async () => [] },
+      expenseClaim: { findMany: async () => [] },
+      paymentVoucher: { findMany: async () => [] },
+      paymentVoucherLine: { findMany: async () => [] },
+      documentNumberSequence: { findMany: async () => [] },
+      finalSettlement: {
+        findMany: async () => [
+          {
+            id: FS_1,
+            branchId: null,
+            settlementNumber: 'FNF-2026-00001',
+            employeeId: EMP_1,
+            status: 'SETTLED',
+            outcome: 'ZERO',
+            currency: 'USD',
+            employeePayableLedgerId: null,
+            recoverableLedgerId: null,
+            grossEarnings: new Prisma.Decimal('0.0000'),
+            totalDeductions: new Prisma.Decimal('0.0000'),
+            advanceRecoveryTotal: new Prisma.Decimal('0.0000'),
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('0.0000'),
+            newEarningsTotal: new Prisma.Decimal('0.0000'),
+            newDeductionsTotal: new Prisma.Decimal('0.0000'),
+            netSettlementAmount: new Prisma.Decimal('0.0000'),
+            netPayableAmount: new Prisma.Decimal('0.0000'),
+            settledPaidAmount: new Prisma.Decimal('0.0000'),
+            recoverableInitialAmount: new Prisma.Decimal('0.0000'),
+            recoverableCollectedAmount: new Prisma.Decimal('0.0000'),
+            recoverableWrittenOffAmount: new Prisma.Decimal('0.0000'),
+            recoverableRemainingAmount: new Prisma.Decimal('0.0000'),
+            journalEntryId: null,
+            reversalJournalEntryId: null,
+            createdByUserId: USER_1,
+            accountsApprovedByUserId: USER_2,
+            postedByUserId: USER_3,
+            reversedByUserId: null,
+            ...(overrides.fs ?? {}),
+          },
+        ],
+      },
+      finalSettlementLine: { findMany: async () => [] },
+      finalSettlementAdvanceRecovery: { findMany: async () => [] },
+      finalSettlementWriteOff: { findMany: async () => [] },
+      employeeRecoveryReceipt: { findMany: async () => [] },
+    });
+
+    // 1. Pure-ZERO with non-zero priorLedgerBalanceSnapshot must FAIL (positive or negative)
+    for (const badPrior of ['50.0000', '-50.0000']) {
+      await expect(
+        RestoreAccountingVerifier.verifyCompanyInTransaction(
+          makeVerifierTx({
+            fs: { priorLedgerBalanceSnapshot: new Prisma.Decimal(badPrior) },
+          }) as unknown as Prisma.TransactionClient,
+          COMPANY_A
+        )
+      ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+    }
+
+    // 2. Prior-balance-only PAYABLE no-journal POSTED is ACCEPTED
+    const priorOnlyPosted = await RestoreAccountingVerifier.verifyCompanyInTransaction(
+      makeVerifierTx({
+        fs: {
+          status: 'POSTED',
+          outcome: 'PAYABLE',
+          priorLedgerBalanceSnapshot: new Prisma.Decimal('600.0000'),
+          grossEarnings: new Prisma.Decimal('600.0000'),
+          totalDeductions: new Prisma.Decimal('0.0000'),
+          advanceRecoveryTotal: new Prisma.Decimal('0.0000'),
+          newEarningsTotal: new Prisma.Decimal('0.0000'),
+          newDeductionsTotal: new Prisma.Decimal('0.0000'),
+          netSettlementAmount: new Prisma.Decimal('600.0000'),
+          netPayableAmount: new Prisma.Decimal('600.0000'),
+          journalEntryId: null,
+          reversalJournalEntryId: null,
+        },
+      }) as unknown as Prisma.TransactionClient,
+      COMPANY_A
+    );
+    expect(priorOnlyPosted.verified).toBe(true);
+
+    // 3. Prior-balance-only PAYABLE no-journal REVERSED with distinct reversedByUserId is ACCEPTED
+    const priorOnlyReversed = await RestoreAccountingVerifier.verifyCompanyInTransaction(
+      makeVerifierTx({
+        fs: {
+          status: 'REVERSED',
+          outcome: 'PAYABLE',
+          priorLedgerBalanceSnapshot: new Prisma.Decimal('600.0000'),
+          grossEarnings: new Prisma.Decimal('600.0000'),
+          totalDeductions: new Prisma.Decimal('0.0000'),
+          advanceRecoveryTotal: new Prisma.Decimal('0.0000'),
+          newEarningsTotal: new Prisma.Decimal('0.0000'),
+          newDeductionsTotal: new Prisma.Decimal('0.0000'),
+          netSettlementAmount: new Prisma.Decimal('600.0000'),
+          netPayableAmount: new Prisma.Decimal('600.0000'),
+          journalEntryId: null,
+          reversalJournalEntryId: null,
+          reversedByUserId: USER_2,
+        },
+      }) as unknown as Prisma.TransactionClient,
+      COMPANY_A
+    );
+    expect(priorOnlyReversed.verified).toBe(true);
+
+    // 4. REVERSED with null reversedByUserId or reversedByUserId === postedByUserId MUST FAIL
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          fs: {
+            status: 'REVERSED',
+            outcome: 'PAYABLE',
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('600.0000'),
+            grossEarnings: new Prisma.Decimal('600.0000'),
+            netSettlementAmount: new Prisma.Decimal('600.0000'),
+            netPayableAmount: new Prisma.Decimal('600.0000'),
+            reversedByUserId: null,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          fs: {
+            status: 'REVERSED',
+            outcome: 'PAYABLE',
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('600.0000'),
+            grossEarnings: new Prisma.Decimal('600.0000'),
+            netSettlementAmount: new Prisma.Decimal('600.0000'),
+            netPayableAmount: new Prisma.Decimal('600.0000'),
+            reversedByUserId: USER_3, // same as postedByUserId
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+
+    // 5. Pure-ZERO REVERSED (no journal) MUST FAIL
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          fs: {
+            status: 'REVERSED',
+            outcome: 'ZERO',
+            reversedByUserId: USER_2,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+
+    // 6. Journal-backed REVERSED requires BOTH journalEntryId and reversalJournalEntryId (plus distinct reversedByUserId)
+    const journalPair = [
+      {
+        id: JE_1,
+        branchId: null,
+        voucherNumber: 'JV-2026-00001',
+        status: 'REVERSED',
+        totalDebit: new Prisma.Decimal('500.0000'),
+        totalCredit: new Prisma.Decimal('500.0000'),
+        reversalOfId: null,
+      },
+      {
+        id: JE_2,
+        branchId: null,
+        voucherNumber: 'JV-2026-00002',
+        status: 'POSTED',
+        totalDebit: new Prisma.Decimal('500.0000'),
+        totalCredit: new Prisma.Decimal('500.0000'),
+        reversalOfId: JE_1,
+      },
+    ];
+
+    const journalPairLines = [
+      {
+        id: '99999999-9999-4999-a999-999999999901',
+        journalId: JE_1,
+        ledgerId: LEDGER_BANK,
+        debit: new Prisma.Decimal('500.0000'),
+        credit: new Prisma.Decimal('0.0000'),
+      },
+      {
+        id: '99999999-9999-4999-a999-999999999902',
+        journalId: JE_1,
+        ledgerId: LEDGER_RECOVERABLE,
+        debit: new Prisma.Decimal('0.0000'),
+        credit: new Prisma.Decimal('500.0000'),
+      },
+      {
+        id: '99999999-9999-4999-a999-999999999903',
+        journalId: JE_2,
+        ledgerId: LEDGER_RECOVERABLE,
+        debit: new Prisma.Decimal('500.0000'),
+        credit: new Prisma.Decimal('0.0000'),
+      },
+      {
+        id: '99999999-9999-4999-a999-999999999904',
+        journalId: JE_2,
+        ledgerId: LEDGER_BANK,
+        debit: new Prisma.Decimal('0.0000'),
+        credit: new Prisma.Decimal('500.0000'),
+      },
+    ];
+
+    const journalReversedOk = await RestoreAccountingVerifier.verifyCompanyInTransaction(
+      makeVerifierTx({
+        journals: journalPair,
+        journalLines: journalPairLines,
+        fs: {
+          status: 'REVERSED',
+          outcome: 'PAYABLE',
+          priorLedgerBalanceSnapshot: new Prisma.Decimal('0.0000'),
+          newEarningsTotal: new Prisma.Decimal('500.0000'),
+          grossEarnings: new Prisma.Decimal('500.0000'),
+          netSettlementAmount: new Prisma.Decimal('500.0000'),
+          netPayableAmount: new Prisma.Decimal('500.0000'),
+          journalEntryId: JE_1,
+          reversalJournalEntryId: JE_2,
+          reversedByUserId: USER_2,
+        },
+      }) as unknown as Prisma.TransactionClient,
+      COMPANY_A
+    );
+    expect(journalReversedOk.verified).toBe(true);
+
+    // Journal-backed REVERSED missing reversalJournalEntryId MUST FAIL
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          journals: [journalPair[0]],
+          journalLines: journalPairLines.slice(0, 2),
+          fs: {
+            status: 'REVERSED',
+            outcome: 'PAYABLE',
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('0.0000'),
+            newEarningsTotal: new Prisma.Decimal('500.0000'),
+            grossEarnings: new Prisma.Decimal('500.0000'),
+            netSettlementAmount: new Prisma.Decimal('500.0000'),
+            netPayableAmount: new Prisma.Decimal('500.0000'),
+            journalEntryId: JE_1,
+            reversalJournalEntryId: null,
+            reversedByUserId: USER_2,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+
+    // Journal-backed REVERSED violating 3-person SoD (creator === approver) MUST FAIL
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          journals: journalPair,
+          journalLines: journalPairLines,
+          fs: {
+            status: 'REVERSED',
+            outcome: 'PAYABLE',
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('0.0000'),
+            newEarningsTotal: new Prisma.Decimal('500.0000'),
+            grossEarnings: new Prisma.Decimal('500.0000'),
+            netSettlementAmount: new Prisma.Decimal('500.0000'),
+            netPayableAmount: new Prisma.Decimal('500.0000'),
+            journalEntryId: JE_1,
+            reversalJournalEntryId: JE_2,
+            accountsApprovedByUserId: USER_1,
+            reversedByUserId: USER_2,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
+  });
+
+  it('R-02: RestoreValidatorService fails closed on legacy 40-migration Phase 5E-C0 backup manifests', async () => {
+    const rows = baseRows();
+    const legacyArchivePath = path.join(tempDir, 'legacy-c0.coreerp-backup');
+    await BackupCryptoService.writeEncryptedArchive({
+      outputPath: legacyArchivePath,
+      passphrase: PASSPHRASE,
+      metadata: {
+        backupId: crypto.randomUUID(),
+        companyId: COMPANY_A,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        createdAt: nowIso,
+        schemaVersion: '20261230170000_phase5e_c0_schema_foundation',
+        migrationCount: 40,
+        encryptionMode: 'PASSPHRASE',
+        exportedModels: BACKUP_COMPANY_MODELS.map((m) => m.modelName),
+        excludedGlobalModels: ['SystemSetting'],
+        bankSecretCount: 0,
+        kdfParamsOverride: FAST_KDF,
+      },
+      writeEntries: async (writer) => {
+        for (const desc of BACKUP_COMPANY_MODELS) {
+          const modelRows = rows.get(desc.modelName) ?? [];
+          const ndjson =
+            modelRows.map((r) => JSON.stringify(r)).join('\n') + (modelRows.length > 0 ? '\n' : '');
+          await writer.writeBufferEntry({
+            path: `db/${desc.modelName}.ndjson`,
+            kind: 'database',
+            content: Buffer.from(ndjson, 'utf8'),
+            rowCount: modelRows.length,
+          });
+        }
+        await writer.writeBufferEntry({
+          path: 'secrets/bank-secrets.json',
+          kind: 'secrets',
+          content: Buffer.from(
+            JSON.stringify({ version: 1, companyId: COMPANY_A, secretCount: 0, secrets: {} }),
+            'utf8'
+          ),
+        });
+      },
+    });
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: legacyArchivePath,
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toMatchObject({
+      code: 'INCOMPATIBLE_SCHEMA',
+    });
   });
 });

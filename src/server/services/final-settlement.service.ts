@@ -1,12 +1,31 @@
-import { FinalSettlementOutcome, FinalSettlementStatus } from '@prisma/client';
+import {
+  FinalSettlementOutcome,
+  FinalSettlementStatus,
+  FinalSettlementWriteOffStatus,
+  PaymentVoucherStatus,
+  ReceiptStatus,
+} from '@prisma/client';
 import { prisma } from '../db/client.js';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
+import { parseCalendarDate } from '../accounting/calendar-date.js';
+import {
+  FINAL_SETTLEMENT_RECOVERABLE_LEDGER_SETTING_KEY,
+  PAYROLL_DEDUCTIONS_LEDGER_SETTING_KEY,
+  PAYROLL_EXPENSE_LEDGER_SETTING_KEY,
+  PostingLedgerDescriptor,
+  buildFinalSettlementPostingPlan,
+  isPriorBalanceOnlyPayableSettlement,
+  isPureZeroFinalSettlement,
+} from '../accounting/final-settlement-posting.mapper.js';
+import { findAutoDiscoveredPayrollExpenseLedger } from '../accounting/payroll-ledger-guard.js';
 import {
   AuthUser,
   CalculateFinalSettlementRequest,
   CreateFinalSettlementRequest,
   FinalSettlementDetail,
   FinalSettlementItem,
+  PostFinalSettlementRequest,
+  ReverseFinalSettlementRequest,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import { PermissionService } from './permission.service.js';
@@ -15,12 +34,22 @@ import {
   FinalSettlementCalculationService,
   SelectedAdvanceRecoveryInput,
 } from './final-settlement-calculation.service.js';
+import {
+  computeRecoveryStateTransition,
+  computeReversalStateTransition,
+} from './employee-advance-allocation.service.js';
+import {
+  JournalService,
+  createTrustedInternalJournalContext,
+} from './journal.service.js';
+import { WorkPolicyService, getLocalCalendarDateStr } from './work-policy.service.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import {
   CANCELLABLE_FINAL_SETTLEMENT_STATUSES,
   FinalSettlementSafetyError,
   RECALCULATABLE_FINAL_SETTLEMENT_STATUSES,
   assertCanApproveFinalSettlementAccounts,
+  assertCanReverseFinalSettlement,
   assertFinalSettlementReadyForPostingGate,
   assertLedgerBalanceSeparationInvariant,
   findConflictingPayrollPayslipForResignationMonth,
@@ -37,6 +66,7 @@ import {
   extractDbErrorCode,
   isCanonicalUuid,
   lockAccountingRowForShare,
+  lockAccountingRowForUpdate,
   runWithPgTransactionRetry,
 } from '../db/tx-safety.js';
 import { formatUtcDateOnly, toUtcDateOnly } from './payroll-calculation.service.js';
@@ -114,6 +144,32 @@ function isPooledAdvanceLedgerRow(ledger: {
   employeeId?: string | null;
 }): boolean {
   return ledger.paymentClassification === 'EMPLOYEE_ADVANCE' && !ledger.employeeId;
+}
+
+function areSortedStringArraysEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function toPostingLedgerDescriptor(ledger: any): PostingLedgerDescriptor {
+  return {
+    id: ledger.id,
+    companyId: ledger.companyId,
+    name: ledger.name,
+    code: ledger.code ?? null,
+    currency: ledger.currency,
+    isActive: Boolean(ledger.isActive),
+    employeeId: ledger.employeeId ?? null,
+    paymentClassification: ledger.paymentClassification ?? null,
+    rootType: ledger.group?.rootType ?? 'EXPENSE',
+  };
+}
+
+function roundCurrency2(value: Decimal): Decimal {
+  return value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 }
 
 function toJsonSafeSnapshot(calc: Awaited<ReturnType<typeof FinalSettlementCalculationService.calculate>>) {
@@ -684,6 +740,7 @@ export class FinalSettlementService {
     )
       ? input!.selectedAdvanceRecoveries.map((item) => ({
           paymentVoucherId: item.paymentVoucherId,
+          advanceAllocationId: item.advanceAllocationId ?? null,
           recoveryAmount: item.recoveryAmount,
           notes: item.notes ?? null,
         }))
@@ -693,6 +750,16 @@ export class FinalSettlementService {
       new Set(
         selectedAdvanceRecoveries
           .map((r) => (typeof r.paymentVoucherId === 'string' ? r.paymentVoucherId.trim() : ''))
+          .filter((id) => isCanonicalUuid(id))
+      )
+    ).sort();
+
+    const sortedAllocationIds = Array.from(
+      new Set(
+        selectedAdvanceRecoveries
+          .map((r) =>
+            typeof r.advanceAllocationId === 'string' ? r.advanceAllocationId.trim() : ''
+          )
           .filter((id) => isCanonicalUuid(id))
       )
     ).sort();
@@ -717,9 +784,13 @@ export class FinalSettlementService {
         for (const voucherId of sortedVoucherIds) {
           await lockAccountingRowForShare(tx, 'PaymentVoucher', companyId, voucherId);
         }
-        // Level 2: Employee FOR UPDATE
+        // Level 2: EmployeeAdvanceAllocation FOR SHARE (sorted UUIDs)
+        for (const allocationId of sortedAllocationIds) {
+          await lockAccountingRowForShare(tx, 'EmployeeAdvanceAllocation', companyId, allocationId);
+        }
+        // Level 3: Employee FOR UPDATE
         await acquireEmployeeUpdateLockSafely(tx, prisma, companyId, lookup.employeeId);
-        // Level 3: FinalSettlement FOR UPDATE
+        // Level 4: FinalSettlement FOR UPDATE
         await acquireFinalSettlementUpdateLockSafely(tx, prisma, companyId, settlementId);
 
         // Re-read authoritative row under lock
@@ -806,6 +877,31 @@ export class FinalSettlementService {
               sourceEntityId: line.sourceEntityId,
             })),
           });
+        }
+
+        // Persist explicit voucher/allocation-level advance recoveries atomically (Decision 8)
+        if (typeof (tx as any).finalSettlementAdvanceRecovery?.deleteMany === 'function') {
+          await tx.finalSettlementAdvanceRecovery.deleteMany({
+            where: {
+              companyId,
+              finalSettlementId: current.id,
+            },
+          });
+
+          if (calc.advanceRecoveries.length > 0) {
+            await tx.finalSettlementAdvanceRecovery.createMany({
+              data: calc.advanceRecoveries.map((rec) => ({
+                companyId,
+                finalSettlementId: current.id,
+                paymentVoucherId: rec.paymentVoucherId,
+                advanceAllocationId: rec.advanceAllocationId ?? null,
+                advanceLedgerId: rec.advanceLedgerId,
+                voucherAmountSnapshot: rec.voucherAmountSnapshot,
+                recoveryAmount: rec.recoveryAmount,
+                notes: rec.notes ?? null,
+              })),
+            });
+          }
         }
 
         const calculatedAtDate = new Date(calc.calculatedAt);
@@ -1254,5 +1350,1417 @@ export class FinalSettlementService {
       accountsApprovedByUserId: row.accountsApprovedByUserId!,
       verifiedPosterUserId,
     };
+  }
+
+  /**
+   * Phase 5E-C2-B: Atomically posts an ACCOUNTS_APPROVED Final Settlement into the General Ledger.
+   *
+   * Enforces all nine approved Phase 5E-C2-A decisions:
+   * 1. Prior-balance-only PAYABLE (zero new accruals/recoveries, priorLedgerBalanceSnapshot > 0)
+   *    transitions to POSTED without a redundant GL journal.
+   * 2. EMPLOYEE_RECOVERABLE resolved via CompanySetting (`FINAL_SETTLEMENT_RECOVERABLE_LEDGER_ID`)
+   *    with validated Finance override (`recoverableLedgerId`).
+   * 3. Reuses Payroll `deductionsLedgerId` override / `PAYROLL_DEDUCTIONS_LEDGER_ID`; otherwise
+   *    credits approved Payroll Expense contra ledger.
+   * 4. Validates Finance-supplied `postingDate` against an OPEN `FiscalPeriod` (including no-journal paths).
+   * 5. Recomputes live Employee Main Ledger balance under lock and fails closed with
+   *    `409 EMPLOYEE_LEDGER_BALANCE_DRIFT` if it differs from the approved `priorLedgerBalanceSnapshot`.
+   * 6. Requires `FINAL_SETTLEMENT:APPROVE`, company-wide role, and Three-Person SoD
+   *    (`createdByUserId !== accountsApprovedByUserId !== posterUserId`).
+   * 7. Pure ZERO transitions directly to `SETTLED` (no journal, non-reversible); activity-offsetting
+   *    ZERO creates a balanced journal and transitions to `POSTED` (reversible).
+   * 8. Revalidates persisted `FinalSettlementAdvanceRecovery` rows under locks and updates
+   *    `EmployeeAdvanceAllocation` records atomically inside the same transaction.
+   * 9. Creates company-wide journal (`branchId = null`) via `JournalService.createJournal` with
+   *    `createTrustedInternalJournalContext('FINAL_SETTLEMENT')` and `idempotencyKey = 'FNF_POST:' + id`.
+   *
+   * Mandatory Global Lock DAG:
+   *   PaymentVoucher FOR SHARE (sorted UUID)
+   *   -> EmployeeAdvanceAllocation FOR UPDATE (sorted UUID)
+   *   -> Employee FOR SHARE
+   *   -> FinalSettlement FOR UPDATE
+   *   -> AccountLedger FOR SHARE (sorted UUID)
+   *   -> FiscalPeriod FOR SHARE
+   *   -> DocumentNumberSequence (inside tx)
+   */
+  static async postSettlement(
+    actor: AuthUser,
+    settlementId: string,
+    input: PostFinalSettlementRequest,
+    correlationId?: string
+  ): Promise<FinalSettlementDetail> {
+    const { companyId, userId } = await this.assertPermission(
+      actor,
+      'APPROVE',
+      'post a final settlement'
+    );
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'post final settlements');
+
+    if (!isCanonicalUuid(settlementId)) {
+      throw new FinalSettlementServiceError(
+        'Invalid final settlement id: canonical UUID required.',
+        400,
+        'INVALID_UUID'
+      );
+    }
+
+    if (!input || typeof input.postingDate !== 'string' || input.postingDate.trim().length === 0) {
+      throw new FinalSettlementServiceError(
+        'A valid postingDate (YYYY-MM-DD) is required to post a final settlement.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const parsedPostingDate = parseCalendarDate(input.postingDate, 'postingDate');
+    const postingDateUtc = parsedPostingDate.startOfDayUtc;
+    const postingDateStr = parsedPostingDate.dateStr;
+
+    const validateOptionalUuid = (value: unknown, fieldName: string): string | null => {
+      if (value === undefined || value === null || value === '') return null;
+      if (typeof value !== 'string' || !isCanonicalUuid(value.trim())) {
+        throw new FinalSettlementServiceError(
+          `Invalid ${fieldName}: canonical UUID required.`,
+          400,
+          'INVALID_UUID'
+        );
+      }
+      return value.trim();
+    };
+
+    const overridePayrollExpenseLedgerId = validateOptionalUuid(
+      input.payrollExpenseLedgerId,
+      'payrollExpenseLedgerId'
+    );
+    const overrideDeductionsLedgerId = validateOptionalUuid(
+      input.deductionsLedgerId,
+      'deductionsLedgerId'
+    );
+    const overrideRecoverableLedgerId = validateOptionalUuid(
+      input.recoverableLedgerId,
+      'recoverableLedgerId'
+    );
+    const explicitFiscalPeriodId = validateOptionalUuid(input.fiscalPeriodId, 'fiscalPeriodId');
+
+    const trimmedNotes =
+      input.notes !== undefined
+        ? input.notes && input.notes.trim().length > 0
+          ? input.notes.trim().slice(0, 2000)
+          : null
+        : undefined;
+
+    return runWithPgTransactionRetry(async () => {
+      try {
+        return await prisma.$transaction(async (tx) => {
+          // Read-only pre-lock peek strictly scoped to companyId to determine deterministic lock targets
+          const peek = await tx.finalSettlement.findFirst({
+            where: { id: settlementId, companyId },
+            select: {
+              id: true,
+              employeeId: true,
+              advanceRecoveries: {
+                select: {
+                  paymentVoucherId: true,
+                  advanceAllocationId: true,
+                },
+              },
+            },
+          });
+
+          if (!peek) {
+            throw new FinalSettlementServiceError(
+              `Final settlement '${settlementId}' was not found in this company.`,
+              404,
+              'FINAL_SETTLEMENT_NOT_FOUND'
+            );
+          }
+
+          const peekVoucherIds = Array.from(
+            new Set(
+              (peek.advanceRecoveries || [])
+                .map((r: any) => r.paymentVoucherId)
+                .filter((id: unknown): id is string => isCanonicalUuid(id))
+            )
+          ).sort();
+
+          const peekAllocationIds = Array.from(
+            new Set(
+              (peek.advanceRecoveries || [])
+                .map((r: any) => r.advanceAllocationId)
+                .filter((id: unknown): id is string => isCanonicalUuid(id))
+            )
+          ).sort();
+
+          // Mandatory Global Lock DAG:
+          // Level 1: PaymentVoucher FOR SHARE (sorted UUIDs)
+          for (const voucherId of peekVoucherIds) {
+            await lockAccountingRowForShare(tx, 'PaymentVoucher', companyId, voucherId);
+          }
+          // Level 2: EmployeeAdvanceAllocation FOR UPDATE (sorted UUIDs)
+          for (const allocationId of peekAllocationIds) {
+            await lockAccountingRowForUpdate(
+              tx,
+              'EmployeeAdvanceAllocation',
+              companyId,
+              allocationId
+            );
+          }
+          // Level 3: Employee FOR SHARE
+          await acquireEmployeeShareLockSafely(tx, prisma, companyId, peek.employeeId);
+          // Level 4: FinalSettlement FOR UPDATE
+          await acquireFinalSettlementUpdateLockSafely(tx, prisma, companyId, settlementId);
+
+          // Authoritative re-read under lock
+          const current = await tx.finalSettlement.findFirst({
+            where: { id: settlementId, companyId },
+            include: {
+              employee: {
+                select: {
+                  id: true,
+                  companyId: true,
+                  employeeCode: true,
+                  fullName: true,
+                  status: true,
+                  ledgerId: true,
+                  branchId: true,
+                },
+              },
+              lines: {
+                orderBy: { lineNumber: 'asc' },
+              },
+              advanceRecoveries: {
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+              },
+            },
+          });
+
+          if (!current) {
+            throw new FinalSettlementServiceError(
+              `Final settlement '${settlementId}' was not found in this company.`,
+              404,
+              'FINAL_SETTLEMENT_NOT_FOUND'
+            );
+          }
+
+          // Fail closed if peeked lock references shifted concurrently
+          const actualVoucherIds = Array.from(
+            new Set(
+              (current.advanceRecoveries || [])
+                .map((r: any) => r.paymentVoucherId)
+                .filter((id: unknown): id is string => isCanonicalUuid(id))
+            )
+          ).sort();
+          const actualAllocationIds = Array.from(
+            new Set(
+              (current.advanceRecoveries || [])
+                .map((r: any) => r.advanceAllocationId)
+                .filter((id: unknown): id is string => isCanonicalUuid(id))
+            )
+          ).sort();
+
+          if (
+            current.employeeId !== peek.employeeId ||
+            !areSortedStringArraysEqual(peekVoucherIds, actualVoucherIds) ||
+            !areSortedStringArraysEqual(peekAllocationIds, actualAllocationIds)
+          ) {
+            throw new FinalSettlementServiceError(
+              'Final settlement references changed concurrently before locks were acquired. Please retry.',
+              409,
+              'CONCURRENT_MODIFICATION'
+            );
+          }
+
+          // Explicit duplicate-posting guard
+          if (
+            current.status === FinalSettlementStatus.POSTED ||
+            current.status === FinalSettlementStatus.SETTLED ||
+            current.journalEntryId
+          ) {
+            throw new FinalSettlementServiceError(
+              `Final settlement '${current.settlementNumber}' has already been posted (status: '${current.status}'). Duplicate posting is not permitted.`,
+              409,
+              'FINAL_SETTLEMENT_ALREADY_POSTED'
+            );
+          }
+
+          // Status === ACCOUNTS_APPROVED, Three-Person SoD (Creator != Approver != Poster), and H-6 math gate
+          assertFinalSettlementReadyForPostingGate(current, actor);
+
+          if (!current.employee || current.employee.companyId !== companyId) {
+            throw new FinalSettlementServiceError(
+              `Employee '${current.employeeId}' was not found in this company.`,
+              404,
+              'EMPLOYEE_NOT_FOUND'
+            );
+          }
+
+          if (current.employee.status !== 'EXITED') {
+            throw new FinalSettlementServiceError(
+              `Cannot post final settlement: Employee ${current.employee.fullName} (${current.employee.employeeCode}) has status '${current.employee.status}'.`,
+              400,
+              'EMPLOYEE_NOT_EXITED'
+            );
+          }
+
+          if (!current.employeePayableLedgerId) {
+            throw new FinalSettlementServiceError(
+              'Cannot post final settlement: employeePayableLedgerId is missing.',
+              400,
+              'EMPLOYEE_LEDGER_MISSING'
+            );
+          }
+
+          if (
+            current.employee.ledgerId &&
+            current.employee.ledgerId !== current.employeePayableLedgerId
+          ) {
+            throw new FinalSettlementServiceError(
+              'Cannot post final settlement: Employee main payable ledger has changed since calculation. Recalculate and re-approve before posting.',
+              409,
+              'EMPLOYEE_LEDGER_MISMATCH'
+            );
+          }
+
+          // Re-verify resignation-month ownership under lock
+          const ym = getResignationYearMonth(current.lastWorkingDate);
+          if (ym) {
+            const conflictingPayroll = await findConflictingPayrollPayslipForResignationMonth(
+              tx,
+              companyId,
+              current.employeeId,
+              ym.year,
+              ym.month
+            );
+            if (conflictingPayroll) {
+              throw new FinalSettlementServiceError(
+                `Cannot post final settlement: Resignation month ${ym.year}-${String(ym.month).padStart(2, '0')} is already owned by payroll period '${conflictingPayroll.payrollPeriodName}' (${conflictingPayroll.payrollPeriodStatus}).`,
+                409,
+                'RESIGNATION_MONTH_ALREADY_IN_PAYROLL'
+              );
+            }
+          }
+
+          // Revalidate persisted advance recoveries & precompute allocation transitions under locks
+          const recoveries = current.advanceRecoveries || [];
+          const voucherMap = new Map<string, any>();
+          const allocationMap = new Map<string, any>();
+          const allocationTransitions = new Map<
+            string,
+            {
+              allocation: any;
+              transition: ReturnType<typeof computeRecoveryStateTransition>;
+            }
+          >();
+
+          if (recoveries.length > 0) {
+            const vouchers = await tx.paymentVoucher.findMany({
+              where: {
+                companyId,
+                id: { in: actualVoucherIds },
+              },
+              select: {
+                id: true,
+                companyId: true,
+                voucherNumber: true,
+                status: true,
+                currency: true,
+                amount: true,
+                paidToLedgerId: true,
+              },
+            });
+            for (const v of vouchers || []) {
+              voucherMap.set(v.id, v);
+            }
+
+            if (actualAllocationIds.length > 0) {
+              const allocations = await tx.employeeAdvanceAllocation.findMany({
+                where: {
+                  companyId,
+                  id: { in: actualAllocationIds },
+                },
+                select: {
+                  id: true,
+                  companyId: true,
+                  employeeId: true,
+                  paymentVoucherId: true,
+                  advanceLedgerId: true,
+                  currency: true,
+                  status: true,
+                  allocatedAmount: true,
+                  recoveredAmount: true,
+                  remainingAmount: true,
+                },
+              });
+              for (const alloc of allocations || []) {
+                allocationMap.set(alloc.id, alloc);
+              }
+            }
+
+            // Verify each recovery row under lock
+            const seenAllocationIds = new Set<string>();
+            for (const rec of recoveries) {
+              const voucher = voucherMap.get(rec.paymentVoucherId);
+              if (!voucher || voucher.companyId !== companyId) {
+                throw new FinalSettlementServiceError(
+                  `Advance Payment Voucher '${rec.paymentVoucherId}' was not found in this company.`,
+                  400,
+                  'ADVANCE_VOUCHER_NOT_FOUND'
+                );
+              }
+              if (voucher.status !== PaymentVoucherStatus.POSTED) {
+                throw new FinalSettlementServiceError(
+                  `Cannot post final settlement: Advance Payment Voucher '${voucher.voucherNumber}' is in status '${voucher.status}' (must be POSTED).`,
+                  409,
+                  'ADVANCE_VOUCHER_NOT_POSTED'
+                );
+              }
+              if (
+                (voucher.currency || '').trim().toUpperCase() !==
+                (current.currency || '').trim().toUpperCase()
+              ) {
+                throw new FinalSettlementServiceError(
+                  `Currency mismatch: Advance Payment Voucher '${voucher.voucherNumber}' (${voucher.currency}) does not match settlement currency (${current.currency}).`,
+                  400,
+                  'CURRENCY_MISMATCH'
+                );
+              }
+
+              if (rec.advanceAllocationId) {
+                if (seenAllocationIds.has(rec.advanceAllocationId)) {
+                  throw new FinalSettlementServiceError(
+                    `Duplicate advanceAllocationId '${rec.advanceAllocationId}' detected in settlement advance recoveries.`,
+                    400,
+                    'DUPLICATE_ADVANCE_ALLOCATION_RECOVERY'
+                  );
+                }
+                seenAllocationIds.add(rec.advanceAllocationId);
+
+                const alloc = allocationMap.get(rec.advanceAllocationId);
+                if (!alloc || alloc.companyId !== companyId) {
+                  throw new FinalSettlementServiceError(
+                    `Employee advance allocation '${rec.advanceAllocationId}' was not found in this company.`,
+                    400,
+                    'ADVANCE_ALLOCATION_NOT_FOUND'
+                  );
+                }
+                if (alloc.employeeId !== current.employeeId) {
+                  throw new FinalSettlementServiceError(
+                    `Employee advance allocation '${alloc.id}' does not belong to this employee.`,
+                    400,
+                    'ADVANCE_ALLOCATION_EMPLOYEE_MISMATCH'
+                  );
+                }
+                if (alloc.paymentVoucherId !== rec.paymentVoucherId) {
+                  throw new FinalSettlementServiceError(
+                    `Employee advance allocation '${alloc.id}' does not belong to Payment Voucher '${voucher.voucherNumber}'.`,
+                    400,
+                    'ADVANCE_ALLOCATION_VOUCHER_MISMATCH'
+                  );
+                }
+                if (alloc.advanceLedgerId !== rec.advanceLedgerId) {
+                  throw new FinalSettlementServiceError(
+                    `Employee advance allocation '${alloc.id}' advanceLedgerId does not match recovery row.`,
+                    400,
+                    'ADVANCE_ALLOCATION_LEDGER_MISMATCH'
+                  );
+                }
+                if (
+                  (alloc.currency || '').trim().toUpperCase() !==
+                  (current.currency || '').trim().toUpperCase()
+                ) {
+                  throw new FinalSettlementServiceError(
+                    `Currency mismatch: Employee advance allocation '${alloc.id}' (${alloc.currency}) does not match settlement currency (${current.currency}).`,
+                    400,
+                    'CURRENCY_MISMATCH'
+                  );
+                }
+
+                const transition = computeRecoveryStateTransition(
+                  {
+                    id: alloc.id,
+                    status: alloc.status,
+                    allocatedAmount: alloc.allocatedAmount,
+                    recoveredAmount: alloc.recoveredAmount,
+                    remainingAmount: alloc.remainingAmount,
+                  },
+                  AccountingMath.from(rec.recoveryAmount)
+                );
+                allocationTransitions.set(alloc.id, { allocation: alloc, transition });
+              } else {
+                // F-C2B-03: Direct (non-pooled) voucher-level recovery must match the voucher's paidToLedgerId
+                if (!voucher.paidToLedgerId || voucher.paidToLedgerId !== rec.advanceLedgerId) {
+                  throw new FinalSettlementServiceError(
+                    `Direct advance Payment Voucher '${voucher.voucherNumber}' paidToLedgerId does not match recovery row advanceLedgerId '${rec.advanceLedgerId}'.`,
+                    400,
+                    'ADVANCE_VOUCHER_LEDGER_MISMATCH'
+                  );
+                }
+                // Direct (non-pooled) voucher-level recovery: confirm cumulative active recoveries do not exceed snapshot
+                const otherRecoveries = await tx.finalSettlementAdvanceRecovery.findMany({
+                  where: {
+                    companyId,
+                    paymentVoucherId: rec.paymentVoucherId,
+                    advanceAllocationId: null,
+                    finalSettlementId: { not: current.id },
+                    finalSettlement: {
+                      status: {
+                        notIn: [FinalSettlementStatus.CANCELLED, FinalSettlementStatus.REVERSED],
+                      },
+                    },
+                  },
+                  select: { recoveryAmount: true },
+                });
+                let otherSum = new Decimal(0);
+                for (const other of otherRecoveries || []) {
+                  otherSum = otherSum.plus(AccountingMath.from(other.recoveryAmount));
+                }
+                const voucherSnap = AccountingMath.from(rec.voucherAmountSnapshot);
+                const recAmt = AccountingMath.from(rec.recoveryAmount);
+                if (otherSum.plus(recAmt).greaterThan(voucherSnap)) {
+                  throw new FinalSettlementServiceError(
+                    `Advance recovery amount (${recAmt.toFixed(4)}) on Payment Voucher '${voucher.voucherNumber}' exceeds remaining recoverable balance.`,
+                    409,
+                    'ADVANCE_RECOVERY_EXCEEDS_VOUCHER_BALANCE'
+                  );
+                }
+              }
+            }
+          }
+
+          // Determine posting mode & resolve candidate ledgers BEFORE Level 6 AccountLedger locks
+          const pureZero = isPureZeroFinalSettlement(current);
+          const priorBalanceOnlyPayable = isPriorBalanceOnlyPayableSettlement(current);
+          const needsJournal = !pureZero && !priorBalanceOnlyPayable;
+
+          const newEarningsTotalDec = AccountingMath.from(current.newEarningsTotal);
+          const newDeductionsTotalDec = AccountingMath.from(current.newDeductionsTotal);
+          const hasNewEarnings = AccountingMath.gt(newEarningsTotalDec, 0);
+          const hasNewDeductions = AccountingMath.gt(newDeductionsTotalDec, 0);
+          const isRecoverableOutcome = current.outcome === FinalSettlementOutcome.RECOVERABLE;
+
+          let resolvedPayrollExpenseLedgerId: string | null = null;
+          let resolvedDeductionsLedgerId: string | null = null;
+          let resolvedRecoverableLedgerId: string | null = null;
+
+          if (needsJournal) {
+            const settingKeys: string[] = [];
+            if (hasNewDeductions && !overrideDeductionsLedgerId) {
+              settingKeys.push(PAYROLL_DEDUCTIONS_LEDGER_SETTING_KEY);
+            }
+            if ((hasNewEarnings || hasNewDeductions) && !overridePayrollExpenseLedgerId) {
+              settingKeys.push(PAYROLL_EXPENSE_LEDGER_SETTING_KEY);
+            }
+            if (isRecoverableOutcome && !overrideRecoverableLedgerId) {
+              settingKeys.push(FINAL_SETTLEMENT_RECOVERABLE_LEDGER_SETTING_KEY);
+            }
+
+            const settingMap = new Map<string, string>();
+            if (settingKeys.length > 0 && typeof (tx as any).companySetting?.findMany === 'function') {
+              const settings = await tx.companySetting.findMany({
+                where: {
+                  companyId,
+                  key: { in: settingKeys },
+                },
+                select: { key: true, value: true },
+              });
+              for (const s of settings || []) {
+                if (typeof s.value === 'string' && s.value.trim().length > 0) {
+                  settingMap.set(s.key, s.value.trim());
+                }
+              }
+            } else if (
+              settingKeys.length > 0 &&
+              typeof (tx as any).companySetting?.findUnique === 'function'
+            ) {
+              for (const key of settingKeys) {
+                const s = await tx.companySetting.findUnique({
+                  where: { companyId_key: { companyId, key } },
+                  select: { value: true },
+                });
+                if (typeof s?.value === 'string' && s.value.trim().length > 0) {
+                  settingMap.set(key, s.value.trim());
+                }
+              }
+            }
+
+            if (hasNewDeductions) {
+              resolvedDeductionsLedgerId =
+                overrideDeductionsLedgerId ??
+                settingMap.get(PAYROLL_DEDUCTIONS_LEDGER_SETTING_KEY) ??
+                null;
+              if (resolvedDeductionsLedgerId && !isCanonicalUuid(resolvedDeductionsLedgerId)) {
+                throw new FinalSettlementServiceError(
+                  `Company setting ${PAYROLL_DEDUCTIONS_LEDGER_SETTING_KEY} is not a valid canonical UUID.`,
+                  400,
+                  'INVALID_DEDUCTIONS_LEDGER'
+                );
+              }
+            }
+
+            const needsPayrollExpenseLedger =
+              hasNewEarnings || (hasNewDeductions && !resolvedDeductionsLedgerId);
+            if (needsPayrollExpenseLedger) {
+              resolvedPayrollExpenseLedgerId =
+                overridePayrollExpenseLedgerId ??
+                settingMap.get(PAYROLL_EXPENSE_LEDGER_SETTING_KEY) ??
+                null;
+              if (!resolvedPayrollExpenseLedgerId) {
+                const autoExpense = await findAutoDiscoveredPayrollExpenseLedger(companyId, tx);
+                if (autoExpense) {
+                  resolvedPayrollExpenseLedgerId = autoExpense.id;
+                }
+              }
+              if (!resolvedPayrollExpenseLedgerId || !isCanonicalUuid(resolvedPayrollExpenseLedgerId)) {
+                throw new FinalSettlementServiceError(
+                  `Configuration required: Missing Payroll Expense ledger (${PAYROLL_EXPENSE_LEDGER_SETTING_KEY}) for Final Settlement posting.`,
+                  400,
+                  'INVALID_PAYROLL_EXPENSE_LEDGER'
+                );
+              }
+            }
+
+            if (isRecoverableOutcome) {
+              resolvedRecoverableLedgerId =
+                overrideRecoverableLedgerId ??
+                settingMap.get(FINAL_SETTLEMENT_RECOVERABLE_LEDGER_SETTING_KEY) ??
+                null;
+              if (!resolvedRecoverableLedgerId || !isCanonicalUuid(resolvedRecoverableLedgerId)) {
+                throw new FinalSettlementServiceError(
+                  `Configuration required: An active ASSET ledger classified as EMPLOYEE_RECOVERABLE must be configured in CompanySetting (${FINAL_SETTLEMENT_RECOVERABLE_LEDGER_SETTING_KEY}) or supplied as recoverableLedgerId to post a RECOVERABLE Final Settlement.`,
+                  400,
+                  'FINAL_SETTLEMENT_RECOVERABLE_LEDGER_REQUIRED'
+                );
+              }
+            }
+          }
+
+          // Collect ALL AccountLedger IDs and lock Level 6 AccountLedger FOR SHARE in sorted UUID order
+          const allLedgerIdSet = new Set<string>([current.employeePayableLedgerId]);
+          if (resolvedPayrollExpenseLedgerId) allLedgerIdSet.add(resolvedPayrollExpenseLedgerId);
+          if (resolvedDeductionsLedgerId) allLedgerIdSet.add(resolvedDeductionsLedgerId);
+          if (resolvedRecoverableLedgerId) allLedgerIdSet.add(resolvedRecoverableLedgerId);
+          for (const rec of recoveries) {
+            if (isCanonicalUuid(rec.advanceLedgerId)) {
+              allLedgerIdSet.add(rec.advanceLedgerId);
+            }
+          }
+          const sortedLedgerIds = Array.from(allLedgerIdSet).sort();
+
+          // Level 6: AccountLedger FOR SHARE (sorted UUIDs)
+          for (const ledgerId of sortedLedgerIds) {
+            await lockAccountingRowForShare(tx, 'AccountLedger', companyId, ledgerId);
+          }
+
+          const ledgerRows = await tx.accountLedger.findMany({
+            where: {
+              companyId,
+              id: { in: sortedLedgerIds },
+            },
+            include: {
+              group: { select: { rootType: true } },
+            },
+          });
+
+          const rawLedgerMap = new Map<string, any>();
+          const descriptorMap = new Map<string, PostingLedgerDescriptor>();
+          for (const l of ledgerRows || []) {
+            rawLedgerMap.set(l.id, l);
+            descriptorMap.set(l.id, toPostingLedgerDescriptor(l));
+          }
+
+          const empLedgerRow = rawLedgerMap.get(current.employeePayableLedgerId);
+          const empLedgerDescriptor = descriptorMap.get(current.employeePayableLedgerId);
+          if (!empLedgerRow || !empLedgerDescriptor) {
+            throw new FinalSettlementServiceError(
+              `Employee main payable ledger '${current.employeePayableLedgerId}' was not found in this company.`,
+              400,
+              'EMPLOYEE_LEDGER_MISSING'
+            );
+          }
+
+          // Decision 5: Recompute live Employee Main Ledger balance under lock and fail closed on drift
+          const liveJournalLines = await tx.journalLine.findMany({
+            where: {
+              companyId,
+              ledgerId: empLedgerRow.id,
+              journal: {
+                companyId,
+                status: { in: ['POSTED', 'REVERSED'] },
+              },
+            },
+            select: {
+              companyId: true,
+              debit: true,
+              credit: true,
+              journal: {
+                select: {
+                  companyId: true,
+                  status: true,
+                },
+              },
+            },
+          });
+
+          const openingBalance = roundCurrency2(AccountingMath.from(empLedgerRow.openingBalance || 0));
+          const openingBalanceType: 'DEBIT' | 'CREDIT' =
+            empLedgerRow.openingBalanceType === 'CREDIT' ? 'CREDIT' : 'DEBIT';
+          let liveTotalDebit = openingBalanceType === 'DEBIT' ? openingBalance : new Decimal(0);
+          let liveTotalCredit = openingBalanceType === 'CREDIT' ? openingBalance : new Decimal(0);
+
+          for (const jl of liveJournalLines || []) {
+            if (jl.companyId && jl.companyId !== companyId) continue;
+            if (jl.journal?.companyId && jl.journal.companyId !== companyId) continue;
+            if (
+              jl.journal?.status &&
+              jl.journal.status !== 'POSTED' &&
+              jl.journal.status !== 'REVERSED'
+            ) {
+              continue;
+            }
+            liveTotalDebit = liveTotalDebit.plus(AccountingMath.from(jl.debit || 0));
+            liveTotalCredit = liveTotalCredit.plus(AccountingMath.from(jl.credit || 0));
+          }
+
+          liveTotalDebit = roundCurrency2(liveTotalDebit);
+          liveTotalCredit = roundCurrency2(liveTotalCredit);
+          const livePayableBalance = roundCurrency2(liveTotalCredit.minus(liveTotalDebit));
+          const snapshotPriorBalance = roundCurrency2(
+            AccountingMath.from(current.priorLedgerBalanceSnapshot)
+          );
+
+          if (!livePayableBalance.equals(snapshotPriorBalance)) {
+            throw new FinalSettlementServiceError(
+              `Employee main ledger balance has drifted since calculation (approved snapshot: ${snapshotPriorBalance.toFixed(2)}, live balance: ${livePayableBalance.toFixed(2)}). Recalculate and re-approve the Final Settlement before posting.`,
+              409,
+              'EMPLOYEE_LEDGER_BALANCE_DRIFT',
+              {
+                employeePayableLedgerId: empLedgerRow.id,
+                approvedSnapshotBalance: snapshotPriorBalance.toFixed(4),
+                liveLedgerBalance: livePayableBalance.toFixed(4),
+              }
+            );
+          }
+
+          // Mirror PayrollService guardrail: Payroll Expense ledger must never have been used in Payment Vouchers
+          const payrollExpenseDescriptor = resolvedPayrollExpenseLedgerId
+            ? descriptorMap.get(resolvedPayrollExpenseLedgerId) ?? null
+            : null;
+          if (
+            needsJournal &&
+            payrollExpenseDescriptor &&
+            typeof (tx as any).paymentVoucher?.count === 'function'
+          ) {
+            const pvUsageCount = await tx.paymentVoucher.count({
+              where: {
+                companyId,
+                paidToLedgerId: payrollExpenseDescriptor.id,
+                status: {
+                  in: [
+                    PaymentVoucherStatus.DRAFT,
+                    PaymentVoucherStatus.APPROVED,
+                    PaymentVoucherStatus.POSTED,
+                  ],
+                },
+              },
+            });
+            if (pvUsageCount > 0) {
+              throw new FinalSettlementServiceError(
+                `Cannot post final settlement payroll expense to ledger "${payrollExpenseDescriptor.name}" because ${pvUsageCount} Payment Voucher(s) target this ledger. Use a dedicated Payroll Expense ledger.`,
+                409,
+                'PAYROLL_EXPENSE_LEDGER_USED_BY_PAYMENT_VOUCHER'
+              );
+            }
+          }
+
+          // Build and validate deterministic GL posting plan via pure mapper
+          const advanceLedgersById = new Map<string, PostingLedgerDescriptor>();
+          for (const rec of recoveries) {
+            const desc = descriptorMap.get(rec.advanceLedgerId);
+            if (desc) {
+              advanceLedgersById.set(rec.advanceLedgerId, desc);
+            }
+          }
+
+          const plan = buildFinalSettlementPostingPlan({
+            settlement: {
+              id: current.id,
+              companyId: current.companyId,
+              settlementNumber: current.settlementNumber,
+              employeeId: current.employeeId,
+              currency: current.currency,
+              outcome: current.outcome,
+              priorLedgerBalanceSnapshot: current.priorLedgerBalanceSnapshot,
+              newEarningsTotal: current.newEarningsTotal,
+              newDeductionsTotal: current.newDeductionsTotal,
+              grossEarnings: current.grossEarnings,
+              totalDeductions: current.totalDeductions,
+              advanceRecoveryTotal: current.advanceRecoveryTotal,
+              netSettlementAmount: current.netSettlementAmount,
+              netPayableAmount: current.netPayableAmount,
+              recoverableInitialAmount: current.recoverableInitialAmount,
+              employeePayableLedgerId: current.employeePayableLedgerId,
+            },
+            lines: (current.lines || []).map((line: any) => ({
+              lineNumber: line.lineNumber,
+              lineType: line.lineType,
+              description: line.description,
+              ledgerId: line.ledgerId ?? null,
+              isDeduction: Boolean(line.isDeduction),
+              amount: line.amount,
+              sourceEntityType: line.sourceEntityType ?? null,
+              sourceEntityId: line.sourceEntityId ?? null,
+            })),
+            advanceRecoveries: recoveries.map((rec: any) => ({
+              id: rec.id,
+              paymentVoucherId: rec.paymentVoucherId,
+              voucherNumber: voucherMap.get(rec.paymentVoucherId)?.voucherNumber ?? null,
+              advanceAllocationId: rec.advanceAllocationId ?? null,
+              advanceLedgerId: rec.advanceLedgerId,
+              recoveryAmount: rec.recoveryAmount,
+            })),
+            employeePayableLedger: empLedgerDescriptor,
+            payrollExpenseLedger: payrollExpenseDescriptor,
+            deductionsLedger: resolvedDeductionsLedgerId
+              ? descriptorMap.get(resolvedDeductionsLedgerId) ?? null
+              : null,
+            recoverableLedger: resolvedRecoverableLedgerId
+              ? descriptorMap.get(resolvedRecoverableLedgerId) ?? null
+              : null,
+            advanceLedgersById,
+          });
+
+          // Level 7 (FiscalPeriod FOR SHARE) + Level 8 (DocumentNumberSequence) + GL Journal Creation
+          let resolvedFiscalPeriodId: string | null = null;
+          let postedJournal: { id: string; voucherNumber: string; fiscalPeriodId?: string | null } | null =
+            null;
+
+          if (plan.requiresJournal) {
+            const employeeLabel = `${current.employee.fullName} (${current.employee.employeeCode})`;
+            const createdJournal = await JournalService.createJournal(
+              actor,
+              {
+                entryDate: postingDateStr,
+                fiscalPeriodId: explicitFiscalPeriodId ?? undefined,
+                narration: `Final Settlement Posting — ${current.settlementNumber} — ${employeeLabel}`,
+                reference: current.settlementNumber,
+                autoPost: true,
+                idempotencyKey: `FNF_POST:${current.id}`,
+                lines: plan.journalLines,
+              },
+              correlationId,
+              tx,
+              createTrustedInternalJournalContext('FINAL_SETTLEMENT')
+            );
+            postedJournal = {
+              id: createdJournal.id,
+              voucherNumber: createdJournal.voucherNumber,
+              fiscalPeriodId: createdJournal.fiscalPeriodId ?? null,
+            };
+            resolvedFiscalPeriodId = createdJournal.fiscalPeriodId ?? null;
+          } else {
+            // Even for pure-ZERO and prior-balance-only PAYABLE (no journal), enforce OPEN FiscalPeriod (Decision 4)
+            resolvedFiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
+              companyId,
+              postingDateUtc,
+              explicitFiscalPeriodId,
+              tx
+            );
+          }
+
+          // Decision 8: Atomically apply EmployeeAdvanceAllocation recovery transitions inside the same tx
+          const updatedAllocationIds: string[] = [];
+          for (const [allocId, { allocation, transition }] of allocationTransitions.entries()) {
+            const allocUpdate = await tx.employeeAdvanceAllocation.updateMany({
+              where: {
+                id: allocId,
+                companyId,
+                status: allocation.status,
+                recoveredAmount: allocation.recoveredAmount,
+                remainingAmount: allocation.remainingAmount,
+              },
+              data: {
+                status: transition.nextStatus,
+                recoveredAmount: transition.nextRecoveredAmount,
+                remainingAmount: transition.nextRemainingAmount,
+              },
+            });
+            if (allocUpdate.count !== 1) {
+              throw new FinalSettlementServiceError(
+                `Employee advance allocation '${allocId}' changed concurrently during Final Settlement posting.`,
+                409,
+                'CONCURRENT_ADVANCE_ALLOCATION_MODIFICATION'
+              );
+            }
+            updatedAllocationIds.push(allocId);
+          }
+
+          // Atomic conditional status transition (ACCOUNTS_APPROVED -> POSTED | SETTLED)
+          const postedAt = new Date();
+          const targetStatus =
+            plan.targetStatus === 'SETTLED'
+              ? FinalSettlementStatus.SETTLED
+              : FinalSettlementStatus.POSTED;
+
+          const updateResult = await tx.finalSettlement.updateMany({
+            where: {
+              id: current.id,
+              companyId,
+              status: FinalSettlementStatus.ACCOUNTS_APPROVED,
+              journalEntryId: null,
+            },
+            data: {
+              status: targetStatus,
+              postingDate: postingDateUtc,
+              fiscalPeriodId: resolvedFiscalPeriodId,
+              recoverableLedgerId: plan.recoverableLedgerIdToPersist,
+              journalEntryId: postedJournal?.id ?? null,
+              postedByUserId: userId,
+              postedAt,
+              settledAt: targetStatus === FinalSettlementStatus.SETTLED ? postedAt : null,
+              ...(trimmedNotes !== undefined ? { notes: trimmedNotes } : {}),
+            },
+          });
+
+          if (updateResult.count !== 1) {
+            throw new FinalSettlementServiceError(
+              'Final settlement status changed concurrently before posting completed.',
+              409,
+              'CONCURRENT_FINAL_SETTLEMENT_MODIFICATION'
+            );
+          }
+
+          await AuditService.log(
+            {
+              companyId,
+              userId,
+              action: 'FINAL_SETTLEMENT_POSTED',
+              entity: 'FinalSettlement',
+              entityId: current.id,
+              severity: 'INFO',
+              correlationId,
+              details: {
+                settlementNumber: current.settlementNumber,
+                employeeId: current.employeeId,
+                mode: plan.mode,
+                targetStatus,
+                outcome: current.outcome,
+                postingDate: postingDateStr,
+                fiscalPeriodId: resolvedFiscalPeriodId,
+                journalEntryId: postedJournal?.id ?? null,
+                journalVoucherNumber: postedJournal?.voucherNumber ?? null,
+                recoverableLedgerId: plan.recoverableLedgerIdToPersist,
+                totalDebit: plan.totalDebit.toFixed(4),
+                totalCredit: plan.totalCredit.toFixed(4),
+                expectedEmployeeLedgerClosingBalance:
+                  plan.expectedEmployeeLedgerClosingBalance.toFixed(4),
+                advanceAllocationsUpdated: updatedAllocationIds,
+                createdByUserId: current.createdByUserId,
+                accountsApprovedByUserId: current.accountsApprovedByUserId,
+                postedByUserId: userId,
+              },
+            },
+            tx
+          );
+
+          const fresh = await tx.finalSettlement.findFirst({
+            where: { id: current.id, companyId },
+            include: SETTLEMENT_DETAIL_INCLUDE,
+          });
+
+          return mapFinalSettlementToDetail(fresh, [], { redactFinancials: false });
+        });
+      } catch (error: any) {
+        if (error?.code === 'IDEMPOTENCY_JOURNAL_EXISTS') {
+          throw new FinalSettlementServiceError(
+            'A posting journal already exists for this Final Settlement.',
+            409,
+            'FINAL_SETTLEMENT_ALREADY_POSTED'
+          );
+        }
+        if (isUniqueConstraintError(error)) {
+          throw new FinalSettlementServiceError(
+            'Final settlement posting failed due to a concurrent unique constraint conflict.',
+            409,
+            'FINAL_SETTLEMENT_ALREADY_POSTED'
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Phase 5E-C2-B: Atomically reverses a POSTED Final Settlement (`POSTED` -> `REVERSED`).
+   *
+   * Safeguards enforced:
+   * - Requires `FINAL_SETTLEMENT:APPROVE` + company-wide role.
+   * - Reversal SoD (Decision 6): reverser MUST be a different authorized Finance user from `postedByUserId`.
+   * - Pure ZERO settlements (`SETTLED` with no journal) are non-reversible (`400 FINAL_SETTLEMENT_ZERO_NON_REVERSIBLE`).
+   * - Blocks reversal if ANY downstream payout (`settledPaidAmount > 0` or active `PaymentVoucher`),
+   *   recovery receipt (`recoverableCollectedAmount > 0` or non-VOID `EmployeeRecoveryReceipt`),
+   *   or write-off (`recoverableWrittenOffAmount > 0` or active `FinalSettlementWriteOff`) exists.
+   * - Reverses linked journal via `JournalService.reverseJournal` with `createTrustedInternalJournalContext('FINAL_SETTLEMENT')`
+   *   (or validates an OPEN FiscalPeriod for prior-balance-only PAYABLE settlements with no journal).
+   * - Restores `EmployeeAdvanceAllocation` recovered/remaining balances and status atomically via
+   *   `computeReversalStateTransition()`.
+   * - Releases the single-active-settlement uniqueness slot so a corrected replacement settlement can be created.
+   *
+   * Mandatory Global Lock DAG:
+   *   PaymentVoucher FOR SHARE (sorted UUID)
+   *   -> EmployeeAdvanceAllocation FOR UPDATE (sorted UUID)
+   *   -> Employee FOR SHARE
+   *   -> FinalSettlement FOR UPDATE
+   *   -> JournalEntry FOR UPDATE (when journalEntryId present, inside JournalService.reverseJournal)
+   *   -> FiscalPeriod FOR SHARE
+   *   -> DocumentNumberSequence (inside tx)
+   *
+   * Mandatory Phase 5E-C2-C Payout Concurrency Contract (F-C2B-04):
+   *   Downstream payout detection relies on `FinalSettlement FOR UPDATE` to serialize against
+   *   concurrent payout creation/linking (`PaymentVoucher.finalSettlementId`). Any Phase 5E-C2-C
+   *   workflow that creates, approves, or links a payout `PaymentVoucher` to a `FinalSettlement`
+   *   MUST acquire the `FinalSettlement` row lock (`FOR UPDATE` or `FOR SHARE`) in the canonical
+   *   lock DAG before linking `PaymentVoucher.finalSettlementId` or mutating `settledPaidAmount`.
+   */
+  static async reverseSettlement(
+    actor: AuthUser,
+    settlementId: string,
+    input: ReverseFinalSettlementRequest,
+    correlationId?: string
+  ): Promise<FinalSettlementDetail> {
+    const { companyId, userId } = await this.assertPermission(
+      actor,
+      'APPROVE',
+      'reverse a posted final settlement'
+    );
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'reverse final settlements');
+
+    if (!isCanonicalUuid(settlementId)) {
+      throw new FinalSettlementServiceError(
+        'Invalid final settlement id: canonical UUID required.',
+        400,
+        'INVALID_UUID'
+      );
+    }
+
+    const trimmedReason = typeof input?.reason === 'string' ? input.reason.trim() : '';
+    if (trimmedReason.length === 0) {
+      throw new FinalSettlementServiceError(
+        'A non-blank reversal reason is required.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+    if (trimmedReason.length > 1000) {
+      throw new FinalSettlementServiceError(
+        'Reversal reason must not exceed 1000 characters.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    return runWithPgTransactionRetry(async () => {
+      return prisma.$transaction(async (tx) => {
+        // Read-only pre-lock peek strictly scoped to companyId to determine deterministic lock targets
+        const peek = await tx.finalSettlement.findFirst({
+          where: { id: settlementId, companyId },
+          select: {
+            id: true,
+            employeeId: true,
+            journalEntryId: true,
+            advanceRecoveries: {
+              select: {
+                paymentVoucherId: true,
+                advanceAllocationId: true,
+              },
+            },
+          },
+        });
+
+        if (!peek) {
+          throw new FinalSettlementServiceError(
+            `Final settlement '${settlementId}' was not found in this company.`,
+            404,
+            'FINAL_SETTLEMENT_NOT_FOUND'
+          );
+        }
+
+        const peekVoucherIds = Array.from(
+          new Set(
+            (peek.advanceRecoveries || [])
+              .map((r: any) => r.paymentVoucherId)
+              .filter((id: unknown): id is string => isCanonicalUuid(id))
+          )
+        ).sort();
+
+        const peekAllocationIds = Array.from(
+          new Set(
+            (peek.advanceRecoveries || [])
+              .map((r: any) => r.advanceAllocationId)
+              .filter((id: unknown): id is string => isCanonicalUuid(id))
+          )
+        ).sort();
+
+        // Mandatory Global Lock DAG:
+        // Level 1: PaymentVoucher FOR SHARE (sorted UUIDs)
+        for (const voucherId of peekVoucherIds) {
+          await lockAccountingRowForShare(tx, 'PaymentVoucher', companyId, voucherId);
+        }
+        // Level 2: EmployeeAdvanceAllocation FOR UPDATE (sorted UUIDs)
+        for (const allocationId of peekAllocationIds) {
+          await lockAccountingRowForUpdate(
+            tx,
+            'EmployeeAdvanceAllocation',
+            companyId,
+            allocationId
+          );
+        }
+        // Level 3: Employee FOR SHARE
+        await acquireEmployeeShareLockSafely(tx, prisma, companyId, peek.employeeId);
+        // Level 4: FinalSettlement FOR UPDATE
+        await acquireFinalSettlementUpdateLockSafely(tx, prisma, companyId, settlementId);
+        // Level 5: JournalEntry FOR UPDATE (when journalEntryId present)
+        if (peek.journalEntryId && isCanonicalUuid(peek.journalEntryId)) {
+          await lockAccountingRowForUpdate(tx, 'JournalEntry', companyId, peek.journalEntryId);
+        }
+
+        // Authoritative re-read under lock
+        const current = await tx.finalSettlement.findFirst({
+          where: { id: settlementId, companyId },
+          include: {
+            advanceRecoveries: {
+              orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            },
+          },
+        });
+
+        if (!current) {
+          throw new FinalSettlementServiceError(
+            `Final settlement '${settlementId}' was not found in this company.`,
+            404,
+            'FINAL_SETTLEMENT_NOT_FOUND'
+          );
+        }
+
+        // Fail closed if peeked lock targets shifted concurrently
+        const actualVoucherIds = Array.from(
+          new Set(
+            (current.advanceRecoveries || [])
+              .map((r: any) => r.paymentVoucherId)
+              .filter((id: unknown): id is string => isCanonicalUuid(id))
+          )
+        ).sort();
+        const actualAllocationIds = Array.from(
+          new Set(
+            (current.advanceRecoveries || [])
+              .map((r: any) => r.advanceAllocationId)
+              .filter((id: unknown): id is string => isCanonicalUuid(id))
+          )
+        ).sort();
+
+        if (
+          current.employeeId !== peek.employeeId ||
+          (current.journalEntryId ?? null) !== (peek.journalEntryId ?? null) ||
+          !areSortedStringArraysEqual(peekVoucherIds, actualVoucherIds) ||
+          !areSortedStringArraysEqual(peekAllocationIds, actualAllocationIds)
+        ) {
+          throw new FinalSettlementServiceError(
+            'Final settlement references changed concurrently before reversal locks were acquired. Please retry.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        // Pure-ZERO non-reversibility (Decision 7, F-C2B-01: explicit in both POSTED and SETTLED states)
+        if (
+          (current.status === FinalSettlementStatus.SETTLED ||
+            current.status === FinalSettlementStatus.POSTED) &&
+          isPureZeroFinalSettlement(current)
+        ) {
+          throw new FinalSettlementServiceError(
+            `Final settlement '${current.settlementNumber}' is a pure ZERO settlement that settled directly without a journal entry and is non-reversible.`,
+            400,
+            'FINAL_SETTLEMENT_ZERO_NON_REVERSIBLE'
+          );
+        }
+
+        if (current.status === FinalSettlementStatus.REVERSED) {
+          throw new FinalSettlementServiceError(
+            `Final settlement '${current.settlementNumber}' has already been reversed.`,
+            409,
+            'FINAL_SETTLEMENT_ALREADY_REVERSED'
+          );
+        }
+
+        if (current.status !== FinalSettlementStatus.POSTED) {
+          throw new FinalSettlementServiceError(
+            `Cannot reverse final settlement in status '${current.status}'. Only POSTED settlements may be reversed.`,
+            409,
+            'INVALID_FINAL_SETTLEMENT_TRANSITION'
+          );
+        }
+
+        // Reversal Separation of Duties (Decision 6): reverser !== original poster
+        assertCanReverseFinalSettlement({
+          postedByUserId: current.postedByUserId,
+          reversedByUserId: userId,
+        });
+
+        // Downstream dependency blockers (header counters + child tables)
+        if (AccountingMath.gt(AccountingMath.from(current.settledPaidAmount || 0), 0)) {
+          throw new FinalSettlementServiceError(
+            `Cannot reverse final settlement '${current.settlementNumber}': payout(s) have already been recorded against this settlement.`,
+            409,
+            'FINAL_SETTLEMENT_HAS_DOWNSTREAM_PAYOUT'
+          );
+        }
+        if (AccountingMath.gt(AccountingMath.from(current.recoverableCollectedAmount || 0), 0)) {
+          throw new FinalSettlementServiceError(
+            `Cannot reverse final settlement '${current.settlementNumber}': employee recovery receipt(s) have already been collected against this settlement.`,
+            409,
+            'FINAL_SETTLEMENT_HAS_DOWNSTREAM_RECOVERY_RECEIPT'
+          );
+        }
+        if (AccountingMath.gt(AccountingMath.from(current.recoverableWrittenOffAmount || 0), 0)) {
+          throw new FinalSettlementServiceError(
+            `Cannot reverse final settlement '${current.settlementNumber}': write-off(s) have already been posted against this settlement.`,
+            409,
+            'FINAL_SETTLEMENT_HAS_DOWNSTREAM_WRITE_OFF'
+          );
+        }
+
+        if (typeof (tx as any).paymentVoucher?.count === 'function') {
+          const activePayoutCount = await tx.paymentVoucher.count({
+            where: {
+              companyId,
+              finalSettlementId: current.id,
+              status: {
+                notIn: [PaymentVoucherStatus.CANCELLED, PaymentVoucherStatus.REVERSED],
+              },
+            },
+          });
+          if (activePayoutCount > 0) {
+            throw new FinalSettlementServiceError(
+              `Cannot reverse final settlement '${current.settlementNumber}': ${activePayoutCount} active payout Payment Voucher(s) reference this settlement. Reverse or cancel them first.`,
+              409,
+              'FINAL_SETTLEMENT_HAS_DOWNSTREAM_PAYOUT'
+            );
+          }
+        }
+
+        if (typeof (tx as any).employeeRecoveryReceipt?.count === 'function') {
+          const activeRecoveryReceiptCount = await tx.employeeRecoveryReceipt.count({
+            where: {
+              companyId,
+              finalSettlementId: current.id,
+              status: { not: ReceiptStatus.VOID },
+            },
+          });
+          if (activeRecoveryReceiptCount > 0) {
+            throw new FinalSettlementServiceError(
+              `Cannot reverse final settlement '${current.settlementNumber}': ${activeRecoveryReceiptCount} active Employee Recovery Receipt(s) reference this settlement. Void them first.`,
+              409,
+              'FINAL_SETTLEMENT_HAS_DOWNSTREAM_RECOVERY_RECEIPT'
+            );
+          }
+        }
+
+        if (typeof (tx as any).finalSettlementWriteOff?.count === 'function') {
+          const activeWriteOffCount = await tx.finalSettlementWriteOff.count({
+            where: {
+              companyId,
+              finalSettlementId: current.id,
+              status: {
+                notIn: [
+                  FinalSettlementWriteOffStatus.REJECTED,
+                  FinalSettlementWriteOffStatus.REVERSED,
+                  FinalSettlementWriteOffStatus.CANCELLED,
+                ],
+              },
+            },
+          });
+          if (activeWriteOffCount > 0) {
+            throw new FinalSettlementServiceError(
+              `Cannot reverse final settlement '${current.settlementNumber}': ${activeWriteOffCount} active Write-Off record(s) reference this settlement.`,
+              409,
+              'FINAL_SETTLEMENT_HAS_DOWNSTREAM_WRITE_OFF'
+            );
+          }
+        }
+
+        // Pre-validate advance allocation restoration transitions under lock BEFORE mutating GL
+        const recoveriesWithAllocations = (current.advanceRecoveries || []).filter(
+          (r: any) => Boolean(r.advanceAllocationId)
+        );
+        const allocationRestorePlan: Array<{
+          allocation: any;
+          transition: ReturnType<typeof computeReversalStateTransition>;
+        }> = [];
+
+        if (recoveriesWithAllocations.length > 0) {
+          const allocations = await tx.employeeAdvanceAllocation.findMany({
+            where: {
+              companyId,
+              id: { in: actualAllocationIds },
+            },
+            select: {
+              id: true,
+              companyId: true,
+              employeeId: true,
+              paymentVoucherId: true,
+              status: true,
+              allocatedAmount: true,
+              recoveredAmount: true,
+              remainingAmount: true,
+            },
+          });
+          const allocById = new Map<string, any>((allocations || []).map((a: any) => [a.id, a]));
+
+          for (const rec of recoveriesWithAllocations) {
+            const alloc = allocById.get(rec.advanceAllocationId!);
+            if (!alloc || alloc.companyId !== companyId) {
+              throw new FinalSettlementServiceError(
+                `Employee advance allocation '${rec.advanceAllocationId}' was not found for reversal restoration.`,
+                409,
+                'ADVANCE_ALLOCATION_NOT_FOUND'
+              );
+            }
+            const transition = computeReversalStateTransition(
+              {
+                id: alloc.id,
+                status: alloc.status,
+                allocatedAmount: alloc.allocatedAmount,
+                recoveredAmount: alloc.recoveredAmount,
+                remainingAmount: alloc.remainingAmount,
+              },
+              AccountingMath.from(rec.recoveryAmount)
+            );
+            allocationRestorePlan.push({ allocation: alloc, transition });
+          }
+        }
+
+        // Reverse GL journal (or verify OPEN FiscalPeriod for prior-balance-only PAYABLE with null journal)
+        let reversalJournalEntryId: string | null = null;
+        let reversalVoucherNumber: string | null = null;
+
+        if (current.journalEntryId) {
+          const reversed = await JournalService.reverseJournal(
+            actor,
+            current.journalEntryId,
+            `Final Settlement ${current.settlementNumber} reversal: ${trimmedReason}`,
+            correlationId,
+            tx,
+            createTrustedInternalJournalContext('FINAL_SETTLEMENT')
+          );
+          reversalJournalEntryId = reversed.reversal.id;
+          reversalVoucherNumber = reversed.reversal.voucherNumber;
+        } else {
+          if (!isPriorBalanceOnlyPayableSettlement(current)) {
+            throw new FinalSettlementServiceError(
+              `Cannot reverse final settlement '${current.settlementNumber}': posted settlement is missing its linked journalEntryId.`,
+              409,
+              'FINAL_SETTLEMENT_MISSING_JOURNAL_FOR_REVERSAL'
+            );
+          }
+
+          if ((current.advanceRecoveries || []).length > 0) {
+            throw new FinalSettlementServiceError(
+              `Cannot reverse prior-balance-only final settlement '${current.settlementNumber}' without a journal entry while advance recovery rows are attached.`,
+              409,
+              'FINAL_SETTLEMENT_INVALID_NO_JOURNAL_ADVANCE_RECOVERIES'
+            );
+          }
+
+          const companyTimezone = await WorkPolicyService.resolveCompanyTimezone(companyId, tx);
+          const reversalDate = parseCalendarDate(
+            getLocalCalendarDateStr(companyTimezone, new Date()),
+            'reversalDate'
+          ).startOfDayUtc;
+          await JournalService.validateFiscalPeriodForDate(companyId, reversalDate, null, tx);
+        }
+
+        // Restore EmployeeAdvanceAllocation balances & status atomically inside the same tx
+        const restoredAllocationIds: string[] = [];
+        for (const { allocation, transition } of allocationRestorePlan) {
+          const allocUpdate = await tx.employeeAdvanceAllocation.updateMany({
+            where: {
+              id: allocation.id,
+              companyId,
+              status: allocation.status,
+              recoveredAmount: allocation.recoveredAmount,
+              remainingAmount: allocation.remainingAmount,
+            },
+            data: {
+              status: transition.nextStatus,
+              recoveredAmount: transition.nextRecoveredAmount,
+              remainingAmount: transition.nextRemainingAmount,
+            },
+          });
+          if (allocUpdate.count !== 1) {
+            throw new FinalSettlementServiceError(
+              `Employee advance allocation '${allocation.id}' changed concurrently during Final Settlement reversal.`,
+              409,
+              'CONCURRENT_ADVANCE_ALLOCATION_MODIFICATION'
+            );
+          }
+          restoredAllocationIds.push(allocation.id);
+        }
+
+        // Atomic conditional status transition (POSTED -> REVERSED)
+        const reversedAt = new Date();
+        const updateResult = await tx.finalSettlement.updateMany({
+          where: {
+            id: current.id,
+            companyId,
+            status: FinalSettlementStatus.POSTED,
+          },
+          data: {
+            status: FinalSettlementStatus.REVERSED,
+            reversalJournalEntryId,
+            reversedByUserId: userId,
+            reversedAt,
+            reversalReason: trimmedReason,
+          },
+        });
+
+        if (updateResult.count !== 1) {
+          throw new FinalSettlementServiceError(
+            'Final settlement status changed concurrently before reversal completed.',
+            409,
+            'CONCURRENT_FINAL_SETTLEMENT_MODIFICATION'
+          );
+        }
+
+        await AuditService.log(
+          {
+            companyId,
+            userId,
+            action: 'FINAL_SETTLEMENT_REVERSED',
+            entity: 'FinalSettlement',
+            entityId: current.id,
+            severity: 'WARN',
+            correlationId,
+            details: {
+              settlementNumber: current.settlementNumber,
+              employeeId: current.employeeId,
+              originalPostedByUserId: current.postedByUserId,
+              reversedByUserId: userId,
+              originalJournalEntryId: current.journalEntryId ?? null,
+              reversalJournalEntryId,
+              reversalVoucherNumber,
+              reversalReason: trimmedReason,
+              advanceAllocationsRestored: restoredAllocationIds,
+            },
+          },
+          tx
+        );
+
+        const fresh = await tx.finalSettlement.findFirst({
+          where: { id: current.id, companyId },
+          include: SETTLEMENT_DETAIL_INCLUDE,
+        });
+
+        return mapFinalSettlementToDetail(fresh, [], { redactFinancials: false });
+      });
+    });
   }
 }

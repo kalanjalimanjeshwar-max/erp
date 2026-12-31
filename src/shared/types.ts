@@ -871,6 +871,9 @@ export interface FinalSettlementItem {
   recoverableWrittenOffAmount: string | null;
   recoverableRemainingAmount: string | null;
   financialRedacted?: boolean;
+  postingDate?: string | null;
+  fiscalPeriodId?: string | null;
+  recoverableLedgerId?: string | null;
   journalEntryId: string | null;
   reversalJournalEntryId: string | null;
   payoutPaymentVoucherId: string | null;
@@ -910,6 +913,7 @@ export interface CreateFinalSettlementRequest {
 export interface CalculateFinalSettlementRequest {
   selectedAdvanceRecoveries?: Array<{
     paymentVoucherId: string;
+    advanceAllocationId?: string | null;
     recoveryAmount: string;
     notes?: string | null;
   }>;
@@ -921,6 +925,19 @@ export interface ApproveFinalSettlementAccountsRequest {
 }
 
 export interface CancelFinalSettlementRequest {
+  reason: string;
+}
+
+export interface PostFinalSettlementRequest {
+  postingDate: string; // YYYY-MM-DD
+  payrollExpenseLedgerId?: string | null;
+  deductionsLedgerId?: string | null;
+  recoverableLedgerId?: string | null;
+  fiscalPeriodId?: string | null;
+  notes?: string | null;
+}
+
+export interface ReverseFinalSettlementRequest {
   reason: string;
 }
 
@@ -996,7 +1013,8 @@ export type JournalSourceModule =
   | 'RECEIPT'
   | 'PAYMENT_VOUCHER'
   | 'EXPENSE_CLAIM'
-  | 'PAYROLL';
+  | 'PAYROLL'
+  | 'FINAL_SETTLEMENT';
 
 export interface JournalEntryItem {
   id: string;
@@ -2119,6 +2137,7 @@ export interface LinkEmployeeLedgerRequest {
 export type EmployeeStatementSourceType =
   | 'SALARY_POSTING'
   | 'SALARY_SETTLEMENT'
+  | 'FINAL_SETTLEMENT'
   | 'EXPENSE_CLAIM_ACCRUAL'
   | 'EXPENSE_CLAIM_PAYMENT'
   | 'PAYMENT_VOUCHER'

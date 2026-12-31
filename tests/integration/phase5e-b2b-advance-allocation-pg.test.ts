@@ -82,6 +82,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
 
   let makerAId = '';
   let checkerAId = '';
+  let posterAId = '';
   let makerBId = '';
 
   let makerAActor!: AuthUser;
@@ -174,7 +175,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
       }),
     ]);
 
-    const [makerA, checkerA, makerB] = await Promise.all([
+    const [makerA, checkerA, posterA, makerB] = await Promise.all([
       testPrisma.user.create({
         data: {
           companyId: companyAId,
@@ -199,6 +200,17 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
       }),
       testPrisma.user.create({
         data: {
+          companyId: companyAId,
+          email: `poster-a-${tokA.runToken}@p5eb2b.local`,
+          fullName: 'Poster A',
+          passwordHash: TEST_PASSWORD_HASH,
+          role: 'ADMIN',
+          isActive: true,
+          tokenVersion: 3,
+        },
+      }),
+      testPrisma.user.create({
+        data: {
           companyId: companyBId,
           email: `maker-b-${tokB.runToken}@p5eb2b.local`,
           fullName: 'Maker B',
@@ -212,6 +224,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
 
     makerAId = makerA.id;
     checkerAId = checkerA.id;
+    posterAId = posterA.id;
     makerBId = makerB.id;
 
     makerAActor = makeActor({
@@ -1020,9 +1033,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2-B EmployeeAdvanceAllocatio
         lastWorkingDate: BASE_DATE,
         settlementDate: BASE_DATE,
         createdByUserId: makerAId,
-        accountsApprovedByUserId: makerAId,
+        accountsApprovedByUserId: checkerAId,
         accountsApprovedAt: APPROVED_AT,
-        postedByUserId: checkerAId,
+        postedByUserId: posterAId,
         postedAt: POSTED_AT,
         reversedByUserId: checkerAId,
         reversedAt: APPROVED_AT,
