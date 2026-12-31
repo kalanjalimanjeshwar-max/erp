@@ -12,7 +12,7 @@ import { EmployeeService } from '../../src/server/services/employee.service.js';
 import { FinalSettlementService } from '../../src/server/services/final-settlement.service.js';
 import { PayrollService } from '../../src/server/services/payroll.service.js';
 import { JournalService } from '../../src/server/services/journal.service.js';
-import { AuditService } from '../../src/server/services/audit.service.js';
+import { AuditService, sanitizeSensitiveText } from '../../src/server/services/audit.service.js';
 import { EncryptionService } from '../../src/server/security/encryption.service.js';
 import { sanitizeDatabaseError } from '../../src/server/db/health.js';
 import { AuthUser, Role } from '../../src/shared/types.js';
@@ -363,6 +363,17 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C1 Core Safety Plumbing', () 
 
     const fulfilled = [r1, r2].filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled');
     const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (fulfilled.length !== 1 || rejected.length !== 1) {
+      const sanitizedRejections = rejected.map((r, idx) => {
+        const err = r.reason as any;
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeMsg = sanitizeSensitiveText(sanitizeDatabaseError(err).sanitizedMessage || rawMsg);
+        return `#${idx + 1}[name=${err?.name ?? 'Error'}, statusCode=${err?.statusCode ?? 'n/a'}, code=${err?.code ?? 'n/a'}]: ${safeMsg}`;
+      });
+      throw new Error(
+        `Expected 1 fulfilled and 1 rejected concurrent createDraftSettlement call, got fulfilled=${fulfilled.length}, rejected=${rejected.length}. Rejections: ${sanitizedRejections.join(' | ')}`
+      );
+    }
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
     expect(rejected[0].reason).toMatchObject({

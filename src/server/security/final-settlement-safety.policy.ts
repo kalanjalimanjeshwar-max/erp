@@ -2,6 +2,8 @@ import {
   FinalSettlementLineType,
   FinalSettlementOutcome,
   FinalSettlementStatus,
+  PayrollStatus,
+  PayslipStatus,
 } from '@prisma/client';
 import { AccountingMath, Decimal } from '../accounting/decimal-math.js';
 import {
@@ -684,7 +686,7 @@ export interface ConflictingResignationPayrollMatch {
 
 /**
  * Checks whether a regular PayrollPeriod in `(periodYear, periodMonth)` already owns
- * the exact `employeeId` via an ACCOUNTS_APPROVED or POSTED period (or POSTED/PAID payslip).
+ * the exact `employeeId` via an ACCOUNTS_APPROVED or POSTED period (or APPROVED/PAID payslip).
  *
  * Strictly scoped to `(companyId, employeeId)` to preserve E1 -> E2 -> E3 isolation.
  */
@@ -717,11 +719,15 @@ export async function findConflictingPayrollPayslipForResignationMonth(
         companyId,
         year: periodYear,
         month: periodMonth,
-        status: { not: 'CANCELLED' },
+        status: { not: PayrollStatus.CANCELLED },
       },
       OR: [
-        { status: { in: ['POSTED', 'PAID'] } },
-        { payrollPeriod: { status: { in: ['ACCOUNTS_APPROVED', 'POSTED'] } } },
+        { status: { in: [PayslipStatus.APPROVED, PayslipStatus.PAID] } },
+        {
+          payrollPeriod: {
+            status: { in: [PayrollStatus.ACCOUNTS_APPROVED, PayrollStatus.POSTED] },
+          },
+        },
       ],
     },
     select: {

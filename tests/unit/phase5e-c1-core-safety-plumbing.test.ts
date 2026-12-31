@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
-import { FinalSettlementLineType, FinalSettlementOutcome, FinalSettlementStatus } from '@prisma/client';
+import {
+  FinalSettlementLineType,
+  FinalSettlementOutcome,
+  FinalSettlementStatus,
+  PayrollStatus,
+  PayslipStatus,
+} from '@prisma/client';
 import { createApp } from '../../src/server/app.js';
 import { prisma } from '../../src/server/db/client.js';
 import { Decimal } from '../../src/server/accounting/decimal-math.js';
@@ -19,6 +25,7 @@ import {
   assertLedgerBalanceSeparationInvariant,
   assertThreePersonSeparationOfDuties,
   computeLedgerSeparationTotals,
+  findConflictingPayrollPayslipForResignationMonth,
   isResignationMonthOwnedByFinalSettlement,
 } from '../../src/server/security/final-settlement-safety.policy.js';
 import { lockAccountingRowForUpdate, lockAccountingRowForShare } from '../../src/server/db/tx-safety.js';
@@ -872,13 +879,13 @@ describe('CoreERP Phase 5E-C1 — Core Safety Plumbing (Unit & Route Security)',
         finalSettlement: { findFirst: vi.fn().mockResolvedValue(null) },
         payslip: {
           findFirst: vi.fn().mockResolvedValue({
-            id: 'ps-posted-1',
-            status: 'POSTED',
+            id: 'ps-approved-1',
+            status: PayslipStatus.APPROVED,
             payrollPeriodId: PERIOD_JUNE,
             payrollPeriod: {
               id: PERIOD_JUNE,
               name: 'June 2026',
-              status: 'POSTED',
+              status: PayrollStatus.POSTED,
               year: 2026,
               month: 6,
             },
@@ -907,6 +914,61 @@ describe('CoreERP Phase 5E-C1 — Core Safety Plumbing (Unit & Route Security)',
         statusCode: 409,
         code: 'ACTIVE_FINAL_SETTLEMENT_EXISTS',
       });
+    });
+
+    it('queries strictly valid Prisma PayslipStatus and PayrollStatus enums in findConflictingPayrollPayslipForResignationMonth and excludes CANCELLED periods', async () => {
+      const validPayslipStatuses = new Set<string>(Object.values(PayslipStatus));
+      const validPayrollStatuses = new Set<string>(Object.values(PayrollStatus));
+      expect(validPayslipStatuses.has('POSTED')).toBe(false);
+
+      const capturedQueries: any[] = [];
+      const txMock: any = {
+        payslip: {
+          findFirst: vi.fn().mockImplementation(async (args: any) => {
+            capturedQueries.push(args);
+            return null;
+          }),
+        },
+      };
+
+      const noConflict = await findConflictingPayrollPayslipForResignationMonth(
+        txMock,
+        COMPANY_A,
+        EMP_E1,
+        2026,
+        6
+      );
+      expect(noConflict).toBeNull();
+      expect(capturedQueries).toHaveLength(1);
+
+      const where = capturedQueries[0].where;
+      expect(where.companyId).toBe(COMPANY_A);
+      expect(where.employeeId).toBe(EMP_E1);
+      expect(where.payrollPeriod).toEqual({
+        companyId: COMPANY_A,
+        year: 2026,
+        month: 6,
+        status: { not: PayrollStatus.CANCELLED },
+      });
+
+      const payslipStatusBranch = where.OR.find((clause: any) => clause?.status?.in);
+      const payrollPeriodStatusBranch = where.OR.find(
+        (clause: any) => clause?.payrollPeriod?.status?.in
+      );
+
+      expect(payslipStatusBranch.status.in).toEqual([PayslipStatus.APPROVED, PayslipStatus.PAID]);
+      for (const s of payslipStatusBranch.status.in) {
+        expect(validPayslipStatuses.has(s)).toBe(true);
+      }
+
+      expect(payrollPeriodStatusBranch.payrollPeriod.status.in).toEqual([
+        PayrollStatus.ACCOUNTS_APPROVED,
+        PayrollStatus.POSTED,
+      ]);
+      for (const s of payrollPeriodStatusBranch.payrollPeriod.status.in) {
+        expect(validPayrollStatuses.has(s)).toBe(true);
+      }
+      expect(validPayrollStatuses.has(where.payrollPeriod.status.not)).toBe(true);
     });
   });
 
