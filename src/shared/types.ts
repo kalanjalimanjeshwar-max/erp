@@ -857,7 +857,7 @@ export interface FinalSettlementItem {
   periodEndDate: string;
   currency: string;
   status: FinalSettlementStatus;
-  outcome: FinalSettlementOutcome;
+  outcome: FinalSettlementOutcome | null;
   grossEarnings: string | null;
   totalDeductions: string | null;
   advanceRecoveryTotal: string | null;

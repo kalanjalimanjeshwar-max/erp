@@ -6,7 +6,9 @@ import {
 } from '../services/final-settlement.service.js';
 import { isCanonicalUuid } from '../db/tx-safety.js';
 
-const STRICT_DECIMAL_4DP_REGEX = /^\d+(?:\.\d{1,4})?$/;
+// Decimal(18,4) capacity: at most 14 integer digits and up to 4 fractional digits
+const STRICT_DECIMAL_18_4_REGEX = /^\d{1,14}(?:\.\d{1,4})?$/;
+const MAX_SEARCH_QUERY_LENGTH = 200;
 
 const canonicalUuidSchema = z
   .string()
@@ -16,8 +18,9 @@ const canonicalUuidSchema = z
 const positiveDecimalSchema = z
   .string()
   .trim()
-  .refine((val) => STRICT_DECIMAL_4DP_REGEX.test(val), {
-    message: 'Amount must be a positive decimal string with up to 4 decimal places.',
+  .refine((val) => STRICT_DECIMAL_18_4_REGEX.test(val), {
+    message:
+      'Amount must be a positive decimal string within Decimal(18,4) capacity (up to 14 integer digits and up to 4 decimal places).',
   })
   .refine((val) => /[1-9]/.test(val), {
     message: 'Amount must be greater than zero.',
@@ -26,7 +29,13 @@ const positiveDecimalSchema = z
 const createFinalSettlementSchema = z
   .object({
     employeeId: canonicalUuidSchema,
-    idempotencyKey: z.string().trim().min(1).max(128).nullable().optional(),
+    idempotencyKey: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64, 'Idempotency key must not exceed 64 characters.')
+      .nullable()
+      .optional(),
     notes: z.string().max(2000).nullable().optional(),
   })
   .strict();
@@ -91,11 +100,20 @@ function assertParamUuid(id: unknown, label = 'final settlement id'): string {
 export class FinalSettlementController {
   static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      const search = readOptionalQueryString(req.query.search);
+      if (search && search.length > MAX_SEARCH_QUERY_LENGTH) {
+        throw new FinalSettlementServiceError(
+          `Search query must not exceed ${MAX_SEARCH_QUERY_LENGTH} characters.`,
+          400,
+          'VALIDATION_ERROR'
+        );
+      }
+
       const items = await FinalSettlementService.listSettlements(req.user!, {
         status: readOptionalQueryString(req.query.status),
         employeeId: readOptionalQueryString(req.query.employeeId),
         branchId: readOptionalQueryString(req.query.branchId),
-        search: readOptionalQueryString(req.query.search),
+        search,
       });
       res.status(200).json(items);
     } catch (error) {

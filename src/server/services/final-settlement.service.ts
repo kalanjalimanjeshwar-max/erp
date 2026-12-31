@@ -94,8 +94,10 @@ function getConstraintTargetText(error: unknown): string {
   const err = error as any;
   const parts = [
     err?.message,
+    err?.constraint,
     err?.meta?.target,
     err?.meta?.constraint,
+    err?.meta?.driverAdapterError?.cause?.constraint?.index,
     err?.meta?.driverAdapterError?.cause?.constraint?.fields,
     err?.meta?.driverAdapterError?.cause?.originalMessage,
   ];
@@ -254,6 +256,13 @@ export class FinalSettlementService {
 
     if (filter?.search && filter.search.trim().length > 0) {
       const q = filter.search.trim();
+      if (q.length > 200) {
+        throw new FinalSettlementServiceError(
+          'Search query must not exceed 200 characters.',
+          400,
+          'VALIDATION_ERROR'
+        );
+      }
       where.OR = [
         { settlementNumber: { contains: q, mode: 'insensitive' } },
         { employee: { employeeCode: { contains: q, mode: 'insensitive' } } },
@@ -334,7 +343,7 @@ export class FinalSettlementService {
    * - Company-wide role required (`BranchScopePolicy.assertCompanyWideOnly`) + `FINAL_SETTLEMENT:CREATE`.
    * - Canonical lock order: `Employee FOR UPDATE` (serializes duplicate creation & payroll/resignation races).
    * - Enforces single active settlement per `(companyId, employeeId)` (E1/E2/E3 strictly isolated).
-   * - Blocks creation if an `ACCOUNTS_APPROVED`/`POSTED` PayrollPeriod or `POSTED`/`PAID` Payslip
+   * - Blocks creation if an `ACCOUNTS_APPROVED`/`POSTED` PayrollPeriod or `APPROVED`/`PAID` Payslip
    *   already owns this employee's resignation month.
    * - Atomic settlement number allocation (`FNF-YYYY-XXXX`) and atomic in-transaction audit log.
    */
@@ -363,6 +372,13 @@ export class FinalSettlementService {
       typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim().length > 0
         ? input.idempotencyKey.trim()
         : null;
+    if (idempotencyKey && idempotencyKey.length > 64) {
+      throw new FinalSettlementServiceError(
+        'Idempotency key must not exceed 64 characters.',
+        400,
+        'VALIDATION_ERROR'
+      );
+    }
     const notes =
       typeof input.notes === 'string' && input.notes.trim().length > 0
         ? input.notes.trim().slice(0, 2000)
@@ -502,7 +518,7 @@ export class FinalSettlementService {
           const ym = getResignationYearMonth(lastWorkingDateUtc)!;
           const periodStartUtc = new Date(Date.UTC(ym.year, ym.month - 1, 1));
 
-          // Payroll duplicate prevention: block if resignation month is already in APPROVED/POSTED payroll or PAID/POSTED payslip
+          // Payroll duplicate prevention: block if resignation month is already in ACCOUNTS_APPROVED/POSTED payroll or APPROVED/PAID payslip
           const conflictingPayroll = await findConflictingPayrollPayslipForResignationMonth(
             tx,
             companyId,
@@ -532,7 +548,7 @@ export class FinalSettlementService {
           const seq = await DocumentSequenceService.allocateNextNumber(
             companyId,
             'FINAL_SETTLEMENT',
-            { tx }
+            { tx, date: lastWorkingDateUtc }
           );
 
           const zero = new Decimal(0);
@@ -604,10 +620,28 @@ export class FinalSettlementService {
               'IDEMPOTENCY_KEY_CONFLICT'
             );
           }
+          if (target.includes('settlementnumber') || target.includes('settlement_number')) {
+            throw new FinalSettlementServiceError(
+              'A final settlement with this settlement number already exists.',
+              409,
+              'SETTLEMENT_NUMBER_CONFLICT'
+            );
+          }
+          if (
+            target.includes('employeeid') ||
+            target.includes('employee_id') ||
+            target.includes('active_key')
+          ) {
+            throw new FinalSettlementServiceError(
+              'An active Final Settlement already exists for this employee employment record.',
+              409,
+              'ACTIVE_FINAL_SETTLEMENT_EXISTS'
+            );
+          }
           throw new FinalSettlementServiceError(
-            'An active Final Settlement already exists for this employee employment record.',
+            'Final settlement creation failed due to a unique constraint conflict.',
             409,
-            'ACTIVE_FINAL_SETTLEMENT_EXISTS'
+            'FINAL_SETTLEMENT_UNIQUE_CONFLICT'
           );
         }
         throw error;

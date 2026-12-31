@@ -1511,4 +1511,423 @@ describe('CoreERP Phase 5E-C1 — Core Safety Plumbing (Unit & Route Security)',
       );
     });
   });
+
+  // =========================================================================
+  // 6. Independent Audit Remediations (F-01, F-02, F-03, F-04)
+  // =========================================================================
+  describe('6. Independent audit remediations (F-01 to F-04)', () => {
+    it('F-01: enforces 64-character idempotencyKey bound at both HTTP controller and service layers while preserving trimming and replay', async () => {
+      vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValue(creatorActor);
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+
+      const key64 = 'k'.repeat(64);
+      const key65 = 'k'.repeat(65);
+      const replayedRow = makeSettlementRow({
+        id: SETTLEMENT_1,
+        employeeId: EMP_E1,
+        idempotencyKey: key64,
+      });
+
+      // 1. Direct service call with 65-char key throws 400 VALIDATION_ERROR without opening a transaction
+      const txSpy = vi.spyOn(prisma, '$transaction');
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, {
+          employeeId: EMP_E1,
+          idempotencyKey: key65,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+      });
+      expect(txSpy).not.toHaveBeenCalled();
+
+      // 2. HTTP POST with 65-char key returns 400 validation error
+      const oversizedHttpRes = await request(app)
+        .post('/api/final-settlements')
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`)
+        .send({ employeeId: EMP_E1, idempotencyKey: key65 });
+      expect(oversizedHttpRes.status).toBe(400);
+      expect(txSpy).not.toHaveBeenCalled();
+
+      // 3. HTTP POST with 64-char key padded with whitespace trims to 64 chars and replays cleanly
+      txSpy.mockImplementationOnce(async (cb: any) =>
+        cb({
+          $queryRaw: vi.fn().mockResolvedValue([{ id: EMP_E1 }]),
+          finalSettlement: {
+            findFirst: vi.fn().mockResolvedValueOnce(replayedRow),
+          },
+        })
+      );
+      const validHttpRes = await request(app)
+        .post('/api/final-settlements')
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`)
+        .send({ employeeId: EMP_E1, idempotencyKey: `  ${key64}  ` });
+      expect(validHttpRes.status).toBe(201);
+      expect(validHttpRes.body.id).toBe(SETTLEMENT_1);
+
+      // 4. Reusing a valid 64-char idempotency key for a different employee still yields 409 IDEMPOTENCY_KEY_CONFLICT
+      txSpy.mockImplementationOnce(async (cb: any) =>
+        cb({
+          $queryRaw: vi.fn().mockResolvedValue([{ id: EMP_E2 }]),
+          finalSettlement: {
+            findFirst: vi.fn().mockResolvedValueOnce(replayedRow),
+          },
+        })
+      );
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, {
+          employeeId: EMP_E2,
+          idempotencyKey: key64,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+      });
+    });
+
+    it('F-02: redacts outcome and cancellationReason for BRANCH_ADMIN on both list and detail endpoints while preserving visibility for Finance users', async () => {
+      const cancelledRecoverableRow = makeSettlementRow({
+        id: SETTLEMENT_1,
+        branchId: BRANCH_A,
+        status: FinalSettlementStatus.CANCELLED,
+        outcome: FinalSettlementOutcome.RECOVERABLE,
+        cancelledByUserId: USER_CREATOR,
+        cancelledAt: new Date('2026-06-17T08:30:00.000Z'),
+        cancellationReason: 'Employee disputed 25000 INR advance recovery deduction',
+      });
+
+      // 1. BRANCH_ADMIN (with VIEW override) on HTTP GET /api/final-settlements and GET /api/final-settlements/:id
+      vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValue(branchAdminA);
+      vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+        async (_c, role, mod, act) =>
+          role === 'BRANCH_ADMIN' && mod === 'FINAL_SETTLEMENT' && act === 'VIEW'
+      );
+      vi.spyOn(prisma.finalSettlement, 'findMany').mockResolvedValueOnce([
+        cancelledRecoverableRow,
+      ] as any);
+      vi.spyOn(prisma.finalSettlement, 'findFirst').mockResolvedValueOnce(
+        cancelledRecoverableRow as any
+      );
+      const auditSpy = vi.spyOn(prisma.auditLog, 'findMany');
+
+      const branchListRes = await request(app)
+        .get('/api/final-settlements')
+        .set('Authorization', `Bearer ${makeToken(branchAdminA)}`);
+      expect(branchListRes.status).toBe(200);
+      expect(branchListRes.body).toHaveLength(1);
+      expect(branchListRes.body[0].financialRedacted).toBe(true);
+      expect(branchListRes.body[0].outcome).toBeNull();
+      expect(branchListRes.body[0].cancellationReason).toBeNull();
+      // Non-financial operational fields remain intact
+      expect(branchListRes.body[0].settlementNumber).toBe('FNF-2026-0001');
+      expect(branchListRes.body[0].status).toBe('CANCELLED');
+      expect(branchListRes.body[0].cancelledByUserId).toBe(USER_CREATOR);
+      expect(branchListRes.body[0].cancelledAt).toBe('2026-06-17T08:30:00.000Z');
+      expect(branchListRes.body[0].branchId).toBe(BRANCH_A);
+
+      const branchDetailRes = await request(app)
+        .get(`/api/final-settlements/${SETTLEMENT_1}`)
+        .set('Authorization', `Bearer ${makeToken(branchAdminA)}`);
+      expect(branchDetailRes.status).toBe(200);
+      expect(branchDetailRes.body.financialRedacted).toBe(true);
+      expect(branchDetailRes.body.outcome).toBeNull();
+      expect(branchDetailRes.body.cancellationReason).toBeNull();
+      expect(branchDetailRes.body.lines).toEqual([]);
+      expect(branchDetailRes.body.history).toEqual([]);
+      expect(branchDetailRes.body.calculationSnapshot).toBeNull();
+      expect(branchDetailRes.body.status).toBe('CANCELLED');
+      expect(auditSpy).not.toHaveBeenCalled();
+
+      // 2. Authorized Finance user (ADMIN) sees outcome and cancellationReason on both list and detail
+      vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValue(creatorActor);
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      vi.spyOn(prisma.finalSettlement, 'findMany').mockResolvedValueOnce([
+        cancelledRecoverableRow,
+      ] as any);
+      vi.spyOn(prisma.finalSettlement, 'findFirst').mockResolvedValueOnce(
+        cancelledRecoverableRow as any
+      );
+      vi.spyOn(prisma.auditLog, 'findMany').mockResolvedValueOnce([] as any);
+
+      const financeListRes = await request(app)
+        .get('/api/final-settlements')
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`);
+      expect(financeListRes.status).toBe(200);
+      expect(financeListRes.body[0].financialRedacted).toBeUndefined();
+      expect(financeListRes.body[0].outcome).toBe('RECOVERABLE');
+      expect(financeListRes.body[0].cancellationReason).toBe(
+        'Employee disputed 25000 INR advance recovery deduction'
+      );
+
+      const financeDetailRes = await request(app)
+        .get(`/api/final-settlements/${SETTLEMENT_1}`)
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`);
+      expect(financeDetailRes.status).toBe(200);
+      expect(financeDetailRes.body.financialRedacted).toBeUndefined();
+      expect(financeDetailRes.body.outcome).toBe('RECOVERABLE');
+      expect(financeDetailRes.body.cancellationReason).toBe(
+        'Employee disputed 25000 INR advance recovery deduction'
+      );
+    });
+
+    it('F-03: enforces 200-char search query limit and Decimal(18,4) bounds on recoveryAmount', async () => {
+      vi.spyOn(AuthService, 'validateSessionUser').mockResolvedValue(creatorActor);
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+
+      // 1. Search query length boundary: 200 chars passes, 201 chars -> 400 VALIDATION_ERROR
+      const findManySpy = vi.spyOn(prisma.finalSettlement, 'findMany').mockResolvedValue([] as any);
+
+      const okSearchRes = await request(app)
+        .get(`/api/final-settlements?search=${'a'.repeat(200)}`)
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`);
+      expect(okSearchRes.status).toBe(200);
+      expect(findManySpy).toHaveBeenCalledTimes(1);
+
+      findManySpy.mockClear();
+      const badSearchRes = await request(app)
+        .get(`/api/final-settlements?search=${'a'.repeat(201)}`)
+        .set('Authorization', `Bearer ${makeToken(creatorActor)}`);
+      expect(badSearchRes.status).toBe(400);
+      expect(badSearchRes.body.error.code).toBe('VALIDATION_ERROR');
+      expect(findManySpy).not.toHaveBeenCalled();
+
+      // Direct service guard also rejects >200 chars
+      await expect(
+        FinalSettlementService.listSettlements(creatorActor, { search: 'b'.repeat(201) })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+      });
+
+      // 2. Decimal(18,4) recoveryAmount boundary tests via POST /api/final-settlements/:id/calculate
+      const voucherUuid = '80000000-0000-4000-8000-000000000001';
+      const calcSpy = vi
+        .spyOn(FinalSettlementService, 'calculateAndSaveSettlement')
+        .mockResolvedValue({ id: SETTLEMENT_1, status: 'CALCULATED' } as any);
+
+      // Valid boundary values: min positive 4dp and max Decimal(18,4) (14 integer digits + 4 decimals)
+      for (const validAmount of ['0.0001', '1', '99999999999999', '99999999999999.9999']) {
+        const res = await request(app)
+          .post(`/api/final-settlements/${SETTLEMENT_1}/calculate`)
+          .set('Authorization', `Bearer ${makeToken(creatorActor)}`)
+          .send({
+            selectedAdvanceRecoveries: [
+              { paymentVoucherId: voucherUuid, recoveryAmount: validAmount },
+            ],
+          });
+        expect(res.status, `expected ${validAmount} to be accepted`).toBe(200);
+      }
+      expect(calcSpy).toHaveBeenCalledTimes(4);
+
+      // Invalid values: >14 integer digits, >4 decimals, zero, negative, malformed
+      calcSpy.mockClear();
+      for (const invalidAmount of [
+        '100000000000000', // 15 integer digits (exceeds Decimal(18,4))
+        '100000000000000.0001', // 15 integer digits + 4 decimals
+        '0.00001', // 5 decimal places
+        '0',
+        '0.0000',
+        '-10.00',
+        '1e5',
+        '10.',
+        '.50',
+        'abc',
+      ]) {
+        const res = await request(app)
+          .post(`/api/final-settlements/${SETTLEMENT_1}/calculate`)
+          .set('Authorization', `Bearer ${makeToken(creatorActor)}`)
+          .send({
+            selectedAdvanceRecoveries: [
+              { paymentVoucherId: voucherUuid, recoveryAmount: invalidAmount },
+            ],
+          });
+        expect(res.status, `expected ${invalidAmount} to be rejected with 400`).toBe(400);
+      }
+      expect(calcSpy).not.toHaveBeenCalled();
+    });
+
+    it('F-04: classifies idempotencyKey, settlementNumber, and active employeeId unique violations into distinct HTTP 409 error codes', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+
+      // 1. Idempotency key unique constraint violation -> 409 IDEMPOTENCY_KEY_CONFLICT
+      const idempotencyErr = Object.assign(
+        new Error('Unique constraint failed on FinalSettlement_companyId_idempotencyKey_key'),
+        {
+          code: 'P2002',
+          meta: { target: ['companyId', 'idempotencyKey'] },
+        }
+      );
+      vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(idempotencyErr);
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, {
+          employeeId: EMP_E1,
+          idempotencyKey: 'idem-key-1',
+        })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+      });
+
+      // 2. Settlement number unique constraint violation -> 409 SETTLEMENT_NUMBER_CONFLICT
+      const settlementNumberErr = Object.assign(
+        new Error('Unique constraint failed on FinalSettlement_companyId_settlementNumber_key'),
+        {
+          code: 'P2002',
+          meta: { target: ['companyId', 'settlementNumber'] },
+        }
+      );
+      vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(settlementNumberErr);
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, { employeeId: EMP_E1 })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'SETTLEMENT_NUMBER_CONFLICT',
+      });
+
+      // Also verify raw PostgreSQL 23505 driver-adapter constraint format for settlement_number
+      const pgSettlementNumberErr = Object.assign(new Error('duplicate key value violates unique constraint'), {
+        code: '23505',
+        constraint: 'FinalSettlement_companyId_settlementNumber_key',
+      });
+      vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(pgSettlementNumberErr);
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, { employeeId: EMP_E1 })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'SETTLEMENT_NUMBER_CONFLICT',
+      });
+
+      // 3. Active Final Settlement partial unique index violation -> 409 ACTIVE_FINAL_SETTLEMENT_EXISTS
+      const activeEmployeeErr = Object.assign(
+        new Error('duplicate key value violates unique constraint "FinalSettlement_companyId_employeeId_active_key"'),
+        {
+          code: '23505',
+          meta: {
+            driverAdapterError: {
+              cause: {
+                constraint: { index: 'FinalSettlement_companyId_employeeId_active_key' },
+              },
+            },
+          },
+        }
+      );
+      vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(activeEmployeeErr);
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, { employeeId: EMP_E1 })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'ACTIVE_FINAL_SETTLEMENT_EXISTS',
+      });
+
+      // 4. Unrecognized unique constraint target does not masquerade as ACTIVE_FINAL_SETTLEMENT_EXISTS
+      const unknownUniqueErr = Object.assign(new Error('Unique constraint failed'), {
+        code: 'P2002',
+        meta: { target: ['someOtherUniqueField'] },
+      });
+      vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(unknownUniqueErr);
+      await expect(
+        FinalSettlementService.createDraftSettlement(creatorActor, { employeeId: EMP_E1 })
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'FINAL_SETTLEMENT_UNIQUE_CONFLICT',
+      });
+    });
+
+    it('F-05: forwards lastWorkingDateUtc to DocumentSequenceService.allocateNextNumber so fiscal-year prefix follows previous or current FY last working date', async () => {
+      vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+      vi.spyOn(AuditService, 'log').mockResolvedValue(undefined as never);
+
+      // Spy on allocateNextNumber and resolve fiscal year via the real DocumentSequenceService.resolveFiscalYear
+      const allocSpy = vi
+        .spyOn(DocumentSequenceService, 'allocateNextNumber')
+        .mockImplementation(async (companyId, documentType, options = {}) => {
+          const fy = DocumentSequenceService.resolveFiscalYear(options.date, options.fiscalYear, 1);
+          const formattedNumber = DocumentSequenceService.formatDocumentNumber('FNF', fy, 1, 5);
+          return {
+            formattedNumber,
+            sequenceNumber: 1,
+            prefix: 'FNF',
+            fiscalYear: fy,
+            documentType,
+            companyId,
+            branchId: null,
+            paddingZeros: 5,
+          };
+        });
+
+      const makeTxForLastWorkingDate = (employeeId: string, lastWorkingDateIso: string) => {
+        const lastWorkingDate = new Date(lastWorkingDateIso);
+        const tx: any = {
+          $queryRaw: vi.fn().mockResolvedValue([{ id: employeeId }]),
+          employee: {
+            findFirst: vi.fn().mockResolvedValue({
+              id: employeeId,
+              companyId: COMPANY_A,
+              employeeCode: 'EMP-FY',
+              fullName: 'Fiscal Year Test Employee',
+              status: 'EXITED',
+              dateOfJoining: new Date('2024-01-01T00:00:00.000Z'),
+              resignationDate: new Date('2025-12-01T00:00:00.000Z'),
+              lastWorkingDate,
+              branchId: BRANCH_A,
+              previousEmployeeId: null,
+              ledgerId: LEDGER_E1,
+              company: { currency: 'INR' },
+              ledger: {
+                id: LEDGER_E1,
+                companyId: COMPANY_A,
+                employeeId,
+                currency: 'INR',
+                paymentClassification: null,
+              },
+            }),
+          },
+          finalSettlement: {
+            findFirst: vi.fn().mockResolvedValue(null),
+            create: vi.fn().mockImplementation(async ({ data }: any) =>
+              makeSettlementRow({
+                id: SETTLEMENT_1,
+                employeeId,
+                settlementNumber: data.settlementNumber,
+                lastWorkingDate: data.lastWorkingDate,
+                periodStartDate: data.periodStartDate,
+                status: FinalSettlementStatus.DRAFT,
+                outcome: FinalSettlementOutcome.ZERO,
+              })
+            ),
+          },
+          payslip: { findFirst: vi.fn().mockResolvedValue(null) },
+        };
+        return tx;
+      };
+
+      // 1. Previous fiscal year lastWorkingDate (2025-12-20) -> FNF-2025-00001
+      const prevFyTx = makeTxForLastWorkingDate(EMP_E1, '2025-12-20T14:30:00.000Z');
+      vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(prevFyTx));
+
+      const prevFyResult = await FinalSettlementService.createDraftSettlement(creatorActor, {
+        employeeId: EMP_E1,
+      });
+
+      expect(prevFyResult.settlementNumber).toBe('FNF-2025-00001');
+      expect(allocSpy).toHaveBeenNthCalledWith(1, COMPANY_A, 'FINAL_SETTLEMENT', {
+        tx: prevFyTx,
+        date: new Date('2025-12-20T00:00:00.000Z'),
+      });
+
+      // 2. Current fiscal year lastWorkingDate (2026-06-15) -> FNF-2026-00001
+      const currFyTx = makeTxForLastWorkingDate(EMP_E2, '2026-06-15T09:15:00.000Z');
+      vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(currFyTx));
+
+      const currFyResult = await FinalSettlementService.createDraftSettlement(creatorActor, {
+        employeeId: EMP_E2,
+      });
+
+      expect(currFyResult.settlementNumber).toBe('FNF-2026-00001');
+      expect(allocSpy).toHaveBeenNthCalledWith(2, COMPANY_A, 'FINAL_SETTLEMENT', {
+        tx: currFyTx,
+        date: new Date('2026-06-15T00:00:00.000Z'),
+      });
+    });
+  });
 });
