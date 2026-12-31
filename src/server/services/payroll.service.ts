@@ -42,6 +42,7 @@ import {
 } from '../db/tx-safety.js';
 import { findAutoDiscoveredPayrollExpenseLedger } from '../accounting/payroll-ledger-guard.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+import { findActiveFinalSettlementsOwningPayrollMonth } from '../security/final-settlement-safety.policy.js';
 
 
 function canCheckPaidPayslipsDelegate(txClient: any, rootClient: any, methodName: 'count' | 'findMany'): boolean {
@@ -1054,6 +1055,50 @@ export class PayrollService {
       return String(a.id || '').localeCompare(String(b.id || ''));
     });
 
+    // Phase 5E-C1: Enforce Final Settlement resignation-month ownership (Payroll Duplicate Prevention).
+    // Strictly keyed on individual employeeId to preserve E1 -> E2 -> E3 employment isolation:
+    // if an EXITED employment record has an active (non-CANCELLED, non-REVERSED) FinalSettlement
+    // whose lastWorkingDate falls in (effectiveYear, effectiveMonth), exclude ONLY that exact
+    // employment record from regular payroll generation.
+    const activeFnfOwnershipMap = await findActiveFinalSettlementsOwningPayrollMonth(
+      tx,
+      prisma,
+      actor.companyId,
+      employees.map((e) => e.id),
+      effectiveYear,
+      effectiveMonth
+    );
+
+    const excludedFinalSettlementEmployees: Array<{
+      employeeId: string;
+      employeeCode: string;
+      finalSettlementId: string;
+      settlementNumber: string;
+      settlementStatus: string;
+      lastWorkingDate: string;
+    }> = [];
+
+    if (activeFnfOwnershipMap.size > 0) {
+      const filteredEmployees: Array<any> = [];
+      for (const emp of employees) {
+        const ownership = activeFnfOwnershipMap.get(emp.id);
+        if (ownership) {
+          excludedFinalSettlementEmployees.push({
+            employeeId: emp.id,
+            employeeCode: emp.employeeCode,
+            finalSettlementId: ownership.finalSettlementId,
+            settlementNumber: ownership.settlementNumber,
+            settlementStatus: ownership.status,
+            lastWorkingDate: ownership.lastWorkingDate,
+          });
+        } else {
+          filteredEmployees.push(emp);
+        }
+      }
+      employees.length = 0;
+      employees.push(...filteredEmployees);
+    }
+
     const calendarDays = PayrollCalculationService.getCalendarDays(
       periodStartUtc,
       periodEndUtc
@@ -1344,6 +1389,8 @@ export class PayrollService {
           companyTimezone: txEligibility.companyTimezone,
           evaluatedLocalDate: txEligibility.asOfDate,
           employeesCount: employees.length,
+          excludedFinalSettlementEmployeesCount: excludedFinalSettlementEmployees.length,
+          excludedFinalSettlementEmployees,
           totalExcessLeaveDeduction: AccountingMath.format(totalExcessLeaveDeduction, 2),
           totalShortHoursDeduction: AccountingMath.format(totalShortHoursDeduction, 2),
           totalReconciledLossOfPay: AccountingMath.format(totalReconciledLossOfPay, 2),
@@ -1922,7 +1969,7 @@ export class PayrollService {
     const period = await prisma.payrollPeriod.findUnique({
       where: { id },
       include: {
-        payslips: { select: { id: true } },
+        payslips: { select: { id: true, employeeId: true } },
       },
     });
 
@@ -2001,6 +2048,63 @@ export class PayrollService {
           current.month ?? period.month,
           tzClient
         );
+
+        // Phase 5E-C1 Duplicate-Payment Guard (Canonical DAG Order:
+        // PayrollPeriod FOR UPDATE -> Employee FOR SHARE [sorted]):
+        // Prevent approving a payroll period that still contains a payslip for an employment
+        // record whose resignation month is now owned by an active FinalSettlement.
+        const txPeriodYear = current.year ?? period.year;
+        const txPeriodMonth = current.month ?? period.month;
+        const txApprovalPayslips =
+          typeof (tx as any)?.payslip?.findMany === 'function'
+            ? await (tx as any).payslip.findMany({
+                where: { payrollPeriodId: period.id, companyId: actor.companyId },
+                select: {
+                  id: true,
+                  employeeId: true,
+                  employee: { select: { employeeCode: true, fullName: true } },
+                },
+              })
+            : period.payslips;
+
+        const approvalPayslipEmployeeIds = Array.from(
+          new Set<string>(
+            (txApprovalPayslips || [])
+              .map((ps: any) => (typeof ps?.employeeId === 'string' ? ps.employeeId.trim() : ''))
+              .filter((empId: string) => empId.length > 0)
+          )
+        ).sort();
+
+        for (const empIdToLock of approvalPayslipEmployeeIds) {
+          await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, empIdToLock);
+        }
+
+        const activeFnfApprovalConflicts = await findActiveFinalSettlementsOwningPayrollMonth(
+          tx,
+          prisma,
+          actor.companyId,
+          approvalPayslipEmployeeIds,
+          txPeriodYear,
+          txPeriodMonth
+        );
+
+        if (activeFnfApprovalConflicts.size > 0) {
+          const conflictSummaries = (txApprovalPayslips || [])
+            .filter((ps: any) => activeFnfApprovalConflicts.has(ps.employeeId))
+            .map((ps: any) => {
+              const match = activeFnfApprovalConflicts.get(ps.employeeId)!;
+              const label = ps.employee
+                ? `${ps.employee.fullName} (${ps.employee.employeeCode})`
+                : ps.employeeId;
+              return `${label} -> ${match.settlementNumber} [${match.status}]`;
+            });
+          const err = new Error(
+            `Cannot approve payroll period '${period.name}': Resignation month ${txPeriodYear}-${String(txPeriodMonth).padStart(2, '0')} is already owned by an active Final Settlement (${conflictSummaries.join('; ')}). Re-process the payroll period to exclude Final Settlement employees before approving.`
+          );
+          (err as { statusCode?: number; code?: string }).statusCode = 409;
+          (err as { statusCode?: number; code?: string }).code = 'PAYROLL_OWNED_BY_FINAL_SETTLEMENT';
+          throw err;
+        }
 
         await tx.payrollPeriod.update({
           where: { id: period.id },
@@ -2336,7 +2440,50 @@ export class PayrollService {
         tzClient
       );
 
-      // Canonical lock order (HIGH-2A & MEDIUM-3): PayrollPeriod -> AccountLedger(s) [sorted canonical UUID order].
+      // Phase 5E-C1 Concurrency & Duplicate-Payment Guard (Canonical DAG Order:
+      // PayrollPeriod FOR UPDATE -> Employee FOR SHARE [sorted] -> AccountLedger FOR UPDATE [sorted]):
+      // Re-verify inside the posting transaction that no payslip belongs to an employment record
+      // whose resignation month is now owned by an active FinalSettlement.
+      const payslipEmployeeIds = Array.from(
+        new Set<string>(
+          txPayslips
+            .map((ps: any) => (typeof ps?.employeeId === 'string' ? ps.employeeId.trim() : ''))
+            .filter((empId: string) => empId.length > 0)
+        )
+      ).sort();
+
+      for (const empIdToLock of payslipEmployeeIds) {
+        await acquireEmployeeShareLockSafely(tx, prisma, actor.companyId, empIdToLock);
+      }
+
+      const activeFnfConflicts = await findActiveFinalSettlementsOwningPayrollMonth(
+        tx,
+        prisma,
+        actor.companyId,
+        payslipEmployeeIds,
+        txPeriodYear,
+        txPeriodMonth
+      );
+
+      if (activeFnfConflicts.size > 0) {
+        const conflictSummaries = txPayslips
+          .filter((ps: any) => activeFnfConflicts.has(ps.employeeId))
+          .map((ps: any) => {
+            const match = activeFnfConflicts.get(ps.employeeId)!;
+            const label = ps.employee
+              ? `${ps.employee.fullName} (${ps.employee.employeeCode})`
+              : ps.employeeId;
+            return `${label} -> ${match.settlementNumber} [${match.status}]`;
+          });
+        const err = new Error(
+          `Cannot post payroll period '${txPeriodName}': Resignation month ${txPeriodYear}-${String(txPeriodMonth).padStart(2, '0')} is already owned by an active Final Settlement (${conflictSummaries.join('; ')}). Re-process the payroll period to exclude Final Settlement employees before posting.`
+        );
+        (err as { statusCode?: number; code?: string }).statusCode = 409;
+        (err as { statusCode?: number; code?: string }).code = 'PAYROLL_OWNED_BY_FINAL_SETTLEMENT';
+        throw err;
+      }
+
+      // Canonical lock order (HIGH-2A & MEDIUM-3): PayrollPeriod -> Employee -> AccountLedger(s) [sorted canonical UUID order].
       // Lock ALL distinct ledgers referenced by this payroll posting (expense, payable, deductions, and candidate employee payables).
       const candidateEmpLedgerIds = txPayslips
         .map((ps) => ps.employee?.ledgerId)

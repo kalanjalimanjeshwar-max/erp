@@ -363,13 +363,14 @@ describe('SEC-11-02 Complete Permission Matrix Module Coverage Tests', () => {
     vi.mocked(prisma.rolePermission.findMany).mockResolvedValue([]);
   });
 
-  it('Requirement A & B: getCompanyPermissionMatrix returns all 19 registered modules including PAYMENT_VOUCHER and EXPENSE', async () => {
+  it('Requirement A & B: getCompanyPermissionMatrix returns all 20 registered modules including PAYMENT_VOUCHER, EXPENSE, and FINAL_SETTLEMENT', async () => {
     const matrix = await PermissionService.getCompanyPermissionMatrix(companyTestId);
 
     for (const role of ['SUPER_ADMIN', 'ADMIN', 'VICE_ADMIN', 'EMPLOYEE'] as const) {
       expect(matrix).toHaveProperty(role);
       const roleModules = Object.keys(matrix[role]);
-      expect(roleModules).toHaveLength(19);
+      expect(roleModules).toHaveLength(20);
+      expect(matrix[role]).toHaveProperty('FINAL_SETTLEMENT');
 
       for (const mod of ALL_17_MODULES) {
         expect(matrix[role]).toHaveProperty(mod);

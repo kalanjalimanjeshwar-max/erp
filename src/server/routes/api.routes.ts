@@ -23,6 +23,7 @@ import { ShiftController } from '../controllers/shift.controller.js';
 import { AttendanceController } from '../controllers/attendance.controller.js';
 import { LeaveController } from '../controllers/leave.controller.js';
 import { PayrollController } from '../controllers/payroll.controller.js';
+import { FinalSettlementController } from '../controllers/final-settlement.controller.js';
 import { BiometricController } from '../controllers/biometric.controller.js';
 import { BranchController } from '../controllers/branch.controller.js';
 import { ExpenseClaimController } from '../controllers/expense-claim.controller.js';
@@ -573,6 +574,49 @@ apiRouter.get('/payroll/payslips/:id', requireAuth, requirePermission('PAYROLL',
 
 // 20. Employee Self-Service Payroll Endpoint (Phase 7.3B)
 apiRouter.get('/payroll/my-payslips', requireAuth, PayrollController.listMyPayslips);
+
+// 20B. Final Settlement (F&F) Core Safety Plumbing Endpoints (Phase 5E-C1 — Pre-Posting Only)
+apiRouter.get(
+  '/final-settlements',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'VIEW'),
+  enforceBranchScope({ mode: 'read' }),
+  FinalSettlementController.list
+);
+apiRouter.get(
+  '/final-settlements/:id',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'VIEW'),
+  FinalSettlementController.getById
+);
+apiRouter.post(
+  '/final-settlements',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'CREATE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.create
+);
+apiRouter.post(
+  '/final-settlements/:id/calculate',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'EDIT'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.calculate
+);
+apiRouter.post(
+  '/final-settlements/:id/approve-accounts',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'APPROVE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.approveAccounts
+);
+apiRouter.post(
+  '/final-settlements/:id/cancel',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'EDIT'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.cancel
+);
 
 // 21. Biometric Hardware LAN Bridge & Terminal Management Endpoints (Phase 8.1)
 apiRouter.get(

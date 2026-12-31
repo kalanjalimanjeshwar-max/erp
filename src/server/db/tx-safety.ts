@@ -23,7 +23,8 @@ export type LockableAccountingTable =
   | 'PayrollPeriod'
   | 'ExpenseClaim'
   | 'Employee'
-  | 'EmployeeAdvanceAllocation';
+  | 'EmployeeAdvanceAllocation'
+  | 'FinalSettlement';
 
 async function executeAccountingRowLock(
   tx: any,
@@ -155,6 +156,15 @@ async function executeAccountingRowLock(
           FOR SHARE
         `;
         return;
+      case 'FinalSettlement':
+        await tx.$queryRaw`
+          SELECT "id"
+          FROM "FinalSettlement"
+          WHERE "id" = ${id}::uuid
+            AND "companyId" = ${companyId}::uuid
+          FOR SHARE
+        `;
+        return;
     }
   }
 
@@ -253,6 +263,15 @@ async function executeAccountingRowLock(
       await tx.$queryRaw`
         SELECT "id"
         FROM "EmployeeAdvanceAllocation"
+        WHERE "id" = ${id}::uuid
+          AND "companyId" = ${companyId}::uuid
+        FOR UPDATE
+      `;
+      return;
+    case 'FinalSettlement':
+      await tx.$queryRaw`
+        SELECT "id"
+        FROM "FinalSettlement"
         WHERE "id" = ${id}::uuid
           AND "companyId" = ${companyId}::uuid
         FOR UPDATE
@@ -418,6 +437,32 @@ export async function acquireEmployeeShareLockSafely(
     shouldAcquireRawLockInTx(tx, rootClient)
   ) {
     await lockAccountingRowForShare(tx, 'Employee', companyId, employeeId);
+  }
+}
+
+/**
+ * Acquires `FinalSettlement FOR UPDATE` unconditionally in production and real PostgreSQL
+ * interactive transactions, serializing lifecycle transitions (calculate, approve, cancel, post).
+ */
+export async function acquireFinalSettlementUpdateLockSafely(
+  tx: any,
+  rootClient: any,
+  companyId: string,
+  settlementId: string
+): Promise<void> {
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    process.env.COREERP_INTEGRATION_TEST_MODE === 'true'
+  ) {
+    await lockAccountingRowForUpdate(tx, 'FinalSettlement', companyId, settlementId);
+    return;
+  }
+  if (
+    isCanonicalUuid(companyId) &&
+    isCanonicalUuid(settlementId) &&
+    shouldAcquireRawLockInTx(tx, rootClient)
+  ) {
+    await lockAccountingRowForUpdate(tx, 'FinalSettlement', companyId, settlementId);
   }
 }
 

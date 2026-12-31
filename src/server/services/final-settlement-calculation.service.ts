@@ -16,6 +16,7 @@ import {
   toUtcDateOnly,
 } from './payroll-calculation.service.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+import { computeLedgerSeparationTotals } from '../security/final-settlement-safety.policy.js';
 import {
   acquireEmployeeShareLockSafely,
   isCanonicalUuid,
@@ -252,10 +253,16 @@ export interface FinalSettlementCalculationResult {
   advanceRecoveries: CalculatedAdvanceRecoverySummary[];
   lines: CalculatedSettlementLine[];
 
-  // Final totals satisfying FinalSettlement CHECK constraints
+  // Final totals satisfying FinalSettlement CHECK constraints & H-6 ledger separation
   grossEarnings: Decimal;
   totalDeductions: Decimal;
   advanceRecoveryTotal: Decimal;
+  /** Signed prior balance on Employee.ledgerId — never re-expensed or re-deducted during F&F posting (H-6). */
+  priorLedgerBalanceSnapshot: Decimal;
+  /** Newly accrued F&F earnings only (excludes prior positive Employee.ledgerId balance, H-6). */
+  newEarningsTotal: Decimal;
+  /** Newly accrued F&F deductions only (excludes prior negative Employee.ledgerId balance and advance recoveries, H-6). */
+  newDeductionsTotal: Decimal;
   netSettlementAmount: Decimal;
   netPayableAmount: Decimal;
   recoverableInitialAmount: Decimal;
@@ -266,6 +273,9 @@ export interface FinalSettlementCalculationResult {
     grossEarnings: string;
     totalDeductions: string;
     advanceRecoveryTotal: string;
+    priorLedgerBalanceSnapshot: string;
+    newEarningsTotal: string;
+    newDeductionsTotal: string;
     netSettlementAmount: string;
     netPayableAmount: string;
     recoverableInitialAmount: string;
@@ -1526,28 +1536,20 @@ export class FinalSettlementCalculationService {
         });
       }
 
-      // 14. Exact totals and outcome classification (NO clamping of negative settlement amounts)
-      let grossEarnings = new Decimal(0);
-      let totalDeductions = new Decimal(0);
-      let advanceRecoveryTotal = new Decimal(0);
+      // 14. Exact totals, H-6 Employee Ledger Separation, and outcome classification (NO clamping)
+      const separated = computeLedgerSeparationTotals({
+        lines,
+        priorLedgerBalanceSnapshot: payableBalance,
+        decimals: 2,
+      });
 
-      for (const line of lines) {
-        if (line.lineType === FinalSettlementLineType.ADVANCE_RECOVERY) {
-          advanceRecoveryTotal = advanceRecoveryTotal.plus(line.amount);
-        } else if (line.isDeduction) {
-          totalDeductions = totalDeductions.plus(line.amount);
-        } else {
-          grossEarnings = grossEarnings.plus(line.amount);
-        }
-      }
-
-      grossEarnings = roundCurrency(grossEarnings);
-      totalDeductions = roundCurrency(totalDeductions);
-      advanceRecoveryTotal = roundCurrency(advanceRecoveryTotal);
-
-      const netSettlementAmount = roundCurrency(
-        grossEarnings.minus(totalDeductions).minus(advanceRecoveryTotal)
-      );
+      const grossEarnings = separated.grossEarnings;
+      const totalDeductions = separated.totalDeductions;
+      const advanceRecoveryTotal = separated.advanceRecoveryTotal;
+      const priorLedgerBalanceSnapshot = separated.priorLedgerBalanceSnapshot;
+      const newEarningsTotal = separated.newEarningsTotal;
+      const newDeductionsTotal = separated.newDeductionsTotal;
+      const netSettlementAmount = separated.netSettlementAmount;
 
       let outcome: SettlementOutcomeClassification;
       let dbOutcome: FinalSettlementOutcome;
@@ -1672,6 +1674,9 @@ export class FinalSettlementCalculationService {
         grossEarnings,
         totalDeductions,
         advanceRecoveryTotal,
+        priorLedgerBalanceSnapshot,
+        newEarningsTotal,
+        newDeductionsTotal,
         netSettlementAmount,
         netPayableAmount,
         recoverableInitialAmount,
@@ -1682,6 +1687,9 @@ export class FinalSettlementCalculationService {
           grossEarnings: formatCurrency(grossEarnings),
           totalDeductions: formatCurrency(totalDeductions),
           advanceRecoveryTotal: formatCurrency(advanceRecoveryTotal),
+          priorLedgerBalanceSnapshot: formatCurrency(priorLedgerBalanceSnapshot),
+          newEarningsTotal: formatCurrency(newEarningsTotal),
+          newDeductionsTotal: formatCurrency(newDeductionsTotal),
           netSettlementAmount: formatCurrency(netSettlementAmount),
           netPayableAmount: formatCurrency(netPayableAmount),
           recoverableInitialAmount: formatCurrency(recoverableInitialAmount),

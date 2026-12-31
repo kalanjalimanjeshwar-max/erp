@@ -1,0 +1,181 @@
+import { Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
+import {
+  FinalSettlementService,
+  FinalSettlementServiceError,
+} from '../services/final-settlement.service.js';
+import { isCanonicalUuid } from '../db/tx-safety.js';
+
+const STRICT_DECIMAL_4DP_REGEX = /^\d+(?:\.\d{1,4})?$/;
+
+const canonicalUuidSchema = z
+  .string()
+  .trim()
+  .refine((val) => isCanonicalUuid(val), { message: 'Must be a valid canonical UUID.' });
+
+const positiveDecimalSchema = z
+  .string()
+  .trim()
+  .refine((val) => STRICT_DECIMAL_4DP_REGEX.test(val), {
+    message: 'Amount must be a positive decimal string with up to 4 decimal places.',
+  })
+  .refine((val) => /[1-9]/.test(val), {
+    message: 'Amount must be greater than zero.',
+  });
+
+const createFinalSettlementSchema = z
+  .object({
+    employeeId: canonicalUuidSchema,
+    idempotencyKey: z.string().trim().min(1).max(128).nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+const calculateFinalSettlementSchema = z
+  .object({
+    selectedAdvanceRecoveries: z
+      .array(
+        z
+          .object({
+            paymentVoucherId: canonicalUuidSchema,
+            recoveryAmount: positiveDecimalSchema,
+            notes: z.string().max(1000).nullable().optional(),
+          })
+          .strict()
+      )
+      .max(500, 'At most 500 advance recoveries may be selected in a single calculation.')
+      .optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+const approveAccountsSchema = z
+  .object({
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+const cancelSettlementSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(1, 'A non-blank cancellation reason is required.')
+      .max(1000, 'Cancellation reason must not exceed 1000 characters.'),
+  })
+  .strict();
+
+function readOptionalQueryString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function assertParamUuid(id: unknown, label = 'final settlement id'): string {
+  if (typeof id !== 'string' || !isCanonicalUuid(id.trim())) {
+    throw new FinalSettlementServiceError(
+      `Invalid ${label}: canonical UUID required.`,
+      400,
+      'INVALID_UUID'
+    );
+  }
+  return id.trim();
+}
+
+/**
+ * CoreERP Phase 5E-C1 Final Settlement Controller.
+ * Exposes ONLY pre-posting safety-plumbing endpoints (list, detail, create draft,
+ * calculate & save, accounts approval, cancel). Posting/reversal/recovery/write-off/payout
+ * endpoints are explicitly deferred to Phase 5E-C2+.
+ */
+export class FinalSettlementController {
+  static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const items = await FinalSettlementService.listSettlements(req.user!, {
+        status: readOptionalQueryString(req.query.status),
+        employeeId: readOptionalQueryString(req.query.employeeId),
+        branchId: readOptionalQueryString(req.query.branchId),
+        search: readOptionalQueryString(req.query.search),
+      });
+      res.status(200).json(items);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getById(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const item = await FinalSettlementService.getSettlementById(req.user!, id);
+      res.status(200).json(item);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async create(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const parsed = createFinalSettlementSchema.parse(req.body ?? {});
+      const created = await FinalSettlementService.createDraftSettlement(
+        req.user!,
+        {
+          employeeId: parsed.employeeId,
+          idempotencyKey: parsed.idempotencyKey ?? null,
+          notes: parsed.notes ?? null,
+        },
+        req.correlationId
+      );
+      res.status(201).json(created);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async calculate(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = calculateFinalSettlementSchema.parse(req.body ?? {});
+      const calculated = await FinalSettlementService.calculateAndSaveSettlement(
+        req.user!,
+        id,
+        parsed,
+        req.correlationId
+      );
+      res.status(200).json(calculated);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async approveAccounts(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = approveAccountsSchema.parse(req.body ?? {});
+      const approved = await FinalSettlementService.approveAccounts(
+        req.user!,
+        id,
+        parsed.notes ?? null,
+        req.correlationId
+      );
+      res.status(200).json(approved);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async cancel(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = cancelSettlementSchema.parse(req.body ?? {});
+      const cancelled = await FinalSettlementService.cancelSettlement(
+        req.user!,
+        id,
+        parsed.reason,
+        req.correlationId
+      );
+      res.status(200).json(cancelled);
+    } catch (error) {
+      next(error);
+    }
+  }
+}

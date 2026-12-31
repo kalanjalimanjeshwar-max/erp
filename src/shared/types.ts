@@ -809,6 +809,121 @@ export interface VoidEmployeeAdvanceAllocationRequest {
   reason: string;
 }
 
+export interface FinalSettlementLineItem {
+  id: string;
+  lineNumber: number;
+  lineType: FinalSettlementLineType;
+  description: string;
+  ledgerId: string | null;
+  ledgerCode?: string | null;
+  ledgerName?: string | null;
+  isDeduction: boolean;
+  amount: string | null;
+  sourceEntityType: string | null;
+  sourceEntityId: string | null;
+}
+
+export interface FinalSettlementAuditEntry {
+  id: string;
+  action: string;
+  severity: AuditSeverity;
+  userId: string | null;
+  userName: string | null;
+  userEmail: string | null;
+  userRole: Role | null;
+  details: string | null;
+  correlationId: string | null;
+  createdAt: string;
+}
+
+export interface FinalSettlementItem {
+  id: string;
+  companyId: string;
+  settlementNumber: string;
+  employeeId: string;
+  employeeCode: string | null;
+  employeeName: string | null;
+  employeeStatus: EmployeeStatus | null;
+  employeePreviousEmployeeId: string | null;
+  branchId: string | null;
+  branchCode: string | null;
+  branchName: string | null;
+  ledgerId: string | null;
+  ledgerCode: string | null;
+  ledgerName: string | null;
+  resignationDate: string | null;
+  lastWorkingDate: string;
+  periodStartDate: string;
+  periodEndDate: string;
+  currency: string;
+  status: FinalSettlementStatus;
+  outcome: FinalSettlementOutcome;
+  grossEarnings: string | null;
+  totalDeductions: string | null;
+  advanceRecoveryTotal: string | null;
+  priorLedgerBalanceSnapshot: string | null;
+  newEarningsTotal: string | null;
+  newDeductionsTotal: string | null;
+  netSettlementAmount: string | null;
+  netPayableAmount: string | null;
+  recoverableInitialAmount: string | null;
+  recoverableCollectedAmount: string | null;
+  recoverableWrittenOffAmount: string | null;
+  recoverableRemainingAmount: string | null;
+  financialRedacted?: boolean;
+  journalEntryId: string | null;
+  reversalJournalEntryId: string | null;
+  payoutPaymentVoucherId: string | null;
+  createdByUserId: string;
+  createdByUserName: string | null;
+  calculatedAt: string | null;
+  accountsApprovedByUserId: string | null;
+  accountsApprovedByUserName: string | null;
+  accountsApprovedAt: string | null;
+  postedByUserId: string | null;
+  postedByUserName: string | null;
+  postedAt: string | null;
+  settledAt: string | null;
+  reversedByUserId: string | null;
+  reversedAt: string | null;
+  reversalReason: string | null;
+  cancelledByUserId: string | null;
+  cancelledAt: string | null;
+  cancellationReason: string | null;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FinalSettlementDetail extends FinalSettlementItem {
+  calculationSnapshot: Record<string, unknown> | null;
+  lines: FinalSettlementLineItem[];
+  history: FinalSettlementAuditEntry[];
+}
+
+export interface CreateFinalSettlementRequest {
+  employeeId: string;
+  idempotencyKey?: string | null;
+  notes?: string | null;
+}
+
+export interface CalculateFinalSettlementRequest {
+  selectedAdvanceRecoveries?: Array<{
+    paymentVoucherId: string;
+    recoveryAmount: string;
+    notes?: string | null;
+  }>;
+  notes?: string | null;
+}
+
+export interface ApproveFinalSettlementAccountsRequest {
+  notes?: string | null;
+}
+
+export interface CancelFinalSettlementRequest {
+  reason: string;
+}
+
 export interface AccountLedgerItem {
   id: string;
   companyId: string;

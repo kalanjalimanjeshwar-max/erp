@@ -49,7 +49,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     PAYROLL: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
-    FINAL_SETTLEMENT: [],
+    FINAL_SETTLEMENT: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'],
     BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'],
     EXPENSE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
@@ -71,7 +71,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
     PAYROLL: [], // Deferred to Phase 1B/1C
-    FINAL_SETTLEMENT: [], // Fail-closed placeholder; RBAC behavior implemented in Phase 5E-C1+
+    FINAL_SETTLEMENT: [], // Fail-closed default; explicit VIEW override is strictly branch-scoped & financially redacted; mutations are hard-blocked
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'], // Branch-scoped
     BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'], // Branch-scoped device registration/edit/sync; deactivation is SUPER_ADMIN only
     EXPENSE: [], // Deferred to Phase 1B
@@ -93,7 +93,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
     PAYROLL: ['VIEW'],
-    FINAL_SETTLEMENT: [],
+    FINAL_SETTLEMENT: ['VIEW'],
     ATTENDANCE: ['VIEW'],
     BIOMETRIC: ['VIEW'],
     EXPENSE: ['VIEW'],
@@ -138,6 +138,11 @@ export class PermissionService {
       return true;
     }
 
+    // Phase 5E-C1: Employees can never be granted Final Settlement module permissions via DB override
+    if (role === 'EMPLOYEE' && module === 'FINAL_SETTLEMENT') {
+      return true;
+    }
+
     if (role !== 'BRANCH_ADMIN') {
       return false;
     }
@@ -163,7 +168,8 @@ export class PermissionService {
     if (
       (module === 'COMPANY' ||
         module === 'DEPARTMENT' ||
-        module === 'DESIGNATION') &&
+        module === 'DESIGNATION' ||
+        module === 'FINAL_SETTLEMENT') &&
       action !== 'VIEW'
     ) {
       return true;
@@ -270,6 +276,7 @@ export class PermissionService {
       'DEPARTMENT',
       'DESIGNATION',
       'PAYROLL',
+      'FINAL_SETTLEMENT',
       'ATTENDANCE',
       'BIOMETRIC',
       'EXPENSE',
@@ -366,6 +373,7 @@ export class PermissionService {
       'DEPARTMENT',
       'DESIGNATION',
       'PAYROLL',
+      'FINAL_SETTLEMENT',
       'ATTENDANCE',
       'BIOMETRIC',
       'EXPENSE',
