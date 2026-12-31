@@ -111,6 +111,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
 
   let makerUserAId = '';
   let checkerUserAId = '';
+  let posterUserAId = '';
   let makerUserBId = '';
 
   let advanceLedgerAId = '';
@@ -261,8 +262,8 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
     companyAName = companyA.name;
     companyBId = companyB.id;
 
-    // Maker and Checker MUST be distinct users (four-eyes CHECK enforcement)
-    const [makerUserA, checkerUserA, makerUserB] = await Promise.all([
+    // Maker, Checker, and Poster MUST be three distinct users (three-person SoD CHECK enforcement)
+    const [makerUserA, checkerUserA, posterUserA, makerUserB] = await Promise.all([
       testPrisma.user.create({
         data: {
           companyId: companyAId,
@@ -287,6 +288,17 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
       }),
       testPrisma.user.create({
         data: {
+          companyId: companyAId,
+          email: `poster-${tokA.runToken}@p5eb2.local`,
+          fullName: 'Phase5EB2 Poster SuperAdmin',
+          passwordHash: TEST_PASSWORD_HASH,
+          role: 'SUPER_ADMIN',
+          isActive: true,
+          tokenVersion: 3,
+        },
+      }),
+      testPrisma.user.create({
+        data: {
           companyId: companyBId,
           email: `maker-${tokB.runToken}@p5eb2.local`,
           fullName: 'Phase5EB2 Beta Admin',
@@ -299,6 +311,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
     ]);
     makerUserAId = makerUserA.id;
     checkerUserAId = checkerUserA.id;
+    posterUserAId = posterUserA.id;
     makerUserBId = makerUserB.id;
 
     // Account groups & ledgers (Company A)
@@ -674,7 +687,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
     pv3AId = pv3A.id;
     pvBId = pvB.id;
 
-    // FinalSettlements (distinct accountsApprovedByUserId !== postedByUserId)
+    // FinalSettlements (strict three-person SoD: createdByUserId !== accountsApprovedByUserId !== postedByUserId)
     const [fs1A, fs2A] = await Promise.all([
       testPrisma.finalSettlement.create({
         data: {
@@ -700,9 +713,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
           recoverableRemainingAmount: new Prisma.Decimal('0.0000'),
           journalEntryId: jeFs1A.id,
           createdByUserId: makerUserAId,
-          accountsApprovedByUserId: makerUserAId,
+          accountsApprovedByUserId: checkerUserAId,
           accountsApprovedAt: APPROVED_AT,
-          postedByUserId: checkerUserAId,
+          postedByUserId: posterUserAId,
           postedAt: POSTED_AT,
         },
       }),
@@ -730,9 +743,9 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-B2 EmployeeAdvanceAllocation 
           recoverableRemainingAmount: new Prisma.Decimal('0.0000'),
           journalEntryId: jeFs2A.id,
           createdByUserId: makerUserAId,
-          accountsApprovedByUserId: makerUserAId,
+          accountsApprovedByUserId: checkerUserAId,
           accountsApprovedAt: APPROVED_AT,
-          postedByUserId: checkerUserAId,
+          postedByUserId: posterUserAId,
           postedAt: POSTED_AT,
         },
       }),
