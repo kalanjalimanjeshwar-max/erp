@@ -865,6 +865,15 @@ describe('CoreERP Phase 5C — Attendance Post-Resignation Punch Protection', ()
   // 4. PUNCH RECONCILIATION & ESSL HTTP 200 ACK
   // ===========================================================================
   describe('4. Biometric Punch Reconciliation, Overnight Checkout & ESSL HTTP 200 ACK', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-07-02T16:00:00.000Z'));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
     it('marks post-resignation physical punch as IGNORED with [POST_RESIGNATION_PUNCH_IGNORED] and never creates Attendance', async () => {
       const now = new Date();
       const todayStr = now.toISOString().split('T')[0];
