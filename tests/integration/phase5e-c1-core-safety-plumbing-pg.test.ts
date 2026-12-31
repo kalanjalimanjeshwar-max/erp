@@ -69,6 +69,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C1 Core Safety Plumbing', () 
     const expGroupId = crypto.randomUUID();
     const bankLedgerId = crypto.randomUUID();
     const expLedgerId = crypto.randomUUID();
+    const reimbursementExpLedgerId = crypto.randomUUID();
     const payLedgerId = crypto.randomUUID();
 
     createdCompanyIds.add(companyId);
@@ -161,6 +162,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C1 Core Safety Plumbing', () 
       data: [
         { id: bankLedgerId, companyId, groupId: assetGroupId, code: '1010', name: 'Main Cash', isActive: true },
         { id: expLedgerId, companyId, groupId: expGroupId, code: '5010', name: 'Salaries Expense', isActive: true },
+        { id: reimbursementExpLedgerId, companyId, groupId: expGroupId, code: '5020', name: 'Travel & Relocation Expense', isActive: true },
         { id: payLedgerId, companyId, groupId: empPayGroupId, code: '2120', name: 'Salaries Payable Control', isActive: true },
       ],
     });
@@ -197,6 +199,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C1 Core Safety Plumbing', () 
       empPayGroupId,
       bankLedgerId,
       expLedgerId,
+      reimbursementExpLedgerId,
       payLedgerId,
       creatorActor: buildActor({ id: creatorId, companyId, role: 'ADMIN' }),
       approverActor: buildActor({ id: approverId, companyId, role: 'ADMIN' }),
@@ -322,13 +325,14 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C1 Core Safety Plumbing', () 
     const e1Db = await testPrisma.employee.findUniqueOrThrow({ where: { id: e1.id } });
     expect(e1Db.ledgerId).toBeTruthy();
 
-    // Post prior historical payable of $600 on E1's ledger (2025-05-31)
+    // Post prior historical payable of $600 on E1's ledger (2025-05-31) using a permitted
+    // non-payroll operating expense ledger so JournalService's protected Payroll Expense guard stays intact
     await JournalService.createJournal(env.posterActor, {
       entryDate: '2025-05-31',
-      narration: 'Prior unpaid May salary payable for E1',
+      narration: 'Prior approved May travel reimbursement payable to E1',
       autoPost: true,
       lines: [
-        { ledgerId: env.expLedgerId, debit: '600.00', credit: '0.00' },
+        { ledgerId: env.reimbursementExpLedgerId, debit: '600.00', credit: '0.00' },
         { ledgerId: e1Db.ledgerId!, debit: '0.00', credit: '600.00' },
       ],
     });
