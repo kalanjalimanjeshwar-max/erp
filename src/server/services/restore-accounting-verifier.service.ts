@@ -352,6 +352,8 @@ export class RestoreAccountingVerifier {
           branchId: true,
           voucherNumber: true,
           status: true,
+          category: true,
+          currency: true,
           amount: true,
           settlementAmount: true,
           excessAdvanceAmount: true,
@@ -1404,6 +1406,87 @@ export class RestoreAccountingVerifier {
             );
           }
         }
+      }
+    }
+
+    // Phase 5E-C2-C2: Linked F&F payout PaymentVoucher invariants and SUM() reconciliation
+    const postedPayoutSumBySettlement = new Map<string, Prisma.Decimal>();
+    const linkedFnfVoucherById = new Map<string, { voucherNumber: string }>();
+    for (const voucher of paymentVouchers) {
+      const linkedFsId = (voucher as { finalSettlementId?: string | null }).finalSettlementId;
+      if (!linkedFsId) continue;
+      linkedFnfVoucherById.set(voucher.id, { voucherNumber: voucher.voucherNumber });
+      const parentFs = finalSettlementById.get(linkedFsId);
+      if (!parentFs) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} references missing finalSettlementId ${linkedFsId}`
+        );
+        continue;
+      }
+      if (parentFs.outcome !== 'PAYABLE') {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement ${parentFs.settlementNumber} requires outcome PAYABLE (found ${parentFs.outcome})`
+        );
+      }
+      const pvCategory = (voucher as { category?: string | null }).category;
+      if (pvCategory && pvCategory !== 'SALARY_EMPLOYEE') {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement ${parentFs.settlementNumber} must use category SALARY_EMPLOYEE (found ${pvCategory})`
+        );
+      }
+      const pvCurrency = (voucher as { currency?: string | null }).currency;
+      if (
+        pvCurrency &&
+        parentFs.currency &&
+        pvCurrency.trim().toUpperCase() !== parentFs.currency.trim().toUpperCase()
+      ) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} currency (${pvCurrency}) does not match FinalSettlement ${parentFs.settlementNumber} currency (${parentFs.currency})`
+        );
+      }
+      if (
+        voucher.paidToLedgerId &&
+        parentFs.employeePayableLedgerId &&
+        voucher.paidToLedgerId !== parentFs.employeePayableLedgerId
+      ) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} paidToLedgerId does not match FinalSettlement ${parentFs.settlementNumber} employeePayableLedgerId`
+        );
+      }
+      if (
+        (parentFs.status === 'REVERSED' || parentFs.status === 'CANCELLED') &&
+        (voucher.status === 'DRAFT' || voucher.status === 'APPROVED' || voucher.status === 'POSTED')
+      ) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} in active status ${voucher.status} cannot be linked to ${parentFs.status} FinalSettlement ${parentFs.settlementNumber}`
+        );
+      }
+      if (voucher.status === 'POSTED') {
+        const prev = postedPayoutSumBySettlement.get(linkedFsId) ?? ZERO;
+        postedPayoutSumBySettlement.set(linkedFsId, prev.plus(toDecimal(voucher.amount)));
+      }
+    }
+    if (linkedFnfVoucherById.size > 0) {
+      for (const line of paymentVoucherLines) {
+        const parentFnfVoucher = linkedFnfVoucherById.get(line.paymentVoucherId);
+        if (!parentFnfVoucher) continue;
+        if (line.excessAdvanceAmount !== null && line.excessAdvanceAmount !== undefined) {
+          const lineExcess = toDecimal(line.excessAdvanceAmount);
+          if (!lineExcess.equals(ZERO)) {
+            violations.push(
+              `PaymentVoucherLine ${line.id} belonging to Final Settlement payout ${parentFnfVoucher.voucherNumber} must have null or zero excessAdvanceAmount (found ${serializeDecimalCanonical(lineExcess)})`
+            );
+          }
+        }
+      }
+    }
+    for (const fs of finalSettlements) {
+      const settledPaid = toDecimal(fs.settledPaidAmount);
+      const postedSum = postedPayoutSumBySettlement.get(fs.id) ?? ZERO;
+      if (!settledPaid.equals(postedSum)) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} settledPaidAmount (${serializeDecimalCanonical(settledPaid)}) != sum(POSTED linked PaymentVoucher.amount) (${serializeDecimalCanonical(postedSum)})`
+        );
       }
     }
 

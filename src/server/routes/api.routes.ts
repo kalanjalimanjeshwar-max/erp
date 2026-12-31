@@ -631,6 +631,20 @@ apiRouter.post(
   enforceBranchScope({ requireCompanyWide: true }),
   FinalSettlementController.reverse
 );
+apiRouter.get(
+  '/final-settlements/:id/payouts',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'VIEW'),
+  FinalSettlementController.listPayouts
+);
+apiRouter.post(
+  '/final-settlements/:id/payouts',
+  requireAuth,
+  requirePermission('FINAL_SETTLEMENT', 'EDIT'),
+  requirePermission('PAYMENT_VOUCHER', 'CREATE'),
+  enforceBranchScope({ requireCompanyWide: true }),
+  FinalSettlementController.createPayout
+);
 
 // 21. Biometric Hardware LAN Bridge & Terminal Management Endpoints (Phase 8.1)
 apiRouter.get(

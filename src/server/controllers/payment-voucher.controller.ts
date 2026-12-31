@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { PaymentVoucherService } from '../services/payment-voucher.service.js';
+import { PermissionService } from '../services/permission.service.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import {
   CancelPaymentVoucherRequest,
   CreatePaymentVoucherRequest,
@@ -35,6 +37,7 @@ export class PaymentVoucherController {
       const category = readOptionalQueryString(req.query.category) as PaymentVoucherCategory | undefined;
       const paidToLedgerId = readOptionalQueryString(req.query.paidToLedgerId);
       const bankAccountId = readOptionalQueryString(req.query.bankAccountId);
+      const finalSettlementId = readOptionalQueryString(req.query.finalSettlementId);
       const fromDate = readOptionalQueryString(req.query.fromDate);
       const toDate = readOptionalQueryString(req.query.toDate);
       const search = readOptionalQueryString(req.query.search);
@@ -44,6 +47,7 @@ export class PaymentVoucherController {
         category,
         paidToLedgerId,
         bankAccountId,
+        finalSettlementId,
         fromDate,
         toDate,
         search,
@@ -69,6 +73,28 @@ export class PaymentVoucherController {
     try {
       const actor = req.user!;
       const body = req.body as CreatePaymentVoucherRequest;
+      const requestedFinalSettlementId =
+        typeof body?.finalSettlementId === 'string' ? body.finalSettlementId.trim() : '';
+      if (requestedFinalSettlementId.length > 0) {
+        BranchScopePolicy.assertCompanyWideOnly(actor, 'create Final Settlement payout vouchers');
+        const canEditFinalSettlement = await PermissionService.hasPermission(
+          actor.companyId,
+          actor.role,
+          'FINAL_SETTLEMENT',
+          'EDIT'
+        );
+        if (!canEditFinalSettlement) {
+          res.status(403).json({
+            error: {
+              code: 'FORBIDDEN_PERMISSION_DENIED',
+              message:
+                'Permission denied: FINAL_SETTLEMENT:EDIT is required to create a Final Settlement payout voucher.',
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+      }
       const headerIdempotencyKey =
         typeof req.headers['idempotency-key'] === 'string'
           ? req.headers['idempotency-key']

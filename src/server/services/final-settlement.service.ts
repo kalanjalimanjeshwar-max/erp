@@ -21,14 +21,18 @@ import { findAutoDiscoveredPayrollExpenseLedger } from '../accounting/payroll-le
 import {
   AuthUser,
   CalculateFinalSettlementRequest,
+  CreateFinalSettlementPayoutRequest,
   CreateFinalSettlementRequest,
   FinalSettlementDetail,
   FinalSettlementItem,
+  FinalSettlementPayoutsResponse,
+  PaymentVoucherItem,
   PostFinalSettlementRequest,
   ReverseFinalSettlementRequest,
 } from '../../shared/types.js';
 import { AuditService } from './audit.service.js';
 import { PermissionService } from './permission.service.js';
+import { PaymentVoucherService } from './payment-voucher.service.js';
 import { DocumentSequenceService } from './document-sequence.service.js';
 import {
   FinalSettlementCalculationService,
@@ -2762,5 +2766,233 @@ export class FinalSettlementService {
         return mapFinalSettlementToDetail(fresh, [], { redactFinancials: false });
       });
     });
+  }
+
+  /**
+   * Lists linked Final Settlement payout PaymentVouchers and summarizes paid, reserved,
+   * and remaining payable amounts (Phase 5E-C2-C2).
+   * Strictly enforces company isolation, branch read scope, and BRANCH_ADMIN financial redaction.
+   */
+  static async listPayouts(
+    actor: AuthUser,
+    settlementId: string
+  ): Promise<FinalSettlementPayoutsResponse> {
+    const { companyId } = await this.assertPermission(
+      actor,
+      'VIEW',
+      'view final settlement payouts'
+    );
+
+    if (!isCanonicalUuid(settlementId)) {
+      throw new FinalSettlementServiceError(
+        'Invalid final settlement id: canonical UUID required.',
+        400,
+        'INVALID_UUID'
+      );
+    }
+
+    const settlement = await prisma.finalSettlement.findFirst({
+      where: { id: settlementId, companyId },
+      select: {
+        id: true,
+        settlementNumber: true,
+        employeeId: true,
+        branchId: true,
+        status: true,
+        outcome: true,
+        currency: true,
+        postingDate: true,
+        employeePayableLedgerId: true,
+        netPayableAmount: true,
+        settledPaidAmount: true,
+        employee: { select: { branchId: true } },
+      },
+    });
+
+    if (!settlement) {
+      throw new FinalSettlementServiceError(
+        `Final settlement '${settlementId}' was not found in this company.`,
+        404,
+        'FINAL_SETTLEMENT_NOT_FOUND'
+      );
+    }
+
+    const recordBranchId = settlement.branchId ?? settlement.employee?.branchId ?? null;
+    BranchScopePolicy.assertCanAccessRecordBranch(actor, recordBranchId, {
+      action: 'READ',
+    });
+
+    const postingDateStr = settlement.postingDate
+      ? settlement.postingDate instanceof Date
+        ? settlement.postingDate.toISOString().split('T')[0]
+        : String(settlement.postingDate).slice(0, 10)
+      : null;
+
+    if (shouldRedactFinalSettlementFinancials(actor)) {
+      return {
+        settlementId: settlement.id,
+        settlementNumber: settlement.settlementNumber,
+        employeeId: settlement.employeeId,
+        status: settlement.status,
+        outcome: settlement.outcome,
+        currency: settlement.currency,
+        postingDate: postingDateStr,
+        employeePayableLedgerId: null,
+        netPayableAmount: null,
+        settledPaidAmount: null,
+        reservedPayoutAmount: null,
+        remainingPayableAmount: null,
+        payouts: [],
+        financialRedacted: true,
+      };
+    }
+
+    const payouts = await PaymentVoucherService.listPaymentVouchers(companyId, {
+      finalSettlementId: settlement.id,
+    });
+
+    const netPayable = AccountingMath.from(settlement.netPayableAmount ?? 0).toDecimalPlaces(4);
+    const settledPaid = AccountingMath.from(settlement.settledPaidAmount ?? 0).toDecimalPlaces(4);
+    const reservedAmount = payouts
+      .filter((p) => p.status === 'DRAFT' || p.status === 'APPROVED')
+      .reduce((acc, p) => acc.plus(AccountingMath.from(p.amount)), new Decimal(0))
+      .toDecimalPlaces(4);
+    const remainingUnreserved = Decimal.max(
+      new Decimal(0),
+      netPayable.minus(settledPaid).minus(reservedAmount)
+    ).toDecimalPlaces(4);
+
+    return {
+      settlementId: settlement.id,
+      settlementNumber: settlement.settlementNumber,
+      employeeId: settlement.employeeId,
+      status: settlement.status,
+      outcome: settlement.outcome,
+      currency: settlement.currency,
+      postingDate: postingDateStr,
+      employeePayableLedgerId: settlement.employeePayableLedgerId ?? null,
+      netPayableAmount: AccountingMath.format(netPayable),
+      settledPaidAmount: AccountingMath.format(settledPaid),
+      reservedPayoutAmount: AccountingMath.format(reservedAmount),
+      remainingPayableAmount: AccountingMath.format(remainingUnreserved),
+      payouts,
+      financialRedacted: false,
+    };
+  }
+
+  /**
+   * Creates a DRAFT SALARY_EMPLOYEE PaymentVoucher linked to a PAYABLE + POSTED FinalSettlement
+   * (Phase 5E-C2-C2). All validation, reservation, lock ordering, and numbering guards live
+   * inside PaymentVoucherService.createPaymentVoucher as the single source of truth.
+   */
+  static async createPayout(
+    actor: AuthUser,
+    settlementId: string,
+    input: CreateFinalSettlementPayoutRequest,
+    correlationId?: string
+  ): Promise<PaymentVoucherItem> {
+    const { companyId } = await this.assertPermission(
+      actor,
+      'EDIT',
+      'create a final settlement payout'
+    );
+    BranchScopePolicy.assertCompanyWideOnly(actor, 'create final settlement payouts');
+
+    const identity = resolveVerifiedActorIdentity(actor, 'create a final settlement payout');
+    const canCreateVoucher = await PermissionService.hasPermission(
+      companyId,
+      identity.role,
+      'PAYMENT_VOUCHER',
+      'CREATE'
+    );
+    if (!canCreateVoucher) {
+      throw new FinalSettlementServiceError(
+        'Permission denied: PAYMENT_VOUCHER:CREATE is required to create a final settlement payout.',
+        403,
+        'FORBIDDEN_PERMISSION_DENIED'
+      );
+    }
+
+    if (!isCanonicalUuid(settlementId)) {
+      throw new FinalSettlementServiceError(
+        'Invalid final settlement id: canonical UUID required.',
+        400,
+        'INVALID_UUID'
+      );
+    }
+
+    const settlement = await prisma.finalSettlement.findFirst({
+      where: { id: settlementId, companyId },
+      select: {
+        id: true,
+        settlementNumber: true,
+        employeeId: true,
+        status: true,
+        outcome: true,
+        employeePayableLedgerId: true,
+        employee: { select: { fullName: true } },
+      },
+    });
+
+    if (!settlement) {
+      throw new FinalSettlementServiceError(
+        `Final settlement '${settlementId}' was not found in this company.`,
+        404,
+        'FINAL_SETTLEMENT_NOT_FOUND'
+      );
+    }
+
+    if (input.employeeId && input.employeeId !== settlement.employeeId) {
+      throw new FinalSettlementServiceError(
+        `Requested employeeId does not match Final Settlement '${settlement.settlementNumber}'.`,
+        400,
+        'FINAL_SETTLEMENT_EMPLOYEE_MISMATCH'
+      );
+    }
+
+    if (settlement.outcome !== FinalSettlementOutcome.PAYABLE) {
+      throw new FinalSettlementServiceError(
+        `Only PAYABLE Final Settlements can receive payout vouchers (current outcome: ${settlement.outcome}).`,
+        409,
+        'FINAL_SETTLEMENT_NOT_PAYABLE'
+      );
+    }
+
+    if (settlement.status !== FinalSettlementStatus.POSTED) {
+      throw new FinalSettlementServiceError(
+        `Only POSTED Final Settlements can receive payout vouchers (current status: ${settlement.status}).`,
+        409,
+        'FINAL_SETTLEMENT_INVALID_STATUS'
+      );
+    }
+
+    const effectivePaidToLedgerId = input.paidToLedgerId ?? settlement.employeePayableLedgerId;
+    if (!effectivePaidToLedgerId) {
+      throw new FinalSettlementServiceError(
+        `Final Settlement '${settlement.settlementNumber}' is missing an employeePayableLedgerId.`,
+        409,
+        'FINAL_SETTLEMENT_LEDGER_MISSING'
+      );
+    }
+
+    return PaymentVoucherService.createPaymentVoucher(
+      actor,
+      {
+        voucherDate: input.voucherDate,
+        category: 'SALARY_EMPLOYEE',
+        payeeName: input.payeeName ?? settlement.employee?.fullName ?? null,
+        paidToLedgerId: effectivePaidToLedgerId,
+        advanceLedgerId: null,
+        bankAccountId: input.bankAccountId ?? null,
+        paymentFromLedgerId: input.paymentFromLedgerId ?? null,
+        amount: input.amount,
+        paymentMethod: input.paymentMethod,
+        referenceNumber: input.referenceNumber ?? null,
+        narration: input.narration,
+        idempotencyKey: input.idempotencyKey ?? null,
+        finalSettlementId: settlement.id,
+      },
+      correlationId
+    );
   }
 }

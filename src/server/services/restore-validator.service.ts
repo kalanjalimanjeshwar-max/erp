@@ -1391,6 +1391,117 @@ function validatePostgreSqlConstraints(
     }
   }
 
+  // Phase 5E-C2-C2: FinalSettlement <-> linked payout PaymentVoucher invariants and SUM() reconciliation
+  const postedPayoutSumBySettlement = new Map<string, Prisma.Decimal>();
+  for (const row of paymentVouchers) {
+    if (typeof row.finalSettlementId !== 'string' || row.finalSettlementId.length === 0) {
+      continue;
+    }
+    const pvId = String(row.id);
+    const parentFs = finalSettlementsByIdForCurrency.get(row.finalSettlementId);
+    if (!parentFs) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `PaymentVoucher("${pvId}").finalSettlementId references missing FinalSettlement("${row.finalSettlementId}").`,
+        422
+      );
+    }
+    const fsOutcome = String(parentFs.outcome ?? '');
+    if (fsOutcome !== 'PAYABLE') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}") linked to FinalSettlement("${String(parentFs.id)}") requires outcome PAYABLE (found "${fsOutcome}").`,
+        422
+      );
+    }
+    if (typeof row.category === 'string' && row.category !== 'SALARY_EMPLOYEE') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}") linked to FinalSettlement must have category SALARY_EMPLOYEE (found "${row.category}").`,
+        422
+      );
+    }
+    if (
+      typeof row.currency === 'string' &&
+      typeof parentFs.currency === 'string' &&
+      row.currency.trim().toUpperCase() !== parentFs.currency.trim().toUpperCase()
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}").currency ("${row.currency}") must match FinalSettlement("${String(parentFs.id)}").currency ("${parentFs.currency}").`,
+        422
+      );
+    }
+    if (
+      typeof row.paidToLedgerId === 'string' &&
+      typeof parentFs.employeePayableLedgerId === 'string' &&
+      row.paidToLedgerId !== parentFs.employeePayableLedgerId
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}").paidToLedgerId must match FinalSettlement("${String(parentFs.id)}").employeePayableLedgerId.`,
+        422
+      );
+    }
+    const pvStatus = String(row.status ?? 'DRAFT');
+    const fsStatus = String(parentFs.status ?? 'DRAFT');
+    if (
+      (fsStatus === 'REVERSED' || fsStatus === 'CANCELLED') &&
+      (pvStatus === 'DRAFT' || pvStatus === 'APPROVED' || pvStatus === 'POSTED')
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}") in active status ${pvStatus} cannot be linked to ${fsStatus} FinalSettlement("${String(parentFs.id)}").`,
+        422
+      );
+    }
+    if (pvStatus === 'POSTED') {
+      const amt = asOptionalDecimal(row.amount) ?? ZERO_DEC;
+      const prev = postedPayoutSumBySettlement.get(row.finalSettlementId) ?? ZERO_DEC;
+      postedPayoutSumBySettlement.set(row.finalSettlementId, prev.plus(amt));
+    }
+  }
+  for (const fs of finalSettlements) {
+    const fsId = String(fs.id);
+    const settledPaid = asOptionalDecimal(fs.settledPaidAmount) ?? ZERO_DEC;
+    const expectedPostedSum = postedPayoutSumBySettlement.get(fsId) ?? ZERO_DEC;
+    if (!settledPaid.equals(expectedPostedSum)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${fsId}").settledPaidAmount (${settledPaid.toFixed(4)}) does not match SUM(POSTED linked PaymentVoucher.amount) (${expectedPostedSum.toFixed(4)}).`,
+        422
+      );
+    }
+  }
+  // Phase 5E-C2-C2 (MED-04): Reject child PaymentVoucherLine excessAdvanceAmount != NULL/0 on linked F&F payouts
+  const linkedFnfVoucherIds = new Set<string>();
+  for (const row of paymentVouchers) {
+    if (
+      typeof row.finalSettlementId === 'string' &&
+      row.finalSettlementId.length > 0 &&
+      typeof row.id === 'string'
+    ) {
+      linkedFnfVoucherIds.add(row.id);
+    }
+  }
+  if (linkedFnfVoucherIds.size > 0) {
+    for (const pvLine of hydratedRowsByModel.get('PaymentVoucherLine') ?? []) {
+      const parentPvId =
+        typeof pvLine.paymentVoucherId === 'string' ? pvLine.paymentVoucherId : '';
+      if (!linkedFnfVoucherIds.has(parentPvId)) {
+        continue;
+      }
+      const lineExcess = asOptionalDecimal(pvLine.excessAdvanceAmount);
+      if (lineExcess !== null && !lineExcess.equals(ZERO_DEC)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `PaymentVoucherLine("${String(pvLine.id)}") belonging to Final Settlement payout PaymentVoucher("${parentPvId}") must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk).`,
+          422
+        );
+      }
+    }
+  }
+
   // Phase 5E-A & C2-C1: FinalSettlementWriteOff CHECK constraints
   for (const row of finalSettlementWriteOffs) {
     const id = String(row.id);

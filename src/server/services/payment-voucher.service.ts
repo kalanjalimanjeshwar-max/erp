@@ -48,6 +48,7 @@ import {
 } from './journal.service.js';
 import { EncryptionService } from '../security/encryption.service.js';
 import {
+  acquireFinalSettlementUpdateLockSafely,
   isCanonicalUuid,
   isPgUniqueViolation,
   lockAccountingRowForShare,
@@ -59,6 +60,8 @@ import {
   loadPayrollExpenseProtectionContext,
   matchesPayrollExpenseAutoDiscoveryName,
 } from '../accounting/payroll-ledger-guard.js';
+import { isPriorBalanceOnlyPayableSettlement } from '../accounting/final-settlement-posting.mapper.js';
+import { BranchScopePolicy } from '../security/branch-scope.policy.js';
 import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../../shared/payment-classification.js';
 
 const VALID_CATEGORIES = new Set<PaymentVoucherCategory>([
@@ -131,6 +134,18 @@ const PAYMENT_VOUCHER_INCLUDE = {
       id: true,
       voucherNumber: true,
       status: true,
+    },
+  },
+  finalSettlement: {
+    select: {
+      id: true,
+      settlementNumber: true,
+      status: true,
+      outcome: true,
+      employeeId: true,
+      currency: true,
+      postingDate: true,
+      employeePayableLedgerId: true,
     },
   },
   createdByUser: { select: { fullName: true } },
@@ -2653,6 +2668,8 @@ export class PaymentVoucherService {
       status: record.status,
       idempotencyKey: record.idempotencyKey ?? null,
       fiscalPeriodId: record.fiscalPeriodId ?? null,
+      finalSettlementId: record.finalSettlementId ?? null,
+      finalSettlementNumber: record.finalSettlement?.settlementNumber ?? null,
       journalEntryId: record.journalEntryId ?? null,
       journalVoucherNumber: record.journalEntry?.voucherNumber ?? null,
       reversalJournalEntryId: record.reversalJournalEntryId ?? null,
@@ -2706,6 +2723,7 @@ export class PaymentVoucherService {
       paymentMethod: PaymentMethod;
       referenceNumber: string | null;
       narration: string;
+      finalSettlementId?: string | null;
       lines?: Array<{
         ledgerId: string;
         amount: Decimal;
@@ -2749,6 +2767,7 @@ export class PaymentVoucherService {
       (existing.bankAccountId ?? null) === (expected.bankAccountId ?? null) &&
       (!expected.paymentFromLedgerId ||
         existing.paymentFromLedgerId === expected.paymentFromLedgerId) &&
+      (existing.finalSettlementId ?? null) === (expected.finalSettlementId ?? null) &&
       AccountingMath.equals(AccountingMath.from(existing.amount), expected.amount) &&
       existing.paymentMethod === expected.paymentMethod &&
       this.normalizeOptionalText(existing.referenceNumber) === expected.referenceNumber &&
@@ -2775,6 +2794,7 @@ export class PaymentVoucherService {
       category?: PaymentVoucherCategory;
       paidToLedgerId?: string;
       bankAccountId?: string;
+      finalSettlementId?: string;
       fromDate?: string;
       toDate?: string;
       search?: string;
@@ -2808,6 +2828,20 @@ export class PaymentVoucherService {
         );
       }
       where.bankAccountId = bankAccountId;
+    }
+    if (
+      filters?.finalSettlementId !== undefined &&
+      String(filters.finalSettlementId).trim() !== ''
+    ) {
+      const finalSettlementId = String(filters.finalSettlementId).trim();
+      if (!isCanonicalUuid(finalSettlementId)) {
+        throw createHttpError(
+          'Valid finalSettlementId (UUID) is required.',
+          400,
+          'INVALID_FINAL_SETTLEMENT_ID'
+        );
+      }
+      where.finalSettlementId = finalSettlementId;
     }
 
     if (filters?.fromDate || filters?.toDate) {
@@ -2913,6 +2947,234 @@ export class PaymentVoucherService {
    * Creates a new Payment Voucher in DRAFT status.
    * Allocates PV voucher number atomically via DocumentSequenceService inside the transaction.
    */
+  private static normalizeCalendarDateStr(value: Date | string | null | undefined): string | null {
+    if (!value) return null;
+    if (value instanceof Date) return value.toISOString().split('T')[0];
+    const str = String(value).trim();
+    return /^\d{4}-\d{2}-\d{2}/.test(str) ? str.slice(0, 10) : null;
+  }
+
+  private static assertFinalSettlementPayoutShape(params: {
+    category: PaymentVoucherCategory;
+    lines: NormalizedPaymentLineInput[];
+  }): void {
+    if (params.category !== 'SALARY_EMPLOYEE') {
+      throw createHttpError(
+        'Final Settlement payouts must use payment category SALARY_EMPLOYEE.',
+        400,
+        'FINAL_SETTLEMENT_PAYOUT_CATEGORY_INVALID'
+      );
+    }
+    if (params.lines.length !== 1) {
+      throw createHttpError(
+        'Final Settlement payouts must have exactly one debit line targeting the employee payable ledger.',
+        400,
+        'FINAL_SETTLEMENT_SINGLE_LINE_REQUIRED'
+      );
+    }
+    if (params.lines[0].advanceLedgerId) {
+      throw createHttpError(
+        'Final Settlement payouts cannot use an advance split ledger or create excess advance.',
+        400,
+        'ADVANCE_LEDGER_NOT_APPLICABLE'
+      );
+    }
+    if (
+      params.lines[0].requestedExcessAdvanceAmount !== null &&
+      !AccountingMath.isZero(params.lines[0].requestedExcessAdvanceAmount)
+    ) {
+      throw createHttpError(
+        'Final Settlement payouts cannot carry excess advance or an advance split ledger.',
+        400,
+        'FINAL_SETTLEMENT_EXCESS_ADVANCE_FORBIDDEN'
+      );
+    }
+  }
+
+  /**
+   * Loads and validates a FinalSettlement under its already-acquired FOR UPDATE row lock
+   * for payout creation, draft editing, approval, or posting (Phase 5E-C2-C2).
+   */
+  private static async loadAndValidateFinalSettlementForPayout(params: {
+    tx: any;
+    companyId: string;
+    finalSettlementId: string;
+    category: PaymentVoucherCategory;
+    lines: NormalizedPaymentLineInput[];
+    voucherDateStr: string;
+    voucherCurrency: string | null;
+    paidToLedgerRecord?: CandidateLedgerRecord | null;
+    amount: Decimal;
+    excludeVoucherId?: string;
+    enforceReservationCap: boolean;
+  }): Promise<{
+    settlement: any;
+    netPayable: Decimal;
+    settledPaid: Decimal;
+    reservedAmount: Decimal;
+    remainingUnreserved: Decimal;
+  }> {
+    this.assertFinalSettlementPayoutShape({
+      category: params.category,
+      lines: params.lines,
+    });
+
+    const settlement = await params.tx.finalSettlement.findFirst({
+      where: { id: params.finalSettlementId, companyId: params.companyId },
+    });
+
+    if (!settlement) {
+      throw createHttpError(
+        `Final settlement '${params.finalSettlementId}' was not found in this company.`,
+        404,
+        'FINAL_SETTLEMENT_NOT_FOUND'
+      );
+    }
+
+    if (settlement.outcome !== 'PAYABLE') {
+      throw createHttpError(
+        `Only PAYABLE Final Settlements can receive payout vouchers (current outcome: ${settlement.outcome}).`,
+        409,
+        'FINAL_SETTLEMENT_NOT_PAYABLE'
+      );
+    }
+
+    if (settlement.status !== 'POSTED') {
+      throw createHttpError(
+        `Only POSTED Final Settlements can receive payout vouchers (current status: ${settlement.status}).`,
+        409,
+        'FINAL_SETTLEMENT_INVALID_STATUS'
+      );
+    }
+
+    // Valid prior-balance-only PAYABLE settlements intentionally have journalEntryId === null
+    if (!settlement.journalEntryId) {
+      const isValidPriorBalanceOnly = isPriorBalanceOnlyPayableSettlement({
+        outcome: settlement.outcome,
+        priorLedgerBalanceSnapshot: settlement.priorLedgerBalanceSnapshot ?? 0,
+        grossEarnings: settlement.grossEarnings ?? 0,
+        totalDeductions: settlement.totalDeductions ?? 0,
+        advanceRecoveryTotal: settlement.advanceRecoveryTotal ?? 0,
+        newEarningsTotal: settlement.newEarningsTotal ?? 0,
+        newDeductionsTotal: settlement.newDeductionsTotal ?? 0,
+        netSettlementAmount: settlement.netSettlementAmount ?? 0,
+        netPayableAmount: settlement.netPayableAmount ?? 0,
+        recoverableInitialAmount: settlement.recoverableInitialAmount ?? 0,
+      });
+      if (!isValidPriorBalanceOnly) {
+        throw createHttpError(
+          `Final settlement ${settlement.settlementNumber} is missing its posting journal entry and cannot be paid out.`,
+          409,
+          'FINAL_SETTLEMENT_MISSING_JOURNAL'
+        );
+      }
+    }
+
+    // Decision D4: payout voucherDate cannot precede FinalSettlement.postingDate
+    const fsPostingDateStr = this.normalizeCalendarDateStr(settlement.postingDate);
+    if (!fsPostingDateStr) {
+      throw createHttpError(
+        `Final settlement ${settlement.settlementNumber} is missing a valid postingDate.`,
+        409,
+        'FINAL_SETTLEMENT_MISSING_POSTING_DATE'
+      );
+    }
+    if (params.voucherDateStr < fsPostingDateStr) {
+      throw createHttpError(
+        `Payout voucherDate (${params.voucherDateStr}) cannot precede Final Settlement postingDate (${fsPostingDateStr}).`,
+        400,
+        'PAYOUT_DATE_BEFORE_SETTLEMENT_POSTING_DATE'
+      );
+    }
+
+    const targetLedgerId = params.lines[0].ledgerId;
+    if (!settlement.employeePayableLedgerId || targetLedgerId !== settlement.employeePayableLedgerId) {
+      throw createHttpError(
+        `Payout paidToLedgerId must match Final Settlement ${settlement.settlementNumber} employeePayableLedgerId.`,
+        400,
+        'FINAL_SETTLEMENT_LEDGER_MISMATCH'
+      );
+    }
+
+    if (params.paidToLedgerRecord) {
+      const ledgerEmployeeId =
+        params.paidToLedgerRecord.employee?.id ?? params.paidToLedgerRecord.employeeId ?? null;
+      if (ledgerEmployeeId && ledgerEmployeeId !== settlement.employeeId) {
+        throw createHttpError(
+          `Selected employee payable ledger does not belong to Final Settlement ${settlement.settlementNumber} employee.`,
+          400,
+          'FINAL_SETTLEMENT_EMPLOYEE_MISMATCH'
+        );
+      }
+    }
+
+    const fsCurrency =
+      typeof settlement.currency === 'string' ? settlement.currency.trim().toUpperCase() : null;
+    const pvCurrency =
+      typeof params.voucherCurrency === 'string'
+        ? params.voucherCurrency.trim().toUpperCase()
+        : null;
+    if (fsCurrency && pvCurrency && pvCurrency !== fsCurrency) {
+      throw createHttpError(
+        `Payout currency (${pvCurrency}) must match Final Settlement ${settlement.settlementNumber} currency (${fsCurrency}).`,
+        400,
+        'FINAL_SETTLEMENT_CURRENCY_MISMATCH'
+      );
+    }
+
+    const netPayable = AccountingMath.from(settlement.netPayableAmount ?? 0).toDecimalPlaces(4);
+    const settledPaid = AccountingMath.from(settlement.settledPaidAmount ?? 0).toDecimalPlaces(4);
+
+    if (!AccountingMath.gt(params.amount, 0)) {
+      throw createHttpError('Payout amount must be greater than zero.', 400, 'INVALID_AMOUNT');
+    }
+
+    const activeReservedVouchers = await params.tx.paymentVoucher.findMany({
+      where: {
+        companyId: params.companyId,
+        finalSettlementId: settlement.id,
+        status: { in: ['DRAFT', 'APPROVED'] },
+        ...(params.excludeVoucherId ? { id: { not: params.excludeVoucherId } } : {}),
+      },
+      select: { id: true, amount: true },
+    });
+
+    const reservedAmount = (activeReservedVouchers || [])
+      .reduce(
+        (acc: Decimal, row: { amount: Decimal | string | number }) =>
+          acc.plus(AccountingMath.from(row.amount)),
+        new Decimal(0)
+      )
+      .toDecimalPlaces(4);
+
+    const remainingUnreserved = netPayable.minus(settledPaid).minus(reservedAmount).toDecimalPlaces(4);
+
+    if (params.enforceReservationCap) {
+      if (params.amount.gt(remainingUnreserved)) {
+        throw createHttpError(
+          `Payout amount (${AccountingMath.format(params.amount)}) exceeds remaining unreserved payable balance (${AccountingMath.format(remainingUnreserved)}) for Final Settlement ${settlement.settlementNumber} (net payable ${AccountingMath.format(netPayable)}, already paid ${AccountingMath.format(settledPaid)}, reserved in DRAFT/APPROVED payouts ${AccountingMath.format(reservedAmount)}).`,
+          409,
+          'FINAL_SETTLEMENT_PAYOUT_EXCEEDS_REMAINING'
+        );
+      }
+    } else if (settledPaid.plus(params.amount).gt(netPayable)) {
+      const remainingToPay = netPayable.minus(settledPaid).toDecimalPlaces(4);
+      throw createHttpError(
+        `Payout amount (${AccountingMath.format(params.amount)}) exceeds remaining payable balance (${AccountingMath.format(remainingToPay)}) for Final Settlement ${settlement.settlementNumber}.`,
+        409,
+        'FINAL_SETTLEMENT_PAYOUT_EXCEEDS_REMAINING'
+      );
+    }
+
+    return {
+      settlement,
+      netPayable,
+      settledPaid,
+      reservedAmount,
+      remainingUnreserved,
+    };
+  }
+
   public static async createPaymentVoucher(
     actor: AuthUser,
     input: CreatePaymentVoucherRequest,
@@ -2928,6 +3190,18 @@ export class PaymentVoucherService {
     const referenceNumber = this.normalizeOptionalText(input.referenceNumber);
     const payeeName = this.normalizeOptionalText(input.payeeName);
     const idempotencyKey = this.normalizeOptionalText(input.idempotencyKey);
+    const rawFinalSettlementId = this.normalizeOptionalText(input.finalSettlementId);
+
+    if (rawFinalSettlementId) {
+      if (!isCanonicalUuid(rawFinalSettlementId)) {
+        throw createHttpError(
+          'Valid finalSettlementId (UUID) is required.',
+          400,
+          'INVALID_FINAL_SETTLEMENT_ID'
+        );
+      }
+      BranchScopePolicy.assertCompanyWideOnly(actor, 'create Final Settlement payout vouchers');
+    }
 
     if (!narration) {
       throw createHttpError('Narration is required for a Payment Voucher.', 400, 'VALIDATION_ERROR');
@@ -3007,6 +3281,13 @@ export class PaymentVoucherService {
       ];
     }
 
+    if (rawFinalSettlementId) {
+      this.assertFinalSettlementPayoutShape({
+        category,
+        lines: normalizedLines,
+      });
+    }
+
     const expectedIdempotentPayload = {
       voucherDate: parsedDate.dateStr,
       category,
@@ -3015,6 +3296,7 @@ export class PaymentVoucherService {
       advanceLedgerId: normalizedLines.length === 1 ? normalizedLines[0].advanceLedgerId : null,
       bankAccountId: rawBankAccountId,
       paymentFromLedgerId: rawPaymentFromLedgerId,
+      finalSettlementId: rawFinalSettlementId,
       amount,
       paymentMethod,
       referenceNumber,
@@ -3044,6 +3326,17 @@ export class PaymentVoucherService {
               this.assertIdempotentPayloadMatches(existingDto, expectedIdempotentPayload);
               return existingDto;
             }
+          }
+
+          // 1b. Global Lock DAG (L4): Acquire FinalSettlement FOR UPDATE BEFORE reference share locks
+          //     and DocumentNumberSequence to strictly serialize against reverseSettlement (F-C2B-04).
+          if (rawFinalSettlementId) {
+            await acquireFinalSettlementUpdateLockSafely(
+              tx,
+              prisma,
+              actor.companyId,
+              rawFinalSettlementId
+            );
           }
 
           // 2. Validate fiscal period for voucherDate
@@ -3146,6 +3439,32 @@ export class PaymentVoucherService {
             firstLedgerRecords[0]?.currency ||
             (await CompanyService.getBaseCurrency(actor.companyId, tx));
 
+          // 6b. Enforce Final Settlement payout rules & DRAFT/APPROVED reservations under lock
+          if (rawFinalSettlementId) {
+            if (
+              !AccountingMath.isZero(multiSplit.totalExcessAdvanceAmount) ||
+              multiSplit.headerAdvanceLedgerId !== null
+            ) {
+              throw createHttpError(
+                'Final Settlement payouts cannot carry excess advance or an advance split ledger.',
+                400,
+                'FINAL_SETTLEMENT_EXCESS_ADVANCE_FORBIDDEN'
+              );
+            }
+            await this.loadAndValidateFinalSettlementForPayout({
+              tx,
+              companyId: actor.companyId,
+              finalSettlementId: rawFinalSettlementId,
+              category,
+              lines: normalizedLines,
+              voucherDateStr: parsedDate.dateStr,
+              voucherCurrency: currency,
+              paidToLedgerRecord: firstLedgerRecords[0] ?? null,
+              amount: multiSplit.totalAmount,
+              enforceReservationCap: true,
+            });
+          }
+
           // 7. Allocate voucher number atomically via DocumentSequenceService (respects fiscalYearStartMonth)
           const sequence = await DocumentSequenceService.allocateNextNumber(
             actor.companyId,
@@ -3180,6 +3499,7 @@ export class PaymentVoucherService {
             status: 'DRAFT',
             idempotencyKey,
             fiscalPeriodId,
+            finalSettlementId: rawFinalSettlementId,
             createdByUserId: actorUserId,
           };
 
@@ -3239,6 +3559,7 @@ export class PaymentVoucherService {
                 settlementAmount: AccountingMath.format(multiSplit.totalSettlementAmount),
                 excessAdvanceAmount: AccountingMath.format(multiSplit.totalExcessAdvanceAmount),
                 advanceLedgerId: multiSplit.headerAdvanceLedgerId,
+                finalSettlementId: rawFinalSettlementId,
               },
             },
             tx
@@ -3305,6 +3626,22 @@ export class PaymentVoucherService {
             400,
             'INVALID_STATUS_TRANSITION'
           );
+        }
+
+        // Phase 5E-C2-C2: PaymentVoucher.finalSettlementId is strictly immutable after creation.
+        const existingFinalSettlementId = existing.finalSettlementId ?? null;
+        if (input.finalSettlementId !== undefined) {
+          const requestedFinalSettlementId = this.normalizeOptionalText(input.finalSettlementId);
+          if (requestedFinalSettlementId !== existingFinalSettlementId) {
+            throw createHttpError(
+              'PaymentVoucher.finalSettlementId is immutable after creation and cannot be added, removed, or changed.',
+              400,
+              'FINAL_SETTLEMENT_ID_IMMUTABLE'
+            );
+          }
+        }
+        if (existingFinalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'edit Final Settlement payout vouchers');
         }
 
         const existingLines: any[] = Array.isArray(existing.lines) ? existing.lines : [];
@@ -3464,6 +3801,20 @@ export class PaymentVoucherService {
           ];
         }
 
+        // Global Lock DAG (L1 -> L4): lock FinalSettlement FOR UPDATE before reference share locks
+        if (existingFinalSettlementId) {
+          this.assertFinalSettlementPayoutShape({
+            category: nextCategory,
+            lines: normalizedLines,
+          });
+          await acquireFinalSettlementUpdateLockSafely(
+            tx,
+            prisma,
+            actor.companyId,
+            existingFinalSettlementId
+          );
+        }
+
         const fiscalPeriodId = await JournalService.validateFiscalPeriodForDate(
           actor.companyId,
           nextDate.startOfDayUtc,
@@ -3566,6 +3917,34 @@ export class PaymentVoucherService {
         });
 
         const firstLedger = fetchedLedgers.get(normalizedLines[0].ledgerId);
+        const nextCurrency = resolvedSource.sourceCurrency || firstLedger?.currency || existing.currency;
+
+        if (existingFinalSettlementId) {
+          if (
+            !AccountingMath.isZero(multiSplit.totalExcessAdvanceAmount) ||
+            multiSplit.headerAdvanceLedgerId !== null
+          ) {
+            throw createHttpError(
+              'Final Settlement payouts cannot carry excess advance or an advance split ledger.',
+              400,
+              'FINAL_SETTLEMENT_EXCESS_ADVANCE_FORBIDDEN'
+            );
+          }
+          await this.loadAndValidateFinalSettlementForPayout({
+            tx,
+            companyId: actor.companyId,
+            finalSettlementId: existingFinalSettlementId,
+            category: nextCategory,
+            lines: normalizedLines,
+            voucherDateStr: nextDate.dateStr,
+            voucherCurrency: nextCurrency,
+            paidToLedgerRecord: firstLedger ?? null,
+            amount: multiSplit.totalAmount,
+            excludeVoucherId: existing.id,
+            enforceReservationCap: true,
+          });
+        }
+
         const updateData: any = {
           voucherDate: nextDate.startOfDayUtc,
           category: nextCategory,
@@ -3573,7 +3952,7 @@ export class PaymentVoucherService {
           advanceLedgerId: multiSplit.headerAdvanceLedgerId,
           bankAccountId: resolvedSource.bankAccount?.id ?? null,
           paymentFromLedgerId,
-          currency: resolvedSource.sourceCurrency || firstLedger?.currency || existing.currency,
+          currency: nextCurrency,
           amount: multiSplit.totalAmount.toString(),
           outstandingBalanceSnapshot:
             multiSplit.headerOutstandingSnapshot !== null
@@ -3733,6 +4112,22 @@ export class PaymentVoucherService {
               },
             ];
 
+        // Global Lock DAG (L1 -> L4): lock FinalSettlement FOR UPDATE before reference share locks
+        const linkedFinalSettlementId = voucher.finalSettlementId ?? null;
+        if (linkedFinalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'approve Final Settlement payout vouchers');
+          this.assertFinalSettlementPayoutShape({
+            category: voucher.category,
+            lines: effectiveLines,
+          });
+          await acquireFinalSettlementUpdateLockSafely(
+            tx,
+            prisma,
+            actor.companyId,
+            linkedFinalSettlementId
+          );
+        }
+
         // Acquire canonical deadlock-free FOR SHARE locks AFTER PaymentVoucher FOR UPDATE (AUDIT-MED-3):
         // PaymentVoucher -> AccountLedger(s) [all line ledgers, line advances, paymentFrom/bank GL in sorted UUID order] -> CompanyBankAccount
         const { lockedLedgerIds } = await this.acquireCanonicalReferenceShareLocks({
@@ -3804,6 +4199,37 @@ export class PaymentVoucherService {
           txClient: tx,
           isLegacySingleLine: !hasPersistedLines,
         });
+
+        if (linkedFinalSettlementId) {
+          if (
+            !AccountingMath.isZero(multiSplit.totalExcessAdvanceAmount) ||
+            multiSplit.headerAdvanceLedgerId !== null
+          ) {
+            throw createHttpError(
+              'Final Settlement payouts cannot carry excess advance or an advance split ledger.',
+              400,
+              'FINAL_SETTLEMENT_EXCESS_ADVANCE_FORBIDDEN'
+            );
+          }
+          const approveLedgerRec = (await tx.accountLedger.findFirst({
+            where: { id: effectiveLines[0].ledgerId, companyId: actor.companyId },
+            include: LEDGER_ELIGIBILITY_INCLUDE,
+          })) as CandidateLedgerRecord | null;
+          const voucherDateStr = this.normalizeCalendarDateStr(voucher.voucherDate) ?? '';
+          await this.loadAndValidateFinalSettlementForPayout({
+            tx,
+            companyId: actor.companyId,
+            finalSettlementId: linkedFinalSettlementId,
+            category: voucher.category,
+            lines: effectiveLines,
+            voucherDateStr,
+            voucherCurrency: voucher.currency,
+            paidToLedgerRecord: approveLedgerRec,
+            amount: multiSplit.totalAmount,
+            excludeVoucherId: voucher.id,
+            enforceReservationCap: true,
+          });
+        }
 
         const updated = await tx.paymentVoucher.updateMany({
           where: { id: voucher.id, companyId: actor.companyId, status: 'DRAFT' },
@@ -3928,6 +4354,10 @@ export class PaymentVoucherService {
           );
         }
 
+        if (voucher.finalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'return Final Settlement payout vouchers to draft');
+        }
+
         const updated = await tx.paymentVoucher.updateMany({
           where: { id: voucher.id, companyId: actor.companyId, status: 'APPROVED' },
           data: {
@@ -4026,6 +4456,10 @@ export class PaymentVoucherService {
             400,
             'INVALID_STATUS_TRANSITION'
           );
+        }
+
+        if (voucher.finalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'cancel Final Settlement payout vouchers');
         }
 
         const updated = await tx.paymentVoucher.updateMany({
@@ -4159,8 +4593,24 @@ export class PaymentVoucherService {
               },
             ];
 
+        // Global Lock DAG (L1 -> L4): lock FinalSettlement FOR UPDATE before AccountLedger locks
+        const linkedFinalSettlementId = voucher.finalSettlementId ?? null;
+        if (linkedFinalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'post Final Settlement payout vouchers');
+          this.assertFinalSettlementPayoutShape({
+            category: voucher.category,
+            lines: effectiveLines,
+          });
+          await acquireFinalSettlementUpdateLockSafely(
+            tx,
+            prisma,
+            actor.companyId,
+            linkedFinalSettlementId
+          );
+        }
+
         // 2. Acquire deterministic deadlock-free locks (HIGH-1C & Defect 3B & Phase 5B):
-        //    PaymentVoucher -> AccountLedger(s) [all line ledgers, line advances, paymentFrom in sorted canonical UUID order] -> CompanyBankAccount
+        //    PaymentVoucher -> (FinalSettlement) -> AccountLedger(s) [sorted canonical UUID] -> CompanyBankAccount
         const ledgerIdsToLock = Array.from(
           new Set(
             [
@@ -4340,8 +4790,37 @@ export class PaymentVoucherService {
           isLegacySingleLine: !hasPersistedLines,
         });
 
+        // 7b. Authoritative Final Settlement payout check under FOR UPDATE lock
+        const voucherDateStr = this.normalizeCalendarDateStr(voucher.voucherDate) ?? '';
+        const fsPostCheck = linkedFinalSettlementId
+          ? await (() => {
+              if (
+                !AccountingMath.isZero(multiSplit.totalExcessAdvanceAmount) ||
+                multiSplit.headerAdvanceLedgerId !== null
+              ) {
+                throw createHttpError(
+                  'Final Settlement payouts cannot carry excess advance or an advance split ledger.',
+                  400,
+                  'FINAL_SETTLEMENT_EXCESS_ADVANCE_FORBIDDEN'
+                );
+              }
+              return this.loadAndValidateFinalSettlementForPayout({
+                tx,
+                companyId: actor.companyId,
+                finalSettlementId: linkedFinalSettlementId,
+                category: voucher.category,
+                lines: effectiveLines,
+                voucherDateStr,
+                voucherCurrency: voucher.currency,
+                paidToLedgerRecord: freshLedgerMap.get(effectiveLines[0].ledgerId) ?? null,
+                amount: multiSplit.totalAmount,
+                excludeVoucherId: voucher.id,
+                enforceReservationCap: false,
+              });
+            })()
+          : null;
+
         // 8. Build strictly balanced double-entry journal lines using freshly locked entities
-        const voucherDateStr = voucher.voucherDate.toISOString().split('T')[0];
         const categoryLabel =
           PAYMENT_VOUCHER_CATEGORY_LABELS[voucher.category as PaymentVoucherCategory] ||
           voucher.category;
@@ -4499,6 +4978,59 @@ export class PaymentVoucherService {
           }
         }
 
+        // 10b. Atomically update FinalSettlement.settledPaidAmount (and POSTED -> SETTLED when fully paid)
+        if (fsPostCheck) {
+          const nextSettledPaid = fsPostCheck.settledPaid
+            .plus(multiSplit.totalAmount)
+            .toDecimalPlaces(4);
+          const isFullyPaid = AccountingMath.equals(nextSettledPaid, fsPostCheck.netPayable);
+          const fsUpdated = await tx.finalSettlement.updateMany({
+            where: {
+              id: fsPostCheck.settlement.id,
+              companyId: actor.companyId,
+              status: 'POSTED',
+              outcome: 'PAYABLE',
+              settledPaidAmount: fsPostCheck.settlement.settledPaidAmount,
+            },
+            data: {
+              settledPaidAmount: nextSettledPaid.toFixed(4),
+              status: isFullyPaid ? 'SETTLED' : 'POSTED',
+              settledAt: isFullyPaid ? now : null,
+            },
+          });
+          if (fsUpdated.count !== 1) {
+            throw createHttpError(
+              'Final Settlement was modified concurrently during payout posting. Transaction rolled back.',
+              409,
+              'CONCURRENT_FINAL_SETTLEMENT_MODIFICATION'
+            );
+          }
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'FINAL_SETTLEMENT_PAYOUT_POSTED',
+              entity: 'FinalSettlement',
+              entityId: fsPostCheck.settlement.id,
+              severity: 'INFO',
+              correlationId,
+              metadata: {
+                settlementNumber: fsPostCheck.settlement.settlementNumber,
+                paymentVoucherId: voucher.id,
+                voucherNumber: voucher.voucherNumber,
+                journalEntryId: postedJournal.id,
+                amount: AccountingMath.format(multiSplit.totalAmount),
+                previousSettledPaidAmount: AccountingMath.format(fsPostCheck.settledPaid),
+                newSettledPaidAmount: AccountingMath.format(nextSettledPaid),
+                netPayableAmount: AccountingMath.format(fsPostCheck.netPayable),
+                newSettlementStatus: isFullyPaid ? 'SETTLED' : 'POSTED',
+              },
+            },
+            tx
+          );
+        }
+
         // 11. Atomic audit log inside the same transaction
         await AuditService.log(
           {
@@ -4522,6 +5054,7 @@ export class PaymentVoucherService {
               settlementAmount: AccountingMath.format(multiSplit.totalSettlementAmount),
               excessAdvanceAmount: AccountingMath.format(multiSplit.totalExcessAdvanceAmount),
               advanceLedgerId: multiSplit.headerAdvanceLedgerId,
+              finalSettlementId: linkedFinalSettlementId,
             },
           },
           tx
@@ -4650,6 +5183,70 @@ export class PaymentVoucherService {
           }
         }
 
+        // Phase 5E-C2-C2: Strict SoD (D2) + Global Lock DAG (L1 -> L4 -> L6 -> L7) for F&F payouts
+        const linkedFinalSettlementId = voucher.finalSettlementId ?? null;
+        let linkedFsForReversal: any = null;
+        let reversalVoucherAmount = new Decimal(0);
+        let reversalCurrentSettledPaid = new Decimal(0);
+        let reversalNetPayable = new Decimal(0);
+        if (linkedFinalSettlementId) {
+          BranchScopePolicy.assertCompanyWideOnly(actor, 'reverse Final Settlement payout vouchers');
+          if (!voucher.postedByUserId || voucher.postedByUserId === actorUserId) {
+            throw createHttpError(
+              'Separation of duties violation: The user who posted a Final Settlement payout cannot reverse it.',
+              403,
+              'FOUR_EYES_VIOLATION'
+            );
+          }
+          await acquireFinalSettlementUpdateLockSafely(
+            tx,
+            prisma,
+            actor.companyId,
+            linkedFinalSettlementId
+          );
+          linkedFsForReversal = await tx.finalSettlement.findFirst({
+            where: { id: linkedFinalSettlementId, companyId: actor.companyId },
+          });
+          if (!linkedFsForReversal) {
+            throw createHttpError(
+              `Final settlement '${linkedFinalSettlementId}' was not found in this company.`,
+              404,
+              'FINAL_SETTLEMENT_NOT_FOUND'
+            );
+          }
+          if (linkedFsForReversal.outcome !== 'PAYABLE') {
+            throw createHttpError(
+              `Linked Final Settlement ${linkedFsForReversal.settlementNumber} is not PAYABLE.`,
+              409,
+              'FINAL_SETTLEMENT_NOT_PAYABLE'
+            );
+          }
+          if (
+            linkedFsForReversal.status !== 'POSTED' &&
+            linkedFsForReversal.status !== 'SETTLED'
+          ) {
+            throw createHttpError(
+              `Cannot reverse payout while linked Final Settlement ${linkedFsForReversal.settlementNumber} is in status ${linkedFsForReversal.status}.`,
+              409,
+              'FINAL_SETTLEMENT_INVALID_STATUS'
+            );
+          }
+          reversalVoucherAmount = AccountingMath.from(voucher.amount).toDecimalPlaces(4);
+          reversalCurrentSettledPaid = AccountingMath.from(
+            linkedFsForReversal.settledPaidAmount ?? 0
+          ).toDecimalPlaces(4);
+          reversalNetPayable = AccountingMath.from(
+            linkedFsForReversal.netPayableAmount ?? 0
+          ).toDecimalPlaces(4);
+          if (reversalCurrentSettledPaid.lt(reversalVoucherAmount)) {
+            throw createHttpError(
+              `Cannot reverse payout of ${AccountingMath.format(reversalVoucherAmount)}: Final Settlement ${linkedFsForReversal.settlementNumber} only records ${AccountingMath.format(reversalCurrentSettledPaid)} paid.`,
+              409,
+              'FINAL_SETTLEMENT_SETTLED_AMOUNT_UNDERFLOW'
+            );
+          }
+        }
+
         // Delegate accounting reversal to JournalService inside the same transaction
         const { reversal } = await JournalService.reverseJournal(
           actor,
@@ -4683,6 +5280,60 @@ export class PaymentVoucherService {
           );
         }
 
+        if (linkedFsForReversal) {
+          const nextSettledPaid = reversalCurrentSettledPaid
+            .minus(reversalVoucherAmount)
+            .toDecimalPlaces(4);
+          const revertToPosted =
+            linkedFsForReversal.status === 'SETTLED' &&
+            nextSettledPaid.lt(reversalNetPayable);
+          const fsUpdated = await tx.finalSettlement.updateMany({
+            where: {
+              id: linkedFsForReversal.id,
+              companyId: actor.companyId,
+              status: linkedFsForReversal.status,
+              outcome: 'PAYABLE',
+              settledPaidAmount: linkedFsForReversal.settledPaidAmount,
+            },
+            data: {
+              settledPaidAmount: nextSettledPaid.toFixed(4),
+              status: revertToPosted ? 'POSTED' : linkedFsForReversal.status,
+              settledAt: revertToPosted ? null : linkedFsForReversal.settledAt,
+            },
+          });
+          if (fsUpdated.count !== 1) {
+            throw createHttpError(
+              'Final Settlement was modified concurrently during payout reversal. Transaction rolled back.',
+              409,
+              'CONCURRENT_FINAL_SETTLEMENT_MODIFICATION'
+            );
+          }
+
+          await AuditService.log(
+            {
+              companyId: actor.companyId,
+              userId: actorUserId,
+              action: 'FINAL_SETTLEMENT_PAYOUT_REVERSED',
+              entity: 'FinalSettlement',
+              entityId: linkedFsForReversal.id,
+              severity: 'WARN',
+              correlationId,
+              metadata: {
+                settlementNumber: linkedFsForReversal.settlementNumber,
+                paymentVoucherId: voucher.id,
+                voucherNumber: voucher.voucherNumber,
+                reversalJournalEntryId: reversal.id,
+                amount: AccountingMath.format(reversalVoucherAmount),
+                previousSettledPaidAmount: AccountingMath.format(reversalCurrentSettledPaid),
+                newSettledPaidAmount: AccountingMath.format(nextSettledPaid),
+                newSettlementStatus: revertToPosted ? 'POSTED' : linkedFsForReversal.status,
+                reason: trimmedReason,
+              },
+            },
+            tx
+          );
+        }
+
         await AuditService.log(
           {
             companyId: actor.companyId,
@@ -4698,6 +5349,7 @@ export class PaymentVoucherService {
               reversalJournalEntryId: reversal.id,
               reversalJournalVoucherNumber: reversal.voucherNumber,
               reason: trimmedReason,
+              finalSettlementId: linkedFinalSettlementId,
             },
           },
           tx

@@ -101,6 +101,32 @@ const reverseSettlementSchema = z
   })
   .strict();
 
+const createPayoutSchema = z
+  .object({
+    voucherDate: calendarDateSchema,
+    employeeId: canonicalUuidSchema.nullable().optional(),
+    paidToLedgerId: canonicalUuidSchema.nullable().optional(),
+    bankAccountId: canonicalUuidSchema.nullable().optional(),
+    paymentFromLedgerId: canonicalUuidSchema.nullable().optional(),
+    amount: z.union([positiveDecimalSchema, z.number().finite().positive()]),
+    paymentMethod: z.enum(['CASH', 'BANK_TRANSFER', 'CHEQUE', 'CREDIT_CARD', 'OTHER']),
+    referenceNumber: z.string().max(128).nullable().optional(),
+    payeeName: z.string().max(128).nullable().optional(),
+    narration: z
+      .string()
+      .trim()
+      .min(1, 'Narration is required for a Final Settlement payout.')
+      .max(2000, 'Narration must not exceed 2000 characters.'),
+    idempotencyKey: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64, 'Idempotency key must not exceed 64 characters.')
+      .nullable()
+      .optional(),
+  })
+  .strict();
+
 function readOptionalQueryString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -119,10 +145,10 @@ function assertParamUuid(id: unknown, label = 'final settlement id'): string {
 }
 
 /**
- * CoreERP Phase 5E-C1 / 5E-C2-B Final Settlement Controller.
+ * CoreERP Phase 5E-C1 / 5E-C2-B / 5E-C2-C2 Final Settlement Controller.
  * Exposes lifecycle endpoints (list, detail, create draft, calculate & save,
- * accounts approval, cancel, GL posting, and GL reversal). Payout, recovery receipt,
- * and write-off endpoints remain deferred to Phase 5E-C2-C+.
+ * accounts approval, cancel, GL posting, GL reversal, and linked payout listing/creation).
+ * Recovery receipt and write-off endpoints remain deferred to Phase 5E-C2-C3/C4.
  */
 export class FinalSettlementController {
   static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -258,6 +284,48 @@ export class FinalSettlementController {
         req.correlationId
       );
       res.status(200).json(reversed);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async listPayouts(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const result = await FinalSettlementService.listPayouts(req.user!, id);
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async createPayout(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = assertParamUuid(req.params.id);
+      const parsed = createPayoutSchema.parse(req.body ?? {});
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key'].trim()
+          : undefined;
+      const created = await FinalSettlementService.createPayout(
+        req.user!,
+        id,
+        {
+          voucherDate: parsed.voucherDate,
+          employeeId: parsed.employeeId ?? null,
+          paidToLedgerId: parsed.paidToLedgerId ?? null,
+          bankAccountId: parsed.bankAccountId ?? null,
+          paymentFromLedgerId: parsed.paymentFromLedgerId ?? null,
+          amount: parsed.amount!,
+          paymentMethod: parsed.paymentMethod,
+          referenceNumber: parsed.referenceNumber ?? null,
+          payeeName: parsed.payeeName ?? null,
+          narration: parsed.narration,
+          idempotencyKey: parsed.idempotencyKey ?? headerIdempotencyKey ?? null,
+        },
+        req.correlationId
+      );
+      res.status(201).json(created);
     } catch (error) {
       next(error);
     }

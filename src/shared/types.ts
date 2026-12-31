@@ -941,6 +941,37 @@ export interface ReverseFinalSettlementRequest {
   reason: string;
 }
 
+export interface CreateFinalSettlementPayoutRequest {
+  voucherDate: string; // YYYY-MM-DD
+  employeeId?: string | null;
+  paidToLedgerId?: string | null;
+  bankAccountId?: string | null;
+  paymentFromLedgerId?: string | null;
+  amount: string | number;
+  paymentMethod: PaymentMethod;
+  referenceNumber?: string | null;
+  payeeName?: string | null;
+  narration: string;
+  idempotencyKey?: string | null;
+}
+
+export interface FinalSettlementPayoutsResponse {
+  settlementId: string;
+  settlementNumber: string;
+  employeeId: string;
+  status: FinalSettlementStatus;
+  outcome: FinalSettlementOutcome;
+  currency: string;
+  postingDate: string | null;
+  employeePayableLedgerId: string | null;
+  netPayableAmount: string | null;
+  settledPaidAmount: string | null;
+  reservedPayoutAmount: string | null;
+  remainingPayableAmount: string | null;
+  payouts: PaymentVoucherItem[];
+  financialRedacted?: boolean;
+}
+
 export interface AccountLedgerItem {
   id: string;
   companyId: string;
@@ -3747,6 +3778,8 @@ export interface PaymentVoucherItem {
   status: PaymentVoucherStatus;
   idempotencyKey?: string | null;
   fiscalPeriodId?: string | null;
+  finalSettlementId?: string | null;
+  finalSettlementNumber?: string | null;
   journalEntryId?: string | null;
   journalVoucherNumber?: string | null;
   reversalJournalEntryId?: string | null;
@@ -3782,6 +3815,7 @@ export interface CreatePaymentVoucherRequest {
   referenceNumber?: string | null;
   narration: string;
   idempotencyKey?: string | null;
+  finalSettlementId?: string | null;
   lines?: PaymentVoucherLineInput[];
 }
 
@@ -3797,6 +3831,7 @@ export interface UpdatePaymentVoucherRequest {
   paymentMethod?: PaymentMethod;
   referenceNumber?: string | null;
   narration?: string;
+  finalSettlementId?: string | null;
   lines?: PaymentVoucherLineInput[];
 }
 

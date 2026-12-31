@@ -767,10 +767,38 @@ describe('Phase 5E-C2-C1 — Schema & Backup Registry Hardening', () => {
       })
     ).rejects.toThrow(/FinalSettlement_settled_balance_chk/);
 
-    // Valid SETTLED PAYABLE with full payout passes
+    // Valid SETTLED PAYABLE with full matching POSTED payout passes
     const validSettledPayable = baseRows();
     validSettledPayable.set('FinalSettlement', [
       makePayableSettlement({ status: 'SETTLED', settledPaidAmount: '500.0000' }),
+    ]);
+    validSettledPayable.set('PaymentVoucher', [
+      {
+        id: PV_1,
+        companyId: COMPANY_A,
+        voucherNumber: 'PV-2026-00001',
+        voucherDate: dateIso,
+        category: 'SALARY_EMPLOYEE',
+        paidToLedgerId: LEDGER_EMP_PAYABLE,
+        bankAccountId: BANK_ACC_1,
+        paymentFromLedgerId: LEDGER_BANK,
+        finalSettlementId: FS_1,
+        currency: 'USD',
+        amount: '500.0000',
+        settlementAmount: '500.0000',
+        excessAdvanceAmount: '0.0000',
+        paymentMethod: 'BANK_TRANSFER',
+        narration: 'Full F&F settlement payout',
+        status: 'POSTED',
+        journalEntryId: JE_2,
+        createdByUserId: USER_1,
+        approvedByUserId: USER_2,
+        postedByUserId: USER_3,
+        approvedAt: nowIso,
+        postedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
     ]);
     const ok = await RestoreValidatorService.validateAndParseArchive({
       archivePath: await buildArchive(tempDir, validSettledPayable),
