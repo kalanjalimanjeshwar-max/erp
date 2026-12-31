@@ -769,19 +769,103 @@ describe('CoreERP Phase 2D — Mobile PWA Web Push, Service Worker & Opt-in UI',
         expect(env.requestPermissionMock).toHaveBeenCalledTimes(1);
         expect(registerSpy).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId('push-device-status').textContent).toContain('Subscribed');
+        expect(
+          (screen.getByRole('button', { name: 'Disable this device' }) as HTMLButtonElement)
+            .disabled
+        ).toBe(false);
       });
 
-      // Disable this device button now visible
+      // Disable this device button now visible and idle after status refresh settles
       const disableDeviceBtn = screen.getByRole('button', { name: 'Disable this device' });
       fireEvent.click(disableDeviceBtn);
       await waitFor(() => {
         expect(deleteOneSpy).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId('push-feedback-banner').textContent).toContain('disabled on this device');
+        expect(
+          (screen.getByRole('button', { name: 'Disable all devices' }) as HTMLButtonElement)
+            .disabled
+        ).toBe(false);
       });
 
-      // Disable all devices button revokes all subscriptions for user
+      // Disable all devices button revokes all subscriptions for user once prior action completes
       const disableAllBtn = screen.getByRole('button', { name: 'Disable all devices' });
       fireEvent.click(disableAllBtn);
+      await waitFor(() => {
+        expect(deleteAllSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('push-feedback-banner').textContent).toContain('2 devices removed');
+        expect(
+          (screen.getByRole('button', { name: 'Disable all devices' }) as HTMLButtonElement)
+            .disabled
+        ).toBe(false);
+      });
+    });
+
+    it('keeps action buttons disabled while post-action status refresh is in flight and executes Disable all devices once idle', async () => {
+      const sub = createFakePushSubscription();
+      configureBrowserEnvironment({
+        permission: 'granted',
+        existingSubscription: sub,
+      });
+
+      const pushConfig = {
+        enabled: true,
+        vapidPublicKey: VALID_VAPID_PUBLIC_KEY,
+        maxSubscriptionsPerUser: 10,
+      };
+
+      let resolvePostDisableRefresh: ((val: typeof pushConfig) => void) | null = null;
+      const getConfigSpy = vi
+        .spyOn(api, 'getPushConfig')
+        // 1st call: initial mount status check
+        .mockResolvedValueOnce(pushConfig)
+        // 2nd call: post-disable-device refreshStatus() intentionally delayed (simulates slow CI tick)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolvePostDisableRefresh = resolve;
+            })
+        )
+        // 3rd call: post-disable-all refreshStatus()
+        .mockResolvedValue(pushConfig);
+
+      const deleteOneSpy = vi.spyOn(api, 'deletePushSubscription').mockResolvedValue({
+        success: true,
+        deactivated: true,
+      });
+      const deleteAllSpy = vi.spyOn(api, 'deleteAllPushSubscriptions').mockResolvedValue({
+        success: true,
+        deactivatedCount: 2,
+      });
+
+      render(<PushNotificationControls currentUser={EMPLOYEE_USER} />);
+
+      const disableDeviceBtn = await screen.findByRole('button', { name: 'Disable this device' });
+      fireEvent.click(disableDeviceBtn);
+
+      // Feedback banner renders before refreshStatus() finishes, while buttons must remain disabled
+      await waitFor(() => {
+        expect(deleteOneSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('push-feedback-banner').textContent).toContain('disabled on this device');
+        expect(getConfigSpy).toHaveBeenCalledTimes(2);
+      });
+
+      const disableAllBtn = screen.getByRole('button', { name: 'Disable all devices' }) as HTMLButtonElement;
+      expect(disableAllBtn.disabled).toBe(true);
+
+      // Premature click while busy is safely ignored by the busyAction guard
+      fireEvent.click(disableAllBtn);
+      expect(deleteAllSpy).not.toHaveBeenCalled();
+
+      // Finish delayed refreshStatus() -> busyAction clears and button becomes enabled
+      resolvePostDisableRefresh!(pushConfig);
+      await waitFor(() => {
+        expect(
+          (screen.getByRole('button', { name: 'Disable all devices' }) as HTMLButtonElement)
+            .disabled
+        ).toBe(false);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Disable all devices' }));
       await waitFor(() => {
         expect(deleteAllSpy).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId('push-feedback-banner').textContent).toContain('2 devices removed');
