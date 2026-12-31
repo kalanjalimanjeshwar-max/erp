@@ -782,6 +782,28 @@ function validatePostgreSqlConstraints(
     }
   );
 
+  // Phase 5E-C0: FinalSettlementAdvanceRecovery partial unique indexes
+  const finalSettlementAdvanceRecoveries =
+    hydratedRowsByModel.get('FinalSettlementAdvanceRecovery') ?? [];
+  assertUniqueNonNull(
+    'FinalSettlementAdvanceRecovery',
+    'FinalSettlementAdvanceRecovery_header_unique_key',
+    finalSettlementAdvanceRecoveries,
+    (r) =>
+      r.advanceAllocationId === null || r.advanceAllocationId === undefined
+        ? `${String(r.finalSettlementId)}:${String(r.paymentVoucherId)}`
+        : null
+  );
+  assertUniqueNonNull(
+    'FinalSettlementAdvanceRecovery',
+    'FinalSettlementAdvanceRecovery_allocation_unique_key',
+    finalSettlementAdvanceRecoveries,
+    (r) =>
+      typeof r.advanceAllocationId === 'string'
+        ? `${String(r.finalSettlementId)}:${r.advanceAllocationId}`
+        : null
+  );
+
   // === 2. All PostgreSQL CHECK Constraints ===
   // 1 & 2: Attendance
   for (const row of hydratedRowsByModel.get('Attendance') ?? []) {
@@ -1155,6 +1177,24 @@ function validatePostgreSqlConstraints(
       );
     }
 
+    const newEarningsTotal = asOptionalDecimal(row.newEarningsTotal) ?? ZERO_DEC;
+    const newDeductionsTotal = asOptionalDecimal(row.newDeductionsTotal) ?? ZERO_DEC;
+    if (newEarningsTotal.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}").newEarningsTotal must be >= 0 (FinalSettlement_new_accruals_nonneg_chk).`,
+        422
+      );
+    }
+    if (newDeductionsTotal.lt(ZERO_DEC)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}").newDeductionsTotal must be >= 0 (FinalSettlement_new_accruals_nonneg_chk).`,
+        422
+      );
+    }
+
+    const createdBy = typeof row.createdByUserId === 'string' ? row.createdByUserId : null;
     const accountsApprovedBy =
       typeof row.accountsApprovedByUserId === 'string' ? row.accountsApprovedByUserId : null;
     const postedBy = typeof row.postedByUserId === 'string' ? row.postedByUserId : null;
@@ -1165,8 +1205,29 @@ function validatePostgreSqlConstraints(
         422
       );
     }
+    if (createdBy !== null && accountsApprovedBy !== null && createdBy === accountsApprovedBy) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") violates three-person separation of duties: createdByUserId must differ from accountsApprovedByUserId (FinalSettlement_three_person_sod_chk).`,
+        422
+      );
+    }
+    if (createdBy !== null && postedBy !== null && createdBy === postedBy) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") violates three-person separation of duties: createdByUserId must differ from postedByUserId (FinalSettlement_three_person_sod_chk).`,
+        422
+      );
+    }
 
     const status = String(row.status ?? 'DRAFT');
+    if (status === 'ACCOUNTS_APPROVED' && accountsApprovedBy === null) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${id}") in status ACCOUNTS_APPROVED requires accountsApprovedByUserId distinct from createdByUserId (FinalSettlement_three_person_sod_chk).`,
+        422
+      );
+    }
     if (status === 'POSTED' || status === 'SETTLED' || status === 'REVERSED') {
       if (accountsApprovedBy === null || postedBy === null) {
         throw new RestoreValidationError(
@@ -1175,10 +1236,24 @@ function validatePostgreSqlConstraints(
           422
         );
       }
-      if (typeof row.journalEntryId !== 'string') {
+      const hasJournal = typeof row.journalEntryId === 'string';
+      const hasReversalJournal = typeof row.reversalJournalEntryId === 'string';
+      const isPureZeroAllowed =
+        (status === 'POSTED' || status === 'SETTLED') &&
+        outcome === 'ZERO' &&
+        grossEarnings.equals(ZERO_DEC) &&
+        totalDeductions.equals(ZERO_DEC) &&
+        advanceRecoveryTotal.equals(ZERO_DEC) &&
+        newEarningsTotal.equals(ZERO_DEC) &&
+        newDeductionsTotal.equals(ZERO_DEC) &&
+        netSettlementAmount.equals(ZERO_DEC) &&
+        netPayableAmount.equals(ZERO_DEC) &&
+        recoverableInitialAmount.equals(ZERO_DEC) &&
+        !hasReversalJournal;
+      if (!hasJournal && !isPureZeroAllowed) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
-          `FinalSettlement("${id}") in status ${status} requires journalEntryId (FinalSettlement_posted_journal_chk).`,
+          `FinalSettlement("${id}") in status ${status} requires journalEntryId unless it is a pure zero-activity ZERO settlement (FinalSettlement_posted_journal_chk).`,
           422
         );
       }
@@ -1236,9 +1311,39 @@ function validatePostgreSqlConstraints(
     }
   }
 
+  // Phase 5E-C0: FinalSettlement currency lookup for write-off and recovery receipt currency checks
+  const finalSettlementsByIdForCurrency = new Map<string, Record<string, unknown>>();
+  for (const fs of finalSettlements) {
+    if (typeof fs.id === 'string') {
+      finalSettlementsByIdForCurrency.set(fs.id, fs);
+    }
+  }
+  const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
+
   // Phase 5E-A: FinalSettlementWriteOff CHECK constraints
   for (const row of finalSettlementWriteOffs) {
     const id = String(row.id);
+    if (row.currency !== undefined && row.currency !== null) {
+      const currency = String(row.currency);
+      if (!CURRENCY_CODE_RE.test(currency)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}").currency must be a 3-letter uppercase ISO currency code.`,
+          422
+        );
+      }
+      const parentFs =
+        typeof row.finalSettlementId === 'string'
+          ? finalSettlementsByIdForCurrency.get(row.finalSettlementId)
+          : undefined;
+      if (parentFs && typeof parentFs.currency === 'string' && parentFs.currency !== currency) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}").currency ("${currency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentFs.currency}").`,
+          422
+        );
+      }
+    }
     const amount = asOptionalDecimal(row.amount);
     if (amount === null || amount.lte(ZERO_DEC)) {
       throw new RestoreValidationError(
@@ -1285,6 +1390,27 @@ function validatePostgreSqlConstraints(
   // Phase 5E-A: EmployeeRecoveryReceipt CHECK constraints
   for (const row of employeeRecoveryReceipts) {
     const id = String(row.id);
+    if (row.currency !== undefined && row.currency !== null) {
+      const currency = String(row.currency);
+      if (!CURRENCY_CODE_RE.test(currency)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}").currency must be a 3-letter uppercase ISO currency code.`,
+          422
+        );
+      }
+      const parentFs =
+        typeof row.finalSettlementId === 'string'
+          ? finalSettlementsByIdForCurrency.get(row.finalSettlementId)
+          : undefined;
+      if (parentFs && typeof parentFs.currency === 'string' && parentFs.currency !== currency) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}").currency ("${currency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentFs.currency}").`,
+          422
+        );
+      }
+    }
     const amount = asOptionalDecimal(row.amount);
     if (amount === null || amount.lte(ZERO_DEC)) {
       throw new RestoreValidationError(

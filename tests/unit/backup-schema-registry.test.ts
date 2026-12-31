@@ -79,8 +79,8 @@ describe('BackupSchemaRegistry & BackupSecretBridge', () => {
     expect(BACKUP_COMPANY_MODELS).toHaveLength(53);
     expect(BACKUP_COMPANY_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
     expect(EXCLUDED_GLOBAL_MODELS.some((m) => m.modelName === 'PushSubscription')).toBe(false);
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230150000_phase5e_b2_employee_advance_allocation');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(39);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261230170000_phase5e_c0_schema_foundation');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(40);
 
     // Verify QuotationLine and InvoiceLine use parent_relation scoping
     const quotationLine = BACKUP_COMPANY_MODELS.find((m) => m.modelName === 'QuotationLine');

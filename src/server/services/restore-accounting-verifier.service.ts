@@ -406,8 +406,12 @@ export class RestoreAccountingVerifier {
         recoverableCollectedAmount: Prisma.Decimal;
         recoverableWrittenOffAmount: Prisma.Decimal;
         recoverableRemainingAmount: Prisma.Decimal;
+        currency?: string;
+        newEarningsTotal?: Prisma.Decimal;
+        newDeductionsTotal?: Prisma.Decimal;
         journalEntryId?: string | null;
         reversalJournalEntryId?: string | null;
+        createdByUserId?: string;
         accountsApprovedByUserId?: string | null;
         postedByUserId?: string | null;
       }>(txAny.finalSettlement, {
@@ -419,11 +423,14 @@ export class RestoreAccountingVerifier {
           employeeId: true,
           status: true,
           outcome: true,
+          currency: true,
           employeePayableLedgerId: true,
           recoverableLedgerId: true,
           grossEarnings: true,
           totalDeductions: true,
           advanceRecoveryTotal: true,
+          newEarningsTotal: true,
+          newDeductionsTotal: true,
           netSettlementAmount: true,
           netPayableAmount: true,
           settledPaidAmount: true,
@@ -433,6 +440,7 @@ export class RestoreAccountingVerifier {
           recoverableRemainingAmount: true,
           journalEntryId: true,
           reversalJournalEntryId: true,
+          createdByUserId: true,
           accountsApprovedByUserId: true,
           postedByUserId: true,
         },
@@ -475,6 +483,7 @@ export class RestoreAccountingVerifier {
         id: string;
         finalSettlementId: string;
         writeOffNumber: string;
+        currency?: string;
         amount: Prisma.Decimal;
         expenseLedgerId: string;
         recoverableLedgerId: string;
@@ -489,6 +498,7 @@ export class RestoreAccountingVerifier {
           id: true,
           finalSettlementId: true,
           writeOffNumber: true,
+          currency: true,
           amount: true,
           expenseLedgerId: true,
           recoverableLedgerId: true,
@@ -505,6 +515,7 @@ export class RestoreAccountingVerifier {
         receiptNumber: string;
         employeeId: string;
         finalSettlementId: string;
+        currency?: string;
         amount: Prisma.Decimal;
         receivingLedgerId: string;
         recoverableLedgerId: string;
@@ -519,6 +530,7 @@ export class RestoreAccountingVerifier {
           receiptNumber: true,
           employeeId: true,
           finalSettlementId: true,
+          currency: true,
           amount: true,
           receivingLedgerId: true,
           recoverableLedgerId: true,
@@ -1257,6 +1269,13 @@ export class RestoreAccountingVerifier {
           `FinalSettlement ${fs.settlementNumber} recoverableRemainingAmount must equal initial - collected - writtenOff and be >= 0`
         );
       }
+      const newEarnings = toDecimal(fs.newEarningsTotal);
+      const newDeductions = toDecimal(fs.newDeductionsTotal);
+      if (newEarnings.lt(ZERO) || newDeductions.lt(ZERO)) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} newEarningsTotal and newDeductionsTotal must be >= 0`
+        );
+      }
       if (
         fs.accountsApprovedByUserId &&
         fs.postedByUserId &&
@@ -1266,15 +1285,50 @@ export class RestoreAccountingVerifier {
           `FinalSettlement ${fs.settlementNumber} violates four-eyes rule (accountsApprovedByUserId === postedByUserId)`
         );
       }
+      if (
+        fs.createdByUserId &&
+        fs.accountsApprovedByUserId &&
+        fs.createdByUserId === fs.accountsApprovedByUserId
+      ) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} violates three-person SoD rule (createdByUserId === accountsApprovedByUserId)`
+        );
+      }
+      if (
+        fs.createdByUserId &&
+        fs.postedByUserId &&
+        fs.createdByUserId === fs.postedByUserId
+      ) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} violates three-person SoD rule (createdByUserId === postedByUserId)`
+        );
+      }
+      if (fs.status === 'ACCOUNTS_APPROVED' && !fs.accountsApprovedByUserId) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} (ACCOUNTS_APPROVED) is missing required accountsApprovedByUserId`
+        );
+      }
       if (fs.status === 'POSTED' || fs.status === 'SETTLED' || fs.status === 'REVERSED') {
         if (!fs.accountsApprovedByUserId || !fs.postedByUserId) {
           violations.push(
             `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required approval/posting actor IDs`
           );
         }
-        if (!fs.journalEntryId) {
+        const isPureZeroAllowed =
+          (fs.status === 'POSTED' || fs.status === 'SETTLED') &&
+          fs.outcome === 'ZERO' &&
+          gross.equals(ZERO) &&
+          deductions.equals(ZERO) &&
+          advRecovery.equals(ZERO) &&
+          newEarnings.equals(ZERO) &&
+          newDeductions.equals(ZERO) &&
+          net.equals(ZERO) &&
+          netPayable.equals(ZERO) &&
+          recInit.equals(ZERO) &&
+          !fs.reversalJournalEntryId;
+        if (!fs.journalEntryId && !isPureZeroAllowed) {
           violations.push(
-            `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required journalEntryId`
+            `FinalSettlement ${fs.settlementNumber} (${fs.status}) is missing required journalEntryId (non-pure-ZERO settlement)`
           );
         }
       }
@@ -1327,9 +1381,14 @@ export class RestoreAccountingVerifier {
     }
 
     for (const wo of finalSettlementWriteOffs) {
-      if (!finalSettlementById.has(wo.finalSettlementId)) {
+      const parentFs = finalSettlementById.get(wo.finalSettlementId);
+      if (!parentFs) {
         violations.push(
           `FinalSettlementWriteOff ${wo.writeOffNumber} references missing finalSettlementId ${wo.finalSettlementId}`
+        );
+      } else if (wo.currency && parentFs.currency && wo.currency !== parentFs.currency) {
+        violations.push(
+          `FinalSettlementWriteOff ${wo.writeOffNumber} currency (${wo.currency}) does not match FinalSettlement currency (${parentFs.currency})`
         );
       }
       if (!ledgerById.has(wo.expenseLedgerId)) {
@@ -1390,10 +1449,17 @@ export class RestoreAccountingVerifier {
         violations.push(
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing finalSettlementId ${rcp.finalSettlementId}`
         );
-      } else if (fs.employeeId !== rcp.employeeId) {
-        violations.push(
-          `EmployeeRecoveryReceipt ${rcp.receiptNumber} employeeId (${rcp.employeeId}) does not match FinalSettlement employeeId (${fs.employeeId})`
-        );
+      } else {
+        if (fs.employeeId !== rcp.employeeId) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} employeeId (${rcp.employeeId}) does not match FinalSettlement employeeId (${fs.employeeId})`
+          );
+        }
+        if (rcp.currency && fs.currency && rcp.currency !== fs.currency) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} currency (${rcp.currency}) does not match FinalSettlement currency (${fs.currency})`
+          );
+        }
       }
       if (!ledgerById.has(rcp.receivingLedgerId)) {
         violations.push(

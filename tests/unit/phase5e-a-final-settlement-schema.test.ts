@@ -28,6 +28,7 @@ import { DEFAULT_DOCUMENT_PREFIXES } from '../../src/server/services/document-se
 const COMPANY_A = '11111111-1111-4111-a111-111111111111';
 const USER_1 = '22222222-2222-4222-a222-222222222201';
 const USER_2 = '22222222-2222-4222-a222-222222222202';
+const USER_3 = '22222222-2222-4222-a222-222222222203';
 const EMP_1 = '33333333-3333-4333-a333-333333333301';
 const EMP_2 = '33333333-3333-4333-a333-333333333302';
 const GROUP_ASSET = '44444444-4444-4444-a444-444444444401';
@@ -88,6 +89,18 @@ function baseRows(): Map<string, Record<string, unknown>[]> {
       fullName: 'Checker Admin',
       passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
       role: 'SUPER_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: USER_3,
+      companyId: COMPANY_A,
+      email: 'poster@acme.test',
+      fullName: 'Poster Admin',
+      passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
+      role: 'ADMIN',
       isActive: true,
       tokenVersion: 1,
       createdAt: nowIso,
@@ -315,8 +328,8 @@ function makeRecoverableSettlement(overrides: Record<string, unknown> = {}): Rec
     gratuityEnabled: false,
     journalEntryId: JE_1,
     createdByUserId: USER_1,
-    accountsApprovedByUserId: USER_1,
-    postedByUserId: USER_2,
+    accountsApprovedByUserId: USER_2,
+    postedByUserId: USER_3,
     createdAt: nowIso,
     updatedAt: nowIso,
     ...overrides,
@@ -449,6 +462,7 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
         companyId: COMPANY_A,
         finalSettlementId: FS_1,
         writeOffNumber: 'WO-2026-00001',
+        currency: 'USD',
         amount: '100.0000',
         writeOffDate: dateIso,
         reason: 'Uncollectible balance',
@@ -472,6 +486,7 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
         receiptDate: dateIso,
         employeeId: EMP_1,
         finalSettlementId: FS_1,
+        currency: 'USD',
         amount: '250.0000',
         paymentMethod: 'BANK_TRANSFER',
         receivingLedgerId: LEDGER_BANK,
@@ -733,8 +748,9 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
             recoverableRemainingAmount: new Prisma.Decimal('60.0000'),
             journalEntryId: JE_1,
             reversalJournalEntryId: null,
-            accountsApprovedByUserId: USER_1,
-            postedByUserId: USER_2,
+            createdByUserId: USER_1,
+            accountsApprovedByUserId: USER_2,
+            postedByUserId: USER_3,
           },
         ],
       },

@@ -17,6 +17,7 @@ import {
 const COMPANY_A = '11111111-1111-4111-a111-111111111111';
 const USER_1 = '22222222-2222-4222-a222-222222222201';
 const USER_2 = '22222222-2222-4222-a222-222222222202';
+const USER_3 = '22222222-2222-4222-a222-222222222203';
 const EMP_1 = '33333333-3333-4333-a333-333333333301';
 const EMP_2 = '33333333-3333-4333-a333-333333333302';
 const GROUP_ASSET = '44444444-4444-4444-a444-444444444401';
@@ -83,6 +84,18 @@ function baseRows(): Map<string, Record<string, unknown>[]> {
       fullName: 'Checker Admin',
       passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
       role: 'SUPER_ADMIN',
+      isActive: true,
+      tokenVersion: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: USER_3,
+      companyId: COMPANY_A,
+      email: 'poster@acme.test',
+      fullName: 'Poster Admin',
+      passwordHash: '$2a$10$abcdefghijklmnopqrstuu',
+      role: 'ADMIN',
       isActive: true,
       tokenVersion: 1,
       createdAt: nowIso,
@@ -320,8 +333,8 @@ function baseRows(): Map<string, Record<string, unknown>[]> {
       gratuityEnabled: false,
       journalEntryId: JE_3,
       createdByUserId: USER_1,
-      accountsApprovedByUserId: USER_1,
-      postedByUserId: USER_2,
+      accountsApprovedByUserId: USER_2,
+      postedByUserId: USER_3,
       createdAt: nowIso,
       updatedAt: nowIso,
     },
@@ -1011,8 +1024,8 @@ describe('CoreERP Phase 5E-B2 — EmployeeAdvanceAllocation Backup & Restore Val
       journalEntryId: JE_4,
       reversalJournalEntryId: JE_4,
       createdByUserId: USER_1,
-      accountsApprovedByUserId: USER_1,
-      postedByUserId: USER_2,
+      accountsApprovedByUserId: USER_2,
+      postedByUserId: USER_3,
       createdAt: nowIso,
       updatedAt: nowIso,
     });

@@ -27,6 +27,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     PAYROLL: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
+    FINAL_SETTLEMENT: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     BIOMETRIC: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
     EXPENSE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE', 'DELETE'],
@@ -48,6 +49,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     DESIGNATION: ['VIEW', 'CREATE', 'EDIT', 'DEACTIVATE'],
     PAYROLL: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
+    FINAL_SETTLEMENT: [],
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'],
     BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'],
     EXPENSE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE'],
@@ -69,6 +71,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
     PAYROLL: [], // Deferred to Phase 1B/1C
+    FINAL_SETTLEMENT: [], // Fail-closed placeholder; RBAC behavior implemented in Phase 5E-C1+
     ATTENDANCE: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'DEACTIVATE'], // Branch-scoped
     BIOMETRIC: ['VIEW', 'CREATE', 'EDIT'], // Branch-scoped device registration/edit/sync; deactivation is SUPER_ADMIN only
     EXPENSE: [], // Deferred to Phase 1B
@@ -90,6 +93,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
     PAYROLL: ['VIEW'],
+    FINAL_SETTLEMENT: [],
     ATTENDANCE: ['VIEW'],
     BIOMETRIC: ['VIEW'],
     EXPENSE: ['VIEW'],
@@ -111,6 +115,7 @@ const DEFAULT_ROLE_PERMISSIONS: Record<Role, Record<AppModule, AppAction[]>> = {
     DEPARTMENT: ['VIEW'],
     DESIGNATION: ['VIEW'],
     PAYROLL: ['VIEW'], // View own payslip (controlled at resource level)
+    FINAL_SETTLEMENT: [],
     ATTENDANCE: ['VIEW', 'CREATE'], // View own attendance / clock in
     BIOMETRIC: [],
     EXPENSE: ['VIEW', 'CREATE', 'EDIT', 'DELETE'], // Manage own draft claims, view own claims

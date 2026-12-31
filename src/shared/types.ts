@@ -62,6 +62,7 @@ export type AppModule =
   | 'DEPARTMENT'
   | 'DESIGNATION'
   | 'PAYROLL'
+  | 'FINAL_SETTLEMENT'
   | 'ATTENDANCE'
   | 'BIOMETRIC'
   | 'EXPENSE';

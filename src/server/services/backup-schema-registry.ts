@@ -26,8 +26,8 @@ import { Prisma } from '@prisma/client';
  * - UUIDs and `DocumentNumberSequence` counters (`currentNumber`/`lastNumber`, `paddingZeros`) are preserved verbatim.
  */
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230150000_phase5e_b2_employee_advance_allocation';
-export const CURRENT_BACKUP_MIGRATION_COUNT = 39;
+export const CURRENT_BACKUP_SCHEMA_VERSION = '20261230170000_phase5e_c0_schema_foundation';
+export const CURRENT_BACKUP_MIGRATION_COUNT = 40;
 
 export type BackupModelScopeKind = 'company_root' | 'direct_company_id' | 'parent_relation';
 
@@ -124,7 +124,7 @@ export const BACKUP_COMPANY_MODELS: readonly BackupModelDescriptor[] = [
   { modelName: 'PaymentVoucher', delegateName: 'paymentVoucher', scope: 'direct_company_id', orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }] },
   { modelName: 'PaymentVoucherLine', delegateName: 'paymentVoucherLine', scope: 'direct_company_id', orderBy: [{ paymentVoucherId: 'asc' }, { lineNumber: 'asc' }] },
   { modelName: 'EmployeeAdvanceAllocation', delegateName: 'employeeAdvanceAllocation', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
-  { modelName: 'FinalSettlementAdvanceRecovery', delegateName: 'finalSettlementAdvanceRecovery', scope: 'direct_company_id', orderBy: [{ finalSettlementId: 'asc' }, { paymentVoucherId: 'asc' }] },
+  { modelName: 'FinalSettlementAdvanceRecovery', delegateName: 'finalSettlementAdvanceRecovery', scope: 'direct_company_id', orderBy: [{ finalSettlementId: 'asc' }, { paymentVoucherId: 'asc' }, { id: 'asc' }] },
   { modelName: 'FinalSettlementWriteOff', delegateName: 'finalSettlementWriteOff', scope: 'direct_company_id', orderBy: [{ writeOffDate: 'asc' }, { id: 'asc' }] },
   { modelName: 'EmployeeRecoveryReceipt', delegateName: 'employeeRecoveryReceipt', scope: 'direct_company_id', orderBy: [{ receiptDate: 'asc' }, { id: 'asc' }] },
   { modelName: 'Notification', delegateName: 'notification', scope: 'direct_company_id', orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },

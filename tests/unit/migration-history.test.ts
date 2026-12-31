@@ -893,6 +893,61 @@ describe('Database Migration History & Integrity Tests', () => {
     expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
     expect(sql).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b/im);
   });
+
+  it('should include additive Phase 5E-C0 schema foundation migration with partial unique indexes, composite FKs, currency backfill, pure-ZERO exception, and 3-person SoD', () => {
+    const migDir = path.join(migrationsDir, '20261230170000_phase5e_c0_schema_foundation');
+    expect(fs.existsSync(migDir)).toBe(true);
+    const sql = fs.readFileSync(path.join(migDir, 'migration.sql'), 'utf-8');
+
+    expect(sql).toContain(`SET lock_timeout = '3s';`);
+    expect(sql).toContain(`SET statement_timeout = '30s';`);
+    expect(sql).toContain(`RESET statement_timeout;`);
+    expect(sql).toContain(`RESET lock_timeout;`);
+    expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/m);
+    expect(sql).not.toContain('ALTER TABLE "CustomerReceipt"');
+    expect(sql).not.toContain('ALTER TABLE "AccountLedger"');
+
+    // DocumentNumberType additions
+    expect(sql).toContain(`ALTER TYPE "DocumentNumberType" ADD VALUE IF NOT EXISTS 'FINAL_SETTLEMENT_WRITE_OFF';`);
+    expect(sql).toContain(`ALTER TYPE "DocumentNumberType" ADD VALUE IF NOT EXISTS 'EMPLOYEE_RECOVERY_RECEIPT';`);
+
+    // Composite unique keys & FKs
+    expect(sql).toContain(`"FiscalPeriod_id_companyId_key"`);
+    expect(sql).toContain(`"JournalEntry_id_companyId_key"`);
+    expect(sql).toContain(`"FinalSettlement_fiscalPeriodId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlement_employeePayableLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlement_recoverableLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlement_journalEntryId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlement_reversalJournalEntryId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementLine_ledgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementAdvanceRecovery_paymentVoucherId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementAdvanceRecovery_advanceLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementWriteOff_expenseLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementWriteOff_recoverableLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementWriteOff_journalEntryId_companyId_fkey"`);
+    expect(sql).toContain(`"FinalSettlementWriteOff_reversalJournalEntryId_companyId_fkey"`);
+    expect(sql).toContain(`"EmployeeRecoveryReceipt_receivingLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"EmployeeRecoveryReceipt_recoverableLedgerId_companyId_fkey"`);
+    expect(sql).toContain(`"EmployeeRecoveryReceipt_journalEntryId_companyId_fkey"`);
+    expect(sql).toContain(`"EmployeeRecoveryReceipt_reversalJournalEntryId_companyId_fkey"`);
+
+    // H-6 columns & currency backfill
+    expect(sql).toContain(`"priorLedgerBalanceSnapshot"`);
+    expect(sql).toContain(`"newEarningsTotal"`);
+    expect(sql).toContain(`"newDeductionsTotal"`);
+    expect(sql).toContain(`UPDATE "FinalSettlementWriteOff"`);
+    expect(sql).toContain(`UPDATE "EmployeeRecoveryReceipt"`);
+
+    // Partial unique indexes replacing @@unique([finalSettlementId, paymentVoucherId])
+    expect(sql).toContain(`DROP INDEX IF EXISTS "FinalSettlementAdvanceRecovery_finalSettlementId_paymentVou_key";`);
+    expect(sql).toContain(`"FinalSettlementAdvanceRecovery_header_unique_key"`);
+    expect(sql).toContain(`"FinalSettlementAdvanceRecovery_allocation_unique_key"`);
+
+    // CHECK constraints
+    expect(sql).toContain(`"FinalSettlement_new_accruals_nonneg_chk"`);
+    expect(sql).toContain(`"FinalSettlement_posted_journal_chk"`);
+    expect(sql).toContain(`"FinalSettlement_three_person_sod_chk"`);
+  });
 });
 
 
