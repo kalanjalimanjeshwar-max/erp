@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Transform } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import type { PrismaClient } from '@prisma/client';
 import type { Request } from 'express';
@@ -1207,7 +1207,8 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_ABORTED')).toHaveLength(0);
       expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_FAILED')).toHaveLength(0);
 
-      // 3. Audit persistence failure must NOT corrupt/abort download or verify-upload and redacts secrets/paths
+      // 3. Mandatory BACKUP_DOWNLOADED audit failure withholds final byte (never reports completed download),
+      // while verify-upload remains resilient and warning telemetry redacts secrets/paths
       auditLogs.length = 0;
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockRejectedValue(
@@ -1215,23 +1216,33 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
           `DB write failed at ${archivePath} passphrase=SuperSecretPass! key=${'f'.repeat(64)}`
         )
       );
-      const resilientGet = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
-        headers: { Authorization: 'Bearer test-token' },
-      });
-      expect(resilientGet.status).toBe(200);
-      const resilientBuf = Buffer.from(await resilientGet.arrayBuffer());
-      expect(sha256Hex(resilientBuf)).toBe(created.sha256);
+      let failDownloadBytes = 0;
+      let failDownloadErrored = false;
+      try {
+        const failGet = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+          headers: { Authorization: 'Bearer test-token' },
+        });
+        expect(failGet.status).toBe(200);
+        const failBuf = Buffer.from(await failGet.arrayBuffer());
+        failDownloadBytes = failBuf.byteLength;
+      } catch {
+        failDownloadErrored = true;
+      }
+      expect(failDownloadErrored || failDownloadBytes < created.sizeBytes).toBe(true);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED')).toHaveLength(0);
 
+      const diskArchiveBuf = await fs.promises.readFile(archivePath);
       const verifyRes = await request(app)
         .post('/api/backups/verify-upload')
         .set('Authorization', 'Bearer test-token')
         .field('passphrase', PASSPHRASE)
-        .attach('backupFile', resilientBuf, 'audit-fail.coreerp-backup');
+        .attach('backupFile', diskArchiveBuf, 'audit-fail.coreerp-backup');
       expect(verifyRes.status).toBe(200);
       expect(verifyRes.body.valid).toBe(true);
 
       const combinedWarnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
       expect(combinedWarnings).toContain('BACKUP_AUDIT_WRITE_FAILED');
+      expect(combinedWarnings).toContain('BACKUP_DOWNLOADED');
       expect(combinedWarnings).toContain('BACKUP_UPLOAD_VERIFIED');
       expect(combinedWarnings).not.toContain('SuperSecretPass!');
       expect(combinedWarnings).not.toContain('f'.repeat(64));
@@ -1333,6 +1344,299 @@ describe('Phase 11D — Backup Download, Streaming Upload, Verification & Securi
       expect(ok).toBe(false);
       expect(warnSpy2).toHaveBeenCalledTimes(1);
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('persists BACKUP_DOWNLOADED before HTTP download completion even when audit DB write is delayed', async () => {
+    const backupId = crypto.randomUUID();
+    const companyDir = await BackupStorageService.ensureCompanyBackupDir(COMPANY_A_ID, {
+      storageRoot: tempDir,
+    });
+    const fileName = BackupStorageService.buildArchiveFileName('ACME', backupId, NOW_ISO);
+    const archivePath = path.join(companyDir, fileName);
+    const created = await createEncryptedArchiveFile({ outputPath: archivePath, backupId });
+
+    await BackupStorageService.writeBackupMetadata(
+      {
+        version: 1,
+        backupId,
+        companyId: COMPANY_A_ID,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        fileName,
+        archiveSizeBytes: created.sizeBytes,
+        archiveSha256: created.sha256,
+        createdAt: NOW_ISO,
+        createdByUserId: SUPER_ADMIN_A_ID,
+        triggerType: 'MANUAL',
+        status: 'COMPLETED',
+        encryptionMode: 'PASSPHRASE',
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+        migrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+        totalRows: 2,
+        tableCounts: { Company: 1, User: 1 },
+        fileCount: 0,
+        totalFileBytes: 0,
+        bankSecretCount: 0,
+        pinned: false,
+      },
+      { config: { storageRoot: tempDir } }
+    );
+
+    mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+    const { app, fakeDb, auditLogs } = buildTestHarness({ storageRoot: tempDir });
+    (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => {
+        if (data.action === 'BACKUP_DOWNLOADED') {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        auditLogs.push(data);
+        return { id: crypto.randomUUID(), ...data };
+      }
+    );
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      const resp = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+        headers: { Authorization: 'Bearer test-token' },
+      });
+      expect(resp.status).toBe(200);
+      const downloaded = Buffer.from(await resp.arrayBuffer());
+      expect(sha256Hex(downloaded)).toBe(created.sha256);
+
+      // Must be present immediately without polling or waiting
+      const dlLogs = auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED');
+      expect(dlLogs).toHaveLength(1);
+      const details = JSON.parse(String(dlLogs[0].details || '{}')) as Record<string, unknown>;
+      expect(details.bytesSent).toBe(created.sizeBytes);
+      expect(details.archiveSha256).toBe(created.sha256);
+      expect(details.stage).toBe('COMPLETED');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('does not release the held final byte when the client aborts while the delayed BACKUP_DOWNLOADED audit write is in progress', async () => {
+    const backupId = crypto.randomUUID();
+    const companyDir = await BackupStorageService.ensureCompanyBackupDir(COMPANY_A_ID, {
+      storageRoot: tempDir,
+    });
+    const fileName = BackupStorageService.buildArchiveFileName('ACME', backupId, NOW_ISO);
+    const archivePath = path.join(companyDir, fileName);
+    const created = await createEncryptedArchiveFile({ outputPath: archivePath, backupId });
+
+    await BackupStorageService.writeBackupMetadata(
+      {
+        version: 1,
+        backupId,
+        companyId: COMPANY_A_ID,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        fileName,
+        archiveSizeBytes: created.sizeBytes,
+        archiveSha256: created.sha256,
+        createdAt: NOW_ISO,
+        createdByUserId: SUPER_ADMIN_A_ID,
+        triggerType: 'MANUAL',
+        status: 'COMPLETED',
+        encryptionMode: 'PASSPHRASE',
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+        migrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+        totalRows: 2,
+        tableCounts: { Company: 1, User: 1 },
+        fileCount: 0,
+        totalFileBytes: 0,
+        bankSecretCount: 0,
+        pinned: false,
+      },
+      { config: { storageRoot: tempDir } }
+    );
+
+    let markAuditStarted!: () => void;
+    const auditStarted = new Promise<void>((resolve) => {
+      markAuditStarted = resolve;
+    });
+    let releaseAuditWrite!: () => void;
+    const auditGate = new Promise<void>((resolve) => {
+      releaseAuditWrite = resolve;
+    });
+
+    mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+    const { app, fakeDb, auditLogs } = buildTestHarness({ storageRoot: tempDir });
+    (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => {
+        if (data.action === 'BACKUP_DOWNLOADED') {
+          markAuditStarted();
+          await auditGate;
+        }
+        auditLogs.push(data);
+        return { id: crypto.randomUUID(), ...data };
+      }
+    );
+
+    let pushedBytesTotal = 0;
+    const origPush = Transform.prototype.push;
+    const pushSpy = vi
+      .spyOn(Transform.prototype, 'push')
+      .mockImplementation(function (this: Transform, chunk: unknown, encoding?: BufferEncoding) {
+        if (Buffer.isBuffer(chunk)) {
+          pushedBytesTotal += chunk.length;
+        }
+        return origPush.call(this, chunk, encoding);
+      });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    let receivedBytes = 0;
+    const abortCtrl = new AbortController();
+    try {
+      const resp = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+        headers: { Authorization: 'Bearer test-token' },
+        signal: abortCtrl.signal,
+      });
+      expect(resp.status).toBe(200);
+      const reader = resp.body!.getReader();
+
+      await auditStarted;
+      const firstRead = await reader.read();
+      if (!firstRead.done && firstRead.value) {
+        receivedBytes += firstRead.value.byteLength;
+      }
+      expect(receivedBytes).toBeLessThan(created.sizeBytes);
+
+      // Abort client connection while BACKUP_DOWNLOADED audit write is still in progress
+      abortCtrl.abort();
+      await reader.cancel().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      // Complete the delayed audit write and verify Transform.flush() never pushes the held final byte
+      releaseAuditWrite();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      expect(pushedBytesTotal).toBe(created.sizeBytes - 1);
+      expect(receivedBytes).toBeLessThan(created.sizeBytes);
+    } finally {
+      releaseAuditWrite();
+      pushSpy.mockRestore();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('does not release the held final byte or report a completed download when BACKUP_DOWNLOADED audit persistence rejects', async () => {
+    const backupId = crypto.randomUUID();
+    const companyDir = await BackupStorageService.ensureCompanyBackupDir(COMPANY_A_ID, {
+      storageRoot: tempDir,
+    });
+    const fileName = BackupStorageService.buildArchiveFileName('ACME', backupId, NOW_ISO);
+    const archivePath = path.join(companyDir, fileName);
+    const created = await createEncryptedArchiveFile({ outputPath: archivePath, backupId });
+
+    await BackupStorageService.writeBackupMetadata(
+      {
+        version: 1,
+        backupId,
+        companyId: COMPANY_A_ID,
+        companyCode: 'ACME',
+        companyName: 'Acme Corp',
+        fileName,
+        archiveSizeBytes: created.sizeBytes,
+        archiveSha256: created.sha256,
+        createdAt: NOW_ISO,
+        createdByUserId: SUPER_ADMIN_A_ID,
+        triggerType: 'MANUAL',
+        status: 'COMPLETED',
+        encryptionMode: 'PASSPHRASE',
+        schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+        migrationCount: CURRENT_BACKUP_MIGRATION_COUNT,
+        totalRows: 2,
+        tableCounts: { Company: 1, User: 1 },
+        fileCount: 0,
+        totalFileBytes: 0,
+        bankSecretCount: 0,
+        pinned: false,
+      },
+      { config: { storageRoot: tempDir } }
+    );
+
+    mockAuthenticatedUser({ id: SUPER_ADMIN_A_ID, companyId: COMPANY_A_ID, role: 'SUPER_ADMIN' });
+    const { app, fakeDb, auditLogs } = buildTestHarness({ storageRoot: tempDir });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    (fakeDb.auditLog.create as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ data }: { data: Record<string, unknown> }) => {
+        if (data.action === 'BACKUP_DOWNLOADED') {
+          throw new Error('Simulated audit database write rejection');
+        }
+        auditLogs.push(data);
+        return { id: crypto.randomUUID(), ...data };
+      }
+    );
+
+    let pushedBytesTotal = 0;
+    const origPush = Transform.prototype.push;
+    const pushSpy = vi
+      .spyOn(Transform.prototype, 'push')
+      .mockImplementation(function (this: Transform, chunk: unknown, encoding?: BufferEncoding) {
+        if (Buffer.isBuffer(chunk)) {
+          pushedBytesTotal += chunk.length;
+        }
+        return origPush.call(this, chunk, encoding);
+      });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      let receivedBuf: Buffer | null = null;
+      let streamRejected = false;
+      try {
+        const resp = await fetch(`${baseUrl}/api/backups/${backupId}/download`, {
+          headers: { Authorization: 'Bearer test-token' },
+        });
+        expect(resp.status).toBe(200);
+        receivedBuf = Buffer.from(await resp.arrayBuffer());
+      } catch {
+        streamRejected = true;
+      }
+
+      expect(
+        streamRejected || (receivedBuf !== null && receivedBuf.byteLength < created.sizeBytes)
+      ).toBe(true);
+      if (receivedBuf !== null) {
+        expect(sha256Hex(receivedBuf)).not.toBe(created.sha256);
+      }
+      expect(pushedBytesTotal).toBe(created.sizeBytes - 1);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_INITIATED')).toHaveLength(1);
+      expect(auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOADED')).toHaveLength(0);
+      const failedLogs = auditLogs.filter((l) => l.action === 'BACKUP_DOWNLOAD_FAILED');
+      expect(failedLogs).toHaveLength(1);
+      const failedDetails = JSON.parse(String(failedLogs[0].details || '{}')) as Record<
+        string,
+        unknown
+      >;
+      expect(failedDetails.stage).toBe('FAILED');
+      expect(failedDetails.errorCode).toBe('BACKUP_AUDIT_WRITE_FAILED');
+      expect(failedDetails.bytesSent).toBe(created.sizeBytes - 1);
+
+      const warnings = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(warnings).toContain('BACKUP_AUDIT_WRITE_FAILED');
+      expect(warnings).toContain('BACKUP_DOWNLOADED');
+    } finally {
+      pushSpy.mockRestore();
+      warnSpy.mockRestore();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

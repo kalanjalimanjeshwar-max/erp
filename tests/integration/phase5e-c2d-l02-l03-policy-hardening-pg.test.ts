@@ -497,11 +497,37 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-D Policy Hardening (L-02 &
       )
     ).resolves.toBeDefined();
 
+    // Verify both L-02 CHECK constraints independently via pg_constraint catalog definitions
+    // so test coverage never depends on PostgreSQL's CHECK evaluation order when a row violates both.
+    const l02Constraints = await testPrisma.$queryRaw<
+      Array<{ conname: string; convalidated: boolean; def: string }>
+    >`
+      SELECT c.conname, c.convalidated, pg_get_constraintdef(c.oid) AS def
+      FROM pg_constraint c
+      INNER JOIN pg_namespace n ON n.oid = c.connamespace
+      WHERE n.nspname = current_schema()
+        AND c.conname IN (
+          'EmployeeRecoveryReceipt_cash_no_bank_chk',
+          'EmployeeRecoveryReceipt_bank_identification_chk'
+        )
+    `;
+    const l02DefByName = new Map(l02Constraints.map((r) => [r.conname, r]));
+    const cashNoBankConstraint = l02DefByName.get('EmployeeRecoveryReceipt_cash_no_bank_chk');
+    const bankIdentConstraint = l02DefByName.get('EmployeeRecoveryReceipt_bank_identification_chk');
+    expect(cashNoBankConstraint?.convalidated).toBe(true);
+    expect(cashNoBankConstraint?.def).toMatch(/CASH/i);
+    expect(cashNoBankConstraint?.def).toMatch(/bankAccountId.*IS NULL/i);
+    expect(cashNoBankConstraint?.def).toMatch(/bankAccountUnidentified.*=\s*false/i);
+    expect(bankIdentConstraint?.convalidated).toBe(true);
+    expect(bankIdentConstraint?.def).toMatch(/BANK_TRANSFER/i);
+    expect(bankIdentConstraint?.def).toMatch(/counterpartyName/i);
+    expect(bankIdentConstraint?.def).toMatch(/unidentifiedBankExplanation/i);
+
     // Negative DB CHECK constraint enforcement (PostgreSQL 23514)
     const assertPgCheckRejected = async (
       suffix: string,
       overrides: Record<string, unknown>,
-      expectedCheck: string
+      expectedChecks: string | readonly string[]
     ) => {
       const jeId = crypto.randomUUID();
       await testPrisma!.journalEntry.create({
@@ -517,41 +543,51 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-D Policy Hardening (L-02 &
           createdByUserId: env.makerId,
         },
       });
-      await expect(
-        testPrisma!.employeeRecoveryReceipt.create({
-          data: {
-            companyId: env.companyId,
-            branchId: env.branchId,
-            receiptNumber: `ERR-BAD-${suffix}-${fsId.slice(0, 4)}`,
-            receiptDate: new Date('2026-03-25T00:00:00.000Z'),
-            employeeId: env.employeeId,
-            finalSettlementId: fsId,
-            currency: 'USD',
-            amount: new Decimal('10.0000'),
-            paymentMethod: PaymentMethod.BANK_TRANSFER,
-            bankAccountId: null,
-            bankAccountUnidentified: true,
-            counterpartyName: 'Jordan Vance',
-            unidentifiedBankExplanation: 'Unidentified account.',
-            receivingLedgerId: env.clearingLedgerId,
-            recoverableLedgerId: env.recoverableLedgerId,
-            journalEntryId: jeId,
-            status: ReceiptStatus.POSTED,
-            createdByUserId: env.makerId,
-            ...overrides,
-          } as any,
-        })
-      ).rejects.toThrow(new RegExp(expectedCheck));
-      await testPrisma!.journalEntry.delete({ where: { id: jeId } });
+      const allowed = Array.isArray(expectedChecks) ? expectedChecks : [expectedChecks];
+      const pattern = new RegExp(`(${allowed.join('|')})`);
+      try {
+        await expect(
+          testPrisma!.employeeRecoveryReceipt.create({
+            data: {
+              companyId: env.companyId,
+              branchId: env.branchId,
+              receiptNumber: `ERR-BAD-${suffix}-${fsId.slice(0, 4)}`,
+              receiptDate: new Date('2026-03-25T00:00:00.000Z'),
+              employeeId: env.employeeId,
+              finalSettlementId: fsId,
+              currency: 'USD',
+              amount: new Decimal('10.0000'),
+              paymentMethod: PaymentMethod.BANK_TRANSFER,
+              bankAccountId: null,
+              bankAccountUnidentified: true,
+              counterpartyName: 'Jordan Vance',
+              unidentifiedBankExplanation: 'Unidentified account.',
+              receivingLedgerId: env.clearingLedgerId,
+              recoverableLedgerId: env.recoverableLedgerId,
+              journalEntryId: jeId,
+              status: ReceiptStatus.POSTED,
+              createdByUserId: env.makerId,
+              ...overrides,
+            } as any,
+          })
+        ).rejects.toThrow(pattern);
+      } finally {
+        await testPrisma!.journalEntry.delete({ where: { id: jeId } });
+      }
     };
 
     await assertPgCheckRejected('BT_NULL_FALSE', { bankAccountId: null, bankAccountUnidentified: false, unidentifiedBankExplanation: null }, 'EmployeeRecoveryReceipt_bank_identification_chk');
     await assertPgCheckRejected('BT_BLANK_CP', { counterpartyName: '   ' }, 'EmployeeRecoveryReceipt_bank_identification_chk');
     await assertPgCheckRejected('BT_BLANK_EXP', { unidentifiedBankExplanation: '   ' }, 'EmployeeRecoveryReceipt_bank_identification_chk');
     await assertPgCheckRejected('BT_BOTH_SET', { bankAccountId: env.bankAccountId, bankAccountUnidentified: true, receivingLedgerId: env.bankLedgerId }, 'EmployeeRecoveryReceipt_bank_identification_chk');
+    await assertPgCheckRejected('BT_ID_STALE_EXP', { bankAccountId: env.bankAccountId, bankAccountUnidentified: false, unidentifiedBankExplanation: 'Stale reason', receivingLedgerId: env.bankLedgerId }, 'EmployeeRecoveryReceipt_bank_identification_chk');
+    // Uniquely violates EmployeeRecoveryReceipt_cash_no_bank_chk
     await assertPgCheckRejected('CASH_BANK', { paymentMethod: PaymentMethod.CASH, bankAccountId: env.bankAccountId, bankAccountUnidentified: false, unidentifiedBankExplanation: null, receivingLedgerId: env.bankLedgerId }, 'EmployeeRecoveryReceipt_cash_no_bank_chk');
-    await assertPgCheckRejected('CASH_UNID', { paymentMethod: PaymentMethod.CASH, bankAccountId: null, bankAccountUnidentified: true, receivingLedgerId: env.cashLedgerId }, 'EmployeeRecoveryReceipt_cash_no_bank_chk');
+    // Violates BOTH L-02 constraints (PostgreSQL evaluates CHECK constraints alphabetically, so do not assert a single order)
+    await assertPgCheckRejected('CASH_UNID', { paymentMethod: PaymentMethod.CASH, bankAccountId: null, bankAccountUnidentified: true, receivingLedgerId: env.cashLedgerId }, ['EmployeeRecoveryReceipt_cash_no_bank_chk', 'EmployeeRecoveryReceipt_bank_identification_chk']);
     await assertPgCheckRejected('CHQ_UNID', { paymentMethod: PaymentMethod.CHEQUE, bankAccountId: null, bankAccountUnidentified: true }, 'EmployeeRecoveryReceipt_bank_identification_chk');
+    await assertPgCheckRejected('CC_UNID', { paymentMethod: PaymentMethod.CREDIT_CARD, bankAccountId: null, bankAccountUnidentified: true }, 'EmployeeRecoveryReceipt_bank_identification_chk');
+    await assertPgCheckRejected('OTHER_UNID', { paymentMethod: PaymentMethod.OTHER, bankAccountId: null, bankAccountUnidentified: true }, 'EmployeeRecoveryReceipt_bank_identification_chk');
   }, 60000);
 
   it('L-03: enforces strict three-person F&F payout reversal SoD in runtime service and PostgreSQL 16 CHECK constraints while preserving non-F&F vouchers', async (ctx: any) => {

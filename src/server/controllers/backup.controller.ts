@@ -341,7 +341,8 @@ export class BackupController {
       let reqAborted = false;
       let resClosedEarly = false;
       let sourceStreamError: unknown = null;
-      let firstFailureKind: 'source' | 'abort' | null = null;
+      let auditFailureError: unknown = null;
+      let firstFailureKind: 'source' | 'audit' | 'abort' | null = null;
       let terminalOutcomeRecorded = false;
 
       const recordTerminalAuditOnce = async (params: {
@@ -350,12 +351,12 @@ export class BackupController {
         stage: 'COMPLETED' | 'ABORTED' | 'FAILED';
         errorCode?: string;
         errorSummary?: string;
-      }): Promise<void> => {
+      }): Promise<boolean> => {
         if (terminalOutcomeRecorded) {
-          return;
+          return true;
         }
         terminalOutcomeRecorded = true;
-        await safeLogBackupAudit(
+        const persisted = await safeLogBackupAudit(
           {
             companyId,
             userId: actor.userId,
@@ -380,12 +381,114 @@ export class BackupController {
           db,
           { operation: `download.${params.stage.toLowerCase()}Audit`, companyId, backupId }
         );
+        if (!persisted && params.action === 'BACKUP_DOWNLOADED') {
+          terminalOutcomeRecorded = false;
+        }
+        return persisted;
       };
 
+      // Hold back only the final 1 byte (copied so the read chunk slab can be GC'd immediately)
+      // and flush the BACKUP_DOWNLOADED audit write inside Transform.flush() BEFORE releasing
+      // the final byte and ending the HTTP response. This guarantees any HTTP client observing
+      // download completion sees a persisted BACKUP_DOWNLOADED record with zero post-response race.
+      let heldLastByte: Buffer | null = null;
       const byteCounter = new Transform({
         transform(chunk, _encoding, callback) {
-          bytesSent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
-          callback(null, chunk);
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (buf.length === 0) {
+            callback();
+            return;
+          }
+          if (heldLastByte !== null) {
+            this.push(heldLastByte);
+            bytesSent += heldLastByte.length;
+          }
+          if (buf.length === 1) {
+            heldLastByte = Buffer.from(buf);
+            callback();
+            return;
+          }
+          const head = buf.subarray(0, buf.length - 1);
+          this.push(head);
+          bytesSent += head.length;
+          heldLastByte = Buffer.from(buf.subarray(buf.length - 1));
+          callback();
+        },
+        flush(callback) {
+          if (reqAborted || resClosedEarly || sourceStreamError !== null || res.destroyed) {
+            heldLastByte = null;
+            callback();
+            return;
+          }
+          const previousBytesSent = bytesSent;
+          if (heldLastByte !== null) {
+            bytesSent += heldLastByte.length;
+          }
+          void (async () => {
+            try {
+              const auditPersisted = await recordTerminalAuditOnce({
+                action: 'BACKUP_DOWNLOADED',
+                severity: 'INFO',
+                stage: 'COMPLETED',
+              });
+
+              if (reqAborted || resClosedEarly || sourceStreamError !== null || res.destroyed) {
+                bytesSent = previousBytesSent;
+                heldLastByte = null;
+                if (this.destroyed) {
+                  callback();
+                } else {
+                  callback(
+                    Object.assign(new Error('Backup download interrupted before completion.'), {
+                      code: firstFailureKind === 'source' ? 'STREAM_ERROR' : 'CLIENT_ABORTED',
+                    })
+                  );
+                }
+                return;
+              }
+
+              if (!auditPersisted) {
+                bytesSent = previousBytesSent;
+                heldLastByte = null;
+                const auditErr = Object.assign(
+                  new Error('Mandatory BACKUP_DOWNLOADED audit persistence failed.'),
+                  { code: 'BACKUP_AUDIT_WRITE_FAILED' }
+                );
+                auditFailureError = auditErr;
+                if (firstFailureKind === null) {
+                  firstFailureKind = 'audit';
+                }
+                if (this.destroyed) {
+                  callback();
+                } else {
+                  callback(auditErr);
+                }
+                return;
+              }
+
+              if (heldLastByte !== null && !this.destroyed) {
+                this.push(heldLastByte);
+              }
+              heldLastByte = null;
+              callback();
+            } catch (flushErr) {
+              bytesSent = previousBytesSent;
+              heldLastByte = null;
+              const err =
+                flushErr instanceof Error
+                  ? flushErr
+                  : new Error('Unexpected failure persisting BACKUP_DOWNLOADED audit.');
+              auditFailureError = err;
+              if (firstFailureKind === null) {
+                firstFailureKind = 'audit';
+              }
+              if (this.destroyed) {
+                callback();
+              } else {
+                callback(err);
+              }
+            }
+          })();
         },
       });
       const onSourceError = (err: unknown) => {
@@ -435,10 +538,16 @@ export class BackupController {
       } catch (streamErr) {
         opened.stream.destroy();
         const isSourceFailure = firstFailureKind === 'source';
-        const effectiveErr = isSourceFailure ? (sourceStreamError ?? streamErr) : streamErr;
+        const isAuditFailure = firstFailureKind === 'audit';
+        const effectiveErr = isSourceFailure
+          ? (sourceStreamError ?? streamErr)
+          : isAuditFailure
+            ? (auditFailureError ?? streamErr)
+            : streamErr;
         const errCode = String((effectiveErr as NodeJS.ErrnoException)?.code || 'STREAM_ERROR');
         const isClientAbort =
           !isSourceFailure &&
+          !isAuditFailure &&
           (firstFailureKind === 'abort' ||
             reqAborted ||
             resClosedEarly ||
@@ -472,9 +581,10 @@ export class BackupController {
         if (!res.headersSent) {
           throw streamErr;
         }
-        // Headers already flushed; close response gracefully without crashing server
+        // Headers already flushed; destroy response so HTTP clients never interpret a
+        // truncated or un-audited stream as a completed download.
         if (!res.destroyed) {
-          res.end();
+          res.destroy();
         }
       } finally {
         byteCounter.destroy();

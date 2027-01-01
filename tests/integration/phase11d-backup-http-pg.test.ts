@@ -173,6 +173,14 @@ describe('Phase 11D — Live PostgreSQL 16 Backup Download, Upload Restore & Fre
       expect(dlRes.headers.get('x-content-type-options')).toBe('nosniff');
       downloadedArchive = Buffer.from(await dlRes.arrayBuffer());
       expect(sha256Hex(downloadedArchive)).toBe(expectedSha);
+      // Regression guard: BACKUP_DOWNLOADED must already be persisted before HTTP download resolves
+      const immediateDlAudit = await testPrisma.auditLog.findFirst({
+        where: { companyId: company.id, action: 'BACKUP_DOWNLOADED', entityId: backupId },
+      });
+      expect(immediateDlAudit).not.toBeNull();
+      expect(immediateDlAudit?.entity).toBe('CompanyBackup');
+      expect(String(immediateDlAudit?.details || '')).toContain(expectedSha);
+      expect(String(immediateDlAudit?.details || '')).toContain('"stage":"COMPLETED"');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
