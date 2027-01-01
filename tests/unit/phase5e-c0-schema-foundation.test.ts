@@ -361,8 +361,8 @@ describe('Phase 5E-C0 — Additive Schema & Migration Foundation', () => {
   });
 
   it('registers current schema version, migration count, DocumentNumberType prefixes, and AppModule FINAL_SETTLEMENT', () => {
-    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20261231020000_phase5e_c2c1_schema_registry_hardening');
-    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(43);
+    expect(CURRENT_BACKUP_SCHEMA_VERSION).toBe('20270101000000_phase5e_c2d_l02_l03_policy_hardening');
+    expect(CURRENT_BACKUP_MIGRATION_COUNT).toBe(44);
     expect(DEFAULT_DOCUMENT_PREFIXES.FINAL_SETTLEMENT).toBe('FNF');
     expect(DEFAULT_DOCUMENT_PREFIXES.FINAL_SETTLEMENT_WRITE_OFF).toBe('WO');
     expect(DEFAULT_DOCUMENT_PREFIXES.EMPLOYEE_RECOVERY_RECEIPT).toBe('ERR');

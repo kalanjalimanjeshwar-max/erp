@@ -62,6 +62,8 @@ import {
 } from '../accounting/payroll-ledger-guard.js';
 import { isPriorBalanceOnlyPayableSettlement } from '../accounting/final-settlement-posting.mapper.js';
 import { BranchScopePolicy } from '../security/branch-scope.policy.js';
+import { PermissionService } from './permission.service.js';
+import { shouldRedactFinalSettlementFinancials } from '../security/final-settlement-safety.policy.js';
 import { PAYMENT_VOUCHER_CATEGORY_LABELS } from '../../shared/payment-classification.js';
 
 const VALID_CATEGORIES = new Set<PaymentVoucherCategory>([
@@ -143,9 +145,15 @@ const PAYMENT_VOUCHER_INCLUDE = {
       status: true,
       outcome: true,
       employeeId: true,
+      branchId: true,
       currency: true,
       postingDate: true,
       employeePayableLedgerId: true,
+      employee: {
+        select: {
+          branchId: true,
+        },
+      },
     },
   },
   createdByUser: { select: { fullName: true } },
@@ -2609,6 +2617,7 @@ export class PaymentVoucherService {
     return {
       id: record.id,
       companyId: record.companyId,
+      branchId: record.branchId ?? null,
       voucherNumber: record.voucherNumber,
       voucherDate:
         record.voucherDate instanceof Date
@@ -2768,7 +2777,7 @@ export class PaymentVoucherService {
       (!expected.paymentFromLedgerId ||
         existing.paymentFromLedgerId === expected.paymentFromLedgerId) &&
       (existing.finalSettlementId ?? null) === (expected.finalSettlementId ?? null) &&
-      AccountingMath.equals(AccountingMath.from(existing.amount), expected.amount) &&
+      AccountingMath.equals(AccountingMath.from(existing.amount ?? 0), expected.amount) &&
       existing.paymentMethod === expected.paymentMethod &&
       this.normalizeOptionalText(existing.referenceNumber) === expected.referenceNumber &&
       this.normalizeOptionalText(existing.narration) ===
@@ -2784,8 +2793,67 @@ export class PaymentVoucherService {
     }
   }
 
+  private static async assertFinalSettlementPayoutPermission(
+    actor: AuthUser,
+    action: 'VIEW' | 'EDIT' | 'APPROVE',
+    operationDescription: string
+  ): Promise<void> {
+    const allowed = await PermissionService.hasPermission(
+      actor.companyId,
+      actor.role,
+      'FINAL_SETTLEMENT',
+      action
+    );
+    if (!allowed) {
+      throw createHttpError(
+        `Permission denied: FINAL_SETTLEMENT:${action} is required to ${operationDescription}.`,
+        403,
+        'FORBIDDEN_PERMISSION_DENIED'
+      );
+    }
+  }
+
+  private static resolveEffectiveVoucherBranchId(record: any): string | null {
+    return (
+      record?.branchId ??
+      record?.finalSettlement?.branchId ??
+      record?.finalSettlement?.employee?.branchId ??
+      null
+    );
+  }
+
+  private static redactVoucherFinancials(item: PaymentVoucherItem): PaymentVoucherItem {
+    return {
+      ...item,
+      paidToLedgerId: null,
+      paidToLedgerCode: null,
+      paidToLedgerName: '',
+      advanceLedgerId: null,
+      advanceLedgerCode: null,
+      advanceLedgerName: null,
+      bankAccountId: null,
+      bankAccountName: '',
+      bankAccountMaskedNumber: null,
+      paymentFromLedgerId: null,
+      paymentFromLedgerCode: null,
+      paymentFromLedgerName: '',
+      amount: null,
+      financialRedacted: true,
+      outstandingBalanceSnapshot: null,
+      outstandingBalanceSnapshotType: undefined,
+      currentOutstandingBalance: null,
+      currentSignedBalance: null,
+      currentBalanceType: undefined,
+      settlementAmount: null,
+      excessAdvanceAmount: null,
+      lines: [],
+    };
+  }
+
   /**
    * Lists tenant-scoped Payment Vouchers with optional filters.
+   * When `actor` is provided, enforces branch scope, FINAL_SETTLEMENT:VIEW parity
+   * for F&F-linked payout vouchers, and financial redaction for restricted roles (H-01).
    */
   public static async listPaymentVouchers(
     companyId: string,
@@ -2795,13 +2863,19 @@ export class PaymentVoucherService {
       paidToLedgerId?: string;
       bankAccountId?: string;
       finalSettlementId?: string;
+      branchId?: string;
       fromDate?: string;
       toDate?: string;
       search?: string;
-    }
+    },
+    actor?: AuthUser
   ): Promise<PaymentVoucherItem[]> {
     const where: any = { companyId };
     const andClauses: any[] = [];
+
+    const branchScope = actor
+      ? BranchScopePolicy.resolveReadScope(actor, filters?.branchId)
+      : null;
 
     if (filters?.status !== undefined && String(filters.status).trim() !== '') {
       where.status = this.validateStatus(String(filters.status).trim());
@@ -2841,7 +2915,38 @@ export class PaymentVoucherService {
           'INVALID_FINAL_SETTLEMENT_ID'
         );
       }
+      if (actor) {
+        await this.assertFinalSettlementPayoutPermission(
+          actor,
+          'VIEW',
+          'list Final Settlement payout vouchers'
+        );
+      }
       where.finalSettlementId = finalSettlementId;
+    }
+
+    if (branchScope && (!branchScope.isCompanyWide || branchScope.scopedBranchIds !== null)) {
+      const branchFilterVal = BranchScopePolicy.buildBranchIdFilterValue(branchScope);
+      if (branchFilterVal !== undefined) {
+        andClauses.push({
+          OR: [
+            { branchId: branchFilterVal },
+            {
+              AND: [
+                { branchId: null },
+                {
+                  finalSettlement: {
+                    OR: [
+                      { branchId: branchFilterVal },
+                      { employee: { branchId: branchFilterVal } },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
     }
 
     if (filters?.fromDate || filters?.toDate) {
@@ -2886,23 +2991,50 @@ export class PaymentVoucherService {
       where.AND = andClauses;
     }
 
-    const records = await prisma.paymentVoucher.findMany({
+    let records = await prisma.paymentVoucher.findMany({
       where,
       include: PAYMENT_VOUCHER_INCLUDE,
       orderBy: [{ voucherDate: 'desc' }, { createdAt: 'desc' }],
     });
 
-    return records.map((r) => this.mapVoucher(r));
+    if (branchScope && (!branchScope.isCompanyWide || branchScope.scopedBranchIds !== null)) {
+      const allowedSet = new Set(branchScope.scopedBranchIds ?? []);
+      records = records.filter((r) => {
+        const effectiveBranchId = this.resolveEffectiveVoucherBranchId(r);
+        return effectiveBranchId !== null && allowedSet.has(effectiveBranchId);
+      });
+    }
+
+    if (actor && !filters?.finalSettlementId && records.some((r) => Boolean(r.finalSettlementId))) {
+      const canViewFinalSettlement = await PermissionService.hasPermission(
+        actor.companyId,
+        actor.role,
+        'FINAL_SETTLEMENT',
+        'VIEW'
+      );
+      if (!canViewFinalSettlement) {
+        records = records.filter((r) => !r.finalSettlementId);
+      }
+    }
+
+    const redactFinancials = Boolean(actor && shouldRedactFinalSettlementFinancials(actor));
+    return records.map((r) => {
+      const mapped = this.mapVoucher(r);
+      return redactFinancials ? this.redactVoucherFinancials(mapped) : mapped;
+    });
   }
 
   /**
    * Retrieves a single tenant-scoped Payment Voucher by ID, including live outstanding balance
    * when applicable for single-ledger payable vouchers.
+   * When `actor` is provided, enforces branch scope, FINAL_SETTLEMENT:VIEW parity
+   * for F&F-linked vouchers, and financial redaction for restricted roles (H-01).
    */
   public static async getPaymentVoucherById(
     companyId: string,
     id: string,
-    txClient: any = prisma
+    txClient: any = prisma,
+    actor?: AuthUser
   ): Promise<PaymentVoucherItem> {
     this.assertValidVoucherId(id);
 
@@ -2913,6 +3045,24 @@ export class PaymentVoucherService {
 
     if (!record || record.companyId !== companyId) {
       throw createHttpError('Payment voucher not found in this company.', 404, 'NOT_FOUND');
+    }
+
+    if (actor) {
+      BranchScopePolicy.assertCanAccessRecordBranch(
+        actor,
+        this.resolveEffectiveVoucherBranchId(record),
+        { action: 'READ', resourceName: 'payment voucher' }
+      );
+      if (record.finalSettlementId) {
+        await this.assertFinalSettlementPayoutPermission(
+          actor,
+          'VIEW',
+          'view a Final Settlement payout voucher'
+        );
+      }
+      if (shouldRedactFinalSettlementFinancials(actor)) {
+        return this.redactVoucherFinancials(this.mapVoucher(record, null, null));
+      }
     }
 
     let liveOutstanding: Decimal | null = null;
@@ -3201,6 +3351,11 @@ export class PaymentVoucherService {
         );
       }
       BranchScopePolicy.assertCompanyWideOnly(actor, 'create Final Settlement payout vouchers');
+      await this.assertFinalSettlementPayoutPermission(
+        actor,
+        'EDIT',
+        'create a Final Settlement payout voucher'
+      );
     }
 
     if (!narration) {
@@ -3642,6 +3797,11 @@ export class PaymentVoucherService {
         }
         if (existingFinalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'edit Final Settlement payout vouchers');
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'EDIT',
+            'edit a Final Settlement payout voucher'
+          );
         }
 
         const existingLines: any[] = Array.isArray(existing.lines) ? existing.lines : [];
@@ -4116,6 +4276,11 @@ export class PaymentVoucherService {
         const linkedFinalSettlementId = voucher.finalSettlementId ?? null;
         if (linkedFinalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'approve Final Settlement payout vouchers');
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'APPROVE',
+            'approve a Final Settlement payout voucher'
+          );
           this.assertFinalSettlementPayoutShape({
             category: voucher.category,
             lines: effectiveLines,
@@ -4356,6 +4521,11 @@ export class PaymentVoucherService {
 
         if (voucher.finalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'return Final Settlement payout vouchers to draft');
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'APPROVE',
+            'return a Final Settlement payout voucher to draft'
+          );
         }
 
         const updated = await tx.paymentVoucher.updateMany({
@@ -4460,6 +4630,11 @@ export class PaymentVoucherService {
 
         if (voucher.finalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'cancel Final Settlement payout vouchers');
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'APPROVE',
+            'cancel a Final Settlement payout voucher'
+          );
         }
 
         const updated = await tx.paymentVoucher.updateMany({
@@ -4597,6 +4772,20 @@ export class PaymentVoucherService {
         const linkedFinalSettlementId = voucher.finalSettlementId ?? null;
         if (linkedFinalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'post Final Settlement payout vouchers');
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'APPROVE',
+            'post a Final Settlement payout voucher'
+          );
+          // Phase 5E-C2-D (L-03): Maker cannot post their own Final Settlement payout
+          // (Approver and Poster may be the same person, provided both differ from Maker)
+          if (voucher.createdByUserId === actorUserId) {
+            throw createHttpError(
+              'Separation of duties violation: The user who created a Final Settlement payout cannot post it.',
+              403,
+              'FOUR_EYES_VIOLATION'
+            );
+          }
           this.assertFinalSettlementPayoutShape({
             category: voucher.category,
             lines: effectiveLines,
@@ -5191,9 +5380,27 @@ export class PaymentVoucherService {
         let reversalNetPayable = new Decimal(0);
         if (linkedFinalSettlementId) {
           BranchScopePolicy.assertCompanyWideOnly(actor, 'reverse Final Settlement payout vouchers');
-          if (!voucher.postedByUserId || voucher.postedByUserId === actorUserId) {
+          await this.assertFinalSettlementPayoutPermission(
+            actor,
+            'APPROVE',
+            'reverse a Final Settlement payout voucher'
+          );
+          // Phase 5E-C2-D (L-03): Strict three-person SoD for F&F payout reversal
+          // Maker, Approver/Poster, and Reverser must be distinct users (Approver and Poster may be the same user)
+          if (!voucher.approvedByUserId || !voucher.postedByUserId) {
             throw createHttpError(
-              'Separation of duties violation: The user who posted a Final Settlement payout cannot reverse it.',
+              'Separation of duties violation: Final Settlement payout lacks complete approval/posting actor metadata required for reversal.',
+              403,
+              'FOUR_EYES_VIOLATION'
+            );
+          }
+          if (
+            voucher.createdByUserId === actorUserId ||
+            voucher.approvedByUserId === actorUserId ||
+            voucher.postedByUserId === actorUserId
+          ) {
+            throw createHttpError(
+              'Separation of duties violation: A Final Settlement payout can only be reversed by a user distinct from the creator, approver, and poster.',
               403,
               'FOUR_EYES_VIOLATION'
             );
@@ -5328,6 +5535,10 @@ export class PaymentVoucherService {
                 newSettledPaidAmount: AccountingMath.format(nextSettledPaid),
                 newSettlementStatus: revertToPosted ? 'POSTED' : linkedFsForReversal.status,
                 reason: trimmedReason,
+                createdByUserId: voucher.createdByUserId,
+                approvedByUserId: voucher.approvedByUserId,
+                postedByUserId: voucher.postedByUserId,
+                reversedByUserId: actorUserId,
               },
             },
             tx
@@ -5350,6 +5561,14 @@ export class PaymentVoucherService {
               reversalJournalVoucherNumber: reversal.voucherNumber,
               reason: trimmedReason,
               finalSettlementId: linkedFinalSettlementId,
+              ...(linkedFinalSettlementId
+                ? {
+                    createdByUserId: voucher.createdByUserId,
+                    approvedByUserId: voucher.approvedByUserId,
+                    postedByUserId: voucher.postedByUserId,
+                    reversedByUserId: actorUserId,
+                  }
+                : {}),
             },
           },
           tx

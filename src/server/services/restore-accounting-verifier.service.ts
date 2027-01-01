@@ -80,6 +80,7 @@ export interface RestoreAccountingVerificationReport {
 }
 
 const ZERO = new Prisma.Decimal(0);
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
 
 function toDecimal(value: Prisma.Decimal | string | number | null | undefined): Prisma.Decimal {
   if (value === null || value === undefined) {
@@ -89,6 +90,18 @@ function toDecimal(value: Prisma.Decimal | string | number | null | undefined): 
     return value;
   }
   return new Prisma.Decimal(String(value));
+}
+
+function asValidDate(value: Date | string | null | undefined): Date | null {
+  if (value === null || value === undefined) return null;
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function toUtcCalendarDayMs(value: Date | string | null | undefined): number | null {
+  const parsed = asValidDate(value);
+  if (!parsed) return null;
+  return Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
 }
 
 async function safeFindMany<T>(
@@ -351,6 +364,7 @@ export class RestoreAccountingVerifier {
           id: true,
           branchId: true,
           voucherNumber: true,
+          voucherDate: true,
           status: true,
           category: true,
           currency: true,
@@ -364,6 +378,10 @@ export class RestoreAccountingVerifier {
           finalSettlementId: true,
           journalEntryId: true,
           reversalJournalEntryId: true,
+          createdByUserId: true,
+          approvedByUserId: true,
+          postedByUserId: true,
+          reversedByUserId: true,
         },
       }),
       tx.paymentVoucherLine.findMany({
@@ -410,6 +428,7 @@ export class RestoreAccountingVerifier {
         recoverableWrittenOffAmount: Prisma.Decimal;
         recoverableRemainingAmount: Prisma.Decimal;
         currency?: string;
+        postingDate?: Date | string | null;
         priorLedgerBalanceSnapshot?: Prisma.Decimal;
         newEarningsTotal?: Prisma.Decimal;
         newDeductionsTotal?: Prisma.Decimal;
@@ -429,6 +448,7 @@ export class RestoreAccountingVerifier {
           status: true,
           outcome: true,
           currency: true,
+          postingDate: true,
           employeePayableLedgerId: true,
           recoverableLedgerId: true,
           grossEarnings: true,
@@ -492,6 +512,7 @@ export class RestoreAccountingVerifier {
         writeOffNumber: string;
         currency?: string;
         amount: Prisma.Decimal;
+        writeOffDate?: Date | string | null;
         expenseLedgerId: string;
         recoverableLedgerId: string;
         status: string;
@@ -501,6 +522,7 @@ export class RestoreAccountingVerifier {
         approvedByUserId?: string | null;
         rejectedByUserId?: string | null;
         reversedByUserId?: string | null;
+        reversedAt?: Date | string | null;
       }>(txAny.finalSettlementWriteOff, {
         where: { companyId },
         select: {
@@ -509,6 +531,7 @@ export class RestoreAccountingVerifier {
           writeOffNumber: true,
           currency: true,
           amount: true,
+          writeOffDate: true,
           expenseLedgerId: true,
           recoverableLedgerId: true,
           status: true,
@@ -518,17 +541,24 @@ export class RestoreAccountingVerifier {
           approvedByUserId: true,
           rejectedByUserId: true,
           reversedByUserId: true,
+          reversedAt: true,
         },
       }),
       safeFindMany<{
         id: string;
         branchId?: string | null;
         receiptNumber: string;
+        receiptDate?: Date | string | null;
         employeeId: string;
         finalSettlementId: string;
         currency?: string;
         amount: Prisma.Decimal;
+        paymentMethod?: string | null;
+        referenceNumber?: string | null;
         bankAccountId?: string | null;
+        bankAccountUnidentified?: boolean | null;
+        counterpartyName?: string | null;
+        unidentifiedBankExplanation?: string | null;
         receivingLedgerId: string;
         recoverableLedgerId: string;
         journalEntryId?: string | null;
@@ -536,17 +566,24 @@ export class RestoreAccountingVerifier {
         status: string;
         createdByUserId?: string;
         voidedByUserId?: string | null;
+        voidedAt?: Date | string | null;
       }>(txAny.employeeRecoveryReceipt, {
         where: { companyId },
         select: {
           id: true,
           branchId: true,
           receiptNumber: true,
+          receiptDate: true,
           employeeId: true,
           finalSettlementId: true,
           currency: true,
           amount: true,
+          paymentMethod: true,
+          referenceNumber: true,
           bankAccountId: true,
+          bankAccountUnidentified: true,
+          counterpartyName: true,
+          unidentifiedBankExplanation: true,
           receivingLedgerId: true,
           recoverableLedgerId: true,
           journalEntryId: true,
@@ -554,6 +591,7 @@ export class RestoreAccountingVerifier {
           status: true,
           createdByUserId: true,
           voidedByUserId: true,
+          voidedAt: true,
         },
       }),
     ]);
@@ -609,6 +647,10 @@ export class RestoreAccountingVerifier {
       string,
       { debit: Prisma.Decimal; credit: Prisma.Decimal; count: number }
     >();
+    const journalLinesByJournalId = new Map<
+      string,
+      Array<{ ledgerId: string; debit: Prisma.Decimal; credit: Prisma.Decimal }>
+    >();
 
     for (const line of journalLines) {
       if (!journalById.has(line.journalId)) {
@@ -632,6 +674,10 @@ export class RestoreAccountingVerifier {
       acc.credit = acc.credit.plus(credit);
       acc.count += 1;
       lineSumsByJournal.set(line.journalId, acc);
+
+      const list = journalLinesByJournalId.get(line.journalId) ?? [];
+      list.push({ ledgerId: line.ledgerId, debit, credit });
+      journalLinesByJournalId.set(line.journalId, list);
     }
 
     let trialBalanceTotalDebit = ZERO;
@@ -1184,16 +1230,71 @@ export class RestoreAccountingVerifier {
           );
         }
       }
-      // Phase 5E-C2-C1: PaymentVoucher_fnf_single_settlement_chk
-      if (
-        (voucher as { finalSettlementId?: string | null }).finalSettlementId &&
-        voucher.excessAdvanceAmount !== null &&
-        voucher.excessAdvanceAmount !== undefined &&
-        !toDecimal(voucher.excessAdvanceAmount).equals(ZERO)
-      ) {
-        violations.push(
-          `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk)`
-        );
+      // Phase 5E-C2-C1 & C2-D: Final Settlement payout voucher CHECK constraints
+      const pvFinalSettlementId = (voucher as { finalSettlementId?: string | null }).finalSettlementId;
+      if (pvFinalSettlementId) {
+        if (
+          voucher.excessAdvanceAmount !== null &&
+          voucher.excessAdvanceAmount !== undefined &&
+          !toDecimal(voucher.excessAdvanceAmount).equals(ZERO)
+        ) {
+          violations.push(
+            `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk)`
+          );
+        }
+        // Phase 5E-C2-D (L-03): Strict F&F payout posting & three-person reversal SoD
+        const pvActors = voucher as {
+          createdByUserId?: string | null;
+          approvedByUserId?: string | null;
+          postedByUserId?: string | null;
+          reversedByUserId?: string | null;
+        };
+        const pvCreatedBy =
+          typeof pvActors.createdByUserId === 'string' && pvActors.createdByUserId.trim().length > 0
+            ? pvActors.createdByUserId
+            : null;
+        const pvApprovedBy =
+          typeof pvActors.approvedByUserId === 'string' &&
+          pvActors.approvedByUserId.trim().length > 0
+            ? pvActors.approvedByUserId
+            : null;
+        const pvPostedBy =
+          typeof pvActors.postedByUserId === 'string' && pvActors.postedByUserId.trim().length > 0
+            ? pvActors.postedByUserId
+            : null;
+        const pvReversedBy =
+          typeof pvActors.reversedByUserId === 'string' &&
+          pvActors.reversedByUserId.trim().length > 0
+            ? pvActors.reversedByUserId
+            : null;
+        if (voucher.status === 'POSTED' || voucher.status === 'REVERSED') {
+          if (
+            pvCreatedBy === null ||
+            pvApprovedBy === null ||
+            pvPostedBy === null ||
+            pvApprovedBy === pvCreatedBy ||
+            pvPostedBy === pvCreatedBy
+          ) {
+            violations.push(
+              `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement (${voucher.status}) violates posting SoD: approvedByUserId and postedByUserId must be non-null and distinct from createdByUserId (PaymentVoucher_fnf_post_sod_chk)`
+            );
+          }
+        }
+        if (voucher.status === 'REVERSED') {
+          if (
+            pvCreatedBy === null ||
+            pvApprovedBy === null ||
+            pvPostedBy === null ||
+            pvReversedBy === null ||
+            pvReversedBy === pvCreatedBy ||
+            pvReversedBy === pvApprovedBy ||
+            pvReversedBy === pvPostedBy
+          ) {
+            violations.push(
+              `PaymentVoucher ${voucher.voucherNumber} linked to FinalSettlement (REVERSED) violates three-person reversal SoD: reversedByUserId must be non-null and distinct from createdByUserId, approvedByUserId, and postedByUserId (PaymentVoucher_fnf_reversal_sod_chk)`
+            );
+          }
+        }
       }
 
       const lineAgg = paymentLineSumByVoucher.get(voucher.id);
@@ -1461,6 +1562,14 @@ export class RestoreAccountingVerifier {
           `PaymentVoucher ${voucher.voucherNumber} in active status ${voucher.status} cannot be linked to ${parentFs.status} FinalSettlement ${parentFs.settlementNumber}`
         );
       }
+      // Decision D4: linked payout voucherDate >= parent FinalSettlement.postingDate
+      const pvDateDay = toUtcCalendarDayMs((voucher as { voucherDate?: Date | string | null }).voucherDate);
+      const fsPostDay = toUtcCalendarDayMs(parentFs.postingDate);
+      if (pvDateDay !== null && fsPostDay !== null && pvDateDay < fsPostDay) {
+        violations.push(
+          `PaymentVoucher ${voucher.voucherNumber} voucherDate precedes parent FinalSettlement ${parentFs.settlementNumber} postingDate (Decision D4)`
+        );
+      }
       if (voucher.status === 'POSTED') {
         const prev = postedPayoutSumBySettlement.get(linkedFsId) ?? ZERO;
         postedPayoutSumBySettlement.set(linkedFsId, prev.plus(toDecimal(voucher.amount)));
@@ -1531,16 +1640,118 @@ export class RestoreAccountingVerifier {
       }
     }
 
+    const checkTwoLegPostedJournalParity = (params: {
+      contextLabel: string;
+      journalEntryId: string;
+      expectedDebitLedgerId: string;
+      expectedCreditLedgerId: string;
+      expectedAmount: Prisma.Decimal;
+      expectedReversalOfId?: string | null;
+    }) => {
+      const je = journalById.get(params.journalEntryId);
+      if (!je) return; // missing journalEntryId already reported above
+      if (je.status !== 'POSTED' && je.status !== 'REVERSED') {
+        violations.push(
+          `${params.contextLabel} linked JournalEntry ${je.voucherNumber} must have status POSTED or REVERSED (found ${je.status})`
+        );
+        return;
+      }
+      if (params.expectedReversalOfId && je.reversalOfId !== params.expectedReversalOfId) {
+        violations.push(
+          `${params.contextLabel} reversal JournalEntry ${je.voucherNumber} reversalOfId (${je.reversalOfId ?? 'null'}) must reference forward journalEntryId (${params.expectedReversalOfId})`
+        );
+      }
+      const lines = journalLinesByJournalId.get(params.journalEntryId) ?? [];
+      if (lines.length < 2) {
+        violations.push(
+          `${params.contextLabel} linked JournalEntry ${je.voucherNumber} must have at least 2 balanced JournalLines (found ${lines.length})`
+        );
+        return;
+      }
+      let totalDebit = ZERO;
+      let totalCredit = ZERO;
+      let expectedDebitLeg = ZERO;
+      let expectedCreditLeg = ZERO;
+      for (const l of lines) {
+        totalDebit = totalDebit.plus(l.debit);
+        totalCredit = totalCredit.plus(l.credit);
+        if (l.ledgerId === params.expectedDebitLedgerId) {
+          expectedDebitLeg = expectedDebitLeg.plus(l.debit);
+        }
+        if (l.ledgerId === params.expectedCreditLedgerId) {
+          expectedCreditLeg = expectedCreditLeg.plus(l.credit);
+        }
+      }
+      if (
+        !totalDebit.equals(params.expectedAmount) ||
+        !totalCredit.equals(params.expectedAmount) ||
+        !expectedDebitLeg.equals(params.expectedAmount) ||
+        !expectedCreditLeg.equals(params.expectedAmount)
+      ) {
+        violations.push(
+          `${params.contextLabel} linked JournalEntry ${je.voucherNumber} lines do not match expected DR ledger ${params.expectedDebitLedgerId} / CR ledger ${params.expectedCreditLedgerId} for ${serializeDecimalCanonical(params.expectedAmount)}`
+        );
+      }
+    };
+
+    const approvedWriteOffSumBySettlement = new Map<string, Prisma.Decimal>();
     for (const wo of finalSettlementWriteOffs) {
       const parentFs = finalSettlementById.get(wo.finalSettlementId);
+      const woAmount = toDecimal(wo.amount);
       if (!parentFs) {
         violations.push(
           `FinalSettlementWriteOff ${wo.writeOffNumber} references missing finalSettlementId ${wo.finalSettlementId}`
         );
-      } else if (wo.currency && parentFs.currency && wo.currency !== parentFs.currency) {
-        violations.push(
-          `FinalSettlementWriteOff ${wo.writeOffNumber} currency (${wo.currency}) does not match FinalSettlement currency (${parentFs.currency})`
-        );
+      } else {
+        if (wo.currency !== undefined && wo.currency !== null) {
+          const normalizedWoCurrency = String(wo.currency).trim().toUpperCase();
+          if (!CURRENCY_CODE_RE.test(normalizedWoCurrency)) {
+            violations.push(
+              `FinalSettlementWriteOff ${wo.writeOffNumber} currency (${wo.currency}) must be a 3-letter uppercase ISO code`
+            );
+          } else if (parentFs.currency) {
+            const parentCurrency = String(parentFs.currency).trim().toUpperCase();
+            if (normalizedWoCurrency !== parentCurrency) {
+              violations.push(
+                `FinalSettlementWriteOff ${wo.writeOffNumber} currency (${normalizedWoCurrency}) does not match FinalSettlement currency (${parentCurrency})`
+              );
+            }
+          }
+        }
+        if (parentFs.outcome !== 'RECOVERABLE') {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} requires parent FinalSettlement ${parentFs.settlementNumber} outcome RECOVERABLE (found ${parentFs.outcome})`
+          );
+        }
+        if (
+          parentFs.status !== 'POSTED' &&
+          parentFs.status !== 'SETTLED' &&
+          parentFs.status !== 'REVERSED'
+        ) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} cannot link to FinalSettlement ${parentFs.settlementNumber} in status ${parentFs.status}`
+          );
+        }
+        if (parentFs.status === 'REVERSED' && (wo.status === 'PENDING' || wo.status === 'APPROVED')) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} in active status ${wo.status} cannot link to REVERSED FinalSettlement ${parentFs.settlementNumber}`
+          );
+        }
+        if (
+          parentFs.recoverableLedgerId &&
+          wo.recoverableLedgerId !== parentFs.recoverableLedgerId
+        ) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} recoverableLedgerId (${wo.recoverableLedgerId}) does not match FinalSettlement ${parentFs.settlementNumber} recoverableLedgerId (${parentFs.recoverableLedgerId})`
+          );
+        }
+        const writeOffDay = toUtcCalendarDayMs(wo.writeOffDate);
+        const fsPostDay = toUtcCalendarDayMs(parentFs.postingDate);
+        if (writeOffDay !== null && fsPostDay !== null && writeOffDay < fsPostDay) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} writeOffDate precedes parent FinalSettlement ${parentFs.settlementNumber} postingDate (Decision D4)`
+          );
+        }
       }
       if (!ledgerById.has(wo.expenseLedgerId)) {
         violations.push(
@@ -1562,7 +1773,7 @@ export class RestoreAccountingVerifier {
           `FinalSettlementWriteOff ${wo.writeOffNumber} references missing reversalJournalEntryId ${wo.reversalJournalEntryId}`
         );
       }
-      if (toDecimal(wo.amount).lte(ZERO)) {
+      if (woAmount.lte(ZERO)) {
         violations.push(`FinalSettlementWriteOff ${wo.writeOffNumber} has non-positive amount`);
       }
       if (wo.expenseLedgerId === wo.recoverableLedgerId) {
@@ -1592,6 +1803,14 @@ export class RestoreAccountingVerifier {
           violations.push(
             `FinalSettlementWriteOff ${wo.writeOffNumber} (${wo.status}) is missing required journalEntryId`
           );
+        } else if (woAmount.gt(ZERO)) {
+          checkTwoLegPostedJournalParity({
+            contextLabel: `FinalSettlementWriteOff ${wo.writeOffNumber}`,
+            journalEntryId: wo.journalEntryId,
+            expectedDebitLedgerId: wo.expenseLedgerId,
+            expectedCreditLedgerId: wo.recoverableLedgerId,
+            expectedAmount: woAmount,
+          });
         }
       }
       if (wo.status === 'REVERSED') {
@@ -1609,10 +1828,31 @@ export class RestoreAccountingVerifier {
             `FinalSettlementWriteOff ${wo.writeOffNumber} (REVERSED) requires non-null reversedByUserId and approvedByUserId with distinct IDs (FinalSettlementWriteOff_reversed_actor_sod_chk)`
           );
         }
+        if (asValidDate(wo.reversedAt) === null) {
+          violations.push(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} (REVERSED) is missing a valid reversedAt timestamp`
+          );
+        }
+        if (wo.reversalJournalEntryId && wo.journalEntryId && woAmount.gt(ZERO)) {
+          checkTwoLegPostedJournalParity({
+            contextLabel: `FinalSettlementWriteOff ${wo.writeOffNumber} reversal`,
+            journalEntryId: wo.reversalJournalEntryId,
+            expectedDebitLedgerId: wo.recoverableLedgerId,
+            expectedCreditLedgerId: wo.expenseLedgerId,
+            expectedAmount: woAmount,
+            expectedReversalOfId: wo.journalEntryId,
+          });
+        }
+      }
+      if (wo.status === 'APPROVED') {
+        const prev = approvedWriteOffSumBySettlement.get(wo.finalSettlementId) ?? ZERO;
+        approvedWriteOffSumBySettlement.set(wo.finalSettlementId, prev.plus(woAmount));
       }
     }
 
+    const postedRecoverySumBySettlement = new Map<string, Prisma.Decimal>();
     for (const rcp of employeeRecoveryReceipts) {
+      const rcpAmount = toDecimal(rcp.amount);
       if (!employeeIdsSet.has(rcp.employeeId)) {
         violations.push(
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing employeeId ${rcp.employeeId}`
@@ -1629,12 +1869,114 @@ export class RestoreAccountingVerifier {
             `EmployeeRecoveryReceipt ${rcp.receiptNumber} employeeId (${rcp.employeeId}) does not match FinalSettlement employeeId (${fs.employeeId})`
           );
         }
-        if (rcp.currency && fs.currency && rcp.currency !== fs.currency) {
+        if (rcp.currency !== undefined && rcp.currency !== null) {
+          const normalizedRcpCurrency = String(rcp.currency).trim().toUpperCase();
+          if (!CURRENCY_CODE_RE.test(normalizedRcpCurrency)) {
+            violations.push(
+              `EmployeeRecoveryReceipt ${rcp.receiptNumber} currency (${rcp.currency}) must be a 3-letter uppercase ISO code`
+            );
+          } else if (fs.currency) {
+            const parentCurrency = String(fs.currency).trim().toUpperCase();
+            if (normalizedRcpCurrency !== parentCurrency) {
+              violations.push(
+                `EmployeeRecoveryReceipt ${rcp.receiptNumber} currency (${normalizedRcpCurrency}) does not match FinalSettlement currency (${parentCurrency})`
+              );
+            }
+          }
+        }
+        if (fs.outcome !== 'RECOVERABLE') {
           violations.push(
-            `EmployeeRecoveryReceipt ${rcp.receiptNumber} currency (${rcp.currency}) does not match FinalSettlement currency (${fs.currency})`
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} requires parent FinalSettlement ${fs.settlementNumber} outcome RECOVERABLE (found ${fs.outcome})`
+          );
+        }
+        if (
+          fs.status !== 'POSTED' &&
+          fs.status !== 'SETTLED' &&
+          fs.status !== 'REVERSED'
+        ) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} cannot link to FinalSettlement ${fs.settlementNumber} in status ${fs.status}`
+          );
+        }
+        if (fs.status === 'REVERSED' && rcp.status === 'POSTED') {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} in active status POSTED cannot link to REVERSED FinalSettlement ${fs.settlementNumber}`
+          );
+        }
+        if (fs.recoverableLedgerId && rcp.recoverableLedgerId !== fs.recoverableLedgerId) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} recoverableLedgerId (${rcp.recoverableLedgerId}) does not match FinalSettlement ${fs.settlementNumber} recoverableLedgerId (${fs.recoverableLedgerId})`
+          );
+        }
+        const receiptDay = toUtcCalendarDayMs(rcp.receiptDate);
+        const fsPostDay = toUtcCalendarDayMs(fs.postingDate);
+        if (receiptDay !== null && fsPostDay !== null && receiptDay < fsPostDay) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} receiptDate precedes parent FinalSettlement ${fs.settlementNumber} postingDate (Decision D4)`
           );
         }
       }
+      // Phase 5E-C2-D (L-02): Mandatory transaction/receipt date + bank identification rules
+      if (toUtcCalendarDayMs(rcp.receiptDate) === null) {
+        violations.push(
+          `EmployeeRecoveryReceipt ${rcp.receiptNumber} is missing a valid receiptDate`
+        );
+      }
+      const rcpPaymentMethod =
+        typeof rcp.paymentMethod === 'string' && rcp.paymentMethod.trim().length > 0
+          ? rcp.paymentMethod
+          : 'BANK_TRANSFER';
+      const rcpBankUnidentified = rcp.bankAccountUnidentified === true;
+      const rcpHasBankAccount = Boolean(rcp.bankAccountId);
+      const rcpCounterpartyName =
+        typeof rcp.counterpartyName === 'string' ? rcp.counterpartyName.trim() : '';
+      const rcpHasExplanationValue =
+        rcp.unidentifiedBankExplanation !== undefined && rcp.unidentifiedBankExplanation !== null;
+      const rcpUnidentifiedBankExplanation =
+        typeof rcp.unidentifiedBankExplanation === 'string'
+          ? rcp.unidentifiedBankExplanation.trim()
+          : '';
+
+      if (rcpPaymentMethod === 'CASH' && (rcpHasBankAccount || rcpBankUnidentified)) {
+        violations.push(
+          `EmployeeRecoveryReceipt ${rcp.receiptNumber} with paymentMethod CASH must not reference a CompanyBankAccount or set bankAccountUnidentified=true (EmployeeRecoveryReceipt_cash_no_bank_chk)`
+        );
+      }
+
+      if (rcpBankUnidentified) {
+        if (rcpPaymentMethod !== 'BANK_TRANSFER') {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} may set bankAccountUnidentified=true only for paymentMethod BANK_TRANSFER (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+        if (rcpHasBankAccount) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} with bankAccountUnidentified=true must have bankAccountId=null (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+        if (rcpCounterpartyName.length === 0) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} with bankAccountUnidentified=true requires a non-blank counterpartyName (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+        if (rcpUnidentifiedBankExplanation.length === 0) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} with bankAccountUnidentified=true requires a non-blank unidentifiedBankExplanation (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+      } else {
+        if (rcpHasExplanationValue) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} must have unidentifiedBankExplanation=null when bankAccountUnidentified=false (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+        if (rcpPaymentMethod === 'BANK_TRANSFER' && !rcpHasBankAccount) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} with paymentMethod BANK_TRANSFER and null bankAccountId requires bankAccountUnidentified=true with non-blank counterpartyName and unidentifiedBankExplanation (EmployeeRecoveryReceipt_bank_identification_chk)`
+          );
+        }
+      }
+
       if (rcp.bankAccountId) {
         const bank = bankById.get(rcp.bankAccountId);
         if (!bank) {
@@ -1676,13 +2018,23 @@ export class RestoreAccountingVerifier {
           `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing reversalJournalEntryId ${rcp.reversalJournalEntryId}`
         );
       }
-      if (toDecimal(rcp.amount).lte(ZERO)) {
+      if (rcpAmount.lte(ZERO)) {
         violations.push(`EmployeeRecoveryReceipt ${rcp.receiptNumber} has non-positive amount`);
       }
-      if (rcp.status === 'POSTED' && !rcp.journalEntryId) {
-        violations.push(
-          `EmployeeRecoveryReceipt ${rcp.receiptNumber} (POSTED) is missing required journalEntryId`
-        );
+      if (rcp.status === 'POSTED' || rcp.status === 'VOID') {
+        if (!rcp.journalEntryId) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (${rcp.status}) is missing required journalEntryId`
+          );
+        } else if (rcpAmount.gt(ZERO)) {
+          checkTwoLegPostedJournalParity({
+            contextLabel: `EmployeeRecoveryReceipt ${rcp.receiptNumber}`,
+            journalEntryId: rcp.journalEntryId,
+            expectedDebitLedgerId: rcp.receivingLedgerId,
+            expectedCreditLedgerId: rcp.recoverableLedgerId,
+            expectedAmount: rcpAmount,
+          });
+        }
       }
       if (rcp.status === 'VOID') {
         if (!rcp.reversalJournalEntryId) {
@@ -1699,6 +2051,43 @@ export class RestoreAccountingVerifier {
             `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) requires non-null createdByUserId and voidedByUserId with distinct IDs (EmployeeRecoveryReceipt_void_actor_chk)`
           );
         }
+        if (asValidDate(rcp.voidedAt) === null) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) is missing a valid voidedAt timestamp`
+          );
+        }
+        if (rcp.reversalJournalEntryId && rcp.journalEntryId && rcpAmount.gt(ZERO)) {
+          checkTwoLegPostedJournalParity({
+            contextLabel: `EmployeeRecoveryReceipt ${rcp.receiptNumber} reversal`,
+            journalEntryId: rcp.reversalJournalEntryId,
+            expectedDebitLedgerId: rcp.recoverableLedgerId,
+            expectedCreditLedgerId: rcp.receivingLedgerId,
+            expectedAmount: rcpAmount,
+            expectedReversalOfId: rcp.journalEntryId,
+          });
+        }
+      }
+      if (rcp.status === 'POSTED') {
+        const prev = postedRecoverySumBySettlement.get(rcp.finalSettlementId) ?? ZERO;
+        postedRecoverySumBySettlement.set(rcp.finalSettlementId, prev.plus(rcpAmount));
+      }
+    }
+
+    // Phase 5E-C2-C4 (M-01): Reconcile recoverableCollectedAmount and recoverableWrittenOffAmount
+    for (const fs of finalSettlements) {
+      const recordedCollected = toDecimal(fs.recoverableCollectedAmount);
+      const expectedCollected = postedRecoverySumBySettlement.get(fs.id) ?? ZERO;
+      if (!recordedCollected.equals(expectedCollected)) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} recoverableCollectedAmount (${serializeDecimalCanonical(recordedCollected)}) != sum(POSTED EmployeeRecoveryReceipt.amount) (${serializeDecimalCanonical(expectedCollected)})`
+        );
+      }
+      const recordedWrittenOff = toDecimal(fs.recoverableWrittenOffAmount);
+      const expectedWrittenOff = approvedWriteOffSumBySettlement.get(fs.id) ?? ZERO;
+      if (!recordedWrittenOff.equals(expectedWrittenOff)) {
+        violations.push(
+          `FinalSettlement ${fs.settlementNumber} recoverableWrittenOffAmount (${serializeDecimalCanonical(recordedWrittenOff)}) != sum(APPROVED FinalSettlementWriteOff.amount) (${serializeDecimalCanonical(expectedWrittenOff)})`
+        );
       }
     }
 
@@ -1990,8 +2379,36 @@ export class RestoreAccountingVerifier {
         }
       }
     }
+    for (const voucher of paymentVouchers) {
+      if (voucher.finalSettlementId) {
+        const parentFs = finalSettlementById.get(voucher.finalSettlementId);
+        if (parentFs) {
+          checkBranchCompat(
+            `PaymentVoucher ${voucher.voucherNumber}`,
+            (voucher as { branchId?: string | null }).branchId,
+            `FinalSettlement ${parentFs.settlementNumber}`,
+            parentFs.branchId
+          );
+        }
+      }
+    }
     for (const fs of finalSettlements) {
       verifyBranchExistsIfPresent('FinalSettlement', fs.settlementNumber, fs.branchId);
+      for (const [label, lId] of [
+        ['employeePayableLedger', fs.employeePayableLedgerId],
+        ['recoverableLedger', fs.recoverableLedgerId],
+      ] as const) {
+        if (!lId) continue;
+        const ledger = ledgerById.get(lId);
+        if (ledger) {
+          checkBranchCompat(
+            `FinalSettlement ${fs.settlementNumber}`,
+            fs.branchId,
+            `${label} AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
       for (const jeId of [fs.journalEntryId, fs.reversalJournalEntryId]) {
         if (!jeId) continue;
         const je = journalById.get(jeId);
@@ -2007,6 +2424,15 @@ export class RestoreAccountingVerifier {
     }
     for (const rcp of employeeRecoveryReceipts) {
       verifyBranchExistsIfPresent('EmployeeRecoveryReceipt', rcp.receiptNumber, rcp.branchId);
+      const parentFs = finalSettlementById.get(rcp.finalSettlementId);
+      if (parentFs) {
+        checkBranchCompat(
+          `EmployeeRecoveryReceipt ${rcp.receiptNumber}`,
+          rcp.branchId,
+          `FinalSettlement ${parentFs.settlementNumber}`,
+          parentFs.branchId
+        );
+      }
       if (rcp.bankAccountId) {
         const bank = bankById.get(rcp.bankAccountId);
         if (bank) {
@@ -2018,6 +2444,21 @@ export class RestoreAccountingVerifier {
           );
         }
       }
+      for (const [label, lId] of [
+        ['receivingLedger', rcp.receivingLedgerId],
+        ['recoverableLedger', rcp.recoverableLedgerId],
+      ] as const) {
+        if (!lId) continue;
+        const ledger = ledgerById.get(lId);
+        if (ledger) {
+          checkBranchCompat(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber}`,
+            rcp.branchId,
+            `${label} AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
       for (const jeId of [rcp.journalEntryId, rcp.reversalJournalEntryId]) {
         if (!jeId) continue;
         const je = journalById.get(jeId);
@@ -2025,6 +2466,37 @@ export class RestoreAccountingVerifier {
           checkBranchCompat(
             `EmployeeRecoveryReceipt ${rcp.receiptNumber}`,
             rcp.branchId,
+            `JournalEntry ${je.voucherNumber}`,
+            (je as { branchId?: string | null }).branchId
+          );
+        }
+      }
+    }
+    for (const wo of finalSettlementWriteOffs) {
+      const parentFs = finalSettlementById.get(wo.finalSettlementId);
+      if (!parentFs || !parentFs.branchId) continue;
+      for (const [label, lId] of [
+        ['expenseLedger', wo.expenseLedgerId],
+        ['recoverableLedger', wo.recoverableLedgerId],
+      ] as const) {
+        if (!lId) continue;
+        const ledger = ledgerById.get(lId);
+        if (ledger) {
+          checkBranchCompat(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} FinalSettlement ${parentFs.settlementNumber}`,
+            parentFs.branchId,
+            `${label} AccountLedger "${ledger.name}"`,
+            (ledger as { branchId?: string | null }).branchId
+          );
+        }
+      }
+      for (const jeId of [wo.journalEntryId, wo.reversalJournalEntryId]) {
+        if (!jeId) continue;
+        const je = journalById.get(jeId);
+        if (je) {
+          checkBranchCompat(
+            `FinalSettlementWriteOff ${wo.writeOffNumber} FinalSettlement ${parentFs.settlementNumber}`,
+            parentFs.branchId,
             `JournalEntry ${je.voucherNumber}`,
             (je as { branchId?: string | null }).branchId
           );

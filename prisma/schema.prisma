@@ -2003,6 +2003,8 @@ enum PaymentVoucherStatus {
 ///   - `PaymentVoucher.bankAccountId` is nullable for CASH / OTHER Cash-ledger payments (`paymentFromLedgerId` remains NOT NULL).
 /// Plus Phase 5E-C2-C1 SQL CHECK constraint in `20261231020000_phase5e_c2c1_schema_registry_hardening`:
 ///   - `PaymentVoucher_fnf_single_settlement_chk`: ("finalSettlementId" IS NULL OR "excessAdvanceAmount" IS NULL OR "excessAdvanceAmount" = 0)
+///   - `PaymentVoucher_fnf_post_sod_chk` (Phase 5E-C2-D L-03): ("finalSettlementId" IS NULL OR "status" NOT IN ('POSTED', 'REVERSED') OR ("approvedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL AND "approvedByUserId" <> "createdByUserId" AND "postedByUserId" <> "createdByUserId"))
+///   - `PaymentVoucher_fnf_reversal_sod_chk` (Phase 5E-C2-D L-03): ("finalSettlementId" IS NULL OR "status" <> 'REVERSED' OR ("approvedByUserId" IS NOT NULL AND "postedByUserId" IS NOT NULL AND "reversedByUserId" IS NOT NULL AND "reversedByUserId" <> "createdByUserId" AND "reversedByUserId" <> "approvedByUserId" AND "reversedByUserId" <> "postedByUserId"))
 /// Always generate future migrations with `--create-only` and inspect SQL to ensure Prisma does NOT drop these indexes/checks.
 model PaymentVoucher {
   id                         String                 @id @default(uuid()) @db.Uuid
@@ -2403,7 +2405,7 @@ model FinalSettlementWriteOff {
 /// Separate Employee Recovery Receipt for collecting negative F&F balances against EMPLOYEE_RECOVERABLE control ledger
 /// (Keeps CustomerReceipt.customerId strictly NOT NULL and isolated from employee recovery flows)
 ///
-/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema` AND `20261231020000_phase5e_c2c1_schema_registry_hardening`:
+/// DRIFT GUARD — SQL-ONLY CONSTRAINTS MANAGED IN MIGRATIONS `20261230130000_phase5e_final_settlement_schema`, `20261231020000_phase5e_c2c1_schema_registry_hardening`, AND `20270101000000_phase5e_c2d_l02_l03_policy_hardening`:
 ///   1. Partial Unique Index `EmployeeRecoveryReceipt_journalEntryId_unique_not_null`
 ///      ON "EmployeeRecoveryReceipt"("journalEntryId") WHERE "journalEntryId" IS NOT NULL
 ///   2. Partial Unique Index `EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null`
@@ -2413,25 +2415,33 @@ model FinalSettlementWriteOff {
 ///   5. CHECK `EmployeeRecoveryReceipt_void_journal_chk`: ("status" <> 'VOID' OR "reversalJournalEntryId" IS NOT NULL)
 ///   6. CHECK `EmployeeRecoveryReceipt_void_actor_chk` (Phase 5E-C2-C1): ("status" <> 'VOID' OR ("voidedByUserId" IS NOT NULL AND "voidedByUserId" <> "createdByUserId"))
 ///   7. CHECK `EmployeeRecoveryReceipt_ledgers_distinct_chk` (Phase 5E-C2-C1): ("receivingLedgerId" <> "recoverableLedgerId")
+///   8. CHECK `EmployeeRecoveryReceipt_cash_no_bank_chk` (Phase 5E-C2-D L-02): ("paymentMethod" <> 'CASH' OR ("bankAccountId" IS NULL AND "bankAccountUnidentified" = false))
+///   9. CHECK `EmployeeRecoveryReceipt_bank_identification_chk` (Phase 5E-C2-D L-02):
+///      (("bankAccountUnidentified" = false AND "unidentifiedBankExplanation" IS NULL AND ("paymentMethod" <> 'BANK_TRANSFER' OR "bankAccountId" IS NOT NULL))
+///       OR ("paymentMethod" = 'BANK_TRANSFER' AND "bankAccountId" IS NULL AND "bankAccountUnidentified" = true
+///           AND NULLIF(BTRIM("counterpartyName"), '') IS NOT NULL AND NULLIF(BTRIM("unidentifiedBankExplanation"), '') IS NOT NULL))
 model EmployeeRecoveryReceipt {
-  id                     String              @id @default(uuid()) @db.Uuid
-  companyId              String              @db.Uuid
-  company                Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  branchId               String?             @db.Uuid
-  branch                 Branch?             @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
-  receiptNumber          String              @db.VarChar(64)
-  receiptDate            DateTime            @db.Date
-  employeeId             String              @db.Uuid
-  employee               Employee            @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
-  finalSettlementId      String              @db.Uuid
-  finalSettlement        FinalSettlement     @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
-  currency               String              @default("USD") @db.VarChar(3)
-  amount                 Decimal             @db.Decimal(18, 4)
-  paymentMethod          PaymentMethod       @default(BANK_TRANSFER)
-  referenceNumber        String?             @db.VarChar(128)
-  bankAccountId          String?             @db.Uuid
-  bankAccount            CompanyBankAccount? @relation("EmployeeRecoveryReceiptBankAccount", fields: [bankAccountId, companyId], references: [id, companyId], onDelete: Restrict)
-  receivingLedgerId      String              @db.Uuid
+  id                          String              @id @default(uuid()) @db.Uuid
+  companyId                   String              @db.Uuid
+  company                     Company             @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId                    String?             @db.Uuid
+  branch                      Branch?             @relation(fields: [branchId, companyId], references: [id, companyId], onDelete: Restrict)
+  receiptNumber               String              @db.VarChar(64)
+  receiptDate                 DateTime            @db.Date
+  employeeId                  String              @db.Uuid
+  employee                    Employee            @relation(fields: [employeeId, companyId], references: [id, companyId], onDelete: Restrict)
+  finalSettlementId           String              @db.Uuid
+  finalSettlement             FinalSettlement     @relation(fields: [finalSettlementId, companyId], references: [id, companyId], onDelete: Restrict)
+  currency                    String              @default("USD") @db.VarChar(3)
+  amount                      Decimal             @db.Decimal(18, 4)
+  paymentMethod               PaymentMethod       @default(BANK_TRANSFER)
+  referenceNumber             String?             @db.VarChar(128)
+  bankAccountId               String?             @db.Uuid
+  bankAccount                 CompanyBankAccount? @relation("EmployeeRecoveryReceiptBankAccount", fields: [bankAccountId, companyId], references: [id, companyId], onDelete: Restrict)
+  bankAccountUnidentified     Boolean             @default(false)
+  counterpartyName            String?             @db.VarChar(160)
+  unidentifiedBankExplanation String?             @db.Text
+  receivingLedgerId           String              @db.Uuid
   receivingLedger        AccountLedger       @relation("EmployeeRecoveryReceiptReceivingLedger", fields: [receivingLedgerId, companyId], references: [id, companyId], onDelete: Restrict)
   recoverableLedgerId    String              @db.Uuid
   recoverableLedger      AccountLedger       @relation("EmployeeRecoveryReceiptRecoverableLedger", fields: [recoverableLedgerId, companyId], references: [id, companyId], onDelete: Restrict)

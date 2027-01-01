@@ -24,6 +24,7 @@ import {
 import {
   RestoreService,
   RestoreServiceError,
+  buildValidDatabaseParityCatalogMocks,
 } from '../../src/server/services/restore.service.js';
 
 const FAST_KDF: BackupScryptParams = { N: 16384, r: 8, p: 1, keyLen: 32 };
@@ -895,23 +896,10 @@ describe('Phase 11C Sub-phases B/D/E — RestoreService Authorization, Gates, Jo
             ? (query as { strings: string[] }).strings.join(' ')
             : String(query);
         if (sqlText.includes('pg_indexes')) {
-          return [
-            {
-              indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
-              indexdef:
-                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
-            },
-            {
-              indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
-              indexdef:
-                'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
-            },
-            {
-              indexname: 'Employee_companyId_previousEmployeeId_not_null_key',
-              indexdef:
-                'CREATE UNIQUE INDEX "Employee_companyId_previousEmployeeId_not_null_key" ON public."Employee" USING btree ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)',
-            },
-          ];
+          return buildValidDatabaseParityCatalogMocks().pgIndexRows;
+        }
+        if (sqlText.includes('pg_constraint')) {
+          return buildValidDatabaseParityCatalogMocks().pgConstraintRows;
         }
         return [{ acquired: true, id: COMPANY_ID, code: 'ACME', name: 'Acme Corp' }];
       }),

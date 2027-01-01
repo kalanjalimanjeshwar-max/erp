@@ -295,7 +295,7 @@ describe('PostgreSQL 16 Integration Test: Phase 5E-C2-C2 Final Settlement Payout
     throwIfCleanupErrors(cleanupErrors);
   }, 30000);
 
-  it('end-to-end PG16 verification: partial/full payout, reservations, prior-balance-only PAYABLE, reversal SoD, concurrency, F-C2B-04 serialization, and RestoreAccountingVerifier parity', async (ctx: any) => {
+  it('end-to-end PG16 verification: partial/full payout, reservations, reversal SoD, concurrency, F-C2B-04 serialization, and RestoreAccountingVerifier parity', async (ctx: any) => {
     assertIntegrationDbReady(ctx, {
       isDbConnected: isDbConnected && Boolean(testPrisma),
       blockedReason: blockedReason || undefined,

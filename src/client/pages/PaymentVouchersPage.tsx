@@ -1077,7 +1077,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       setBankAccountId('');
       setPaymentFromLedgerId(voucher.paymentFromLedgerId || '');
     }
-    setAmount(voucher.amount);
+    setAmount(voucher.amount ?? '');
     setPaymentMethod(voucher.paymentMethod);
     setReferenceNumber(voucher.referenceNumber || '');
     setNarration(voucher.narration);
@@ -1667,7 +1667,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
       else if (v.status === 'APPROVED') approvedCount++;
       else if (v.status === 'POSTED') {
         const curr = (v.currency || baseCurrency).toUpperCase();
-        postedByCurrency.set(curr, (postedByCurrency.get(curr) || 0) + (parseFloat(v.amount) || 0));
+        postedByCurrency.set(curr, (postedByCurrency.get(curr) || 0) + (parseFloat(v.amount ?? '0') || 0));
       } else if (v.status === 'REVERSED') reversedCount++;
     }
     const postedTotalsByCurrency = Array.from(postedByCurrency.entries()).sort(([a], [b]) =>
@@ -1990,7 +1990,7 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5 text-right font-mono font-semibold text-slate-100">
-                        {formatMoney(v.amount, v.currency)}
+                        {v.financialRedacted || v.amount === null ? 'Redacted' : formatMoney(v.amount, v.currency)}
                       </td>
 
                       <td className="px-4 py-3.5 text-center">
@@ -3112,7 +3112,9 @@ export const PaymentVouchersPage: React.FC<PaymentVouchersPageProps> = ({
                   Amount & Accounting Split
                 </div>
                 <div className="text-lg font-bold font-mono text-emerald-300">
-                  {formatMoney(selectedVoucher.amount, selectedVoucher.currency)}
+                  {selectedVoucher.financialRedacted || selectedVoucher.amount === null
+                    ? 'Redacted'
+                    : formatMoney(selectedVoucher.amount, selectedVoucher.currency)}
                 </div>
                 {selectedVoucher.isContinuousEmployeeLedger ? (
                   <div className="text-[11px] text-sky-300">

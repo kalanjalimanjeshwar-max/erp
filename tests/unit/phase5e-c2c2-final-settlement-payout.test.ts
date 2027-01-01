@@ -230,10 +230,12 @@ function createHarness() {
             settlementNumber: fsRec.settlementNumber,
             status: fsRec.status,
             outcome: fsRec.outcome,
+            branchId: fsRec.branchId ?? null,
             employeeId: fsRec.employeeId,
             currency: fsRec.currency,
             postingDate: fsRec.postingDate,
             employeePayableLedgerId: fsRec.employeePayableLedgerId,
+            employee: fsRec.employee ? { branchId: fsRec.employee.branchId ?? null } : null,
           }
         : null,
       lines: v.lines ?? [],
@@ -244,7 +246,7 @@ function createHarness() {
     };
   };
 
-  const matchVoucherWhere = (v: any, where: any = {}) => {
+  const matchVoucherWhere = (v: any, where: any = {}): boolean => {
     if (where.companyId && v.companyId !== where.companyId) return false;
     if (where.id) {
       if (typeof where.id === 'string' && v.id !== where.id) return false;
@@ -252,11 +254,22 @@ function createHarness() {
     }
     if (where.finalSettlementId !== undefined && (v.finalSettlementId ?? null) !== where.finalSettlementId)
       return false;
+    if (where.branchId !== undefined) {
+      if (typeof where.branchId === 'string' && (v.branchId ?? null) !== where.branchId) return false;
+      if (where.branchId && typeof where.branchId === 'object' && Array.isArray(where.branchId.in)) {
+        if (!where.branchId.in.includes(v.branchId)) return false;
+      }
+    }
     if (where.idempotencyKey !== undefined && (v.idempotencyKey ?? null) !== where.idempotencyKey)
       return false;
     if (where.status) {
       if (typeof where.status === 'string' && v.status !== where.status) return false;
       if (Array.isArray(where.status.in) && !where.status.in.includes(v.status)) return false;
+    }
+    if (Array.isArray(where.AND)) {
+      for (const clause of where.AND) {
+        if (!matchVoucherWhere(v, clause)) return false;
+      }
     }
     return true;
   };
@@ -571,6 +584,9 @@ describe('Phase 5E-C2-C2 — Final Settlement Payout Workflow (Unit)', () => {
     );
     vi.spyOn(prisma.paymentVoucher, 'findFirst').mockImplementation((args: any) =>
       harness.mockTx.paymentVoucher.findFirst(args)
+    );
+    vi.spyOn(prisma.paymentVoucher, 'findUnique').mockImplementation((args: any) =>
+      harness.mockTx.paymentVoucher.findUnique(args)
     );
 
     vi.spyOn(AuditService, 'log').mockImplementation(async (entry: any) => {
@@ -1117,6 +1133,10 @@ describe('Phase 5E-C2-C2 — Final Settlement Payout Workflow (Unit)', () => {
               finalSettlementId: FS_1,
               journalEntryId: JE_PV_1,
               reversalJournalEntryId: null,
+              createdByUserId: USER_1,
+              approvedByUserId: USER_2,
+              postedByUserId: USER_3,
+              reversedByUserId: null,
             },
           ],
         }) as any,
@@ -1496,6 +1516,10 @@ describe('Phase 5E-C2-C2 — Final Settlement Payout Workflow (Unit)', () => {
               finalSettlementId: FS_1,
               journalEntryId: JE_PV_1,
               reversalJournalEntryId: null,
+              createdByUserId: USER_1,
+              approvedByUserId: USER_2,
+              postedByUserId: USER_3,
+              reversedByUserId: null,
             },
           ]),
         },
@@ -1576,5 +1600,204 @@ describe('Phase 5E-C2-C2 — Final Settlement Payout Workflow (Unit)', () => {
         COMPANY_A
       )
     ).resolves.toBeDefined();
+  });
+
+  it('Phase 5E-C2-C4 (H-01): enforces FINAL_SETTLEMENT permission parity on direct PaymentVoucher mutations and reads', async () => {
+    // 1. Direct createPaymentVoucher with finalSettlementId denied when FINAL_SETTLEMENT:EDIT is revoked
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'EDIT') return false;
+        return true;
+      }
+    );
+
+    await expect(
+      PaymentVoucherService.createPaymentVoucher(creator, {
+        voucherDate: '2026-03-25',
+        category: 'SALARY_EMPLOYEE',
+        paidToLedgerId: LEDGER_EMP_1,
+        bankAccountId: BANK_ACC_USD,
+        finalSettlementId: FS_1,
+        amount: '250.00',
+        paymentMethod: 'BANK_TRANSFER',
+        narration: 'Unauthorized direct F&F payout create',
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // Create a valid F&F draft voucher while permitted
+    vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+    const pv = await FinalSettlementService.createPayout(creator, FS_1, {
+      voucherDate: '2026-03-25',
+      bankAccountId: BANK_ACC_USD,
+      amount: '400.00',
+      paymentMethod: 'BANK_TRANSFER',
+      narration: 'Authorized F&F draft',
+    });
+
+    // 2. Direct updatePaymentVoucher on F&F voucher denied without FINAL_SETTLEMENT:EDIT
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'EDIT') return false;
+        return true;
+      }
+    );
+    await expect(
+      PaymentVoucherService.updatePaymentVoucher(creator, pv.id, { narration: 'Tampered draft' })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // 3. Direct approve / cancel / returnToDraft / post / reverse denied without FINAL_SETTLEMENT:APPROVE
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'APPROVE') return false;
+        return true;
+      }
+    );
+    await expect(
+      PaymentVoucherService.approvePaymentVoucher(approver, pv.id)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+    await expect(
+      PaymentVoucherService.cancelPaymentVoucher(approver, pv.id, 'Cancel bypass attempt')
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // Approve while permitted, then verify returnToDraft and post are blocked without FINAL_SETTLEMENT:APPROVE
+    vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+    await PaymentVoucherService.approvePaymentVoucher(approver, pv.id);
+
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'APPROVE') return false;
+        return true;
+      }
+    );
+    await expect(
+      PaymentVoucherService.returnToDraft(poster, pv.id, 'Return bypass attempt')
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+    await expect(
+      PaymentVoucherService.postPaymentVoucher(poster, pv.id)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // Post while permitted, then verify reverse is blocked without FINAL_SETTLEMENT:APPROVE
+    vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+    await PaymentVoucherService.postPaymentVoucher(poster, pv.id);
+
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'APPROVE') return false;
+        return true;
+      }
+    );
+    await expect(
+      PaymentVoucherService.reversePaymentVoucher(reverser, pv.id, 'Reverse bypass attempt')
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // 4. Direct GET list/detail without FINAL_SETTLEMENT:VIEW
+    vi.spyOn(PermissionService, 'hasPermission').mockImplementation(
+      async (_companyId, _role, module, action) => {
+        if (module === 'FINAL_SETTLEMENT' && action === 'VIEW') return false;
+        return true;
+      }
+    );
+    await expect(
+      PaymentVoucherService.listPaymentVouchers(COMPANY_A, { finalSettlementId: FS_1 }, creator)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    await expect(
+      PaymentVoucherService.getPaymentVoucherById(COMPANY_A, pv.id, undefined, creator)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN_PERMISSION_DENIED' });
+
+    // Unfiltered list omits F&F-linked vouchers when FINAL_SETTLEMENT:VIEW is denied
+    const filteredList = await PaymentVoucherService.listPaymentVouchers(COMPANY_A, {}, creator);
+    expect(filteredList.some((v) => v.finalSettlementId === FS_1)).toBe(false);
+  });
+
+  it('Phase 5E-C2-C4 (H-01): applies branch scoping and financial redaction on direct PaymentVoucher GET list and detail for BRANCH_ADMIN', async () => {
+    vi.spyOn(PermissionService, 'hasPermission').mockResolvedValue(true);
+    const BRANCH_OTHER = '10101010-1010-4101-8101-101010101002';
+
+    // Seed an in-branch F&F voucher (BRANCH_HQ) and an out-of-branch voucher (BRANCH_OTHER)
+    const pvHq = await FinalSettlementService.createPayout(creator, FS_1, {
+      voucherDate: '2026-03-25',
+      bankAccountId: BANK_ACC_USD,
+      amount: '400.00',
+      paymentMethod: 'BANK_TRANSFER',
+      narration: 'HQ F&F payout',
+    });
+    harness.state.vouchers.set(pvHq.id, {
+      ...harness.state.vouchers.get(pvHq.id),
+      branchId: BRANCH_HQ,
+    });
+    harness.state.vouchers.set(PV_2, {
+      id: PV_2,
+      companyId: COMPANY_A,
+      branchId: BRANCH_OTHER,
+      voucherNumber: 'PV-2026-00099',
+      voucherDate: new Date('2026-03-25'),
+      category: 'SALARY_EMPLOYEE',
+      paidToLedgerId: LEDGER_EMP_1,
+      bankAccountId: BANK_ACC_USD,
+      paymentFromLedgerId: LEDGER_BANK,
+      finalSettlementId: null,
+      currency: 'USD',
+      amount: new Decimal('900.0000'),
+      settlementAmount: null,
+      excessAdvanceAmount: null,
+      paymentMethod: 'BANK_TRANSFER',
+      narration: 'Other branch payout',
+      status: 'DRAFT',
+      createdByUserId: USER_1,
+      lines: [],
+      createdAt: new Date('2026-03-25T10:00:00.000Z'),
+      updatedAt: new Date('2026-03-25T10:00:00.000Z'),
+    });
+
+    // List for BRANCH_ADMIN (allowed: [BRANCH_HQ]) returns only BRANCH_HQ and redacts financial fields
+    const listForBranchAdmin = await PaymentVoucherService.listPaymentVouchers(
+      COMPANY_A,
+      {},
+      branchAdmin
+    );
+    expect(listForBranchAdmin).toHaveLength(1);
+    expect(listForBranchAdmin[0].id).toBe(pvHq.id);
+    expect(listForBranchAdmin[0].financialRedacted).toBe(true);
+    expect(listForBranchAdmin[0].amount).toBeNull();
+    expect(listForBranchAdmin[0].paidToLedgerId).toBeNull();
+    expect(listForBranchAdmin[0].paidToLedgerName).toBe('');
+    expect(listForBranchAdmin[0].bankAccountId).toBeNull();
+    expect(listForBranchAdmin[0].bankAccountName).toBe('');
+    expect(listForBranchAdmin[0].paymentFromLedgerId).toBeNull();
+    expect(listForBranchAdmin[0].paymentFromLedgerName).toBe('');
+    expect(listForBranchAdmin[0].lines).toEqual([]);
+
+    // Detail for BRANCH_ADMIN on in-branch voucher returns redacted financial fields
+    const detailHq = await PaymentVoucherService.getPaymentVoucherById(
+      COMPANY_A,
+      pvHq.id,
+      undefined,
+      branchAdmin
+    );
+    expect(detailHq?.financialRedacted).toBe(true);
+    expect(detailHq?.amount).toBeNull();
+    expect(detailHq?.paymentFromLedgerId).toBeNull();
+    expect(detailHq?.bankAccountId).toBeNull();
+
+    // Detail for BRANCH_ADMIN on out-of-branch voucher is forbidden
+    await expect(
+      PaymentVoucherService.getPaymentVoucherById(COMPANY_A, PV_2, undefined, branchAdmin)
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    // Explicit branchId query for out-of-branch is forbidden
+    await expect(
+      PaymentVoucherService.listPaymentVouchers(COMPANY_A, { branchId: BRANCH_OTHER }, branchAdmin)
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    // ADMIN sees unredacted financials
+    const detailAdmin = await PaymentVoucherService.getPaymentVoucherById(
+      COMPANY_A,
+      pvHq.id,
+      undefined,
+      creator
+    );
+    expect(detailAdmin?.financialRedacted).toBeUndefined();
+    expect(detailAdmin?.amount).toBe('400.0000');
   });
 });

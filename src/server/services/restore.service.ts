@@ -60,7 +60,7 @@ import {
  * - Commit-First + Durable Journal + Post-Commit Roll-Forward File Promotion:
  *   1. Stage files durably (`fsync` + on-disk SHA-256) in same-filesystem `.restore-tmp/`.
  *   2. Write durable `PREPARED` journal (`fsync` + dir `fsync`) under `<storageRoot>/.restore-journal/`.
- *   3. Execute single atomic PostgreSQL transaction restoring all 47 company models, running
+ *   3. Execute single atomic PostgreSQL transaction restoring all 53 company-scoped models, running
  *      read-only `RestoreAccountingVerifier`, recording the durable commit witness
  *      `AuditLog(action='COMPANY_RESTORE_COMPLETED', entity='CompanyRestore', entityId=restoreId)`,
  *      and COMMITTING PostgreSQL BEFORE any live filesystem mutation.
@@ -621,13 +621,171 @@ function hasExactNormalizedConjuncts(
  *      UNIQUE ("companyId", "userId", "branchId") WHERE ("isActive" = true)
  *   3. `Employee_companyId_previousEmployeeId_not_null_key`:
  *      UNIQUE ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)
+ *   4. All Phase 5E partial unique indexes, `CompanyBankAccount_id_companyId_key`,
+ *      all Phase 5E SQL CHECK constraints (`contype = 'c'`, `convalidated = true`),
+ *      and all Phase 5E composite tenant foreign keys (`contype = 'f'`, `convalidated = true`).
  * Never executes DDL or auto-repairs the database schema.
  */
-async function verifyDatabaseConstraintParity(
+export const REQUIRED_PHASE5E_PARTIAL_UNIQUE_INDEXES = [
+  { tablename: 'FinalSettlement', indexname: 'FinalSettlement_companyId_employeeId_active_key', isPartial: true },
+  { tablename: 'FinalSettlement', indexname: 'FinalSettlement_journalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'FinalSettlement', indexname: 'FinalSettlement_reversalJournalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'FinalSettlementWriteOff', indexname: 'FinalSettlementWriteOff_journalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'FinalSettlementWriteOff', indexname: 'FinalSettlementWriteOff_reversalJournalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'EmployeeRecoveryReceipt', indexname: 'EmployeeRecoveryReceipt_journalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'EmployeeRecoveryReceipt', indexname: 'EmployeeRecoveryReceipt_reversalJournalEntryId_unique_not_null', isPartial: true },
+  { tablename: 'EmployeeAdvanceAllocation', indexname: 'EmployeeAdvanceAllocation_active_header_key', isPartial: true },
+  { tablename: 'EmployeeAdvanceAllocation', indexname: 'EmployeeAdvanceAllocation_active_line_key', isPartial: true },
+  { tablename: 'FinalSettlementAdvanceRecovery', indexname: 'FinalSettlementAdvanceRecovery_header_unique_key', isPartial: true },
+  { tablename: 'FinalSettlementAdvanceRecovery', indexname: 'FinalSettlementAdvanceRecovery_allocation_unique_key', isPartial: true },
+  { tablename: 'CompanyBankAccount', indexname: 'CompanyBankAccount_id_companyId_key', isPartial: false },
+] as const;
+
+export const REQUIRED_PHASE5E_CHECK_CONSTRAINTS = [
+  'FinalSettlement_dates_chk',
+  'FinalSettlement_totals_nonneg_chk',
+  'FinalSettlement_net_math_chk',
+  'FinalSettlement_outcome_consistency_chk',
+  'FinalSettlement_settled_paid_bounds_chk',
+  'FinalSettlement_recoverable_math_chk',
+  'FinalSettlement_four_eyes_post_chk',
+  'FinalSettlement_posted_actor_chk',
+  'FinalSettlement_posted_journal_chk',
+  'FinalSettlement_reversed_journal_chk',
+  'FinalSettlement_new_accruals_nonneg_chk',
+  'FinalSettlement_three_person_sod_chk',
+  'FinalSettlement_reversed_actor_sod_chk',
+  'FinalSettlement_settled_balance_chk',
+  'FinalSettlementLine_lineNumber_pos_chk',
+  'FinalSettlementLine_amount_positive_chk',
+  'FinalSettlementAdvanceRecovery_voucher_amount_pos_chk',
+  'FinalSettlementAdvanceRecovery_amount_bounds_chk',
+  'FinalSettlementWriteOff_amount_positive_chk',
+  'FinalSettlementWriteOff_four_eyes_chk',
+  'FinalSettlementWriteOff_approved_actor_chk',
+  'FinalSettlementWriteOff_approved_journal_chk',
+  'FinalSettlementWriteOff_reversed_journal_chk',
+  'FinalSettlementWriteOff_reversed_actor_sod_chk',
+  'FinalSettlementWriteOff_rejected_actor_chk',
+  'FinalSettlementWriteOff_ledgers_distinct_chk',
+  'EmployeeRecoveryReceipt_amount_positive_chk',
+  'EmployeeRecoveryReceipt_posted_journal_chk',
+  'EmployeeRecoveryReceipt_void_journal_chk',
+  'EmployeeRecoveryReceipt_void_actor_chk',
+  'EmployeeRecoveryReceipt_ledgers_distinct_chk',
+  'EmployeeRecoveryReceipt_cash_no_bank_chk',
+  'EmployeeRecoveryReceipt_bank_identification_chk',
+  'EmployeeAdvanceAllocation_amounts_chk',
+  'EmployeeAdvanceAllocation_remaining_math_chk',
+  'EmployeeAdvanceAllocation_four_eyes_chk',
+  'EmployeeAdvanceAllocation_approved_actor_chk',
+  'EmployeeAdvanceAllocation_recovered_state_chk',
+  'EmployeeAdvanceAllocation_released_actor_chk',
+  'EmployeeAdvanceAllocation_voided_actor_chk',
+  'PaymentVoucher_fnf_single_settlement_chk',
+  'PaymentVoucher_fnf_post_sod_chk',
+  'PaymentVoucher_fnf_reversal_sod_chk',
+] as const;
+
+export const REQUIRED_PHASE5E_COMPOSITE_FKS = [
+  'FinalSettlement_branchId_companyId_fkey',
+  'FinalSettlement_employeeId_companyId_fkey',
+  'FinalSettlement_createdByUserId_companyId_fkey',
+  'FinalSettlement_calculatedByUserId_companyId_fkey',
+  'FinalSettlement_accountsApprovedByUserId_companyId_fkey',
+  'FinalSettlement_postedByUserId_companyId_fkey',
+  'FinalSettlement_cancelledByUserId_companyId_fkey',
+  'FinalSettlement_reversedByUserId_companyId_fkey',
+  'FinalSettlement_fiscalPeriodId_companyId_fkey',
+  'FinalSettlement_employeePayableLedgerId_companyId_fkey',
+  'FinalSettlement_recoverableLedgerId_companyId_fkey',
+  'FinalSettlement_journalEntryId_companyId_fkey',
+  'FinalSettlement_reversalJournalEntryId_companyId_fkey',
+  'FinalSettlementLine_finalSettlementId_companyId_fkey',
+  'FinalSettlementLine_ledgerId_companyId_fkey',
+  'FinalSettlementAdvanceRecovery_finalSettlementId_companyId_fkey',
+  'FinalSettlementAdvanceRecovery_advanceAllocationId_company_fkey',
+  'FinalSettlementAdvanceRecovery_paymentVoucherId_companyId_fkey',
+  'FinalSettlementAdvanceRecovery_advanceLedgerId_companyId_fkey',
+  'FinalSettlementWriteOff_finalSettlementId_companyId_fkey',
+  'FinalSettlementWriteOff_requestedByUserId_companyId_fkey',
+  'FinalSettlementWriteOff_approvedByUserId_companyId_fkey',
+  'FinalSettlementWriteOff_rejectedByUserId_companyId_fkey',
+  'FinalSettlementWriteOff_reversedByUserId_companyId_fkey',
+  'FinalSettlementWriteOff_expenseLedgerId_companyId_fkey',
+  'FinalSettlementWriteOff_recoverableLedgerId_companyId_fkey',
+  'FinalSettlementWriteOff_journalEntryId_companyId_fkey',
+  'FinalSettlementWriteOff_reversalJournalEntryId_companyId_fkey',
+  'EmployeeRecoveryReceipt_branchId_companyId_fkey',
+  'EmployeeRecoveryReceipt_employeeId_companyId_fkey',
+  'EmployeeRecoveryReceipt_finalSettlementId_companyId_fkey',
+  'EmployeeRecoveryReceipt_bankAccountId_companyId_fkey',
+  'EmployeeRecoveryReceipt_receivingLedgerId_companyId_fkey',
+  'EmployeeRecoveryReceipt_recoverableLedgerId_companyId_fkey',
+  'EmployeeRecoveryReceipt_journalEntryId_companyId_fkey',
+  'EmployeeRecoveryReceipt_reversalJournalEntryId_companyId_fkey',
+  'EmployeeRecoveryReceipt_createdByUserId_companyId_fkey',
+  'EmployeeRecoveryReceipt_voidedByUserId_companyId_fkey',
+  'PaymentVoucher_finalSettlementId_companyId_fkey',
+  'EmployeeAdvanceAllocation_employeeId_companyId_fkey',
+  'EmployeeAdvanceAllocation_paymentVoucherId_companyId_fkey',
+  'EmployeeAdvanceAllocation_paymentVoucherLineId_companyId_fkey',
+  'EmployeeAdvanceAllocation_advanceLedgerId_companyId_fkey',
+  'EmployeeAdvanceAllocation_createdByUserId_companyId_fkey',
+  'EmployeeAdvanceAllocation_approvedByUserId_companyId_fkey',
+  'EmployeeAdvanceAllocation_releasedByUserId_companyId_fkey',
+  'EmployeeAdvanceAllocation_voidedByUserId_companyId_fkey',
+] as const;
+
+export function buildValidDatabaseParityCatalogMocks(): {
+  pgIndexRows: Array<{ indexname: string; indexdef: string }>;
+  pgConstraintRows: Array<{ conname: string; contype: string; convalidated: boolean }>;
+} {
+  const pgIndexRows: Array<{ indexname: string; indexdef: string }> = [
+    {
+      indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
+      indexdef:
+        'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
+    },
+    {
+      indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
+      indexdef:
+        'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
+    },
+    {
+      indexname: 'Employee_companyId_previousEmployeeId_not_null_key',
+      indexdef:
+        'CREATE UNIQUE INDEX "Employee_companyId_previousEmployeeId_not_null_key" ON public."Employee" USING btree ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)',
+    },
+    ...REQUIRED_PHASE5E_PARTIAL_UNIQUE_INDEXES.map((spec) => ({
+      indexname: spec.indexname,
+      indexdef: spec.isPartial
+        ? `CREATE UNIQUE INDEX "${spec.indexname}" ON public."${spec.tablename}" USING btree ("id") WHERE ("id" IS NOT NULL)`
+        : `CREATE UNIQUE INDEX "${spec.indexname}" ON public."${spec.tablename}" USING btree ("id", "companyId")`,
+    })),
+  ];
+
+  const pgConstraintRows: Array<{ conname: string; contype: string; convalidated: boolean }> = [
+    ...REQUIRED_PHASE5E_CHECK_CONSTRAINTS.map((conname) => ({
+      conname,
+      contype: 'c',
+      convalidated: true,
+    })),
+    ...REQUIRED_PHASE5E_COMPOSITE_FKS.map((conname) => ({
+      conname,
+      contype: 'f',
+      convalidated: true,
+    })),
+  ];
+
+  return { pgIndexRows, pgConstraintRows };
+}
+
+export async function verifyDatabaseConstraintParity(
   tx: Prisma.TransactionClient,
   restoreId: string
 ): Promise<void> {
-  const requiredIndexes = [
+  const requiredLegacyIndexes = [
     {
       indexName: 'UserBranchAccess_companyId_userId_single_primary_key',
       keyColumnsRegex: /\(\s*"companyId"\s*,\s*"userId"\s*\)/i,
@@ -654,30 +812,35 @@ async function verifyDatabaseConstraintParity(
   if (typeof tx.$queryRaw !== 'function') {
     throw new RestoreServiceError(
       'RESTORE_CONSTRAINT_PARITY_FAILED',
-      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify required UserBranchAccess and Employee partial unique indexes.',
+      'PostgreSQL schema parity check failed: raw SQL catalog query is unavailable to verify required partial unique indexes, CHECK constraints, and composite foreign keys.',
       503,
       {
         restoreId,
-        details: { indexNames: requiredIndexes.map((r) => r.indexName) },
+        details: {
+          indexNames: [
+            ...requiredLegacyIndexes.map((r) => r.indexName),
+            ...REQUIRED_PHASE5E_PARTIAL_UNIQUE_INDEXES.map((r) => r.indexname),
+          ],
+        },
       }
     );
   }
 
-  const rows = await tx.$queryRaw<Array<{ indexname?: string; indexdef?: string }>>(
-    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND ((tablename = 'UserBranchAccess' AND indexname IN ('UserBranchAccess_companyId_userId_single_primary_key', 'UserBranchAccess_companyId_userId_branchId_active_key')) OR (tablename = 'Employee' AND indexname = 'Employee_companyId_previousEmployeeId_not_null_key'))`
+  const indexRows = await tx.$queryRaw<Array<{ indexname?: string; indexdef?: string }>>(
+    Prisma.sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename IN ('UserBranchAccess', 'Employee', 'FinalSettlement', 'FinalSettlementWriteOff', 'EmployeeRecoveryReceipt', 'EmployeeAdvanceAllocation', 'FinalSettlementAdvanceRecovery', 'CompanyBankAccount')`
   );
 
-  const byName = new Map<string, string>();
-  if (Array.isArray(rows)) {
-    for (const row of rows) {
+  const indexByName = new Map<string, string>();
+  if (Array.isArray(indexRows)) {
+    for (const row of indexRows) {
       if (typeof row?.indexname === 'string' && typeof row?.indexdef === 'string') {
-        byName.set(row.indexname, row.indexdef);
+        indexByName.set(row.indexname, row.indexdef);
       }
     }
   }
 
-  for (const spec of requiredIndexes) {
-    const indexDef = byName.get(spec.indexName) ?? '';
+  for (const spec of requiredLegacyIndexes) {
+    const indexDef = indexByName.get(spec.indexName) ?? '';
     const isUniqueIndex = /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexDef);
     const hasKeyColumns = spec.keyColumnsRegex.test(indexDef);
     const hasExpectedPredicate = hasExactNormalizedConjuncts(indexDef, spec.expectedConjuncts);
@@ -697,10 +860,87 @@ async function verifyDatabaseConstraintParity(
       );
     }
   }
+
+  for (const spec of REQUIRED_PHASE5E_PARTIAL_UNIQUE_INDEXES) {
+    const indexDef = indexByName.get(spec.indexname) ?? '';
+    const isUniqueIndex = /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexDef);
+    const hasPredicateIfRequired = !spec.isPartial || /\bWHERE\b/i.test(indexDef);
+    if (!indexDef || !isUniqueIndex || !hasPredicateIfRequired) {
+      throw new RestoreServiceError(
+        'RESTORE_CONSTRAINT_PARITY_FAILED',
+        `PostgreSQL schema parity check failed: required Phase 5E ${spec.isPartial ? 'partial ' : ''}unique index "${spec.indexname}" on "${spec.tablename}" is missing or invalid.`,
+        409,
+        {
+          restoreId,
+          details: {
+            indexName: spec.indexname,
+            tableName: spec.tablename,
+            observedIndexDef: indexDef || null,
+          },
+        }
+      );
+    }
+  }
+
+  const constraintRows = await tx.$queryRaw<
+    Array<{ conname?: string; contype?: string; convalidated?: boolean }>
+  >(
+    Prisma.sql`SELECT c.conname, c.contype::text AS contype, c.convalidated FROM pg_constraint c INNER JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = current_schema() AND c.contype IN ('c', 'f')`
+  );
+
+  const constraintByName = new Map<string, { contype: string; convalidated: boolean }>();
+  if (Array.isArray(constraintRows)) {
+    for (const row of constraintRows) {
+      if (typeof row?.conname === 'string' && typeof row?.contype === 'string') {
+        constraintByName.set(row.conname, {
+          contype: row.contype,
+          convalidated: Boolean(row.convalidated),
+        });
+      }
+    }
+  }
+
+  const missingOrInvalidChecks: string[] = [];
+  for (const checkName of REQUIRED_PHASE5E_CHECK_CONSTRAINTS) {
+    const found = constraintByName.get(checkName);
+    if (!found || found.contype !== 'c' || !found.convalidated) {
+      missingOrInvalidChecks.push(checkName);
+    }
+  }
+  if (missingOrInvalidChecks.length > 0) {
+    throw new RestoreServiceError(
+      'RESTORE_CONSTRAINT_PARITY_FAILED',
+      `PostgreSQL schema parity check failed: missing or unvalidated Phase 5E CHECK constraint(s): ${missingOrInvalidChecks.slice(0, 5).join(', ')}${missingOrInvalidChecks.length > 5 ? ` (+${missingOrInvalidChecks.length - 5} more)` : ''}.`,
+      409,
+      {
+        restoreId,
+        details: { missingOrInvalidChecks },
+      }
+    );
+  }
+
+  const missingOrInvalidFks: string[] = [];
+  for (const fkName of REQUIRED_PHASE5E_COMPOSITE_FKS) {
+    const found = constraintByName.get(fkName);
+    if (!found || found.contype !== 'f' || !found.convalidated) {
+      missingOrInvalidFks.push(fkName);
+    }
+  }
+  if (missingOrInvalidFks.length > 0) {
+    throw new RestoreServiceError(
+      'RESTORE_CONSTRAINT_PARITY_FAILED',
+      `PostgreSQL schema parity check failed: missing or unvalidated Phase 5E composite foreign key constraint(s): ${missingOrInvalidFks.slice(0, 5).join(', ')}${missingOrInvalidFks.length > 5 ? ` (+${missingOrInvalidFks.length - 5} more)` : ''}.`,
+      409,
+      {
+        restoreId,
+        details: { missingOrInvalidFks },
+      }
+    );
+  }
 }
 
 /**
- * Deletes all existing rows belonging strictly to `companyId` across all 47 company-scoped models
+ * Deletes all existing rows belonging strictly to `companyId` across all 53 company-scoped models
  * in exact reverse topological FK dependency order.
  *
  * Platform-global `SystemSetting` and all other companies are NEVER touched.
@@ -773,7 +1013,7 @@ async function deleteCompanyDataInReverseOrder(
 }
 
 /**
- * Inserts all validated rows for all 47 company-scoped models in exact forward topological order.
+ * Inserts all validated rows for all 53 company-scoped models in exact forward topological order.
  * Applies strict session-invalidation `tokenVersion` bumps on `User` rows and preserves host
  * `BACKUP_HISTORY_V1` when provided.
  */

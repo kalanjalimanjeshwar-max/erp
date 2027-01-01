@@ -243,6 +243,48 @@ function baseRows(): Map<string, Record<string, unknown>[]> {
       updatedAt: nowIso,
     },
   ]);
+  m.set('JournalLine', [
+    {
+      id: '67676767-6767-4676-a676-676767676701',
+      companyId: COMPANY_A,
+      journalId: JE_2,
+      lineNumber: 1,
+      ledgerId: LEDGER_BAD_DEBT,
+      debit: '100.0000',
+      credit: '0.0000',
+      createdAt: nowIso,
+    },
+    {
+      id: '67676767-6767-4676-a676-676767676702',
+      companyId: COMPANY_A,
+      journalId: JE_2,
+      lineNumber: 2,
+      ledgerId: LEDGER_RECOVERABLE,
+      debit: '0.0000',
+      credit: '100.0000',
+      createdAt: nowIso,
+    },
+    {
+      id: '67676767-6767-4676-a676-676767676703',
+      companyId: COMPANY_A,
+      journalId: JE_3,
+      lineNumber: 1,
+      ledgerId: LEDGER_BANK,
+      debit: '250.0000',
+      credit: '0.0000',
+      createdAt: nowIso,
+    },
+    {
+      id: '67676767-6767-4676-a676-676767676704',
+      companyId: COMPANY_A,
+      journalId: JE_3,
+      lineNumber: 2,
+      ledgerId: LEDGER_RECOVERABLE,
+      debit: '0.0000',
+      credit: '250.0000',
+      createdAt: nowIso,
+    },
+  ]);
   m.set('Employee', [
     {
       id: EMP_1,
@@ -489,6 +531,10 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
         currency: 'USD',
         amount: '250.0000',
         paymentMethod: 'BANK_TRANSFER',
+        bankAccountId: null,
+        bankAccountUnidentified: true,
+        counterpartyName: 'Alice Employee',
+        unidentifiedBankExplanation: 'Receiving company bank account not identified on archive fixture.',
         receivingLedgerId: LEDGER_BANK,
         recoverableLedgerId: LEDGER_RECOVERABLE,
         journalEntryId: JE_3,
@@ -511,14 +557,25 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
   });
 
   it('rejects duplicate active FinalSettlement for same Employee while allowing separate settlements for E1 and E2', async () => {
+    const noChildrenTotals = {
+      recoverableCollectedAmount: '0.0000',
+      recoverableWrittenOffAmount: '0.0000',
+      recoverableRemainingAmount: '500.0000',
+    };
     const rowsOk = baseRows();
     rowsOk.set('FinalSettlement', [
-      makeRecoverableSettlement({ id: FS_1, employeeId: EMP_1, settlementNumber: 'FNF-2026-00001' }),
+      makeRecoverableSettlement({
+        id: FS_1,
+        employeeId: EMP_1,
+        settlementNumber: 'FNF-2026-00001',
+        ...noChildrenTotals,
+      }),
       makeRecoverableSettlement({
         id: FS_2,
         employeeId: EMP_2,
         settlementNumber: 'FNF-2026-00002',
         journalEntryId: JE_2,
+        ...noChildrenTotals,
       }),
     ]);
     const valid = await RestoreValidatorService.validateAndParseArchive({
@@ -530,12 +587,18 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
 
     const rowsDup = baseRows();
     rowsDup.set('FinalSettlement', [
-      makeRecoverableSettlement({ id: FS_1, employeeId: EMP_1, settlementNumber: 'FNF-2026-00001' }),
+      makeRecoverableSettlement({
+        id: FS_1,
+        employeeId: EMP_1,
+        settlementNumber: 'FNF-2026-00001',
+        ...noChildrenTotals,
+      }),
       makeRecoverableSettlement({
         id: FS_2,
         employeeId: EMP_1,
         settlementNumber: 'FNF-2026-00002',
         journalEntryId: JE_2,
+        ...noChildrenTotals,
       }),
     ]);
     await expect(
@@ -763,9 +826,15 @@ describe('CoreERP Phase 5E-A — Final Settlement Schema & Backup Foundation', (
             id: RCP_1,
             branchId: null,
             receiptNumber: 'ERR-2026-00001',
+            receiptDate: new Date(dateIso),
             employeeId: receiptEmployeeId,
             finalSettlementId: FS_1,
             amount: new Prisma.Decimal('40.0000'),
+            paymentMethod: 'BANK_TRANSFER',
+            bankAccountId: null,
+            bankAccountUnidentified: true,
+            counterpartyName: 'Alice Employee',
+            unidentifiedBankExplanation: 'Receiving company bank account not identified on verifier fixture.',
             receivingLedgerId: LEDGER_BANK,
             recoverableLedgerId: LEDGER_RECOVERABLE,
             journalEntryId: JE_3,

@@ -271,7 +271,7 @@ apiRouter.post('/receipts/:id/void', requireAuth, requirePermission('RECEIPT', '
 
 // 12b. General Payment Voucher Endpoints (Phase 2 Accounting Hardening)
 apiRouter.get('/payment-vouchers/eligible-ledgers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.getEligibleLedgers);
-apiRouter.get('/payment-vouchers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.list);
+apiRouter.get('/payment-vouchers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), enforceBranchScope({ mode: 'read' }), PaymentVoucherController.list);
 apiRouter.get('/payment-vouchers/:id', requireAuth, requirePermission('PAYMENT_VOUCHER', 'VIEW'), PaymentVoucherController.getById);
 apiRouter.post('/payment-vouchers', requireAuth, requirePermission('PAYMENT_VOUCHER', 'CREATE'), PaymentVoucherController.create);
 apiRouter.patch('/payment-vouchers/:id', requireAuth, requirePermission('PAYMENT_VOUCHER', 'EDIT'), PaymentVoucherController.update);

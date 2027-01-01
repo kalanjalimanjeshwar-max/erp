@@ -2855,7 +2855,7 @@ export class FinalSettlementService {
     const settledPaid = AccountingMath.from(settlement.settledPaidAmount ?? 0).toDecimalPlaces(4);
     const reservedAmount = payouts
       .filter((p) => p.status === 'DRAFT' || p.status === 'APPROVED')
-      .reduce((acc, p) => acc.plus(AccountingMath.from(p.amount)), new Decimal(0))
+      .reduce((acc, p) => acc.plus(AccountingMath.from(p.amount ?? 0)), new Decimal(0))
       .toDecimalPlaces(4);
     const remainingUnreserved = Decimal.max(
       new Decimal(0),

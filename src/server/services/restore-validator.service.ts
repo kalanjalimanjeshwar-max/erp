@@ -508,7 +508,14 @@ function asOptionalNumber(value: unknown): number | null {
 
 function asOptionalDate(value: unknown): Date | null {
   if (value === null || value === undefined) return null;
-  return value instanceof Date ? value : new Date(String(value));
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function toUtcCalendarDayMs(value: unknown): number | null {
+  const parsed = asOptionalDate(value);
+  if (!parsed) return null;
+  return Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
 }
 
 function assertUniqueNonNull(
@@ -1018,18 +1025,70 @@ function validatePostgreSqlConstraints(
         422
       );
     }
-    // Phase 5E-C2-C1: PaymentVoucher_fnf_single_settlement_chk
-    if (
-      typeof row.finalSettlementId === 'string' &&
-      row.finalSettlementId.length > 0 &&
-      excess !== null &&
-      !excess.equals(ZERO_DEC)
-    ) {
-      throw new RestoreValidationError(
-        'INVALID_FIELD_VALUE',
-        `PaymentVoucher("${String(row.id)}") linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk).`,
-        422
-      );
+    // Phase 5E-C2-C1 & C2-D: Final Settlement payout voucher CHECK constraints
+    const pvFinalSettlementId =
+      typeof row.finalSettlementId === 'string' && row.finalSettlementId.length > 0
+        ? row.finalSettlementId
+        : null;
+    if (pvFinalSettlementId) {
+      // PaymentVoucher_fnf_single_settlement_chk
+      if (excess !== null && !excess.equals(ZERO_DEC)) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `PaymentVoucher("${String(row.id)}") linked to FinalSettlement must have null or zero excessAdvanceAmount (PaymentVoucher_fnf_single_settlement_chk).`,
+          422
+        );
+      }
+      // Phase 5E-C2-D (L-03): PaymentVoucher_fnf_post_sod_chk & PaymentVoucher_fnf_reversal_sod_chk
+      const pvStatus = String(row.status ?? 'DRAFT');
+      const pvCreatedBy =
+        typeof row.createdByUserId === 'string' && row.createdByUserId.trim().length > 0
+          ? row.createdByUserId
+          : null;
+      const pvApprovedBy =
+        typeof row.approvedByUserId === 'string' && row.approvedByUserId.trim().length > 0
+          ? row.approvedByUserId
+          : null;
+      const pvPostedBy =
+        typeof row.postedByUserId === 'string' && row.postedByUserId.trim().length > 0
+          ? row.postedByUserId
+          : null;
+      const pvReversedBy =
+        typeof row.reversedByUserId === 'string' && row.reversedByUserId.trim().length > 0
+          ? row.reversedByUserId
+          : null;
+      if (pvStatus === 'POSTED' || pvStatus === 'REVERSED') {
+        if (
+          pvCreatedBy === null ||
+          pvApprovedBy === null ||
+          pvPostedBy === null ||
+          pvApprovedBy === pvCreatedBy ||
+          pvPostedBy === pvCreatedBy
+        ) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `PaymentVoucher("${String(row.id)}") linked to FinalSettlement in status ${pvStatus} violates posting SoD: approvedByUserId and postedByUserId must be non-null and distinct from createdByUserId (PaymentVoucher_fnf_post_sod_chk).`,
+            422
+          );
+        }
+      }
+      if (pvStatus === 'REVERSED') {
+        if (
+          pvCreatedBy === null ||
+          pvApprovedBy === null ||
+          pvPostedBy === null ||
+          pvReversedBy === null ||
+          pvReversedBy === pvCreatedBy ||
+          pvReversedBy === pvApprovedBy ||
+          pvReversedBy === pvPostedBy
+        ) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `PaymentVoucher("${String(row.id)}") linked to FinalSettlement in status REVERSED violates three-person reversal SoD: reversedByUserId must be non-null and distinct from createdByUserId, approvedByUserId, and postedByUserId (PaymentVoucher_fnf_reversal_sod_chk).`,
+            422
+          );
+        }
+      }
     }
   }
 
@@ -1383,15 +1442,101 @@ function validatePostgreSqlConstraints(
   }
   const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
 
-  // Phase 5E-C2-C1: CompanyBankAccount lookup for EmployeeRecoveryReceipt.bankAccountId validation
+  // Phase 5E-C2-C1 & C2-C4: Lookup maps for CompanyBankAccount, JournalEntry, and JournalLine
   const companyBankAccountsById = new Map<string, Record<string, unknown>>();
   for (const bank of hydratedRowsByModel.get('CompanyBankAccount') ?? []) {
     if (typeof bank.id === 'string') {
       companyBankAccountsById.set(bank.id, bank);
     }
   }
+  const journalEntriesByIdFor5E = new Map<string, Record<string, unknown>>();
+  for (const je of hydratedRowsByModel.get('JournalEntry') ?? []) {
+    if (typeof je.id === 'string') {
+      journalEntriesByIdFor5E.set(je.id, je);
+    }
+  }
+  const journalLinesByJournalIdFor5E = new Map<string, Record<string, unknown>[]>();
+  for (const jl of hydratedRowsByModel.get('JournalLine') ?? []) {
+    if (typeof jl.journalId === 'string') {
+      const list = journalLinesByJournalIdFor5E.get(jl.journalId) ?? [];
+      list.push(jl);
+      journalLinesByJournalIdFor5E.set(jl.journalId, list);
+    }
+  }
 
-  // Phase 5E-C2-C2: FinalSettlement <-> linked payout PaymentVoucher invariants and SUM() reconciliation
+  const assertTwoLegPostedJournalParity = (params: {
+    contextLabel: string;
+    journalEntryId: string;
+    expectedDebitLedgerId: string;
+    expectedCreditLedgerId: string;
+    expectedAmount: Prisma.Decimal;
+    expectedReversalOfId?: string | null;
+  }): void => {
+    const je = journalEntriesByIdFor5E.get(params.journalEntryId);
+    if (!je) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `${params.contextLabel} references missing JournalEntry("${params.journalEntryId}").`,
+        422
+      );
+    }
+    const jeStatus = String(je.status ?? '');
+    if (jeStatus !== 'POSTED' && jeStatus !== 'REVERSED') {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `${params.contextLabel} linked JournalEntry("${params.journalEntryId}") must have status POSTED or REVERSED (found "${jeStatus}").`,
+        422
+      );
+    }
+    if (params.expectedReversalOfId) {
+      const actualReversalOfId = typeof je.reversalOfId === 'string' ? je.reversalOfId : null;
+      if (actualReversalOfId !== params.expectedReversalOfId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `${params.contextLabel} reversal JournalEntry("${params.journalEntryId}").reversalOfId ("${actualReversalOfId ?? 'null'}") must reference forward JournalEntry("${params.expectedReversalOfId}").`,
+          422
+        );
+      }
+    }
+    const lines = journalLinesByJournalIdFor5E.get(params.journalEntryId) ?? [];
+    if (lines.length < 2) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `${params.contextLabel} linked JournalEntry("${params.journalEntryId}") must have at least 2 balanced JournalLines (found ${lines.length}).`,
+        422
+      );
+    }
+    let totalDebit = ZERO_DEC;
+    let totalCredit = ZERO_DEC;
+    let expectedDebitLeg = ZERO_DEC;
+    let expectedCreditLeg = ZERO_DEC;
+    for (const line of lines) {
+      const dr = asOptionalDecimal(line.debit) ?? ZERO_DEC;
+      const cr = asOptionalDecimal(line.credit) ?? ZERO_DEC;
+      totalDebit = totalDebit.plus(dr);
+      totalCredit = totalCredit.plus(cr);
+      if (line.ledgerId === params.expectedDebitLedgerId) {
+        expectedDebitLeg = expectedDebitLeg.plus(dr);
+      }
+      if (line.ledgerId === params.expectedCreditLedgerId) {
+        expectedCreditLeg = expectedCreditLeg.plus(cr);
+      }
+    }
+    if (
+      !totalDebit.equals(params.expectedAmount) ||
+      !totalCredit.equals(params.expectedAmount) ||
+      !expectedDebitLeg.equals(params.expectedAmount) ||
+      !expectedCreditLeg.equals(params.expectedAmount)
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `${params.contextLabel} linked JournalEntry("${params.journalEntryId}") lines do not match expected DR AccountLedger("${params.expectedDebitLedgerId}") / CR AccountLedger("${params.expectedCreditLedgerId}") for ${params.expectedAmount.toFixed(4)} (observed totalDR=${totalDebit.toFixed(4)}, totalCR=${totalCredit.toFixed(4)}, legDR=${expectedDebitLeg.toFixed(4)}, legCR=${expectedCreditLeg.toFixed(4)}).`,
+        422
+      );
+    }
+  };
+
+  // Phase 5E-C2-C2 & C2-C4: FinalSettlement <-> linked payout PaymentVoucher invariants, D4 dates, and SUM() reconciliation
   const postedPayoutSumBySettlement = new Map<string, Prisma.Decimal>();
   for (const row of paymentVouchers) {
     if (typeof row.finalSettlementId !== 'string' || row.finalSettlementId.length === 0) {
@@ -1455,6 +1600,16 @@ function validatePostgreSqlConstraints(
         422
       );
     }
+    // Decision D4: linked payout voucherDate must be on or after parent FinalSettlement.postingDate
+    const pvDateDay = toUtcCalendarDayMs(row.voucherDate);
+    const fsPostDateDay = toUtcCalendarDayMs(parentFs.postingDate);
+    if (pvDateDay !== null && fsPostDateDay !== null && pvDateDay < fsPostDateDay) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `PaymentVoucher("${pvId}").voucherDate precedes parent FinalSettlement("${String(parentFs.id)}").postingDate (Decision D4).`,
+        422
+      );
+    }
     if (pvStatus === 'POSTED') {
       const amt = asOptionalDecimal(row.amount) ?? ZERO_DEC;
       const prev = postedPayoutSumBySettlement.get(row.finalSettlementId) ?? ZERO_DEC;
@@ -1502,28 +1657,37 @@ function validatePostgreSqlConstraints(
     }
   }
 
-  // Phase 5E-A & C2-C1: FinalSettlementWriteOff CHECK constraints
+  // Phase 5E-A, C2-C1 & C2-C4: FinalSettlementWriteOff CHECK constraints, parent outcome/status/D4/journal parity, and SUM reconciliation
+  const approvedWriteOffSumBySettlement = new Map<string, Prisma.Decimal>();
   for (const row of finalSettlementWriteOffs) {
     const id = String(row.id);
+    const parentFsId = typeof row.finalSettlementId === 'string' ? row.finalSettlementId : null;
+    const parentFs = parentFsId ? finalSettlementsByIdForCurrency.get(parentFsId) : undefined;
+    if (parentFsId && !parentFs) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `FinalSettlementWriteOff("${id}").finalSettlementId references missing FinalSettlement("${parentFsId}").`,
+        422
+      );
+    }
     if (row.currency !== undefined && row.currency !== null) {
-      const currency = String(row.currency);
-      if (!CURRENCY_CODE_RE.test(currency)) {
+      const normalizedCurrency = String(row.currency).trim().toUpperCase();
+      if (!CURRENCY_CODE_RE.test(normalizedCurrency)) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
           `FinalSettlementWriteOff("${id}").currency must be a 3-letter uppercase ISO currency code.`,
           422
         );
       }
-      const parentFs =
-        typeof row.finalSettlementId === 'string'
-          ? finalSettlementsByIdForCurrency.get(row.finalSettlementId)
-          : undefined;
-      if (parentFs && typeof parentFs.currency === 'string' && parentFs.currency !== currency) {
-        throw new RestoreValidationError(
-          'INVALID_FIELD_VALUE',
-          `FinalSettlementWriteOff("${id}").currency ("${currency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentFs.currency}").`,
-          422
-        );
+      if (parentFs && typeof parentFs.currency === 'string') {
+        const parentCurrency = parentFs.currency.trim().toUpperCase();
+        if (parentCurrency !== normalizedCurrency) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `FinalSettlementWriteOff("${id}").currency ("${normalizedCurrency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentCurrency}").`,
+            422
+          );
+        }
       }
     }
     const amount = asOptionalDecimal(row.amount);
@@ -1560,6 +1724,57 @@ function validatePostgreSqlConstraints(
       );
     }
     const status = String(row.status ?? 'PENDING');
+    if (parentFs) {
+      const parentOutcome = String(parentFs.outcome ?? '');
+      if (parentOutcome !== 'RECOVERABLE') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") requires parent FinalSettlement("${String(parentFs.id)}") to have outcome RECOVERABLE (found "${parentOutcome}").`,
+          422
+        );
+      }
+      const parentStatus = String(parentFs.status ?? '');
+      if (
+        parentStatus !== 'POSTED' &&
+        parentStatus !== 'SETTLED' &&
+        parentStatus !== 'REVERSED'
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") cannot link to FinalSettlement("${String(parentFs.id)}") in status ${parentStatus}.`,
+          422
+        );
+      }
+      if (parentStatus === 'REVERSED' && (status === 'PENDING' || status === 'APPROVED')) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in active status ${status} cannot link to REVERSED FinalSettlement("${String(parentFs.id)}").`,
+          422
+        );
+      }
+      if (
+        typeof parentFs.recoverableLedgerId === 'string' &&
+        parentFs.recoverableLedgerId.length > 0 &&
+        recoverableLedgerId !== null &&
+        recoverableLedgerId !== parentFs.recoverableLedgerId
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}").recoverableLedgerId ("${recoverableLedgerId}") must match parent FinalSettlement("${String(parentFs.id)}").recoverableLedgerId ("${parentFs.recoverableLedgerId}").`,
+          422
+        );
+      }
+      // Decision D4: writeOffDate >= parent FinalSettlement.postingDate
+      const writeOffDay = toUtcCalendarDayMs(row.writeOffDate);
+      const fsPostDay = toUtcCalendarDayMs(parentFs.postingDate);
+      if (writeOffDay !== null && fsPostDay !== null && writeOffDay < fsPostDay) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}").writeOffDate precedes parent FinalSettlement("${String(parentFs.id)}").postingDate (Decision D4).`,
+          422
+        );
+      }
+    }
     if (status === 'REJECTED') {
       if (rejectedBy === null || (requestedBy !== null && rejectedBy === requestedBy)) {
         throw new RestoreValidationError(
@@ -1600,31 +1815,81 @@ function validatePostgreSqlConstraints(
           422
         );
       }
+      if (asOptionalDate(row.reversedAt) === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `FinalSettlementWriteOff("${id}") in status REVERSED requires a valid reversedAt timestamp.`,
+          422
+        );
+      }
+    }
+    if (
+      (status === 'APPROVED' || status === 'REVERSED') &&
+      typeof row.journalEntryId === 'string' &&
+      expenseLedgerId &&
+      recoverableLedgerId
+    ) {
+      assertTwoLegPostedJournalParity({
+        contextLabel: `FinalSettlementWriteOff("${id}")`,
+        journalEntryId: row.journalEntryId,
+        expectedDebitLedgerId: expenseLedgerId,
+        expectedCreditLedgerId: recoverableLedgerId,
+        expectedAmount: amount,
+      });
+    }
+    if (
+      status === 'REVERSED' &&
+      typeof row.reversalJournalEntryId === 'string' &&
+      typeof row.journalEntryId === 'string' &&
+      expenseLedgerId &&
+      recoverableLedgerId
+    ) {
+      assertTwoLegPostedJournalParity({
+        contextLabel: `FinalSettlementWriteOff("${id}") reversal`,
+        journalEntryId: row.reversalJournalEntryId,
+        expectedDebitLedgerId: recoverableLedgerId,
+        expectedCreditLedgerId: expenseLedgerId,
+        expectedAmount: amount,
+        expectedReversalOfId: row.journalEntryId,
+      });
+    }
+    if (status === 'APPROVED' && parentFsId) {
+      const prev = approvedWriteOffSumBySettlement.get(parentFsId) ?? ZERO_DEC;
+      approvedWriteOffSumBySettlement.set(parentFsId, prev.plus(amount));
     }
   }
 
-  // Phase 5E-A & C2-C1: EmployeeRecoveryReceipt CHECK constraints & bankAccountId relation
+  // Phase 5E-A, C2-C1 & C2-C4: EmployeeRecoveryReceipt CHECK constraints, bankAccountId relation, parent outcome/status/D4/journal parity, and SUM reconciliation
+  const postedRecoverySumBySettlement = new Map<string, Prisma.Decimal>();
   for (const row of employeeRecoveryReceipts) {
     const id = String(row.id);
+    const parentFsId = typeof row.finalSettlementId === 'string' ? row.finalSettlementId : null;
+    const parentFs = parentFsId ? finalSettlementsByIdForCurrency.get(parentFsId) : undefined;
+    if (parentFsId && !parentFs) {
+      throw new RestoreValidationError(
+        'FOREIGN_KEY_VIOLATION',
+        `EmployeeRecoveryReceipt("${id}").finalSettlementId references missing FinalSettlement("${parentFsId}").`,
+        422
+      );
+    }
     if (row.currency !== undefined && row.currency !== null) {
-      const currency = String(row.currency);
-      if (!CURRENCY_CODE_RE.test(currency)) {
+      const normalizedCurrency = String(row.currency).trim().toUpperCase();
+      if (!CURRENCY_CODE_RE.test(normalizedCurrency)) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
           `EmployeeRecoveryReceipt("${id}").currency must be a 3-letter uppercase ISO currency code.`,
           422
         );
       }
-      const parentFs =
-        typeof row.finalSettlementId === 'string'
-          ? finalSettlementsByIdForCurrency.get(row.finalSettlementId)
-          : undefined;
-      if (parentFs && typeof parentFs.currency === 'string' && parentFs.currency !== currency) {
-        throw new RestoreValidationError(
-          'INVALID_FIELD_VALUE',
-          `EmployeeRecoveryReceipt("${id}").currency ("${currency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentFs.currency}").`,
-          422
-        );
+      if (parentFs && typeof parentFs.currency === 'string') {
+        const parentCurrency = parentFs.currency.trim().toUpperCase();
+        if (parentCurrency !== normalizedCurrency) {
+          throw new RestoreValidationError(
+            'INVALID_FIELD_VALUE',
+            `EmployeeRecoveryReceipt("${id}").currency ("${normalizedCurrency}") must match parent FinalSettlement("${String(parentFs.id)}").currency ("${parentCurrency}").`,
+            422
+          );
+        }
       }
     }
     const amount = asOptionalDecimal(row.amount);
@@ -1650,7 +1915,93 @@ function validatePostgreSqlConstraints(
         422
       );
     }
-    if (row.bankAccountId !== undefined && row.bankAccountId !== null) {
+    // Phase 5E-C2-D (L-02): Mandatory transaction/receipt date + bank identification rules
+    if (toUtcCalendarDayMs(row.receiptDate) === null) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}").receiptDate is required and must be a valid calendar date.`,
+        422
+      );
+    }
+    const paymentMethod =
+      typeof row.paymentMethod === 'string' ? row.paymentMethod : 'BANK_TRANSFER';
+    if (
+      row.bankAccountUnidentified !== undefined &&
+      row.bankAccountUnidentified !== null &&
+      typeof row.bankAccountUnidentified !== 'boolean'
+    ) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}").bankAccountUnidentified must be a boolean.`,
+        422
+      );
+    }
+    const bankAccountUnidentified = row.bankAccountUnidentified === true;
+    const hasBankAccountId = row.bankAccountId !== undefined && row.bankAccountId !== null;
+    const counterpartyName =
+      typeof row.counterpartyName === 'string' ? row.counterpartyName.trim() : '';
+    const hasUnidentifiedBankExplanation =
+      row.unidentifiedBankExplanation !== undefined && row.unidentifiedBankExplanation !== null;
+    const unidentifiedBankExplanation =
+      typeof row.unidentifiedBankExplanation === 'string'
+        ? row.unidentifiedBankExplanation.trim()
+        : '';
+
+    if (paymentMethod === 'CASH' && (hasBankAccountId || bankAccountUnidentified)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `EmployeeRecoveryReceipt("${id}") with paymentMethod CASH must not reference a CompanyBankAccount or set bankAccountUnidentified=true (EmployeeRecoveryReceipt_cash_no_bank_chk).`,
+        422
+      );
+    }
+
+    if (bankAccountUnidentified) {
+      if (paymentMethod !== 'BANK_TRANSFER') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") may set bankAccountUnidentified=true only for paymentMethod BANK_TRANSFER (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+      if (hasBankAccountId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") with bankAccountUnidentified=true must have bankAccountId=null (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+      if (counterpartyName.length === 0) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") with bankAccountUnidentified=true requires a non-blank counterpartyName (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+      if (unidentifiedBankExplanation.length === 0) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") with bankAccountUnidentified=true requires a non-blank unidentifiedBankExplanation (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+    } else {
+      if (hasUnidentifiedBankExplanation) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") must have unidentifiedBankExplanation=null when bankAccountUnidentified=false (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+      if (paymentMethod === 'BANK_TRANSFER' && !hasBankAccountId) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") with paymentMethod BANK_TRANSFER and null bankAccountId requires bankAccountUnidentified=true with non-blank counterpartyName and unidentifiedBankExplanation (EmployeeRecoveryReceipt_bank_identification_chk).`,
+          422
+        );
+      }
+    }
+
+    if (hasBankAccountId) {
       const bankAccountId = String(row.bankAccountId);
       const bankAccount = companyBankAccountsById.get(bankAccountId);
       if (!bankAccount) {
@@ -1692,12 +2043,65 @@ function validatePostgreSqlConstraints(
     const createdBy = typeof row.createdByUserId === 'string' ? row.createdByUserId : null;
     const voidedBy = typeof row.voidedByUserId === 'string' ? row.voidedByUserId : null;
     const status = String(row.status ?? 'POSTED');
-    if (status === 'POSTED' && typeof row.journalEntryId !== 'string') {
-      throw new RestoreValidationError(
-        'INVALID_FIELD_VALUE',
-        `EmployeeRecoveryReceipt("${id}") in status POSTED requires journalEntryId (EmployeeRecoveryReceipt_posted_journal_chk).`,
-        422
-      );
+    if (parentFs) {
+      const parentOutcome = String(parentFs.outcome ?? '');
+      if (parentOutcome !== 'RECOVERABLE') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") requires parent FinalSettlement("${String(parentFs.id)}") to have outcome RECOVERABLE (found "${parentOutcome}").`,
+          422
+        );
+      }
+      const parentStatus = String(parentFs.status ?? '');
+      if (
+        parentStatus !== 'POSTED' &&
+        parentStatus !== 'SETTLED' &&
+        parentStatus !== 'REVERSED'
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") cannot link to FinalSettlement("${String(parentFs.id)}") in status ${parentStatus}.`,
+          422
+        );
+      }
+      if (parentStatus === 'REVERSED' && status === 'POSTED') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") in active status POSTED cannot link to REVERSED FinalSettlement("${String(parentFs.id)}").`,
+          422
+        );
+      }
+      if (
+        typeof parentFs.recoverableLedgerId === 'string' &&
+        parentFs.recoverableLedgerId.length > 0 &&
+        recoverableLedgerId !== null &&
+        recoverableLedgerId !== parentFs.recoverableLedgerId
+      ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}").recoverableLedgerId ("${recoverableLedgerId}") must match parent FinalSettlement("${String(parentFs.id)}").recoverableLedgerId ("${parentFs.recoverableLedgerId}").`,
+          422
+        );
+      }
+      // Decision D4: receiptDate >= parent FinalSettlement.postingDate
+      const receiptDay = toUtcCalendarDayMs(row.receiptDate);
+      const fsPostDay = toUtcCalendarDayMs(parentFs.postingDate);
+      if (receiptDay !== null && fsPostDay !== null && receiptDay < fsPostDay) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}").receiptDate precedes parent FinalSettlement("${String(parentFs.id)}").postingDate (Decision D4).`,
+          422
+        );
+      }
+    }
+    if (status === 'POSTED' || status === 'VOID') {
+      if (typeof row.journalEntryId !== 'string') {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") in status ${status} requires journalEntryId (EmployeeRecoveryReceipt_posted_journal_chk).`,
+          422
+        );
+      }
     }
     if (status === 'VOID') {
       if (typeof row.reversalJournalEntryId !== 'string') {
@@ -1714,6 +2118,70 @@ function validatePostgreSqlConstraints(
           422
         );
       }
+      if (asOptionalDate(row.voidedAt) === null) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") in status VOID requires a valid voidedAt timestamp.`,
+          422
+        );
+      }
+    }
+    if (
+      (status === 'POSTED' || status === 'VOID') &&
+      typeof row.journalEntryId === 'string' &&
+      receivingLedgerId &&
+      recoverableLedgerId
+    ) {
+      assertTwoLegPostedJournalParity({
+        contextLabel: `EmployeeRecoveryReceipt("${id}")`,
+        journalEntryId: row.journalEntryId,
+        expectedDebitLedgerId: receivingLedgerId,
+        expectedCreditLedgerId: recoverableLedgerId,
+        expectedAmount: amount,
+      });
+    }
+    if (
+      status === 'VOID' &&
+      typeof row.reversalJournalEntryId === 'string' &&
+      typeof row.journalEntryId === 'string' &&
+      receivingLedgerId &&
+      recoverableLedgerId
+    ) {
+      assertTwoLegPostedJournalParity({
+        contextLabel: `EmployeeRecoveryReceipt("${id}") reversal`,
+        journalEntryId: row.reversalJournalEntryId,
+        expectedDebitLedgerId: recoverableLedgerId,
+        expectedCreditLedgerId: receivingLedgerId,
+        expectedAmount: amount,
+        expectedReversalOfId: row.journalEntryId,
+      });
+    }
+    if (status === 'POSTED' && parentFsId) {
+      const prev = postedRecoverySumBySettlement.get(parentFsId) ?? ZERO_DEC;
+      postedRecoverySumBySettlement.set(parentFsId, prev.plus(amount));
+    }
+  }
+
+  // Phase 5E-C2-C4 (M-01): Reconcile FinalSettlement recoverableCollectedAmount and recoverableWrittenOffAmount
+  for (const fs of finalSettlements) {
+    const fsId = String(fs.id);
+    const recordedCollected = asOptionalDecimal(fs.recoverableCollectedAmount) ?? ZERO_DEC;
+    const expectedCollected = postedRecoverySumBySettlement.get(fsId) ?? ZERO_DEC;
+    if (!recordedCollected.equals(expectedCollected)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${fsId}").recoverableCollectedAmount (${recordedCollected.toFixed(4)}) does not match SUM(POSTED EmployeeRecoveryReceipt.amount) (${expectedCollected.toFixed(4)}).`,
+        422
+      );
+    }
+    const recordedWrittenOff = asOptionalDecimal(fs.recoverableWrittenOffAmount) ?? ZERO_DEC;
+    const expectedWrittenOff = approvedWriteOffSumBySettlement.get(fsId) ?? ZERO_DEC;
+    if (!recordedWrittenOff.equals(expectedWrittenOff)) {
+      throw new RestoreValidationError(
+        'INVALID_FIELD_VALUE',
+        `FinalSettlement("${fsId}").recoverableWrittenOffAmount (${recordedWrittenOff.toFixed(4)}) does not match SUM(APPROVED FinalSettlementWriteOff.amount) (${expectedWrittenOff.toFixed(4)}).`,
+        422
+      );
     }
   }
 
@@ -2744,6 +3212,8 @@ export class RestoreValidatorService {
         'JournalEntry',
         'JournalLine',
         'ExpenseClaim',
+        'FinalSettlement',
+        'EmployeeRecoveryReceipt',
       ] as const;
 
       for (const modelName of accountingBranchModels) {
@@ -3092,8 +3562,67 @@ export class RestoreValidatorService {
         }
       }
 
-      // EmployeeRecoveryReceipt <-> bankAccount / journalEntries (Phase 5E-C2-C3 MED-01 parity)
+      // FinalSettlement, EmployeeRecoveryReceipt, FinalSettlementWriteOff & linked PaymentVoucher cross-branch checks (Phase 5E-C2-C3/C4 M-03)
+      const finalSettlementByIdForBranch = indexById('FinalSettlement');
+      for (const voucher of voucherById.values()) {
+        if (typeof voucher.finalSettlementId === 'string') {
+          const parentFs = finalSettlementByIdForBranch.get(voucher.finalSettlementId);
+          if (parentFs) {
+            assertBranchMatchIfBothNonNull(
+              `PaymentVoucher("${String(voucher.id)}")`,
+              voucher.branchId,
+              `FinalSettlement("${String(parentFs.id)}")`,
+              parentFs.branchId
+            );
+          }
+        }
+      }
+      for (const fs of finalSettlementByIdForBranch.values()) {
+        for (const [label, lId] of [
+          ['employeePayableLedger', fs.employeePayableLedgerId],
+          ['recoverableLedger', fs.recoverableLedgerId],
+        ] as const) {
+          if (typeof lId === 'string') {
+            const ledger = ledgerById.get(lId);
+            if (ledger) {
+              assertBranchMatchIfBothNonNull(
+                `FinalSettlement("${String(fs.id)}")`,
+                fs.branchId,
+                `${label} AccountLedger("${String(ledger.id)}")`,
+                ledger.branchId
+              );
+            }
+          }
+        }
+        for (const [label, jeId] of [
+          ['journalEntry', fs.journalEntryId],
+          ['reversalJournalEntry', fs.reversalJournalEntryId],
+        ] as const) {
+          if (typeof jeId === 'string') {
+            const je = journalById.get(jeId);
+            if (je) {
+              assertBranchMatchIfBothNonNull(
+                `FinalSettlement("${String(fs.id)}")`,
+                fs.branchId,
+                `${label} JournalEntry("${String(je.id)}")`,
+                je.branchId
+              );
+            }
+          }
+        }
+      }
       for (const rcp of hydratedRowsByModel.get('EmployeeRecoveryReceipt') ?? []) {
+        if (typeof rcp.finalSettlementId === 'string') {
+          const parentFs = finalSettlementByIdForBranch.get(rcp.finalSettlementId);
+          if (parentFs) {
+            assertBranchMatchIfBothNonNull(
+              `EmployeeRecoveryReceipt("${String(rcp.id)}")`,
+              rcp.branchId,
+              `FinalSettlement("${String(parentFs.id)}")`,
+              parentFs.branchId
+            );
+          }
+        }
         if (typeof rcp.bankAccountId === 'string') {
           const bank = bankById.get(rcp.bankAccountId);
           if (bank) {
@@ -3103,6 +3632,22 @@ export class RestoreValidatorService {
               `CompanyBankAccount("${String(bank.id)}")`,
               bank.branchId
             );
+          }
+        }
+        for (const [label, lId] of [
+          ['receivingLedger', rcp.receivingLedgerId],
+          ['recoverableLedger', rcp.recoverableLedgerId],
+        ] as const) {
+          if (typeof lId === 'string') {
+            const ledger = ledgerById.get(lId);
+            if (ledger) {
+              assertBranchMatchIfBothNonNull(
+                `EmployeeRecoveryReceipt("${String(rcp.id)}")`,
+                rcp.branchId,
+                `${label} AccountLedger("${String(ledger.id)}")`,
+                ledger.branchId
+              );
+            }
           }
         }
         for (const [label, jeId] of [
@@ -3115,6 +3660,45 @@ export class RestoreValidatorService {
               assertBranchMatchIfBothNonNull(
                 `EmployeeRecoveryReceipt("${String(rcp.id)}")`,
                 rcp.branchId,
+                `${label} JournalEntry("${String(je.id)}")`,
+                je.branchId
+              );
+            }
+          }
+        }
+      }
+      for (const wo of hydratedRowsByModel.get('FinalSettlementWriteOff') ?? []) {
+        const parentFs =
+          typeof wo.finalSettlementId === 'string'
+            ? finalSettlementByIdForBranch.get(wo.finalSettlementId)
+            : undefined;
+        if (!parentFs || parentFs.branchId === null || parentFs.branchId === undefined) continue;
+        for (const [label, lId] of [
+          ['expenseLedger', wo.expenseLedgerId],
+          ['recoverableLedger', wo.recoverableLedgerId],
+        ] as const) {
+          if (typeof lId === 'string') {
+            const ledger = ledgerById.get(lId);
+            if (ledger) {
+              assertBranchMatchIfBothNonNull(
+                `FinalSettlementWriteOff("${String(wo.id)}") FinalSettlement("${String(parentFs.id)}")`,
+                parentFs.branchId,
+                `${label} AccountLedger("${String(ledger.id)}")`,
+                ledger.branchId
+              );
+            }
+          }
+        }
+        for (const [label, jeId] of [
+          ['journalEntry', wo.journalEntryId],
+          ['reversalJournalEntry', wo.reversalJournalEntryId],
+        ] as const) {
+          if (typeof jeId === 'string') {
+            const je = journalById.get(jeId);
+            if (je) {
+              assertBranchMatchIfBothNonNull(
+                `FinalSettlementWriteOff("${String(wo.id)}") FinalSettlement("${String(parentFs.id)}")`,
+                parentFs.branchId,
                 `${label} JournalEntry("${String(je.id)}")`,
                 je.branchId
               );

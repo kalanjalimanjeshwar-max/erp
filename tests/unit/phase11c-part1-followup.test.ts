@@ -39,6 +39,7 @@ import {
   RestoreValidationError,
   RestoreValidatorService,
 } from '../../src/server/services/restore-validator.service.js';
+import { buildValidDatabaseParityCatalogMocks } from '../../src/server/services/restore.service.js';
 import {
   RestoreService,
   sanitizeErrorMessage,
@@ -1009,23 +1010,10 @@ describe('Phase 11C Part 1 Follow-up Security Remediation (8 Findings)', () => {
                 ? (query as { strings: string[] }).strings.join(' ')
                 : String(query);
             if (sqlText.includes('pg_indexes')) {
-              return [
-                {
-                  indexname: 'UserBranchAccess_companyId_userId_single_primary_key',
-                  indexdef:
-                    'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_single_primary_key" ON public."UserBranchAccess" USING btree ("companyId", "userId") WHERE (("isPrimary" = true) AND ("isActive" = true))',
-                },
-                {
-                  indexname: 'UserBranchAccess_companyId_userId_branchId_active_key',
-                  indexdef:
-                    'CREATE UNIQUE INDEX "UserBranchAccess_companyId_userId_branchId_active_key" ON public."UserBranchAccess" USING btree ("companyId", "userId", "branchId") WHERE ("isActive" = true)',
-                },
-                {
-                  indexname: 'Employee_companyId_previousEmployeeId_not_null_key',
-                  indexdef:
-                    'CREATE UNIQUE INDEX "Employee_companyId_previousEmployeeId_not_null_key" ON public."Employee" USING btree ("companyId", "previousEmployeeId") WHERE ("previousEmployeeId" IS NOT NULL)',
-                },
-              ];
+              return buildValidDatabaseParityCatalogMocks().pgIndexRows;
+            }
+            if (sqlText.includes('pg_constraint')) {
+              return buildValidDatabaseParityCatalogMocks().pgConstraintRows;
             }
             return [{ acquired: true }];
           }),

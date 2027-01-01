@@ -3742,6 +3742,7 @@ export interface PaymentVoucherLineInput {
 export interface PaymentVoucherItem {
   id: string;
   companyId: string;
+  branchId?: string | null;
   voucherNumber: string;
   voucherDate: string;
   category: PaymentVoucherCategory;
@@ -3759,11 +3760,12 @@ export interface PaymentVoucherItem {
   bankAccountId: string | null;
   bankAccountName: string;
   bankAccountMaskedNumber?: string | null;
-  paymentFromLedgerId: string;
+  paymentFromLedgerId: string | null;
   paymentFromLedgerCode?: string | null;
   paymentFromLedgerName: string;
   currency: string;
-  amount: string;
+  amount: string | null;
+  financialRedacted?: boolean;
   supportsOutstandingBalance: boolean;
   outstandingBalanceSnapshot?: string | null;
   outstandingBalanceSnapshotType?: 'CREDIT' | 'DEBIT' | 'ZERO';

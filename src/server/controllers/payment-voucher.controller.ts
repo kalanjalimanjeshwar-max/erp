@@ -32,26 +32,33 @@ export class PaymentVoucherController {
 
   static async list(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const companyId = req.user!.companyId;
+      const actor = req.user!;
+      const companyId = actor.companyId;
       const status = readOptionalQueryString(req.query.status) as PaymentVoucherStatus | undefined;
       const category = readOptionalQueryString(req.query.category) as PaymentVoucherCategory | undefined;
       const paidToLedgerId = readOptionalQueryString(req.query.paidToLedgerId);
       const bankAccountId = readOptionalQueryString(req.query.bankAccountId);
       const finalSettlementId = readOptionalQueryString(req.query.finalSettlementId);
+      const branchId = readOptionalQueryString(req.query.branchId);
       const fromDate = readOptionalQueryString(req.query.fromDate);
       const toDate = readOptionalQueryString(req.query.toDate);
       const search = readOptionalQueryString(req.query.search);
 
-      const items = await PaymentVoucherService.listPaymentVouchers(companyId, {
-        status,
-        category,
-        paidToLedgerId,
-        bankAccountId,
-        finalSettlementId,
-        fromDate,
-        toDate,
-        search,
-      });
+      const items = await PaymentVoucherService.listPaymentVouchers(
+        companyId,
+        {
+          status,
+          category,
+          paidToLedgerId,
+          bankAccountId,
+          finalSettlementId,
+          branchId,
+          fromDate,
+          toDate,
+          search,
+        },
+        actor
+      );
 
       res.status(200).json(items);
     } catch (error) {
@@ -61,8 +68,13 @@ export class PaymentVoucherController {
 
   static async getById(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const companyId = req.user!.companyId;
-      const item = await PaymentVoucherService.getPaymentVoucherById(companyId, req.params.id);
+      const actor = req.user!;
+      const item = await PaymentVoucherService.getPaymentVoucherById(
+        actor.companyId,
+        req.params.id,
+        undefined,
+        actor
+      );
       res.status(200).json(item);
     } catch (error) {
       next(error);
