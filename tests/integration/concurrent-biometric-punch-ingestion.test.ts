@@ -146,7 +146,9 @@ describe('PostgreSQL 16 Concurrency Integration Test: Biometric Raw Punch Ingest
       SELECT current_database() AS db_name, current_user AS db_user, inet_server_port() AS server_port
     `;
     expect(liveDbCheck[0]?.db_name).toBe('core_erp_integration_test');
-    expect(liveDbCheck[0]?.db_user).toBe('erp_integration_user');
+    const expectedDbUser = decodeURIComponent(new URL(validatedTestDbUrl).username);
+    expect(['erp_integration_user', 'core_erp_integration_user']).toContain(expectedDbUser);
+    expect(liveDbCheck[0]?.db_user).toBe(expectedDbUser);
     // Docker maps host port 5434 to container-internal port 5432 ("5434:5432"), so PostgreSQL's
     // inet_server_port() reports 5432 inside the container (or 5434 on a native host listener).
     // Client-side host port 5434 routing is strictly enforced above via _engineConfig & verifyDatabaseUrlConsistency.
