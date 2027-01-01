@@ -1118,4 +1118,378 @@ describe('Phase 5E-C2-C1 — Schema & Backup Registry Hardening', () => {
       )
     ).rejects.toBeInstanceOf(RestoreAccountingVerificationError);
   });
+
+  it('Phase 5E-C2-C3: enforces MED-01 branch compatibility, MED-02 non-null bankAccount.ledgerId, and MED-03 defensive createdByUserId validation', async () => {
+    const makeValidatorRcpRows = (opts: {
+      rcpOverride?: Record<string, unknown>;
+      bankOverride?: Record<string, unknown>;
+      jeBranchId?: string | null;
+      includeBranches?: boolean;
+    }) => {
+      const rows = baseRows();
+      if (opts.includeBranches) {
+        rows.set('Branch', [
+          {
+            id: BRANCH_1,
+            companyId: COMPANY_A,
+            code: 'HQ',
+            name: 'Headquarters',
+            isHeadquarters: true,
+            isActive: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          {
+            id: BRANCH_2,
+            companyId: COMPANY_A,
+            code: 'BR2',
+            name: 'Branch Two',
+            isHeadquarters: false,
+            isActive: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        ]);
+      }
+      if (opts.jeBranchId !== undefined) {
+        const jes = (rows.get('JournalEntry') ?? []).map((je) =>
+          je.id === JE_2 ? { ...je, branchId: opts.jeBranchId } : je
+        );
+        rows.set('JournalEntry', jes);
+      }
+      rows.set('CompanyBankAccount', [
+        {
+          id: BANK_ACC_1,
+          companyId: COMPANY_A,
+          branchId: BRANCH_1,
+          bankName: 'Acme Bank',
+          accountHolderName: 'Acme Corp',
+          accountNumber: '111122223333',
+          currency: 'USD',
+          isDefault: true,
+          isActive: true,
+          showOnInvoices: true,
+          showOnQuotations: false,
+          ledgerId: LEDGER_BANK,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...(opts.bankOverride ?? {}),
+        },
+      ]);
+      rows.set('FinalSettlement', [
+        makeRecoverableSettlement({
+          status: 'SETTLED',
+          recoverableCollectedAmount: '500.0000',
+          recoverableRemainingAmount: '0.0000',
+        }),
+      ]);
+      rows.set('EmployeeRecoveryReceipt', [
+        {
+          id: RCP_1,
+          companyId: COMPANY_A,
+          branchId: BRANCH_1,
+          receiptNumber: 'ERR-2026-00001',
+          receiptDate: dateIso,
+          employeeId: EMP_1,
+          finalSettlementId: FS_1,
+          currency: 'USD',
+          amount: '500.0000',
+          paymentMethod: 'BANK_TRANSFER',
+          bankAccountId: BANK_ACC_1,
+          receivingLedgerId: LEDGER_BANK,
+          recoverableLedgerId: LEDGER_RECOVERABLE,
+          journalEntryId: JE_2,
+          status: 'POSTED',
+          createdByUserId: USER_1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...(opts.rcpOverride ?? {}),
+        },
+      ]);
+      return rows;
+    };
+
+    // MED-01 (RestoreValidatorService): matching branch passes, null branch passes, mismatch rejects
+    const okMatch = await RestoreValidatorService.validateAndParseArchive({
+      archivePath: await buildArchive(
+        tempDir,
+        makeValidatorRcpRows({ includeBranches: true })
+      ),
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A,
+    });
+    expect(okMatch.hydratedRowsByModel.get('EmployeeRecoveryReceipt')).toHaveLength(1);
+    okMatch.dispose();
+
+    const okNullBranch = await RestoreValidatorService.validateAndParseArchive({
+      archivePath: await buildArchive(
+        tempDir,
+        makeValidatorRcpRows({ includeBranches: true, rcpOverride: { branchId: null } })
+      ),
+      passphrase: PASSPHRASE,
+      expectedCompanyId: COMPANY_A,
+    });
+    expect(okNullBranch.hydratedRowsByModel.get('EmployeeRecoveryReceipt')).toHaveLength(1);
+    okNullBranch.dispose();
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(
+          tempDir,
+          makeValidatorRcpRows({ includeBranches: true, rcpOverride: { branchId: BRANCH_2 } })
+        ),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/Cross-branch accounting mismatch.*EmployeeRecoveryReceipt.*CompanyBankAccount/);
+
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(
+          tempDir,
+          makeValidatorRcpRows({ includeBranches: true, jeBranchId: BRANCH_2 })
+        ),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/Cross-branch accounting mismatch.*EmployeeRecoveryReceipt.*JournalEntry/);
+
+    // MED-02 (RestoreValidatorService): null and blank bankAccount.ledgerId rejected
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(
+          tempDir,
+          makeValidatorRcpRows({ includeBranches: true, bankOverride: { ledgerId: null } })
+        ),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow(/missing a mapped ledgerId/);
+
+    // MED-03 (RestoreValidatorService): VOID with missing/null createdByUserId rejected
+    await expect(
+      RestoreValidatorService.validateAndParseArchive({
+        archivePath: await buildArchive(
+          tempDir,
+          makeValidatorRcpRows({
+            includeBranches: true,
+            rcpOverride: {
+              status: 'VOID',
+              reversalJournalEntryId: JE_3,
+              createdByUserId: null,
+              voidedByUserId: USER_2,
+            },
+          })
+        ),
+        passphrase: PASSPHRASE,
+        expectedCompanyId: COMPANY_A,
+      })
+    ).rejects.toThrow();
+
+    // MED-02 & MED-03 (RestoreAccountingVerifier)
+    const makeVerifierTx = (overrides: {
+      bankLedgerId?: string | null;
+      rcpOverride?: Record<string, unknown>;
+    }) => ({
+      branch: { findMany: async () => [{ id: BRANCH_1 }, { id: BRANCH_2 }] },
+      accountGroup: {
+        findMany: async () => [
+          { id: GROUP_ASSET, parentGroupId: null },
+          { id: GROUP_LIAB, parentGroupId: null },
+          { id: GROUP_EXP, parentGroupId: null },
+        ],
+      },
+      accountLedger: {
+        findMany: async () => [
+          {
+            id: LEDGER_BANK,
+            branchId: null,
+            groupId: GROUP_ASSET,
+            name: 'Main Bank',
+            currency: 'USD',
+            openingBalance: new Prisma.Decimal('0.0000'),
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+          },
+          {
+            id: LEDGER_RECOVERABLE,
+            branchId: null,
+            groupId: GROUP_ASSET,
+            name: 'Recoverable',
+            currency: 'USD',
+            openingBalance: new Prisma.Decimal('0.0000'),
+            openingBalanceType: 'DEBIT',
+            employeeId: null,
+          },
+        ],
+      },
+      companyBankAccount: {
+        findMany: async () => [
+          {
+            id: BANK_ACC_1,
+            branchId: BRANCH_1,
+            ledgerId: overrides.bankLedgerId === undefined ? LEDGER_BANK : overrides.bankLedgerId,
+            currency: 'USD',
+            isActive: true,
+          },
+        ],
+      },
+      journalEntry: {
+        findMany: async () => [
+          {
+            id: JE_1,
+            branchId: null,
+            voucherNumber: 'JV-1',
+            status: 'POSTED',
+            totalDebit: new Prisma.Decimal('500.0000'),
+            totalCredit: new Prisma.Decimal('500.0000'),
+            reversalOfId: null,
+          },
+          {
+            id: JE_2,
+            branchId: null,
+            voucherNumber: 'JV-2',
+            status: 'POSTED',
+            totalDebit: new Prisma.Decimal('500.0000'),
+            totalCredit: new Prisma.Decimal('500.0000'),
+            reversalOfId: null,
+          },
+          {
+            id: JE_3,
+            branchId: null,
+            voucherNumber: 'JV-3',
+            status: 'POSTED',
+            totalDebit: new Prisma.Decimal('500.0000'),
+            totalCredit: new Prisma.Decimal('500.0000'),
+            reversalOfId: JE_2,
+          },
+        ],
+      },
+      journalLine: {
+        findMany: async () => [
+          { id: 'jl-1', journalId: JE_1, ledgerId: LEDGER_RECOVERABLE, debit: new Prisma.Decimal('500'), credit: new Prisma.Decimal('0') },
+          { id: 'jl-2', journalId: JE_1, ledgerId: LEDGER_BANK, debit: new Prisma.Decimal('0'), credit: new Prisma.Decimal('500') },
+          { id: 'jl-3', journalId: JE_2, ledgerId: LEDGER_BANK, debit: new Prisma.Decimal('500'), credit: new Prisma.Decimal('0') },
+          { id: 'jl-4', journalId: JE_2, ledgerId: LEDGER_RECOVERABLE, debit: new Prisma.Decimal('0'), credit: new Prisma.Decimal('500') },
+          { id: 'jl-5', journalId: JE_3, ledgerId: LEDGER_RECOVERABLE, debit: new Prisma.Decimal('500'), credit: new Prisma.Decimal('0') },
+          { id: 'jl-6', journalId: JE_3, ledgerId: LEDGER_BANK, debit: new Prisma.Decimal('0'), credit: new Prisma.Decimal('500') },
+        ],
+      },
+      customer: { findMany: async () => [] },
+      employee: { findMany: async () => [{ id: EMP_1, branchId: null, employeeCode: 'E1-001', ledgerId: null, status: 'EXITED' }] },
+      invoice: { findMany: async () => [] },
+      invoiceLine: { findMany: async () => [] },
+      customerReceipt: { findMany: async () => [] },
+      customerReceiptLine: { findMany: async () => [] },
+      receiptAllocation: { findMany: async () => [] },
+      payrollPeriod: { findMany: async () => [] },
+      payslip: { findMany: async () => [] },
+      expenseClaim: { findMany: async () => [] },
+      paymentVoucher: { findMany: async () => [] },
+      paymentVoucherLine: { findMany: async () => [] },
+      documentNumberSequence: { findMany: async () => [] },
+      finalSettlement: {
+        findMany: async () => [
+          {
+            id: FS_1,
+            branchId: null,
+            settlementNumber: 'FNF-2026-00001',
+            employeeId: EMP_1,
+            status: 'POSTED',
+            outcome: 'RECOVERABLE',
+            currency: 'USD',
+            employeePayableLedgerId: null,
+            recoverableLedgerId: LEDGER_RECOVERABLE,
+            grossEarnings: new Prisma.Decimal('0.0000'),
+            totalDeductions: new Prisma.Decimal('500.0000'),
+            advanceRecoveryTotal: new Prisma.Decimal('0.0000'),
+            priorLedgerBalanceSnapshot: new Prisma.Decimal('0.0000'),
+            newEarningsTotal: new Prisma.Decimal('0.0000'),
+            newDeductionsTotal: new Prisma.Decimal('500.0000'),
+            netSettlementAmount: new Prisma.Decimal('-500.0000'),
+            netPayableAmount: new Prisma.Decimal('0.0000'),
+            settledPaidAmount: new Prisma.Decimal('0.0000'),
+            recoverableInitialAmount: new Prisma.Decimal('500.0000'),
+            recoverableCollectedAmount: new Prisma.Decimal('0.0000'),
+            recoverableWrittenOffAmount: new Prisma.Decimal('0.0000'),
+            recoverableRemainingAmount: new Prisma.Decimal('500.0000'),
+            journalEntryId: JE_1,
+            reversalJournalEntryId: null,
+            createdByUserId: USER_1,
+            accountsApprovedByUserId: USER_2,
+            postedByUserId: USER_3,
+            reversedByUserId: null,
+          },
+        ],
+      },
+      finalSettlementLine: { findMany: async () => [] },
+      finalSettlementAdvanceRecovery: { findMany: async () => [] },
+      finalSettlementWriteOff: { findMany: async () => [] },
+      employeeAdvanceAllocation: { findMany: async () => [] },
+      employeeRecoveryReceipt: {
+        findMany: async () => [
+          {
+            id: RCP_1,
+            branchId: BRANCH_1,
+            receiptNumber: 'ERR-2026-00001',
+            employeeId: EMP_1,
+            finalSettlementId: FS_1,
+            currency: 'USD',
+            amount: new Prisma.Decimal('500.0000'),
+            bankAccountId: BANK_ACC_1,
+            receivingLedgerId: LEDGER_BANK,
+            recoverableLedgerId: LEDGER_RECOVERABLE,
+            journalEntryId: JE_2,
+            reversalJournalEntryId: null,
+            status: 'POSTED',
+            createdByUserId: USER_1,
+            voidedByUserId: null,
+            ...(overrides.rcpOverride ?? {}),
+          },
+        ],
+      },
+    });
+
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({ bankLedgerId: null }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toThrow(/missing a mapped ledgerId/);
+
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({ bankLedgerId: '   ' }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toThrow(/missing a mapped ledgerId/);
+
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          rcpOverride: {
+            status: 'VOID',
+            reversalJournalEntryId: JE_3,
+            createdByUserId: null,
+            voidedByUserId: USER_2,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).rejects.toThrow(/EmployeeRecoveryReceipt_void_actor_chk/);
+
+    await expect(
+      RestoreAccountingVerifier.verifyCompanyInTransaction(
+        makeVerifierTx({
+          rcpOverride: {
+            status: 'VOID',
+            reversalJournalEntryId: JE_3,
+            createdByUserId: USER_1,
+            voidedByUserId: USER_2,
+          },
+        }) as unknown as Prisma.TransactionClient,
+        COMPANY_A
+      )
+    ).resolves.toMatchObject({ verified: true });
+  });
 });

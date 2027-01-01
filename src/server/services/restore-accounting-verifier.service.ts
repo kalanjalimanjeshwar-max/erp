@@ -1641,7 +1641,11 @@ export class RestoreAccountingVerifier {
           violations.push(
             `EmployeeRecoveryReceipt ${rcp.receiptNumber} references missing bankAccountId ${rcp.bankAccountId}`
           );
-        } else if (bank.ledgerId && bank.ledgerId !== rcp.receivingLedgerId) {
+        } else if (typeof bank.ledgerId !== 'string' || bank.ledgerId.trim().length === 0) {
+          violations.push(
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} references CompanyBankAccount ${rcp.bankAccountId} which is missing a mapped ledgerId`
+          );
+        } else if (bank.ledgerId !== rcp.receivingLedgerId) {
           violations.push(
             `EmployeeRecoveryReceipt ${rcp.receiptNumber} receivingLedgerId (${rcp.receivingLedgerId}) does not match CompanyBankAccount ledgerId (${bank.ledgerId})`
           );
@@ -1688,10 +1692,11 @@ export class RestoreAccountingVerifier {
         }
         if (
           !rcp.voidedByUserId ||
-          (rcp.createdByUserId && rcp.voidedByUserId === rcp.createdByUserId)
+          !rcp.createdByUserId ||
+          rcp.voidedByUserId === rcp.createdByUserId
         ) {
           violations.push(
-            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) requires voidedByUserId distinct from createdByUserId (EmployeeRecoveryReceipt_void_actor_chk)`
+            `EmployeeRecoveryReceipt ${rcp.receiptNumber} (VOID) requires non-null createdByUserId and voidedByUserId with distinct IDs (EmployeeRecoveryReceipt_void_actor_chk)`
           );
         }
       }

@@ -1672,10 +1672,16 @@ function validatePostgreSqlConstraints(
         );
       }
       if (
-        typeof bankAccount.ledgerId === 'string' &&
-        receivingLedgerId !== null &&
-        bankAccount.ledgerId !== receivingLedgerId
+        typeof bankAccount.ledgerId !== 'string' ||
+        bankAccount.ledgerId.trim().length === 0
       ) {
+        throw new RestoreValidationError(
+          'INVALID_FIELD_VALUE',
+          `EmployeeRecoveryReceipt("${id}") references CompanyBankAccount("${bankAccountId}") which is missing a mapped ledgerId.`,
+          422
+        );
+      }
+      if (receivingLedgerId !== null && bankAccount.ledgerId !== receivingLedgerId) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
           `EmployeeRecoveryReceipt("${id}").receivingLedgerId ("${receivingLedgerId}") does not match CompanyBankAccount("${bankAccountId}").ledgerId ("${bankAccount.ledgerId}").`,
@@ -1701,10 +1707,10 @@ function validatePostgreSqlConstraints(
           422
         );
       }
-      if (voidedBy === null || (createdBy !== null && voidedBy === createdBy)) {
+      if (voidedBy === null || createdBy === null || voidedBy === createdBy) {
         throw new RestoreValidationError(
           'INVALID_FIELD_VALUE',
-          `EmployeeRecoveryReceipt("${id}") in status VOID requires voidedByUserId distinct from createdByUserId (EmployeeRecoveryReceipt_void_actor_chk).`,
+          `EmployeeRecoveryReceipt("${id}") in status VOID requires non-null createdByUserId and voidedByUserId with distinct IDs (EmployeeRecoveryReceipt_void_actor_chk).`,
           422
         );
       }
@@ -3078,6 +3084,37 @@ export class RestoreValidatorService {
               assertBranchMatchIfBothNonNull(
                 `ExpenseClaim("${String(claim.id)}")`,
                 claim.branchId,
+                `${label} JournalEntry("${String(je.id)}")`,
+                je.branchId
+              );
+            }
+          }
+        }
+      }
+
+      // EmployeeRecoveryReceipt <-> bankAccount / journalEntries (Phase 5E-C2-C3 MED-01 parity)
+      for (const rcp of hydratedRowsByModel.get('EmployeeRecoveryReceipt') ?? []) {
+        if (typeof rcp.bankAccountId === 'string') {
+          const bank = bankById.get(rcp.bankAccountId);
+          if (bank) {
+            assertBranchMatchIfBothNonNull(
+              `EmployeeRecoveryReceipt("${String(rcp.id)}")`,
+              rcp.branchId,
+              `CompanyBankAccount("${String(bank.id)}")`,
+              bank.branchId
+            );
+          }
+        }
+        for (const [label, jeId] of [
+          ['journalEntry', rcp.journalEntryId],
+          ['reversalJournalEntry', rcp.reversalJournalEntryId],
+        ] as const) {
+          if (typeof jeId === 'string') {
+            const je = journalById.get(jeId);
+            if (je) {
+              assertBranchMatchIfBothNonNull(
+                `EmployeeRecoveryReceipt("${String(rcp.id)}")`,
+                rcp.branchId,
                 `${label} JournalEntry("${String(je.id)}")`,
                 je.branchId
               );
