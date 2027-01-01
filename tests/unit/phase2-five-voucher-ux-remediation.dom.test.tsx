@@ -510,6 +510,9 @@ describe('Phase 2 Five Voucher Frontend UX & Defect Remediation', () => {
       const firstLedgerOption = within(lb).getAllByRole('option')[0];
       expect(firstLedgerOption).toBeTruthy();
       fireEvent.click(firstLedgerOption);
+      fireEvent.change(screen.getByLabelText(/Voucher Date/i), {
+        target: { value: '2026-06-15' },
+      });
       fireEvent.change(screen.getByLabelText(/Payment Amount/i), { target: { value: '420' } });
       fireEvent.change(screen.getByLabelText(/Narration/i), {
         target: { value: 'Preview sandbox salary run' },

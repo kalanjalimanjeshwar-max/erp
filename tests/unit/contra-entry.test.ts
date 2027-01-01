@@ -832,16 +832,22 @@ describe('Contra Entry Implementation - Stage 1 Unit & Accounting Tests', () => 
     });
 
     it('should reverse a posted contra entry in Preview Mode memory', () => {
-      const res = previewStore.reverseContraEntry(
-        'preview-contra-1',
-        'Duplicate entry in demo simulation'
-      );
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-06-15T12:00:00.000Z'));
+      try {
+        const res = previewStore.reverseContraEntry(
+          'preview-contra-1',
+          'Duplicate entry in demo simulation'
+        );
 
-      expect(res).not.toBeNull();
-      expect(res?.original.status).toBe('REVERSED');
-      expect(res?.reversal.status).toBe('POSTED');
-      expect(res?.reversal.reversalOfId).toBe('preview-contra-1');
-      expect(res?.reversal.voucherNumber).toMatch(/^CV-2026-/);
+        expect(res).not.toBeNull();
+        expect(res?.original.status).toBe('REVERSED');
+        expect(res?.reversal.status).toBe('POSTED');
+        expect(res?.reversal.reversalOfId).toBe('preview-contra-1');
+        expect(res?.reversal.voucherNumber).toMatch(/^CV-2026-/);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
